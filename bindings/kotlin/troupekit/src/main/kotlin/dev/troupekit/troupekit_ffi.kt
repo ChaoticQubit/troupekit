@@ -912,6 +912,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_troupekit_ffi_checksum_func_version(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_agent_tool(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key_env(
@@ -922,11 +924,15 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_catalog_toml(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_delegates(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_display_name(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_eval(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_goal(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_handoffs(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model(
     ): Int
@@ -942,9 +948,15 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_laws(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_lease_ms(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_manages(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_max_tokens(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_max_turns(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_members(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_memory(
     ): Int
@@ -955,6 +967,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_role(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite_with(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_tool(
     ): Int
@@ -968,6 +982,12 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_tracing(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agenthandle_continue_from(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agenthandle_fork(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agenthandle_history(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agenthandle_resume(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agenthandle_resume_for(
@@ -980,7 +1000,13 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agenthandle_stream(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_canceltoken_cancel(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_canceltoken_is_cancelled(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_agent(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_approval(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_auto_laws(
     ): Int
@@ -988,15 +1014,29 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_edge(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_join(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_join_any(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_law(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_laws(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_lease_ms(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_max_steps(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_parallel(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_question(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_reducer(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_retries(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_sqlite(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_sqlite_with(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_step(
     ): Int
@@ -1010,6 +1050,16 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_tracing(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphhandle_answer(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphhandle_fork(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphhandle_forks(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphhandle_history(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphhandle_replay_from(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphhandle_resume(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphhandle_resume_for(
@@ -1021,6 +1071,8 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_troupekit_ffi_checksum_method_graphhandle_start(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphhandle_stream(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphhandle_update_state(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_eventlistener_on_event(
     ): Int
@@ -1070,7 +1122,11 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_troupekit_ffi_checksum_constructor_agentbuilder_new(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_constructor_canceltoken_new(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_constructor_graphbuilder_new(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_constructor_storekey_new(
     ): Int
     external fun ffi_troupekit_ffi_uniffi_contract_version(
     ): Int
@@ -1109,6 +1165,8 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_troupekit_ffi_fn_constructor_agentbuilder_new(`name`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_agent_tool(`ptr`: Long,`member`: Long,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_api_key(`ptr`: Long,`key`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_api_key_env(`ptr`: Long,`name`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
@@ -1119,11 +1177,15 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_catalog_toml(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_delegates(`ptr`: Long,`coworkers`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_display_name(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_eval(`ptr`: Long,`call`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_goal(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_handoffs(`ptr`: Long,`agents`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_host_model(`ptr`: Long,`model`: Long,uniffi_out_err: Pointer, 
     ): Long
@@ -1139,9 +1201,15 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_laws(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_lease_ms(`ptr`: Long,`leaseMs`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_manages(`ptr`: Long,`members`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_max_tokens(`ptr`: Long,`tokens`: Int,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_max_turns(`ptr`: Long,`turns`: Int,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_members(`ptr`: Long,`members`: RustBuffer.ByValue,`mode`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_memory(`ptr`: Long,`config`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
@@ -1152,6 +1220,8 @@ internal object UniffiLib {
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_role(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_sqlite(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_sqlite_with(`ptr`: Long,`path`: RustBuffer.ByValue,`options`: RustBuffer.ByValue,`key`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_tool(`ptr`: Long,`tool`: Long,uniffi_out_err: Pointer, 
     ): Long
@@ -1169,18 +1239,34 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_troupekit_ffi_fn_free_agenthandle(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_troupekit_ffi_fn_method_agenthandle_resume(`ptr`: Long,`runId`: RustBuffer.ByValue,
+    external fun uniffi_troupekit_ffi_fn_method_agenthandle_continue_from(`ptr`: Long,`runId`: RustBuffer.ByValue,`messageIndex`: Long,`input`: RustBuffer.ByValue,`cancel`: RustBuffer.ByValue,
     ): Long
-    external fun uniffi_troupekit_ffi_fn_method_agenthandle_resume_for(`ptr`: Long,`runId`: RustBuffer.ByValue,`budgetMs`: Long,
+    external fun uniffi_troupekit_ffi_fn_method_agenthandle_fork(`ptr`: Long,`runId`: RustBuffer.ByValue,`step`: Long,
     ): Long
-    external fun uniffi_troupekit_ffi_fn_method_agenthandle_run(`ptr`: Long,`input`: RustBuffer.ByValue,
+    external fun uniffi_troupekit_ffi_fn_method_agenthandle_history(`ptr`: Long,`runId`: RustBuffer.ByValue,
     ): Long
-    external fun uniffi_troupekit_ffi_fn_method_agenthandle_run_outcome(`ptr`: Long,`input`: RustBuffer.ByValue,
+    external fun uniffi_troupekit_ffi_fn_method_agenthandle_resume(`ptr`: Long,`runId`: RustBuffer.ByValue,`cancel`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agenthandle_resume_for(`ptr`: Long,`runId`: RustBuffer.ByValue,`budgetMs`: Long,`cancel`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agenthandle_run(`ptr`: Long,`input`: RustBuffer.ByValue,`cancel`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agenthandle_run_outcome(`ptr`: Long,`input`: RustBuffer.ByValue,`cancel`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agenthandle_start(`ptr`: Long,`input`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agenthandle_stream(`ptr`: Long,`input`: RustBuffer.ByValue,
     ): Long
+    external fun uniffi_troupekit_ffi_fn_clone_canceltoken(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_free_canceltoken(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_troupekit_ffi_fn_constructor_canceltoken_new(uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_canceltoken_cancel(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_troupekit_ffi_fn_method_canceltoken_is_cancelled(`ptr`: Long,uniffi_out_err: Pointer, 
+    ): Byte
     external fun uniffi_troupekit_ffi_fn_clone_graphbuilder(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_free_graphbuilder(`handle`: Long,uniffi_out_err: Pointer, 
@@ -1189,21 +1275,37 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_agent(`ptr`: Long,`id`: RustBuffer.ByValue,`agent`: Long,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphbuilder_approval(`ptr`: Long,`id`: RustBuffer.ByValue,`prompt`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_auto_laws(`ptr`: Long,`on`: Byte,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_build(`ptr`: Long,
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_edge(`ptr`: Long,`from`: RustBuffer.ByValue,`to`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphbuilder_join(`ptr`: Long,`id`: RustBuffer.ByValue,`from`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphbuilder_join_any(`ptr`: Long,`id`: RustBuffer.ByValue,`from`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_law(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_laws(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphbuilder_lease_ms(`ptr`: Long,`leaseMs`: Long,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_max_steps(`ptr`: Long,`steps`: Int,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphbuilder_parallel(`ptr`: Long,`from`: RustBuffer.ByValue,`to`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphbuilder_question(`ptr`: Long,`id`: RustBuffer.ByValue,`prompt`: RustBuffer.ByValue,`routes`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphbuilder_reducer(`ptr`: Long,`join`: RustBuffer.ByValue,`reducer`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_retries(`ptr`: Long,`retries`: Int,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_sqlite(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphbuilder_sqlite_with(`ptr`: Long,`path`: RustBuffer.ByValue,`options`: RustBuffer.ByValue,`key`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_step(`ptr`: Long,`id`: RustBuffer.ByValue,`tool`: Long,uniffi_out_err: Pointer, 
     ): Long
@@ -1221,17 +1323,29 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_troupekit_ffi_fn_free_graphhandle(`handle`: Long,uniffi_out_err: Pointer, 
     ): Unit
-    external fun uniffi_troupekit_ffi_fn_method_graphhandle_resume(`ptr`: Long,`runId`: RustBuffer.ByValue,
+    external fun uniffi_troupekit_ffi_fn_method_graphhandle_answer(`ptr`: Long,`runId`: RustBuffer.ByValue,`node`: RustBuffer.ByValue,`valueJson`: RustBuffer.ByValue,`cancel`: RustBuffer.ByValue,
     ): Long
-    external fun uniffi_troupekit_ffi_fn_method_graphhandle_resume_for(`ptr`: Long,`runId`: RustBuffer.ByValue,`budgetMs`: Long,
+    external fun uniffi_troupekit_ffi_fn_method_graphhandle_fork(`ptr`: Long,`runId`: RustBuffer.ByValue,`step`: Long,
     ): Long
-    external fun uniffi_troupekit_ffi_fn_method_graphhandle_run(`ptr`: Long,`input`: RustBuffer.ByValue,
+    external fun uniffi_troupekit_ffi_fn_method_graphhandle_forks(`ptr`: Long,`runId`: RustBuffer.ByValue,
     ): Long
-    external fun uniffi_troupekit_ffi_fn_method_graphhandle_run_result(`ptr`: Long,`input`: RustBuffer.ByValue,
+    external fun uniffi_troupekit_ffi_fn_method_graphhandle_history(`ptr`: Long,`runId`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphhandle_replay_from(`ptr`: Long,`runId`: RustBuffer.ByValue,`node`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphhandle_resume(`ptr`: Long,`runId`: RustBuffer.ByValue,`cancel`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphhandle_resume_for(`ptr`: Long,`runId`: RustBuffer.ByValue,`budgetMs`: Long,`cancel`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphhandle_run(`ptr`: Long,`input`: RustBuffer.ByValue,`cancel`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphhandle_run_result(`ptr`: Long,`input`: RustBuffer.ByValue,`cancel`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphhandle_start(`ptr`: Long,`input`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphhandle_stream(`ptr`: Long,`input`: RustBuffer.ByValue,
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphhandle_update_state(`ptr`: Long,`runId`: RustBuffer.ByValue,`node`: RustBuffer.ByValue,`valueJson`: RustBuffer.ByValue,
     ): Long
     external fun uniffi_troupekit_ffi_fn_clone_eventlistener(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
@@ -1307,6 +1421,12 @@ internal object UniffiLib {
     ): Unit
     external fun uniffi_troupekit_ffi_fn_method_tracelistener_on_record(`ptr`: Long,`line`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_troupekit_ffi_fn_clone_storekey(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_free_storekey(`handle`: Long,uniffi_out_err: Pointer, 
+    ): Unit
+    external fun uniffi_troupekit_ffi_fn_constructor_storekey_new(`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_troupekit_ffi_fn_clone_runstream(`handle`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_free_runstream(`handle`: Long,uniffi_out_err: Pointer, 
@@ -1460,6 +1580,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_func_version() and 0xFFFF) != 41296) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_agent_tool() and 0xFFFF) != 34287) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key() and 0xFFFF) != 29581) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1475,6 +1598,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_catalog_toml() and 0xFFFF) != 9741) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_delegates() and 0xFFFF) != 40469) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_display_name() and 0xFFFF) != 9369) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1482,6 +1608,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_goal() and 0xFFFF) != 50251) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_handoffs() and 0xFFFF) != 55910) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model() and 0xFFFF) != 30679) {
@@ -1505,10 +1634,19 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_laws() and 0xFFFF) != 46547) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_lease_ms() and 0xFFFF) != 35149) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_manages() and 0xFFFF) != 2687) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_max_tokens() and 0xFFFF) != 63977) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_max_turns() and 0xFFFF) != 40757) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_members() and 0xFFFF) != 52752) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_memory() and 0xFFFF) != 23928) {
@@ -1524,6 +1662,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite() and 0xFFFF) != 8104) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite_with() and 0xFFFF) != 34186) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_tool() and 0xFFFF) != 50885) {
@@ -1544,16 +1685,25 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_tracing() and 0xFFFF) != 37926) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_resume() and 0xFFFF) != 44073) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_continue_from() and 0xFFFF) != 55046) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_resume_for() and 0xFFFF) != 15941) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_fork() and 0xFFFF) != 7043) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_run() and 0xFFFF) != 23869) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_history() and 0xFFFF) != 59972) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_run_outcome() and 0xFFFF) != 54820) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_resume() and 0xFFFF) != 49379) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_resume_for() and 0xFFFF) != 38018) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_run() and 0xFFFF) != 10184) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_run_outcome() and 0xFFFF) != 17858) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_start() and 0xFFFF) != 44712) {
@@ -1562,7 +1712,16 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_agenthandle_stream() and 0xFFFF) != 46442) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_canceltoken_cancel() and 0xFFFF) != 55631) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_canceltoken_is_cancelled() and 0xFFFF) != 1640) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_agent() and 0xFFFF) != 40243) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_approval() and 0xFFFF) != 21771) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_auto_laws() and 0xFFFF) != 17425) {
@@ -1574,19 +1733,40 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_edge() and 0xFFFF) != 24396) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_join() and 0xFFFF) != 59550) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_join_any() and 0xFFFF) != 63608) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_law() and 0xFFFF) != 54296) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_laws() and 0xFFFF) != 14345) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_lease_ms() and 0xFFFF) != 45429) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_max_steps() and 0xFFFF) != 4042) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_parallel() and 0xFFFF) != 2854) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_question() and 0xFFFF) != 15068) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_reducer() and 0xFFFF) != 19363) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_retries() and 0xFFFF) != 18767) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_sqlite() and 0xFFFF) != 56431) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_sqlite_with() and 0xFFFF) != 10941) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_step() and 0xFFFF) != 3478) {
@@ -1607,22 +1787,40 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_tracing() and 0xFFFF) != 35425) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_resume() and 0xFFFF) != 12273) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_answer() and 0xFFFF) != 21398) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_resume_for() and 0xFFFF) != 14932) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_fork() and 0xFFFF) != 6943) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_run() and 0xFFFF) != 33198) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_forks() and 0xFFFF) != 3213) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_run_result() and 0xFFFF) != 47417) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_history() and 0xFFFF) != 57565) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_replay_from() and 0xFFFF) != 17735) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_resume() and 0xFFFF) != 35948) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_resume_for() and 0xFFFF) != 31849) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_run() and 0xFFFF) != 44533) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_run_result() and 0xFFFF) != 21951) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_start() and 0xFFFF) != 52110) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_stream() and 0xFFFF) != 12699) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphhandle_update_state() and 0xFFFF) != 26056) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_eventlistener_on_event() and 0xFFFF) != 13089) {
@@ -1697,7 +1895,13 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_constructor_agentbuilder_new() and 0xFFFF) != 6422) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_troupekit_ffi_checksum_constructor_canceltoken_new() and 0xFFFF) != 48968) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_troupekit_ffi_checksum_constructor_graphbuilder_new() and 0xFFFF) != 42276) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_constructor_storekey_new() and 0xFFFF) != 33384) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -2253,6 +2457,8 @@ public object FfiConverterByteArray: FfiConverterRustBuffer<ByteArray> {
  */
 public interface AgentBuilderInterface {
     
+    fun `agentTool`(`member`: AgentBuilder): AgentBuilder
+    
     /**
      * Sets the vendor API key. It is held as a secret and never appears
      * in a handle, record, debug text or error.
@@ -2287,6 +2493,8 @@ public interface AgentBuilderInterface {
      */
     fun `catalogToml`(`text`: kotlin.String): AgentBuilder
     
+    fun `delegates`(`coworkers`: List<AgentBuilder>): AgentBuilder
+    
     /**
      * Sets the name the agent introduces itself by.
      * Defaults to the builder name.
@@ -2304,6 +2512,8 @@ public interface AgentBuilderInterface {
      * Has a neutral default.
      */
     fun `goal`(`text`: kotlin.String): AgentBuilder
+    
+    fun `handoffs`(`agents`: List<AgentBuilder>): AgentBuilder
     
     /**
      * Runs the agent on a model the host provides, such as the phone's
@@ -2349,6 +2559,10 @@ public interface AgentBuilderInterface {
      */
     fun `laws`(`path`: kotlin.String): AgentBuilder
     
+    fun `leaseMs`(`leaseMs`: kotlin.ULong): AgentBuilder
+    
+    fun `manages`(`members`: List<AgentBuilder>): AgentBuilder
+    
     /**
      * Caps the tokens of one model reply.
      * Zero is refused at build.
@@ -2360,6 +2574,8 @@ public interface AgentBuilderInterface {
      * Zero or a value over the engine bound is refused at build.
      */
     fun `maxTurns`(`turns`: kotlin.UInt): AgentBuilder
+    
+    fun `members`(`members`: List<AgentBuilder>, `mode`: TeamMode): AgentBuilder
     
     /**
      * Gives the agent fact memory for the user and session of `config`,
@@ -2391,6 +2607,8 @@ public interface AgentBuilderInterface {
      * `resume_for` are refused.
      */
     fun `sqlite`(`path`: kotlin.String): AgentBuilder
+    
+    fun `sqliteWith`(`path`: kotlin.String, `options`: SqliteOptions, `key`: StoreKey? = null): AgentBuilder
     
     /**
      * Adds a host tool the model may call.
@@ -2558,6 +2776,20 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
         }
     }
 
+    override fun `agentTool`(`member`: AgentBuilder): AgentBuilder {
+            return FfiConverterTypeAgentBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_agentbuilder_agent_tool(
+        it,
+        
+        FfiConverterTypeAgentBuilder.lower(`member`),_status)
+}
+    }
+    )
+    }
+    
+
     
     /**
      * Sets the vendor API key. It is held as a secret and never appears
@@ -2659,6 +2891,20 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
+    override fun `delegates`(`coworkers`: List<AgentBuilder>): AgentBuilder {
+            return FfiConverterTypeAgentBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_agentbuilder_delegates(
+        it,
+        
+        FfiConverterSequenceTypeAgentBuilder.lower(`coworkers`),_status)
+}
+    }
+    )
+    }
+    
+
     
     /**
      * Sets the name the agent introduces itself by.
@@ -2707,6 +2953,20 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
         it,
         
         FfiConverterString.lower(`text`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `handoffs`(`agents`: List<AgentBuilder>): AgentBuilder {
+            return FfiConverterTypeAgentBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_agentbuilder_handoffs(
+        it,
+        
+        FfiConverterSequenceTypeAgentBuilder.lower(`agents`),_status)
 }
     }
     )
@@ -2844,6 +3104,34 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
     }
     
 
+    override fun `leaseMs`(`leaseMs`: kotlin.ULong): AgentBuilder {
+            return FfiConverterTypeAgentBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_agentbuilder_lease_ms(
+        it,
+        
+        FfiConverterULong.lower(`leaseMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `manages`(`members`: List<AgentBuilder>): AgentBuilder {
+            return FfiConverterTypeAgentBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_agentbuilder_manages(
+        it,
+        
+        FfiConverterSequenceTypeAgentBuilder.lower(`members`),_status)
+}
+    }
+    )
+    }
+    
+
     
     /**
      * Caps the tokens of one model reply.
@@ -2874,6 +3162,21 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
         it,
         
         FfiConverterUInt.lower(`turns`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `members`(`members`: List<AgentBuilder>, `mode`: TeamMode): AgentBuilder {
+            return FfiConverterTypeAgentBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_agentbuilder_members(
+        it,
+        
+        FfiConverterSequenceTypeAgentBuilder.lower(`members`),
+        FfiConverterTypeTeamMode.lower(`mode`),_status)
 }
     }
     )
@@ -2965,6 +3268,22 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
         it,
         
         FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `sqliteWith`(`path`: kotlin.String, `options`: SqliteOptions, `key`: StoreKey?): AgentBuilder {
+            return FfiConverterTypeAgentBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_agentbuilder_sqlite_with(
+        it,
+        
+        FfiConverterString.lower(`path`),
+        FfiConverterTypeSqliteOptions.lower(`options`),
+        FfiConverterOptionalTypeStoreKey.lower(`key`),_status)
 }
     }
     )
@@ -3246,11 +3565,16 @@ public object FfiConverterTypeAgentBuilder: FfiConverter<AgentBuilder, Long> {
 
 
 /**
- * A built agent: runs, starts, resumes and streams, as the kit's `BuiltAgent`.
  * Wraps the neutral `AgentHandle`; every method forwards unchanged.
  * Safe to share between threads and to run concurrently.
  */
 public interface AgentHandleInterface {
+    
+    suspend fun `continueFrom`(`runId`: kotlin.String, `messageIndex`: kotlin.ULong, `input`: kotlin.String, `cancel`: CancelToken? = null): RunResult
+    
+    suspend fun `fork`(`runId`: kotlin.String, `step`: kotlin.ULong): kotlin.String
+    
+    suspend fun `history`(`runId`: kotlin.String): List<Checkpoint>
     
     /**
      * Continues run `run_id` from its last checkpoint to the end.
@@ -3260,7 +3584,7 @@ public interface AgentHandleInterface {
      * The errors of the neutral `AgentHandle.resume`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    suspend fun `resume`(`runId`: kotlin.String): kotlin.String
+    suspend fun `resume`(`runId`: kotlin.String, `cancel`: CancelToken? = null): kotlin.String
     
     /**
      * Continues run `run_id` for about `budget_ms` milliseconds.
@@ -3270,7 +3594,7 @@ public interface AgentHandleInterface {
      * The errors of the neutral `AgentHandle.resume_for`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong): Progress
+    suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong, `cancel`: CancelToken? = null): Progress
     
     /**
      * Runs the agent on `input` to the end and returns the answer text.
@@ -3280,7 +3604,7 @@ public interface AgentHandleInterface {
      * The errors of the neutral `AgentHandle.run`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    suspend fun `run`(`input`: kotlin.String): kotlin.String
+    suspend fun `run`(`input`: kotlin.String, `cancel`: CancelToken? = null): kotlin.String
     
     /**
      * Runs the agent on `input` to the end and returns the whole result.
@@ -3290,7 +3614,7 @@ public interface AgentHandleInterface {
      * The errors of the neutral `AgentHandle.run_outcome`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    suspend fun `runOutcome`(`input`: kotlin.String): RunResult
+    suspend fun `runOutcome`(`input`: kotlin.String, `cancel`: CancelToken? = null): RunResult
     
     /**
      * Starts a run on `input` with no model call and returns its run id.
@@ -3316,7 +3640,6 @@ public interface AgentHandleInterface {
 }
 
 /**
- * A built agent: runs, starts, resumes and streams, as the kit's `BuiltAgent`.
  * Wraps the neutral `AgentHandle`; every method forwards unchanged.
  * Safe to share between threads and to run concurrently.
  */
@@ -3427,6 +3750,76 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
     }
 
     
+    @Throws(TroupekitException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `continueFrom`(`runId`: kotlin.String, `messageIndex`: kotlin.ULong, `input`: kotlin.String, `cancel`: CancelToken?) : RunResult {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_troupekit_ffi_fn_method_agenthandle_continue_from(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`runId`),
+        FfiConverterULong.lower(`messageIndex`),
+        FfiConverterString.lower(`input`),
+        FfiConverterOptionalTypeCancelToken.lower(`cancel`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_troupekit_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeRunResult.lift(it) },
+        // Error FFI converter
+        TroupekitException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(TroupekitException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `fork`(`runId`: kotlin.String, `step`: kotlin.ULong) : kotlin.String {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_troupekit_ffi_fn_method_agenthandle_fork(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`runId`),
+        FfiConverterULong.lower(`step`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_troupekit_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterString.lift(it) },
+        // Error FFI converter
+        TroupekitException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(TroupekitException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `history`(`runId`: kotlin.String) : List<Checkpoint> {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_troupekit_ffi_fn_method_agenthandle_history(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`runId`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_troupekit_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterSequenceTypeCheckpoint.lift(it) },
+        // Error FFI converter
+        TroupekitException.ErrorHandler,
+    )
+    }
+
+    
     /**
      * Continues run `run_id` from its last checkpoint to the end.
      *
@@ -3437,13 +3830,14 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
      */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `resume`(`runId`: kotlin.String) : kotlin.String {
+    override suspend fun `resume`(`runId`: kotlin.String, `cancel`: CancelToken?) : kotlin.String {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_troupekit_ffi_fn_method_agenthandle_resume(
                 uniffiHandle,
                 
         FfiConverterString.lower(`runId`),
+        FfiConverterOptionalTypeCancelToken.lower(`cancel`),
             )
         },
         { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -3467,7 +3861,7 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
      */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong) : Progress {
+    override suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong, `cancel`: CancelToken?) : Progress {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_troupekit_ffi_fn_method_agenthandle_resume_for(
@@ -3475,6 +3869,7 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
                 
         FfiConverterString.lower(`runId`),
         FfiConverterULong.lower(`budgetMs`),
+        FfiConverterOptionalTypeCancelToken.lower(`cancel`),
             )
         },
         { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -3498,13 +3893,14 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
      */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `run`(`input`: kotlin.String) : kotlin.String {
+    override suspend fun `run`(`input`: kotlin.String, `cancel`: CancelToken?) : kotlin.String {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_troupekit_ffi_fn_method_agenthandle_run(
                 uniffiHandle,
                 
         FfiConverterString.lower(`input`),
+        FfiConverterOptionalTypeCancelToken.lower(`cancel`),
             )
         },
         { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -3528,13 +3924,14 @@ open class AgentHandle: Disposable, AutoCloseable, AgentHandleInterface
      */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `runOutcome`(`input`: kotlin.String) : RunResult {
+    override suspend fun `runOutcome`(`input`: kotlin.String, `cancel`: CancelToken?) : RunResult {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_troupekit_ffi_fn_method_agenthandle_run_outcome(
                 uniffiHandle,
                 
         FfiConverterString.lower(`input`),
+        FfiConverterOptionalTypeCancelToken.lower(`cancel`),
             )
         },
         { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -3641,6 +4038,300 @@ public object FfiConverterTypeAgentHandle: FfiConverter<AgentHandle, Long> {
     override fun allocationSize(value: AgentHandle) = 8UL
 
     override fun write(value: AgentHandle, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a handle
+// to the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque handle to the underlying Rust struct.
+//     Method calls need to read this handle from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its handle should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the handle, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the handle, but is interrupted
+//      before it can pass the handle over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read handle value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
+ * A stop request for one model-running call, set from any thread.
+ * Wraps the neutral `CancelToken`; the Swift wrappers in
+ * `Troupekit+Async.swift` set it when the awaiting `Task` is cancelled.
+ * Kotlin passes none: dropping its future already stops the run.
+ */
+public interface CancelTokenInterface {
+    
+    fun `cancel`()
+    
+    fun `isCancelled`(): kotlin.Boolean
+    
+    companion object
+}
+
+/**
+ * A stop request for one model-running call, set from any thread.
+ * Wraps the neutral `CancelToken`; the Swift wrappers in
+ * `Troupekit+Async.swift` set it when the awaiting `Task` is cancelled.
+ * Kotlin passes none: dropping its future already stops the run.
+ */
+open class CancelToken: Disposable, AutoCloseable, CancelTokenInterface
+{
+
+    @Suppress("UNUSED_PARAMETER")
+    /**
+     * @suppress
+     */
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
+    }
+
+    /**
+     * @suppress
+     *
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
+    }
+    constructor() :
+        this(UniffiWithHandle, 
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_constructor_canceltoken_new(
+    
+        _status)
+}
+    )
+
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    /**
+     * Whether the current object has been destroyed and its reference is gone in the Rust side.
+     */
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the handle being freed concurrently.
+        try {
+            return block(this.uniffiCloneHandle())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
+        override fun run() {
+            if (handle == 0.toLong()) {
+                // Fake object created with `NoHandle`, don't try to free.
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_troupekit_ffi_fn_free_canceltoken(handle, status)
+            }
+        }
+    }
+
+    /**
+     * @suppress
+     */
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
+        return uniffiRustCall() { status ->
+            UniffiLib.uniffi_troupekit_ffi_fn_clone_canceltoken(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
+        }
+    }
+
+    override fun `cancel`()
+        = 
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_canceltoken_cancel(
+        it,
+        _status)
+}
+    }
+    
+    
+
+    override fun `isCancelled`(): kotlin.Boolean {
+            return FfiConverterBoolean.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_canceltoken_is_cancelled(
+        it,
+        _status)
+}
+    }
+    )
+    }
+    
+
+    
+
+    
+
+
+    
+    
+    /**
+     * @suppress
+     */
+    companion object
+    
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeCancelToken: FfiConverter<CancelToken, Long> {
+    override fun lower(value: CancelToken): Long {
+        return value.uniffiCloneHandle()
+    }
+
+    override fun lift(value: Long): CancelToken {
+        return CancelToken(UniffiWithHandle, value)
+    }
+
+    override fun read(buf: ByteBuffer): CancelToken {
+        return lift(buf.getLong())
+    }
+
+    override fun allocationSize(value: CancelToken) = 8UL
+
+    override fun write(value: CancelToken, buf: ByteBuffer) {
         buf.putLong(lower(value))
     }
 }
@@ -4081,6 +4772,8 @@ public interface GraphBuilderInterface {
      */
     fun `agent`(`id`: kotlin.String, `agent`: AgentBuilder): GraphBuilder
     
+    fun `approval`(`id`: kotlin.String, `prompt`: kotlin.String): GraphBuilder
+    
     /**
      * Turns the built-in laws on or off.
      * On by default.
@@ -4103,6 +4796,10 @@ public interface GraphBuilderInterface {
      */
     fun `edge`(`from`: kotlin.String, `to`: kotlin.String): GraphBuilder
     
+    fun `join`(`id`: kotlin.String, `from`: List<kotlin.String>): GraphBuilder
+    
+    fun `joinAny`(`id`: kotlin.String, `from`: List<kotlin.String>): GraphBuilder
+    
     /**
      * Refuses a law given as text: no run enforces explicit laws yet,
      * so `build` returns `Unsupported`. Over-cap text is
@@ -4117,11 +4814,19 @@ public interface GraphBuilderInterface {
      */
     fun `laws`(`path`: kotlin.String): GraphBuilder
     
+    fun `leaseMs`(`leaseMs`: kotlin.ULong): GraphBuilder
+    
     /**
      * Caps the steps of one graph run.
      * Zero is refused at build.
      */
     fun `maxSteps`(`steps`: kotlin.UInt): GraphBuilder
+    
+    fun `parallel`(`from`: kotlin.String, `to`: List<kotlin.String>): GraphBuilder
+    
+    fun `question`(`id`: kotlin.String, `prompt`: kotlin.String, `routes`: List<QuestionRoute>): GraphBuilder
+    
+    fun `reducer`(`join`: kotlin.String, `reducer`: Reducer): GraphBuilder
     
     /**
      * Sets how often a failed node is retried.
@@ -4134,6 +4839,8 @@ public interface GraphBuilderInterface {
      * survive a restart. Needed by `start` and `resume_for`.
      */
     fun `sqlite`(`path`: kotlin.String): GraphBuilder
+    
+    fun `sqliteWith`(`path`: kotlin.String, `options`: SqliteOptions, `key`: StoreKey? = null): GraphBuilder
     
     /**
      * Adds node `id` that calls host tool `tool`; its argument names
@@ -4319,6 +5026,21 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
+    override fun `approval`(`id`: kotlin.String, `prompt`: kotlin.String): GraphBuilder {
+            return FfiConverterTypeGraphBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_graphbuilder_approval(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterString.lower(`prompt`),_status)
+}
+    }
+    )
+    }
+    
+
     
     /**
      * Turns the built-in laws on or off.
@@ -4385,6 +5107,36 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
+    override fun `join`(`id`: kotlin.String, `from`: List<kotlin.String>): GraphBuilder {
+            return FfiConverterTypeGraphBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_graphbuilder_join(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterSequenceString.lower(`from`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `joinAny`(`id`: kotlin.String, `from`: List<kotlin.String>): GraphBuilder {
+            return FfiConverterTypeGraphBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_graphbuilder_join_any(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterSequenceString.lower(`from`),_status)
+}
+    }
+    )
+    }
+    
+
     
     /**
      * Refuses a law given as text: no run enforces explicit laws yet,
@@ -4423,6 +5175,20 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
     }
     
 
+    override fun `leaseMs`(`leaseMs`: kotlin.ULong): GraphBuilder {
+            return FfiConverterTypeGraphBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_graphbuilder_lease_ms(
+        it,
+        
+        FfiConverterULong.lower(`leaseMs`),_status)
+}
+    }
+    )
+    }
+    
+
     
     /**
      * Caps the steps of one graph run.
@@ -4435,6 +5201,52 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
         it,
         
         FfiConverterUInt.lower(`steps`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `parallel`(`from`: kotlin.String, `to`: List<kotlin.String>): GraphBuilder {
+            return FfiConverterTypeGraphBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_graphbuilder_parallel(
+        it,
+        
+        FfiConverterString.lower(`from`),
+        FfiConverterSequenceString.lower(`to`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `question`(`id`: kotlin.String, `prompt`: kotlin.String, `routes`: List<QuestionRoute>): GraphBuilder {
+            return FfiConverterTypeGraphBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_graphbuilder_question(
+        it,
+        
+        FfiConverterString.lower(`id`),
+        FfiConverterString.lower(`prompt`),
+        FfiConverterSequenceTypeQuestionRoute.lower(`routes`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `reducer`(`join`: kotlin.String, `reducer`: Reducer): GraphBuilder {
+            return FfiConverterTypeGraphBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_graphbuilder_reducer(
+        it,
+        
+        FfiConverterString.lower(`join`),
+        FfiConverterTypeReducer.lower(`reducer`),_status)
 }
     }
     )
@@ -4471,6 +5283,22 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
         it,
         
         FfiConverterString.lower(`path`),_status)
+}
+    }
+    )
+    }
+    
+
+    override fun `sqliteWith`(`path`: kotlin.String, `options`: SqliteOptions, `key`: StoreKey?): GraphBuilder {
+            return FfiConverterTypeGraphBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_graphbuilder_sqlite_with(
+        it,
+        
+        FfiConverterString.lower(`path`),
+        FfiConverterTypeSqliteOptions.lower(`options`),
+        FfiConverterOptionalTypeStoreKey.lower(`key`),_status)
 }
     }
     )
@@ -4728,6 +5556,16 @@ public object FfiConverterTypeGraphBuilder: FfiConverter<GraphBuilder, Long> {
  */
 public interface GraphHandleInterface {
     
+    suspend fun `answer`(`runId`: kotlin.String, `node`: kotlin.String, `valueJson`: kotlin.String, `cancel`: CancelToken? = null): kotlin.String
+    
+    suspend fun `fork`(`runId`: kotlin.String, `step`: kotlin.ULong): kotlin.String
+    
+    suspend fun `forks`(`runId`: kotlin.String): List<ForkLink>
+    
+    suspend fun `history`(`runId`: kotlin.String): List<Checkpoint>
+    
+    suspend fun `replayFrom`(`runId`: kotlin.String, `node`: kotlin.String): kotlin.String
+    
     /**
      * Continues graph run `run_id` from its last checkpoint to the end.
      *
@@ -4736,7 +5574,7 @@ public interface GraphHandleInterface {
      * The errors of the neutral `GraphHandle.resume`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    suspend fun `resume`(`runId`: kotlin.String): kotlin.String
+    suspend fun `resume`(`runId`: kotlin.String, `cancel`: CancelToken? = null): kotlin.String
     
     /**
      * Continues graph run `run_id` for about `budget_ms` milliseconds.
@@ -4746,7 +5584,7 @@ public interface GraphHandleInterface {
      * The errors of the neutral `GraphHandle.resume_for`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong): Progress
+    suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong, `cancel`: CancelToken? = null): Progress
     
     /**
      * Runs the graph on `input` to the end and returns the last output as JSON text.
@@ -4756,7 +5594,7 @@ public interface GraphHandleInterface {
      * The errors of the neutral `GraphHandle.run`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    suspend fun `run`(`input`: kotlin.String): kotlin.String
+    suspend fun `run`(`input`: kotlin.String, `cancel`: CancelToken? = null): kotlin.String
     
     /**
      * Runs the graph on `input` to the end and returns the whole result.
@@ -4766,7 +5604,7 @@ public interface GraphHandleInterface {
      * The errors of the neutral `GraphHandle.run_result`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    suspend fun `runResult`(`input`: kotlin.String): GraphResult
+    suspend fun `runResult`(`input`: kotlin.String, `cancel`: CancelToken? = null): GraphResult
     
     /**
      * Starts a graph run on `input` and returns its run id.
@@ -4787,6 +5625,8 @@ public interface GraphHandleInterface {
      * `TroupekitError` failure with the code as a number.
      */
     suspend fun `stream`(`input`: kotlin.String): RunStream
+    
+    suspend fun `updateState`(`runId`: kotlin.String, `node`: kotlin.String, `valueJson`: kotlin.String)
     
     companion object
 }
@@ -4903,6 +5743,121 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
     }
 
     
+    @Throws(TroupekitException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `answer`(`runId`: kotlin.String, `node`: kotlin.String, `valueJson`: kotlin.String, `cancel`: CancelToken?) : kotlin.String {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_troupekit_ffi_fn_method_graphhandle_answer(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`runId`),
+        FfiConverterString.lower(`node`),
+        FfiConverterString.lower(`valueJson`),
+        FfiConverterOptionalTypeCancelToken.lower(`cancel`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_troupekit_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterString.lift(it) },
+        // Error FFI converter
+        TroupekitException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(TroupekitException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `fork`(`runId`: kotlin.String, `step`: kotlin.ULong) : kotlin.String {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_troupekit_ffi_fn_method_graphhandle_fork(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`runId`),
+        FfiConverterULong.lower(`step`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_troupekit_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterString.lift(it) },
+        // Error FFI converter
+        TroupekitException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(TroupekitException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `forks`(`runId`: kotlin.String) : List<ForkLink> {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_troupekit_ffi_fn_method_graphhandle_forks(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`runId`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_troupekit_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterSequenceTypeForkLink.lift(it) },
+        // Error FFI converter
+        TroupekitException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(TroupekitException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `history`(`runId`: kotlin.String) : List<Checkpoint> {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_troupekit_ffi_fn_method_graphhandle_history(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`runId`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_troupekit_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterSequenceTypeCheckpoint.lift(it) },
+        // Error FFI converter
+        TroupekitException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(TroupekitException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `replayFrom`(`runId`: kotlin.String, `node`: kotlin.String) : kotlin.String {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_troupekit_ffi_fn_method_graphhandle_replay_from(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`runId`),
+        FfiConverterString.lower(`node`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.ffi_troupekit_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterString.lift(it) },
+        // Error FFI converter
+        TroupekitException.ErrorHandler,
+    )
+    }
+
+    
     /**
      * Continues graph run `run_id` from its last checkpoint to the end.
      *
@@ -4913,13 +5868,14 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
      */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `resume`(`runId`: kotlin.String) : kotlin.String {
+    override suspend fun `resume`(`runId`: kotlin.String, `cancel`: CancelToken?) : kotlin.String {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_troupekit_ffi_fn_method_graphhandle_resume(
                 uniffiHandle,
                 
         FfiConverterString.lower(`runId`),
+        FfiConverterOptionalTypeCancelToken.lower(`cancel`),
             )
         },
         { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -4943,7 +5899,7 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
      */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong) : Progress {
+    override suspend fun `resumeFor`(`runId`: kotlin.String, `budgetMs`: kotlin.ULong, `cancel`: CancelToken?) : Progress {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_troupekit_ffi_fn_method_graphhandle_resume_for(
@@ -4951,6 +5907,7 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
                 
         FfiConverterString.lower(`runId`),
         FfiConverterULong.lower(`budgetMs`),
+        FfiConverterOptionalTypeCancelToken.lower(`cancel`),
             )
         },
         { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -4974,13 +5931,14 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
      */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `run`(`input`: kotlin.String) : kotlin.String {
+    override suspend fun `run`(`input`: kotlin.String, `cancel`: CancelToken?) : kotlin.String {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_troupekit_ffi_fn_method_graphhandle_run(
                 uniffiHandle,
                 
         FfiConverterString.lower(`input`),
+        FfiConverterOptionalTypeCancelToken.lower(`cancel`),
             )
         },
         { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -5004,13 +5962,14 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
      */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `runResult`(`input`: kotlin.String) : GraphResult {
+    override suspend fun `runResult`(`input`: kotlin.String, `cancel`: CancelToken?) : GraphResult {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_troupekit_ffi_fn_method_graphhandle_run_result(
                 uniffiHandle,
                 
         FfiConverterString.lower(`input`),
+        FfiConverterOptionalTypeCancelToken.lower(`cancel`),
             )
         },
         { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
@@ -5078,6 +6037,31 @@ open class GraphHandle: Disposable, AutoCloseable, GraphHandleInterface
         { future -> UniffiLib.ffi_troupekit_ffi_rust_future_free_u64(future) },
         // lift function
         { FfiConverterTypeRunStream.lift(it) },
+        // Error FFI converter
+        TroupekitException.ErrorHandler,
+    )
+    }
+
+    
+    @Throws(TroupekitException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `updateState`(`runId`: kotlin.String, `node`: kotlin.String, `valueJson`: kotlin.String) {
+        return uniffiRustCallAsync(
+        callWithHandle { uniffiHandle ->
+            UniffiLib.uniffi_troupekit_ffi_fn_method_graphhandle_update_state(
+                uniffiHandle,
+                
+        FfiConverterString.lower(`runId`),
+        FfiConverterString.lower(`node`),
+        FfiConverterString.lower(`valueJson`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_poll_void(future, callback, continuation) },
+        { future, continuation -> UniffiLib.ffi_troupekit_ffi_rust_future_complete_void(future, continuation) },
+        { future -> UniffiLib.ffi_troupekit_ffi_rust_future_free_void(future) },
+        // lift function
+        { },
+        
         // Error FFI converter
         TroupekitException.ErrorHandler,
     )
@@ -7470,6 +8454,268 @@ public object FfiConverterTypeRunStream: FfiConverter<RunStream, Long> {
 
 
 /**
+ * The SQLCipher key of a checkpoint file. Wraps the neutral `StoreKey`:
+ * built from text, no getter, `Debug` redacted.
+ */
+public interface StoreKeyInterface {
+    
+    companion object
+}
+
+/**
+ * The SQLCipher key of a checkpoint file. Wraps the neutral `StoreKey`:
+ * built from text, no getter, `Debug` redacted.
+ */
+open class StoreKey: Disposable, AutoCloseable, StoreKeyInterface
+{
+
+    @Suppress("UNUSED_PARAMETER")
+    /**
+     * @suppress
+     */
+    constructor(withHandle: UniffiWithHandle, handle: Long) {
+        this.handle = handle
+        this.cleanable = UniffiLib.CLEANER.register(this, UniffiCleanAction(handle))
+    }
+
+    /**
+     * @suppress
+     *
+     * This constructor can be used to instantiate a fake object. Only used for tests. Any
+     * attempt to actually use an object constructed this way will fail as there is no
+     * connected Rust object.
+     */
+    @Suppress("UNUSED_PARAMETER")
+    constructor(noHandle: NoHandle) {
+        this.handle = 0
+        this.cleanable = null
+    }
+    constructor(`text`: kotlin.String) :
+        this(UniffiWithHandle, 
+    uniffiRustCallWithError(TroupekitException) { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_constructor_storekey_new(
+    
+        
+        FfiConverterString.lower(`text`),_status)
+}
+    )
+
+    protected val handle: Long
+    protected val cleanable: UniffiCleaner.Cleanable?
+
+    private val wasDestroyed = AtomicBoolean(false)
+    private val callCounter = AtomicLong(1)
+
+    /**
+     * Whether the current object has been destroyed and its reference is gone in the Rust side.
+     */
+    val uniffiIsDestroyed: Boolean get() = wasDestroyed.get()
+
+    override fun destroy() {
+        // Only allow a single call to this method.
+        // TODO: maybe we should log a warning if called more than once?
+        if (this.wasDestroyed.compareAndSet(false, true)) {
+            // This decrement always matches the initial count of 1 given at creation time.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    @Synchronized
+    override fun close() {
+        this.destroy()
+    }
+
+    internal inline fun <R> callWithHandle(block: (handle: Long) -> R): R {
+        // Check and increment the call counter, to keep the object alive.
+        // This needs a compare-and-set retry loop in case of concurrent updates.
+        do {
+            val c = this.callCounter.get()
+            if (c == 0L) {
+                throw IllegalStateException("${this.javaClass.simpleName} object has already been destroyed")
+            }
+            if (c == Long.MAX_VALUE) {
+                throw IllegalStateException("${this.javaClass.simpleName} call counter would overflow")
+            }
+        } while (! this.callCounter.compareAndSet(c, c + 1L))
+        // Now we can safely do the method call without the handle being freed concurrently.
+        try {
+            return block(this.uniffiCloneHandle())
+        } finally {
+            // This decrement always matches the increment we performed above.
+            if (this.callCounter.decrementAndGet() == 0L) {
+                cleanable?.clean()
+            }
+        }
+    }
+
+    // Use a static inner class instead of a closure so as not to accidentally
+    // capture `this` as part of the cleanable's action.
+    private class UniffiCleanAction(private val handle: Long) : Runnable {
+        override fun run() {
+            if (handle == 0.toLong()) {
+                // Fake object created with `NoHandle`, don't try to free.
+                return;
+            }
+            uniffiRustCall { status ->
+                UniffiLib.uniffi_troupekit_ffi_fn_free_storekey(handle, status)
+            }
+        }
+    }
+
+    /**
+     * @suppress
+     */
+    fun uniffiCloneHandle(): Long {
+        if (handle == 0.toLong()) {
+            throw InternalException("uniffiCloneHandle() called on NoHandle object");
+        }
+        return uniffiRustCall() { status ->
+            UniffiLib.uniffi_troupekit_ffi_fn_clone_storekey(handle, status).also {
+                // Use a reachability fence to ensure this object isn't finalized while `handle` is
+                // "in-flight" to the Rust side of things.  Otherwise, it's possible that the GC could
+                // finalize this object and free the handle before Rust can clone it.
+                java.lang.ref.Reference.reachabilityFence(this)
+            }
+        }
+    }
+
+    
+
+    
+
+
+    
+    
+    /**
+     * @suppress
+     */
+    companion object
+    
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeStoreKey: FfiConverter<StoreKey, Long> {
+    override fun lower(value: StoreKey): Long {
+        return value.uniffiCloneHandle()
+    }
+
+    override fun lift(value: Long): StoreKey {
+        return StoreKey(UniffiWithHandle, value)
+    }
+
+    override fun read(buf: ByteBuffer): StoreKey {
+        return lift(buf.getLong())
+    }
+
+    override fun allocationSize(value: StoreKey) = 8UL
+
+    override fun write(value: StoreKey, buf: ByteBuffer) {
+        buf.putLong(lower(value))
+    }
+}
+
+
+// This template implements a class for working with a Rust struct via a handle
+// to the live Rust struct on the other side of the FFI.
+//
+// There's some subtlety here, because we have to be careful not to operate on a Rust
+// struct after it has been dropped, and because we must expose a public API for freeing
+// theq Kotlin wrapper object in lieu of reliable finalizers. The core requirements are:
+//
+//   * Each instance holds an opaque handle to the underlying Rust struct.
+//     Method calls need to read this handle from the object's state and pass it in to
+//     the Rust FFI.
+//
+//   * When an instance is no longer needed, its handle should be passed to a
+//     special destructor function provided by the Rust FFI, which will drop the
+//     underlying Rust struct.
+//
+//   * Given an instance, calling code is expected to call the special
+//     `destroy` method in order to free it after use, either by calling it explicitly
+//     or by using a higher-level helper like the `use` method. Failing to do so risks
+//     leaking the underlying Rust struct.
+//
+//   * We can't assume that calling code will do the right thing, and must be prepared
+//     to handle Kotlin method calls executing concurrently with or even after a call to
+//     `destroy`, and to handle multiple (possibly concurrent!) calls to `destroy`.
+//
+//   * We must never allow Rust code to operate on the underlying Rust struct after
+//     the destructor has been called, and must never call the destructor more than once.
+//     Doing so may trigger memory unsafety.
+//
+//   * To mitigate many of the risks of leaking memory and use-after-free unsafety, a `Cleaner`
+//     is implemented to call the destructor when the Kotlin object becomes unreachable.
+//     This is done in a background thread. This is not a panacea, and client code should be aware that
+//      1. the thread may starve if some there are objects that have poorly performing
+//     `drop` methods or do significant work in their `drop` methods.
+//      2. the thread is shared across the whole library. This can be tuned by using `android_cleaner = true`,
+//         or `android = true` in the [`kotlin` section of the `uniffi.toml` file](https://mozilla.github.io/uniffi-rs/kotlin/configuration.html).
+//
+// If we try to implement this with mutual exclusion on access to the handle, there is the
+// possibility of a race between a method call and a concurrent call to `destroy`:
+//
+//    * Thread A starts a method call, reads the value of the handle, but is interrupted
+//      before it can pass the handle over the FFI to Rust.
+//    * Thread B calls `destroy` and frees the underlying Rust struct.
+//    * Thread A resumes, passing the already-read handle value to Rust and triggering
+//      a use-after-free.
+//
+// One possible solution would be to use a `ReadWriteLock`, with each method call taking
+// a read lock (and thus allowed to run concurrently) and the special `destroy` method
+// taking a write lock (and thus blocking on live method calls). However, we aim not to
+// generate methods with any hidden blocking semantics, and a `destroy` method that might
+// block if called incorrectly seems to meet that bar.
+//
+// So, we achieve our goals by giving each instance an associated `AtomicLong` counter to track
+// the number of in-flight method calls, and an `AtomicBoolean` flag to indicate whether `destroy`
+// has been called. These are updated according to the following rules:
+//
+//    * The initial value of the counter is 1, indicating a live object with no in-flight calls.
+//      The initial value for the flag is false.
+//
+//    * At the start of each method call, we atomically check the counter.
+//      If it is 0 then the underlying Rust struct has already been destroyed and the call is aborted.
+//      If it is nonzero them we atomically increment it by 1 and proceed with the method call.
+//
+//    * At the end of each method call, we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+//    * When `destroy` is called, we atomically flip the flag from false to true.
+//      If the flag was already true we silently fail.
+//      Otherwise we atomically decrement and check the counter.
+//      If it has reached zero then we destroy the underlying Rust struct.
+//
+// Astute readers may observe that this all sounds very similar to the way that Rust's `Arc<T>` works,
+// and indeed it is, with the addition of a flag to guard against multiple calls to `destroy`.
+//
+// The overall effect is that the underlying Rust struct is destroyed only when `destroy` has been
+// called *and* all in-flight method calls have completed, avoiding violating any of the expectations
+// of the underlying Rust code.
+//
+// This makes a cleaner a better alternative to _not_ calling `destroy()` as
+// and when the object is finished with, but the abstraction is not perfect: if the Rust object's `drop`
+// method is slow, and/or there are many objects to cleanup, and it's on a low end Android device, then the cleaner
+// thread may be starved, and the app will leak memory.
+//
+// In this case, `destroy`ing manually may be a better solution.
+//
+// The cleaner can live side by side with the manual calling of `destroy`. In the order of responsiveness, uniffi objects
+// with Rust peers are reclaimed:
+//
+// 1. By calling the `destroy` method of the object, which calls `rustObject.free()`. If that doesn't happen:
+// 2. When the object becomes unreachable, AND the Cleaner thread gets to call `rustObject.free()`. If the thread is starved then:
+// 3. The memory is reclaimed when the process terminates.
+//
+// [1] https://stackoverflow.com/questions/24376768/can-java-finalize-an-object-when-it-is-still-in-scope/24380219
+//
+
+
+/**
  * Where a host model pushes its text deltas in order, wrapping the
  * neutral sink; Rust caps the total bytes. Created by Rust and handed to
  * `HostModel::generate`.
@@ -7986,6 +9232,53 @@ public object FfiConverterTypeTraceListener: FfiConverter<TraceListener, Long> {
 
 
 /**
+ * One kept checkpoint of a run, mirrored from `FfiCheckpoint`.
+ * The state is JSON text. Output only.
+ */
+data class Checkpoint (
+    var `runId`: kotlin.String
+    , 
+    var `step`: kotlin.ULong
+    , 
+    var `stateJson`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeCheckpoint: FfiConverterRustBuffer<Checkpoint> {
+    override fun read(buf: ByteBuffer): Checkpoint {
+        return Checkpoint(
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: Checkpoint) = (
+            FfiConverterString.allocationSize(value.`runId`) +
+            FfiConverterULong.allocationSize(value.`step`) +
+            FfiConverterString.allocationSize(value.`stateJson`)
+    )
+
+    override fun write(value: Checkpoint, buf: ByteBuffer) {
+            FfiConverterString.write(value.`runId`, buf)
+            FfiConverterULong.write(value.`step`, buf)
+            FfiConverterString.write(value.`stateJson`, buf)
+    }
+}
+
+
+
+/**
  * One run event, mirrored from `FfiEvent`.
  * `seq` grows by one per event of a run; `at_ms` is Unix time in ms.
  * Output only.
@@ -8033,6 +9326,53 @@ public object FfiConverterTypeEvent: FfiConverterRustBuffer<Event> {
             FfiConverterULong.write(value.`seq`, buf)
             FfiConverterLong.write(value.`atMs`, buf)
             FfiConverterTypeEventKind.write(value.`kind`, buf)
+    }
+}
+
+
+
+/**
+ * A fork link, mirrored from `FfiForkLink`: run `child` was forked
+ * from step `parent_step` of run `parent`. Output only.
+ */
+data class ForkLink (
+    var `child`: kotlin.String
+    , 
+    var `parent`: kotlin.String
+    , 
+    var `parentStep`: kotlin.ULong
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeForkLink: FfiConverterRustBuffer<ForkLink> {
+    override fun read(buf: ByteBuffer): ForkLink {
+        return ForkLink(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: ForkLink) = (
+            FfiConverterString.allocationSize(value.`child`) +
+            FfiConverterString.allocationSize(value.`parent`) +
+            FfiConverterULong.allocationSize(value.`parentStep`)
+    )
+
+    override fun write(value: ForkLink, buf: ByteBuffer) {
+            FfiConverterString.write(value.`child`, buf)
+            FfiConverterString.write(value.`parent`, buf)
+            FfiConverterULong.write(value.`parentStep`, buf)
     }
 }
 
@@ -8539,6 +9879,48 @@ public object FfiConverterTypeMemoryConfig: FfiConverterRustBuffer<MemoryConfig>
 
 
 /**
+ * One route of a question node, mirrored from `FfiQuestionRoute`:
+ * answering `label` continues at node `target`. Input only.
+ */
+data class QuestionRoute (
+    var `label`: kotlin.String
+    , 
+    var `target`: kotlin.String
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeQuestionRoute: FfiConverterRustBuffer<QuestionRoute> {
+    override fun read(buf: ByteBuffer): QuestionRoute {
+        return QuestionRoute(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: QuestionRoute) = (
+            FfiConverterString.allocationSize(value.`label`) +
+            FfiConverterString.allocationSize(value.`target`)
+    )
+
+    override fun write(value: QuestionRoute, buf: ByteBuffer) {
+            FfiConverterString.write(value.`label`, buf)
+            FfiConverterString.write(value.`target`, buf)
+    }
+}
+
+
+
+/**
  * Result of one agent run, mirrored from `RunResult`.
  * `output_json` holds the structured output when the agent has a schema.
  * Output only.
@@ -8553,6 +9935,8 @@ data class RunResult (
     var `modelCalls`: kotlin.UInt
     , 
     var `runId`: kotlin.String
+    , 
+    var `memberRuns`: List<kotlin.String>
     
 ){
     
@@ -8574,6 +9958,7 @@ public object FfiConverterTypeRunResult: FfiConverterRustBuffer<RunResult> {
             FfiConverterTypeUsage.read(buf),
             FfiConverterUInt.read(buf),
             FfiConverterString.read(buf),
+            FfiConverterSequenceString.read(buf),
         )
     }
 
@@ -8582,7 +9967,8 @@ public object FfiConverterTypeRunResult: FfiConverterRustBuffer<RunResult> {
             FfiConverterString.allocationSize(value.`outputJson`) +
             FfiConverterTypeUsage.allocationSize(value.`usage`) +
             FfiConverterUInt.allocationSize(value.`modelCalls`) +
-            FfiConverterString.allocationSize(value.`runId`)
+            FfiConverterString.allocationSize(value.`runId`) +
+            FfiConverterSequenceString.allocationSize(value.`memberRuns`)
     )
 
     override fun write(value: RunResult, buf: ByteBuffer) {
@@ -8591,6 +9977,7 @@ public object FfiConverterTypeRunResult: FfiConverterRustBuffer<RunResult> {
             FfiConverterTypeUsage.write(value.`usage`, buf)
             FfiConverterUInt.write(value.`modelCalls`, buf)
             FfiConverterString.write(value.`runId`, buf)
+            FfiConverterSequenceString.write(value.`memberRuns`, buf)
     }
 }
 
@@ -8645,9 +10032,48 @@ public object FfiConverterTypeRuntimeSettings: FfiConverterRustBuffer<RuntimeSet
 
 
 /**
+ * Settings of a SQLite checkpoint file, mirrored from `SqliteOptions`.
+ * The key is not a field: the generated Swift and Kotlin types print
+ * every field, so the key travels as a `StoreKey`.
+ */
+data class SqliteOptions (
+    var `durability`: StoreDurability
+    
+){
+    
+
+    
+
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeSqliteOptions: FfiConverterRustBuffer<SqliteOptions> {
+    override fun read(buf: ByteBuffer): SqliteOptions {
+        return SqliteOptions(
+            FfiConverterTypeStoreDurability.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: SqliteOptions) = (
+            FfiConverterTypeStoreDurability.allocationSize(value.`durability`)
+    )
+
+    override fun write(value: SqliteOptions, buf: ByteBuffer) {
+            FfiConverterTypeStoreDurability.write(value.`durability`, buf)
+    }
+}
+
+
+
+/**
  * Token counts and cost of a step or a run, mirrored from `FfiUsage`.
  * Output only: built from the neutral value, never read back.
- * Cost is in millionths of a US dollar.
+ * Cost is in millionths of a US dollar. The cache counts mean what
+ * they mean on `FfiUsage`; `cache_write_1h_tokens` is part of `cache_write_tokens`.
  */
 data class Usage (
     var `inputTokens`: kotlin.ULong
@@ -8655,6 +10081,14 @@ data class Usage (
     var `outputTokens`: kotlin.ULong
     , 
     var `costUsdMicros`: kotlin.ULong
+    , 
+    var `cacheReadTokens`: kotlin.ULong = 0uL 
+    , 
+    var `cacheWriteTokens`: kotlin.ULong = 0uL 
+    , 
+    var `cacheWrite1hTokens`: kotlin.ULong = 0uL 
+    , 
+    var `localCacheHits`: kotlin.ULong = 0uL 
     
 ){
     
@@ -8674,19 +10108,31 @@ public object FfiConverterTypeUsage: FfiConverterRustBuffer<Usage> {
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
         )
     }
 
     override fun allocationSize(value: Usage) = (
             FfiConverterULong.allocationSize(value.`inputTokens`) +
             FfiConverterULong.allocationSize(value.`outputTokens`) +
-            FfiConverterULong.allocationSize(value.`costUsdMicros`)
+            FfiConverterULong.allocationSize(value.`costUsdMicros`) +
+            FfiConverterULong.allocationSize(value.`cacheReadTokens`) +
+            FfiConverterULong.allocationSize(value.`cacheWriteTokens`) +
+            FfiConverterULong.allocationSize(value.`cacheWrite1hTokens`) +
+            FfiConverterULong.allocationSize(value.`localCacheHits`)
     )
 
     override fun write(value: Usage, buf: ByteBuffer) {
             FfiConverterULong.write(value.`inputTokens`, buf)
             FfiConverterULong.write(value.`outputTokens`, buf)
             FfiConverterULong.write(value.`costUsdMicros`, buf)
+            FfiConverterULong.write(value.`cacheReadTokens`, buf)
+            FfiConverterULong.write(value.`cacheWriteTokens`, buf)
+            FfiConverterULong.write(value.`cacheWrite1hTokens`, buf)
+            FfiConverterULong.write(value.`localCacheHits`, buf)
     }
 }
 
@@ -9289,6 +10735,130 @@ public object FfiConverterTypeProgress : FfiConverterRustBuffer<Progress>{
 
 
 
+/**
+ * How a join combines its branches' writes, mirrored from `FfiReducer`.
+ * Input only.
+ */
+
+enum class Reducer {
+    
+    APPEND,
+    EXTEND,
+    MERGE,
+    SUM,
+    MIN,
+    MAX,
+    LAST;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeReducer: FfiConverterRustBuffer<Reducer> {
+    override fun read(buf: ByteBuffer) = try {
+        Reducer.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: Reducer) = 4UL
+
+    override fun write(value: Reducer, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * How hard a store commit is pushed to disk, mirrored from
+ * `StoreDurability`. `Full` survives power loss; `Normal` is faster and
+ * can lose the last commits on power loss, never on a process kill.
+ */
+
+enum class StoreDurability {
+    
+    FULL,
+    NORMAL;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeStoreDurability: FfiConverterRustBuffer<StoreDurability> {
+    override fun read(buf: ByteBuffer) = try {
+        StoreDurability.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: StoreDurability) = 4UL
+
+    override fun write(value: StoreDurability, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
+/**
+ * How a team leader works with its members, mirrored from `FfiTeamMode`.
+ * Input only: `Route` picks one member, `Coordinate` delegates,
+ * `Collaborate` and `Broadcast` brief all, `Tasks` works in passes.
+ */
+
+enum class TeamMode {
+    
+    ROUTE,
+    COORDINATE,
+    COLLABORATE,
+    BROADCAST,
+    TASKS;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeTeamMode: FfiConverterRustBuffer<TeamMode> {
+    override fun read(buf: ByteBuffer) = try {
+        TeamMode.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: TeamMode) = 4UL
+
+    override fun write(value: TeamMode, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
+
+
+
 
 
 /**
@@ -9404,6 +10974,38 @@ public object FfiConverterOptionalString: FfiConverterRustBuffer<kotlin.String?>
 /**
  * @suppress
  */
+public object FfiConverterOptionalTypeCancelToken: FfiConverterRustBuffer<CancelToken?> {
+    override fun read(buf: ByteBuffer): CancelToken? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeCancelToken.read(buf)
+    }
+
+    override fun allocationSize(value: CancelToken?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeCancelToken.allocationSize(value)
+        }
+    }
+
+    override fun write(value: CancelToken?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeCancelToken.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterOptionalTypeHostEmbedder: FfiConverterRustBuffer<HostEmbedder?> {
     override fun read(buf: ByteBuffer): HostEmbedder? {
         if (buf.get().toInt() == 0) {
@@ -9426,6 +11028,38 @@ public object FfiConverterOptionalTypeHostEmbedder: FfiConverterRustBuffer<HostE
         } else {
             buf.put(1)
             FfiConverterTypeHostEmbedder.write(value, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalTypeStoreKey: FfiConverterRustBuffer<StoreKey?> {
+    override fun read(buf: ByteBuffer): StoreKey? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterTypeStoreKey.read(buf)
+    }
+
+    override fun allocationSize(value: StoreKey?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterTypeStoreKey.allocationSize(value)
+        }
+    }
+
+    override fun write(value: StoreKey?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterTypeStoreKey.write(value, buf)
         }
     }
 }
@@ -9524,6 +11158,90 @@ public object FfiConverterSequenceString: FfiConverterRustBuffer<List<kotlin.Str
 /**
  * @suppress
  */
+public object FfiConverterSequenceTypeAgentBuilder: FfiConverterRustBuffer<List<AgentBuilder>> {
+    override fun read(buf: ByteBuffer): List<AgentBuilder> {
+        val len = buf.getInt()
+        return List<AgentBuilder>(len) {
+            FfiConverterTypeAgentBuilder.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<AgentBuilder>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeAgentBuilder.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<AgentBuilder>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeAgentBuilder.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeCheckpoint: FfiConverterRustBuffer<List<Checkpoint>> {
+    override fun read(buf: ByteBuffer): List<Checkpoint> {
+        val len = buf.getInt()
+        return List<Checkpoint>(len) {
+            FfiConverterTypeCheckpoint.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<Checkpoint>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeCheckpoint.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<Checkpoint>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeCheckpoint.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeForkLink: FfiConverterRustBuffer<List<ForkLink>> {
+    override fun read(buf: ByteBuffer): List<ForkLink> {
+        val len = buf.getInt()
+        return List<ForkLink>(len) {
+            FfiConverterTypeForkLink.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<ForkLink>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeForkLink.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<ForkLink>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeForkLink.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
 public object FfiConverterSequenceTypeHostHeader: FfiConverterRustBuffer<List<HostHeader>> {
     override fun read(buf: ByteBuffer): List<HostHeader> {
         val len = buf.getInt()
@@ -9570,6 +11288,34 @@ public object FfiConverterSequenceTypeHostMessage: FfiConverterRustBuffer<List<H
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeHostMessage.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeQuestionRoute: FfiConverterRustBuffer<List<QuestionRoute>> {
+    override fun read(buf: ByteBuffer): List<QuestionRoute> {
+        val len = buf.getInt()
+        return List<QuestionRoute>(len) {
+            FfiConverterTypeQuestionRoute.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<QuestionRoute>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeQuestionRoute.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<QuestionRoute>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeQuestionRoute.write(it, buf)
         }
     }
 }
