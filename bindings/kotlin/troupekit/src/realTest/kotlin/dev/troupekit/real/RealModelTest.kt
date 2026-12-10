@@ -1,4 +1,4 @@
-package dev.troupekit.contract
+package dev.troupekit.real
 
 import dev.troupekit.AgentBuilder
 import dev.troupekit.AgentHandle
@@ -16,7 +16,7 @@ import org.junit.Test
 private const val KEY_ENV = "ANTHROPIC_API_KEY"
 
 private const val SOURCE =
-    "bindings/kotlin/troupekit/src/test/kotlin/dev/troupekit/contract/RealModelTest.kt"
+    "bindings/kotlin/troupekit/src/realTest/kotlin/dev/troupekit/real/RealModelTest.kt"
 
 private val PERSONA = """
     name = "greeter"
@@ -89,7 +89,7 @@ class RealModelTest {
         val started = System.currentTimeMillis()
         needKey(test, line, started)
         try {
-            ContractRuntime.ready()
+            RealRuntime.ready()
             val agent = AgentBuilder.fromToml(PERSONA).apiKeyEnv(KEY_ENV).build()
             val answer = agent.run("Hi, I am Ada.")
             assertTrue(answer, answer.contains("Ada"))
@@ -107,14 +107,11 @@ class RealModelTest {
         val started = System.currentTimeMillis()
         needKey(test, line, started)
         try {
-            ContractRuntime.ready()
-            val tool = RecordingTool(
-                toolName = "next_hint",
-                behaviour = ToolBehaviour.Output("Not done yet, call next_hint again."),
-            )
+            RealRuntime.ready()
+            val tool = HintTool("next_hint", "Not done yet, call next_hint again.")
             val agent = AgentBuilder.fromToml(HUNTER).apiKeyEnv(KEY_ENV).tool(tool).build()
             val failure = expectFailure { agent.run("Start the hunt.") }
-            assertEquals(failure.message, CODES["Paused"], failure.code)
+            assertEquals(failure.message, PAUSED, failure.code)
             assertTrue("paused before any real call", tool.calls.isNotEmpty())
             assertTrue("the turn limit ended the loop", tool.calls.size < HUNT_TURNS)
         } catch (e: Throwable) {
@@ -131,7 +128,7 @@ class RealModelTest {
         val started = System.currentTimeMillis()
         needKey(test, line, started)
         try {
-            ContractRuntime.ready()
+            RealRuntime.ready()
             val dir = Files.createTempDirectory("troupekit-b4").toFile()
             val database = File(dir, "runs.db")
             val marker = File(dir, "marker")
@@ -143,7 +140,7 @@ class RealModelTest {
                 System.getProperty("java.class.path"),
                 "-Djna.library.path=" + System.getProperty("jna.library.path"),
                 "-Dtroupekit.repo=" + System.getProperty("troupekit.repo"),
-                "dev.troupekit.contract.KillWorkerKt",
+                "dev.troupekit.real.KillWorkerKt",
                 database.path,
                 marker.path,
                 idFile.path,

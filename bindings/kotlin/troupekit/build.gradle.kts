@@ -31,7 +31,7 @@ android {
 
     sourceSets {
         getByName("main").kotlin.directories += "src/main/kotlin"
-        getByName("test").kotlin.directories += listOf("src/test/kotlin", "src/sharedTest/kotlin")
+        getByName("test").kotlin.directories += listOf("src/test/kotlin", "src/sharedTest/kotlin", "src/realTest/kotlin")
         getByName("androidTest") {
             kotlin.directories += listOf("src/androidTest/kotlin", "src/sharedTest/kotlin")
             assets.directories += listOf(
