@@ -453,11 +453,13 @@ fn usage(u: &Value) -> Delta {
         "/input_tokens_details/cache_write_tokens_details/ttl_30m_tokens",
     );
     let write = if long_write.is_some() || short_write.is_some() {
-        Some(write.unwrap_or(0).max(
-            long_write
-                .unwrap_or(0)
-                .saturating_add(short_write.unwrap_or(0)),
-        ))
+        Some(
+            write.unwrap_or(0).max(
+                long_write
+                    .unwrap_or(0)
+                    .saturating_add(short_write.unwrap_or(0)),
+            ),
+        )
     } else {
         write
     };
