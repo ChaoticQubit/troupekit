@@ -30,12 +30,27 @@ jobs:
       - name: tag object
         run: |
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
-          echo "COMMIT=$(git rev-parse "$TAG^{commit}")" >> "$GITHUB_ENV"
+          TAGOBJ=$(git rev-parse "$TAG")
+          echo "TAGOBJ=$TAGOBJ" >> "$GITHUB_ENV"
+          COMMIT=$(git rev-parse "$TAG^{commit}")
+          if [ "$COMMIT" != "$GITHUB_SHA" ]; then
+            echo "tag $TAG points at $COMMIT, not the pushed commit $GITHUB_SHA"
+            exit 1
+          fi
+          if ! git cat-file tag "$TAGOBJ" | grep -Fqx "tag $TAG"; then
+            echo "tag object $TAGOBJ does not name $TAG"
+            exit 1
+          fi
+          echo "COMMIT=$COMMIT" >> "$GITHUB_ENV"
       - name: tag is on main
         run: git merge-base --is-ancestor "$COMMIT" origin/main
       - name: earlier version tags are ancestors
         run: |
           git fetch --force --tags origin
+          if [ "$(git rev-parse "$TAG")" != "$TAGOBJ" ]; then
+            echo "tag $TAG moved after verification"
+            exit 1
+          fi
           cargo xtask check-tag-order "$TAG"
       - name: tag matches every published crate
         shell: bash
@@ -95,7 +110,7 @@ jobs:
             exit 1
           fi
       - name: signed tag
-        run: git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag "$TAG"
+        run: git -c gpg.ssh.allowedSignersFile=.github/allowed_signers verify-tag "$TAGOBJ"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         id: deny-cache
         with:

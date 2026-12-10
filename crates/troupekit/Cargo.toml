@@ -13,17 +13,17 @@ rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.4" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.6" }
 troupekit-core.workspace = true
-troupekit-agent = { path = "../troupekit-agent", version = "0.4.4", default-features = false }
-troupekit-graph = { path = "../troupekit-graph", version = "0.4.4", default-features = false }
-troupekit-host = { path = "../troupekit-host", version = "0.4.4", default-features = false }
-troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.4.4", optional = true }
-troupekit-context = { path = "../troupekit-context", version = "0.4.4", optional = true }
-troupekit-kit = { path = "../troupekit-kit", version = "0.4.4", default-features = false, optional = true }
-troupekit-providers = { path = "../troupekit-providers", version = "0.4.4", default-features = false }
-troupekit-tools = { path = "../troupekit-tools", version = "0.4.4", default-features = false }
-troupekit-local = { path = "../troupekit-local", version = "0.4.4", default-features = false, optional = true }
+troupekit-agent = { path = "../troupekit-agent", version = "0.4.6", default-features = false }
+troupekit-graph = { path = "../troupekit-graph", version = "0.4.6", default-features = false }
+troupekit-host = { path = "../troupekit-host", version = "0.4.6", default-features = false }
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.4.6", optional = true }
+troupekit-context = { path = "../troupekit-context", version = "0.4.6", optional = true }
+troupekit-kit = { path = "../troupekit-kit", version = "0.4.6", default-features = false, optional = true }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.6", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.6", default-features = false }
+troupekit-local = { path = "../troupekit-local", version = "0.4.6", default-features = false, optional = true }
 
 [features]
 default = ["sqlite", "reqwest", "kit"]
@@ -130,8 +130,8 @@ async-trait.workspace = true
 serde_json.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "process"] }
-troupekit-tools = { path = "../troupekit-tools", version = "0.4.4", default-features = false }
-troupekit-providers = { path = "../troupekit-providers", version = "0.4.4", features = ["embeddings"] }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.6", default-features = false }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.6", features = ["embeddings"] }
 
 [package.metadata.docs.rs]
 features = ["knowledge", "local", "llama"]

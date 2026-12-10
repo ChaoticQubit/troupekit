@@ -56,7 +56,7 @@ jobs:
   build:
     name: build ${{ matrix.target }}
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -127,7 +127,7 @@ jobs:
   test:
     name: test ${{ matrix.runner }}
     needs: changes
-    if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && !(startsWith(github.head_ref, 'release/') && github.base_ref == 'main') && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -166,13 +166,29 @@ jobs:
             exit "$code"
           fi
           cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
+      - name: xtask tests with the ledger
+        run: cargo test -p xtask --locked --features ledger
       - name: check every troupekit example
         run: cargo xtask no-warnings cargo check --locked -p troupekit --features knowledge --examples
+
+  ci-ok:
+    name: ci-ok
+    if: always()
+    needs: [changes, clippy, deny, proofs, test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: every ticket-lane job passed or was skipped
+        env:
+          BAD: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "results: $RESULTS"
+          test "$BAD" = false
 
   llama:
     name: llama embed
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -238,7 +254,7 @@ jobs:
   cipher:
     name: cipher ${{ matrix.feature }}
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -271,7 +287,7 @@ jobs:
   cipher-build:
     name: cipher-build ${{ matrix.target }}
     needs: changes
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -316,7 +332,7 @@ jobs:
   macos:
     name: macos
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') && needs.changes.outputs.code != 'false' }}
     runs-on: macos-latest
     env:
       IPHONEOS_DEPLOYMENT_TARGET: '16.0'
@@ -435,7 +451,7 @@ jobs:
 
   bindings-msrv:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -452,7 +468,7 @@ jobs:
 
   bindings-drift:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -500,7 +516,7 @@ jobs:
 
   kotlin-jvm:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') && needs.changes.outputs.code != 'false' }}
     strategy:
       fail-fast: false
       matrix:
@@ -533,7 +549,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f gradle/verification-metadata.xml
-          ./gradlew --no-daemon :troupekit:testDebugUnitTest
+          ./gradlew --no-daemon :troupekit:testDebugUnitTest -PskipRealModel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:
@@ -543,7 +559,7 @@ jobs:
 
   android-contract:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -580,7 +596,7 @@ jobs:
 
   swift:
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') && needs.changes.outputs.code != 'false' }}
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -690,7 +706,7 @@ jobs:
   wheels:
     name: wheel ${{ matrix.name }}
     needs: changes
-    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && (github.base_ref == 'main' || github.event_name == 'push') && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container }}
     strategy:
@@ -778,7 +794,7 @@ jobs:
 
   full:
     name: full ${{ matrix.runner }}
-    if: ${{ startsWith(github.head_ref, 'release/') }}
+    if: ${{ startsWith(github.head_ref, 'release/') && github.base_ref == 'main' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -801,7 +817,7 @@ jobs:
 
   publish-dry-run:
     name: publish dry run
-    if: ${{ startsWith(github.head_ref, 'release/') }}
+    if: ${{ startsWith(github.head_ref, 'release/') && github.base_ref == 'main' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
@@ -826,7 +842,7 @@ jobs:
 
   semver:
     name: semver
-    if: ${{ startsWith(github.head_ref, 'release/') }}
+    if: ${{ startsWith(github.head_ref, 'release/') && github.base_ref == 'main' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

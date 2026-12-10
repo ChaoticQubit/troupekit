@@ -24,7 +24,7 @@ type Row = (
 /// The e2e spend cap in micro-dollars, the same 5 USD as
 /// `RUN_CAP_USD_MICROS` in crates/troupekit-e2e/tests/e2e/harness.rs and
 /// `cap_usd_micros` in .github/workflows/e2e.yml.
-const SPEND_CAP_USD_MICROS: u64 = 5_000_000;
+pub(crate) const SPEND_CAP_USD_MICROS: u64 = 5_000_000;
 
 /// How far a call's real cost can pass its estimate. The library checks a
 /// run cap against an estimate that counts input as JSON bytes / 4, and a
@@ -249,7 +249,14 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         return Ok(failed);
     }
     let results = std::env::var("E2E_RESULTS").unwrap_or_default();
-    let spent = suite_spend().unwrap_or(SPEND_CAP_USD_MICROS);
+    let ledger = match ledger_target() {
+        Ok(ledger) => ledger,
+        Err(why) => {
+            eprintln!("FAIL {why}");
+            return Ok(1);
+        }
+    };
+    let mut spent = 0u64;
     let mut committed = 0u64;
     for &(krate, name, features, need, rest, bound) in TABLE {
         let mode = if matches!(need, "anthropic" | "openai") {
@@ -262,17 +269,21 @@ pub fn main(args: &[String]) -> Result<u8, String> {
             record(&results, krate, name, mode, "skip", 0, 0);
             continue;
         }
-        if !fits(spent, committed, bound) {
-            failed = 1;
-            eprintln!(
-                "FAIL example {krate}/{name}: its worst case of {bound} micro-dollars does not fit under the e2e cap of {SPEND_CAP_USD_MICROS} after {spent} spent by the suite and {committed} bounded for earlier examples"
-            );
-            record(&results, krate, name, mode, "fail", 0, 0);
-            continue;
-        }
-        committed += bound;
+        let started = state == Ready::Yes;
         let start = Instant::now();
-        let passed = state == Ready::Yes && run_one(&root, krate, name, features, need, rest);
+        let outcome = attempt(ledger.as_ref(), &mut spent, started, bound, || {
+            run_one(&root, krate, name, features, need, rest)
+        });
+        let (passed, bound) = match outcome {
+            Outcome::Refused(why) => {
+                failed = 1;
+                eprintln!("FAIL example {krate}/{name}: {why}");
+                record(&results, krate, name, mode, "fail", 0, 0);
+                continue;
+            }
+            Outcome::Ran(passed) => (passed, if started { bound } else { 0 }),
+        };
+        committed += bound;
         let status = if passed { "pass" } else { "fail" };
         if !passed {
             failed = 1;
@@ -289,42 +300,139 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         );
         println!("{status} example {krate}/{name}");
     }
-    println!("examples bounded at {committed} micro-dollars, suite spent {spent}");
+    println!(
+        "examples bounded at {committed} micro-dollars, {}",
+        ledger_total_line(ledger.as_ref(), spent)
+    );
     Ok(failed)
 }
 
-/// What the e2e suite already spent, read from the ledger at
-/// `E2E_SPEND_DB` under `E2E_RUN_KEY`. Output: micro-dollars, 0 when
-/// either variable is unset or the file does not exist yet, or the exit
-/// code when the ledger cannot be read, which the caller treats as no
-/// room left.
-fn suite_spend() -> Result<u64, u8> {
-    let (Some(path), Some(key)) = (
+/// The e2e ledger to read and write. Output: its path and `E2E_RUN_KEY`, or
+/// None when both `E2E_SPEND_DB` and `E2E_RUN_KEY` are unset, or why the pair
+/// is refused: only one set, an empty path or an empty or non-UTF-8 key.
+fn ledger_target() -> Result<Option<Ledger>, String> {
+    ledger_from(
         std::env::var_os("E2E_SPEND_DB"),
         std::env::var_os("E2E_RUN_KEY"),
-    ) else {
-        println!("no E2E_SPEND_DB and E2E_RUN_KEY: the suite spend counts as 0");
-        return Ok(0);
-    };
-    let path = std::path::PathBuf::from(path);
-    if !path.exists() {
-        return Ok(0);
-    }
-    let micros = super::e2e_ledger::total(&path, &key.to_string_lossy())?;
-    Ok(u64::try_from(micros).expect("spend is never negative"))
+    )
 }
 
-/// Whether one more example fits under the e2e cap. Input: the suite's
-/// spend, the worst cases of the examples already started and this
-/// example's worst case, all in micro-dollars. Output: true for an
-/// example that calls no paid model (bound 0), else true when the sum
-/// stays at or under `SPEND_CAP_USD_MICROS`.
-fn fits(spent: u64, committed: u64, bound: u64) -> bool {
-    bound == 0
-        || spent
-            .checked_add(committed)
-            .and_then(|sum| sum.checked_add(bound))
-            .is_some_and(|total| total <= SPEND_CAP_USD_MICROS)
+/// `ledger_target` over the given variable values.
+fn ledger_from(
+    path: Option<std::ffi::OsString>,
+    key: Option<std::ffi::OsString>,
+) -> Result<Option<Ledger>, String> {
+    let target = super::e2e_ledger::env_target(path, key)?;
+    if target.is_none() {
+        println!("no E2E_SPEND_DB and E2E_RUN_KEY: the e2e ledger starts at 0 and is not written");
+    }
+    Ok(target)
+}
+
+const NONE_RAN: &str = "no paid example ran, the e2e ledger was not written";
+
+/// The end-of-run ledger summary. Input: the ledger, if any, and the total
+/// the run reserved itself. Output: the ledger's real total read back, or
+/// that no paid example was reserved, or that the ledger is unreadable.
+fn ledger_total_line(ledger: Option<&Ledger>, spent: u64) -> String {
+    match ledger {
+        Some((path, _)) if matches!(path.try_exists(), Ok(false)) && spent == 0 => {
+            NONE_RAN.to_string()
+        }
+        Some((path, key)) => match super::e2e_ledger::total(path, key) {
+            Ok(total) => format!("e2e ledger total {total}"),
+            Err(_) => "e2e ledger total unreadable".to_string(),
+        },
+        None if spent == 0 => NONE_RAN.to_string(),
+        None => format!("e2e ledger total {spent}"),
+    }
+}
+
+/// Per-run cap in micro-dollars of the persona in both binding real-model
+/// tests (`run_usd = 0.05`).
+const BINDING_RUN_USD_MICROS: u64 = 50_000;
+
+/// Worst case of the Python binding row: its two agent runs, `run` and
+/// `stream`, in crates/troupekit-py/tests/test_real_model.py.
+const PYTHON_BINDING_BOUND: u64 = capped(2, BINDING_RUN_USD_MICROS);
+
+/// Worst case of the Kotlin binding row: its one agent run in
+/// bindings/kotlin/.../RealModelTest.kt.
+const KOTLIN_BINDING_BOUND: u64 = capped(1, BINDING_RUN_USD_MICROS);
+
+/// The reserved worst case of a binding row. Input: `python` or `kotlin`.
+/// Output: micro-dollars, None for another name.
+pub(crate) fn binding_bound(name: &str) -> Option<u64> {
+    match name {
+        "python" => Some(PYTHON_BINDING_BOUND),
+        "kotlin" => Some(KOTLIN_BINDING_BOUND),
+        _ => None,
+    }
+}
+
+/// Reserves a binding test row's worst case under the e2e cap. Input: the
+/// ledger file, key and the bound in micro-dollars. Output: the new total,
+/// or why the reservation was refused.
+pub(crate) fn reserve_for_binding(path: &Path, key: &str, bound: u64) -> Result<u64, String> {
+    super::e2e_ledger::reserve(path, key, bound, SPEND_CAP_USD_MICROS)
+}
+
+/// What became of one example.
+#[derive(Debug, PartialEq)]
+enum Outcome {
+    Refused(String),
+    Ran(bool),
+}
+
+type Ledger = (std::path::PathBuf, String);
+
+/// Decides one example. Input: the e2e ledger, if any, the in-memory total
+/// used when there is none, whether the example will start, its worst case
+/// in micro-dollars and the runner. Output: Ran with the runner's result, or
+/// Refused with the reason.
+fn attempt(
+    ledger: Option<&Ledger>,
+    spent: &mut u64,
+    started: bool,
+    bound: u64,
+    run: impl FnOnce() -> bool,
+) -> Outcome {
+    if !started {
+        return Outcome::Ran(false);
+    }
+    match ledger {
+        Some((path, key)) if bound > 0 => {
+            match super::e2e_ledger::reserve(path, key, bound, SPEND_CAP_USD_MICROS) {
+                Ok(total) => *spent = total,
+                Err(why) => return Outcome::Refused(why),
+            }
+        }
+        Some(_) => {}
+        None => {
+            if !fits(*spent, bound) {
+                return Outcome::Refused(format!(
+                    "its worst case of {bound} micro-dollars does not fit under the e2e cap of {SPEND_CAP_USD_MICROS} after {spent} already counted",
+                    spent = *spent
+                ));
+            }
+            *spent = charged(*spent, bound);
+        }
+    }
+    Outcome::Ran(run())
+}
+
+/// The ledger total after one started example. Input: the total before and
+/// the example's worst case in micro-dollars. Output: their sum, saturating.
+fn charged(spent: u64, bound: u64) -> u64 {
+    spent.saturating_add(bound)
+}
+
+/// Whether one more example fits under the e2e cap. Input: the e2e ledger
+/// total and this example's worst case, in micro-dollars. Output: true for
+/// an example that calls no paid model (bound 0), else true when the
+/// remaining budget, `SPEND_CAP_USD_MICROS` less the total, covers the bound.
+fn fits(spent: u64, bound: u64) -> bool {
+    bound == 0 || SPEND_CAP_USD_MICROS.saturating_sub(spent) >= bound
 }
 
 /// Every example on disk as "crate|name". Input: the repository root.
@@ -554,7 +662,153 @@ fn run_one(root: &Path, krate: &str, name: &str, features: &str, need: &str, res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_of_the_ledger_variables_alone_fails_the_run() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert!(super::ledger_from(os("/x/spend.db"), None).is_err());
+        assert!(super::ledger_from(None, os("run-1")).is_err());
+        assert!(super::ledger_from(os(""), os("run-1")).is_err());
+        assert!(matches!(super::ledger_from(None, None), Ok(None)));
+        assert!(matches!(
+            super::ledger_from(os("/x/spend.db"), os("run-1")),
+            Ok(Some(_))
+        ));
+    }
+
     use super::*;
+
+    #[cfg(feature = "ledger")]
+    fn read_spend(path: &Path, key: &str) -> u64 {
+        u64::try_from(super::super::e2e_ledger::total(path, key).unwrap_or(0)).unwrap()
+    }
+
+    const PYTHON_TEST: &[u8] =
+        include_bytes!("../../../crates/troupekit-py/tests/test_real_model.py");
+    const KOTLIN_TEST: &[u8] = include_bytes!(
+        "../../../bindings/kotlin/troupekit/src/test/kotlin/dev/troupekit/contract/RealModelTest.kt"
+    );
+    const E2E_WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
+
+    const PYTHON_TEST_FILE: &str = "crates/troupekit-py/tests/test_real_model.py";
+    const KOTLIN_TEST_FILE: &str =
+        "bindings/kotlin/troupekit/src/test/kotlin/dev/troupekit/contract/RealModelTest.kt";
+
+    const PYTHON_RUNS: u64 = 2;
+    const PYTHON_RUN_USD_MICROS: u64 = 50_000;
+    const PYTHON_FNV1A: u64 = 0xd65c_a53a_8bd6_070c;
+    const PYTHON_COMMAND: &str = "\"$RUNNER_TEMP/py/bin/python\" -m pytest \"$GITHUB_WORKSPACE/crates/troupekit-py/tests/test_real_model.py\"";
+
+    const KOTLIN_RUNS: u64 = 1;
+    const KOTLIN_RUN_USD_MICROS: u64 = 50_000;
+    const KOTLIN_FNV1A: u64 = 0xb458_2c06_f434_f466;
+    const KOTLIN_COMMAND: &str = "./gradlew --no-daemon :troupekit:testDebugUnitTest --tests dev.troupekit.contract.RealModelTest";
+
+    /// FNV-1a 64 over `bytes` with CRLF read as LF.
+    fn fnv1a(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for (i, &byte) in bytes.iter().enumerate() {
+            if byte == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
+                continue;
+            }
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    }
+
+    fn pin_check(file: &str, bytes: &[u8], pin: u64) -> Result<(), String> {
+        if fnv1a(bytes) == pin {
+            return Ok(());
+        }
+        Err(format!(
+            "binding test {file} changed: recount its paid agent calls and run_usd, then update the bound and this pin together"
+        ))
+    }
+
+    fn command_check(workflow: &str, needle: &str, pinned: &str) -> Result<(), String> {
+        let lines: Vec<&str> = workflow
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.contains(needle))
+            .collect();
+        if lines == [pinned] {
+            return Ok(());
+        }
+        Err(format!(
+            "e2e.yml command for {needle} changed: expected exactly `{pinned}`, found {lines:?}; recount the paid agent calls, then update the bound and this pin together"
+        ))
+    }
+
+    #[test]
+    fn binding_bounds_match_the_pinned_runs_and_run_usd() {
+        assert_eq!(
+            binding_bound("python"),
+            Some(capped(PYTHON_RUNS, PYTHON_RUN_USD_MICROS))
+        );
+        assert_eq!(
+            binding_bound("kotlin"),
+            Some(capped(KOTLIN_RUNS, KOTLIN_RUN_USD_MICROS))
+        );
+        assert_eq!(capped(PYTHON_RUNS, PYTHON_RUN_USD_MICROS), 400_000);
+        assert_eq!(capped(KOTLIN_RUNS, KOTLIN_RUN_USD_MICROS), 200_000);
+        assert_eq!(binding_bound("other"), None);
+    }
+
+    #[test]
+    fn the_binding_test_files_are_the_ones_the_bounds_were_counted_for() {
+        pin_check(PYTHON_TEST_FILE, PYTHON_TEST, PYTHON_FNV1A).unwrap();
+        pin_check(KOTLIN_TEST_FILE, KOTLIN_TEST, KOTLIN_FNV1A).unwrap();
+    }
+
+    #[test]
+    fn the_workflow_runs_each_binding_test_once_with_the_pinned_command() {
+        command_check(E2E_WORKFLOW, "-m pytest", PYTHON_COMMAND).unwrap();
+        command_check(E2E_WORKFLOW, "test_real_model.py", PYTHON_COMMAND).unwrap();
+        command_check(E2E_WORKFLOW, "./gradlew", KOTLIN_COMMAND).unwrap();
+        command_check(E2E_WORKFLOW, "RealModelTest", KOTLIN_COMMAND).unwrap();
+    }
+
+    #[test]
+    fn a_one_byte_edit_of_a_binding_test_fails_the_pin() {
+        for (file, real, pin) in [
+            (PYTHON_TEST_FILE, PYTHON_TEST, PYTHON_FNV1A),
+            (KOTLIN_TEST_FILE, KOTLIN_TEST, KOTLIN_FNV1A),
+        ] {
+            let mut edited = real.to_vec();
+            edited[0] ^= 1;
+            let why = pin_check(file, &edited, pin).unwrap_err();
+            assert_eq!(
+                why,
+                format!(
+                    "binding test {file} changed: recount its paid agent calls and run_usd, then update the bound and this pin together"
+                )
+            );
+            let mut longer = real.to_vec();
+            longer.push(b'\n');
+            assert!(pin_check(file, &longer, pin).is_err());
+        }
+    }
+
+    #[test]
+    fn crlf_and_lf_checksum_alike() {
+        assert_eq!(fnv1a(b"a\r\nb\r\n"), fnv1a(b"a\nb\n"));
+        assert_ne!(fnv1a(b"a\rb"), fnv1a(b"a\nb"));
+    }
+
+    #[test]
+    fn a_changed_workflow_command_fails_the_pin() {
+        let repeated = E2E_WORKFLOW.replace("-m pytest ", "-m pytest --count=2 ");
+        assert!(command_check(&repeated, "-m pytest", PYTHON_COMMAND).is_err());
+        let extra_path = E2E_WORKFLOW.replace(
+            "--tests dev.troupekit.contract.RealModelTest",
+            "--tests dev.troupekit.contract.RealModelTest --tests dev.troupekit.Other",
+        );
+        assert!(command_check(&extra_path, "./gradlew", KOTLIN_COMMAND).is_err());
+        let second = format!("{E2E_WORKFLOW}\n  {PYTHON_COMMAND}\n");
+        assert!(command_check(&second, "-m pytest", PYTHON_COMMAND).is_err());
+        let dropped = E2E_WORKFLOW.replace("RealModelTest", "Other");
+        assert!(command_check(&dropped, "./gradlew", KOTLIN_COMMAND).is_err());
+    }
 
     #[test]
     fn every_example_on_disk_is_in_the_table() {
@@ -570,20 +824,248 @@ mod tests {
 
     #[test]
     fn an_example_runs_only_when_its_worst_case_fits_under_the_cap() {
-        assert!(fits(0, 0, SPEND_CAP_USD_MICROS));
-        assert!(!fits(1, 0, SPEND_CAP_USD_MICROS));
-        assert!(!fits(0, 1, SPEND_CAP_USD_MICROS));
-        assert!(fits(4_000_000, 500_000, 500_000));
-        assert!(!fits(4_000_000, 500_000, 500_001));
-        assert!(!fits(u64::MAX, 1, 1));
+        assert!(fits(0, SPEND_CAP_USD_MICROS));
+        assert!(!fits(1, SPEND_CAP_USD_MICROS));
+        assert!(fits(4_500_000, 500_000));
+        assert!(!fits(4_500_000, 500_001));
+        assert!(!fits(u64::MAX, 1));
     }
 
     #[test]
     fn a_free_example_still_runs_after_the_suite_crossed_the_cap() {
-        assert!(fits(SPEND_CAP_USD_MICROS + 1, 0, 0));
-        assert!(fits(u64::MAX, u64::MAX, 0));
-        assert!(!fits(SPEND_CAP_USD_MICROS + 1, 0, 1));
-        assert!(!fits(SPEND_CAP_USD_MICROS, 0, 1));
+        assert!(fits(SPEND_CAP_USD_MICROS + 1, 0));
+        assert!(fits(u64::MAX, 0));
+        assert!(!fits(SPEND_CAP_USD_MICROS + 1, 1));
+        assert!(!fits(SPEND_CAP_USD_MICROS, 1));
+    }
+
+    #[test]
+    fn charging_an_example_raises_the_total_and_can_refuse_the_next() {
+        let first = charged(1_000_000, 2_000_000);
+        assert_eq!(first, 3_000_000);
+        assert!(fits(first, 2_000_000));
+        let second = charged(first, 2_000_000);
+        assert_eq!(second, 5_000_000);
+        assert!(!fits(second, 1));
+        assert_eq!(charged(u64::MAX, 1), u64::MAX);
+    }
+
+    #[cfg(feature = "ledger")]
+    fn ledger_in(dir: &tempfile::TempDir) -> Ledger {
+        (dir.path().join("spend.db"), "run-1".to_string())
+    }
+
+    #[cfg(feature = "ledger")]
+    fn store_ledger(ledger: &Ledger) {
+        rusqlite::Connection::open(&ledger.0)
+            .unwrap()
+            .execute_batch(
+                "create table usage_total (ledger_key text not null primary key, input_tokens integer not null check (input_tokens >= 0), output_tokens integer not null check (output_tokens >= 0), cost_usd_micros integer not null check (cost_usd_micros >= 0)) strict;",
+            )
+            .unwrap();
+    }
+
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn a_ledger_at_the_cap_refuses_an_online_example_and_never_runs_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        store_ledger(&ledger);
+        super::super::e2e_ledger::reserve(
+            &ledger.0,
+            &ledger.1,
+            SPEND_CAP_USD_MICROS,
+            SPEND_CAP_USD_MICROS,
+        )
+        .unwrap();
+        let mut spent = 0;
+        let mut ran = false;
+        let out = attempt(Some(&ledger), &mut spent, true, 1, || {
+            ran = true;
+            true
+        });
+        assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
+        assert!(!ran);
+        assert_eq!(read_spend(&ledger.0, &ledger.1), SPEND_CAP_USD_MICROS);
+    }
+
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn an_unreadable_ledger_counts_as_spent_and_refuses() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        std::fs::write(&ledger.0, b"not a database, not a database, not a database").unwrap();
+        let mut spent = 0;
+        let mut ran = false;
+        let out = attempt(Some(&ledger), &mut spent, true, 10, || {
+            ran = true;
+            true
+        });
+        assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
+        assert!(!ran);
+    }
+
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn a_store_made_ledger_with_no_row_reads_as_zero_and_the_example_is_reserved_and_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        store_ledger(&ledger);
+        assert_eq!(read_spend(&ledger.0, &ledger.1), 0);
+        let mut spent = 0;
+        let out = attempt(Some(&ledger), &mut spent, true, 700, || true);
+        assert_eq!(out, Outcome::Ran(true));
+        assert_eq!(read_spend(&ledger.0, &ledger.1), 700);
+        assert_eq!(spent, 700);
+    }
+
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn the_summary_prints_the_real_ledger_total_when_every_example_was_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        store_ledger(&ledger);
+        super::super::e2e_ledger::reserve(&ledger.0, &ledger.1, 450_000, SPEND_CAP_USD_MICROS)
+            .unwrap();
+        let line = ledger_total_line(Some(&ledger), 0);
+        assert!(line.contains("450000"), "{line}");
+        assert!(!line.contains("total 0"), "{line}");
+    }
+
+    #[test]
+    fn an_unreadable_ledger_path_is_reported_unreadable_not_as_none_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain");
+        std::fs::write(&file, b"x").unwrap();
+        let blocked = (file.join("spend.db"), "run-1".to_string());
+        let line = ledger_total_line(Some(&blocked), 0);
+        assert!(line.contains("unreadable"), "{line}");
+        assert!(!line.contains("no paid example"), "{line}");
+    }
+
+    #[test]
+    fn the_summary_says_none_ran_instead_of_a_zero_total() {
+        let line = ledger_total_line(None, 0);
+        assert!(line.contains("no paid example"), "{line}");
+        assert!(!line.contains("total 0"), "{line}");
+        assert_eq!(ledger_total_line(None, 700), "e2e ledger total 700");
+        let dir = tempfile::tempdir().unwrap();
+        let missing = (dir.path().join("gone.db"), "run-1".to_string());
+        let line = ledger_total_line(Some(&missing), 0);
+        assert_eq!(line, ledger_total_line(None, 0));
+        assert!(!line.contains("unreadable"), "{line}");
+    }
+
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn a_missing_ledger_file_refuses_the_example_and_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        let mut spent = 0;
+        let out = attempt(Some(&ledger), &mut spent, true, 700, || {
+            panic!("must not run")
+        });
+        assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
+        assert!(!ledger.0.exists());
+    }
+
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn the_reservation_is_in_the_ledger_before_the_runner_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        store_ledger(&ledger);
+        let mut spent = 0;
+        let out = attempt(Some(&ledger), &mut spent, true, 900, || {
+            assert_eq!(read_spend(&ledger.0, &ledger.1), 900);
+            false
+        });
+        assert_eq!(out, Outcome::Ran(false));
+        assert_eq!(read_spend(&ledger.0, &ledger.1), 900);
+    }
+
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn a_failed_reservation_refuses_the_example() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        let db = rusqlite::Connection::open(&ledger.0).unwrap();
+        db.execute_batch(
+            "create table usage_total (ledger_key text not null primary key, input_tokens integer not null, output_tokens integer not null, cost_usd_micros integer not null);
+             insert into usage_total values ('run-1', 0, 0, 5);
+             create trigger no_writes before update on usage_total begin select raise(abort, 'locked'); end;",
+        )
+        .unwrap();
+        drop(db);
+        let mut spent = 0;
+        let mut ran = false;
+        let out = attempt(Some(&ledger), &mut spent, true, 100, || {
+            ran = true;
+            true
+        });
+        assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
+        assert!(!ran);
+        assert_eq!(read_spend(&ledger.0, &ledger.1), 5);
+    }
+
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn an_example_that_cannot_start_is_not_charged() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        let mut spent = 0;
+        let mut ran = false;
+        let out = attempt(Some(&ledger), &mut spent, false, 800, || {
+            ran = true;
+            true
+        });
+        assert_eq!(out, Outcome::Ran(false));
+        assert!(!ran);
+        assert_eq!(read_spend(&ledger.0, &ledger.1), 0);
+        assert_eq!(spent, 0);
+    }
+
+    #[test]
+    fn without_a_ledger_the_running_total_gates_and_charges() {
+        let mut spent = 0;
+        assert_eq!(
+            attempt(None, &mut spent, true, 4_000_000, || true),
+            Outcome::Ran(true)
+        );
+        assert_eq!(spent, 4_000_000);
+        let out = attempt(None, &mut spent, true, 1_000_001, || panic!("must not run"));
+        assert!(matches!(out, Outcome::Refused(_)));
+        assert_eq!(
+            attempt(None, &mut spent, false, 5, || true),
+            Outcome::Ran(false)
+        );
+        assert_eq!(spent, 4_000_000);
+    }
+
+    #[test]
+    fn the_spend_cap_is_the_same_in_the_harness_and_the_workflow() {
+        let harness = include_str!("../../../crates/troupekit-e2e/tests/e2e/harness.rs");
+        let workflow = include_str!("../../../.github/workflows/e2e.yml");
+        let harness_cap: u64 = harness
+            .lines()
+            .find_map(|l| l.split("RUN_CAP_USD_MICROS: u64 =").nth(1))
+            .expect("harness cap line")
+            .trim()
+            .trim_end_matches(';')
+            .replace('_', "")
+            .parse()
+            .unwrap();
+        let workflow_cap: u64 = workflow
+            .split("--arg cap_usd_micros ")
+            .nth(1)
+            .expect("workflow cap arg")
+            .split_whitespace()
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(harness_cap, SPEND_CAP_USD_MICROS);
+        assert_eq!(workflow_cap, SPEND_CAP_USD_MICROS);
     }
 
     #[test]
@@ -605,7 +1087,7 @@ mod tests {
             }
         }
         assert!(
-            fits(0, 0, online),
+            fits(0, online),
             "all online examples together must fit under the cap: {online}"
         );
     }
@@ -646,5 +1128,111 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_leaks_job_checks_the_binding_pins_on_every_pull_request() {
+        let yml = include_str!("../../../.github/workflows/repo.yml");
+        let jobs = yml.split("\n  commits:").next().expect("leaks job");
+        let step = jobs
+            .split("\n      - ")
+            .find(|s| s.contains("cargo test -p xtask --locked ci::run_examples"))
+            .expect("the leaks job runs the run_examples tests");
+        assert!(
+            step.contains("steps.build.outcome == 'success'"),
+            "the step runs once xtask is built: {step}"
+        );
+    }
+
+    fn job_block<'a>(workflow: &'a str, name: &str) -> &'a str {
+        let head = format!("\n  {name}:\n");
+        let start = workflow.find(&head).expect("job present") + 1;
+        let rest = &workflow[start..];
+        let mut len = rest.len();
+        let mut at = 0;
+        for line in rest.split_inclusive('\n') {
+            if at > 0
+                && line.starts_with("  ")
+                && !line.starts_with("   ")
+                && !line.trim().is_empty()
+            {
+                len = at;
+                break;
+            }
+            at += line.len();
+        }
+        &rest[..len]
+    }
+
+    #[test]
+    fn the_paid_e2e_job_waits_for_the_binding_pins_job() {
+        let pins = job_block(E2E_WORKFLOW, "pins");
+        assert!(
+            pins.contains("cargo test -p xtask --locked ci::run_examples"),
+            "the pins job runs the run_examples tests: {pins}"
+        );
+        let e2e = job_block(E2E_WORKFLOW, "e2e");
+        let needs = e2e
+            .lines()
+            .find(|l| l.trim_start().starts_with("needs:"))
+            .expect("the e2e job declares needs");
+        assert!(needs.contains("pins"), "e2e needs pins: {needs}");
+        assert!(
+            !e2e.lines()
+                .take_while(|l| !l.contains("steps:"))
+                .any(|l| l.contains("always()")),
+            "the e2e job itself never runs under always()"
+        );
+        let condition = e2e
+            .lines()
+            .take_while(|l| !l.contains("steps:"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for status in ["always()", "cancelled()", "failure()"] {
+            assert!(
+                !condition.contains(status),
+                "the e2e job condition uses {status}, so a failed pins job would not skip it"
+            );
+        }
+    }
+
+    #[test]
+    fn the_paid_e2e_job_runs_only_for_release_pull_requests_into_main() {
+        assert!(
+            !E2E_WORKFLOW.contains("schedule:"),
+            "the e2e workflow has a schedule trigger"
+        );
+        let on = E2E_WORKFLOW
+            .split("\npermissions:")
+            .next()
+            .expect("workflow has triggers");
+        let branches = on
+            .lines()
+            .find(|l| l.trim_start().starts_with("branches:"))
+            .expect("pull_request lists branches");
+        assert_eq!(branches.trim(), "branches: [main]");
+        assert!(on.contains("workflow_dispatch:"), "manual runs stay");
+    }
+
+    #[test]
+    fn the_paid_e2e_job_condition_pins_release_heads_into_main_from_this_repo() {
+        let job = E2E_WORKFLOW
+            .split("\n  e2e:\n")
+            .nth(1)
+            .expect("workflow has the e2e job");
+        let condition = job
+            .split("    if: >-\n")
+            .nth(1)
+            .expect("the job has a folded condition")
+            .split("runs-on:")
+            .next()
+            .expect("the job has a condition before its runner")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            condition,
+            "github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository)"
+        );
     }
 }
