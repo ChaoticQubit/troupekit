@@ -308,20 +308,25 @@ pub fn main(args: &[String]) -> Result<u8, String> {
 }
 
 /// The e2e ledger to read and write. Output: its path and `E2E_RUN_KEY`, or
-/// None when either `E2E_SPEND_DB` or `E2E_RUN_KEY` is unset, or why a set
-/// `E2E_RUN_KEY` is refused (non-UTF-8 or empty).
+/// None when both `E2E_SPEND_DB` and `E2E_RUN_KEY` are unset, or why the pair
+/// is refused: only one set, an empty path or an empty or non-UTF-8 key.
 fn ledger_target() -> Result<Option<Ledger>, String> {
-    let (Some(path), Some(key)) = (
+    ledger_from(
         std::env::var_os("E2E_SPEND_DB"),
         std::env::var_os("E2E_RUN_KEY"),
-    ) else {
+    )
+}
+
+/// `ledger_target` over the given variable values.
+fn ledger_from(
+    path: Option<std::ffi::OsString>,
+    key: Option<std::ffi::OsString>,
+) -> Result<Option<Ledger>, String> {
+    let target = super::e2e_ledger::env_target(path, key)?;
+    if target.is_none() {
         println!("no E2E_SPEND_DB and E2E_RUN_KEY: the e2e ledger starts at 0 and is not written");
-        return Ok(None);
-    };
-    Ok(Some((
-        std::path::PathBuf::from(path),
-        super::e2e_ledger::run_key(key)?,
-    )))
+    }
+    Ok(target)
 }
 
 const NONE_RAN: &str = "no paid example ran, the e2e ledger was not written";
@@ -657,6 +662,19 @@ fn run_one(root: &Path, krate: &str, name: &str, features: &str, need: &str, res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_of_the_ledger_variables_alone_fails_the_run() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert!(super::ledger_from(os("/x/spend.db"), None).is_err());
+        assert!(super::ledger_from(None, os("run-1")).is_err());
+        assert!(super::ledger_from(os(""), os("run-1")).is_err());
+        assert!(matches!(super::ledger_from(None, None), Ok(None)));
+        assert!(matches!(
+            super::ledger_from(os("/x/spend.db"), os("run-1")),
+            Ok(Some(_))
+        ));
+    }
+
     use super::*;
 
     #[cfg(feature = "ledger")]
