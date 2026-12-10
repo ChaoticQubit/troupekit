@@ -341,6 +341,25 @@ mod tests {
     }
 
     #[test]
+    fn a_secret_at_the_edge_of_the_trusted_window_leaves_no_fragment() {
+        let secret = "pass-word-1".to_owned();
+        let tail = "y".repeat(FIELD_BYTES_MAX);
+        for before in 0..=4 {
+            let start = FIELD_BYTES_MAX - before;
+            let text = format!("{}{secret}{tail}", "x".repeat(start));
+            assert!(text.len() > FIELD_BYTES_MAX + secret.len());
+            let clean = clean_text(&text, std::slice::from_ref(&secret));
+            assert!(!clean.contains("pas"), "fragment kept at -{before}");
+            assert!(!clean.contains("word"), "fragment kept at -{before}");
+            assert!(clean.contains("...[cut"), "not cut at -{before}");
+        }
+        let shrunk = format!("{}-", "k".repeat(200)).repeat(300);
+        let text = format!("{shrunk}{}{secret}{tail}", "x".repeat(FIELD_BYTES_MAX - 2));
+        let clean = clean_text(&text, &["k".repeat(200), secret]);
+        assert!(!clean.contains("kk") && !clean.contains("pas"));
+    }
+
+    #[test]
     #[should_panic(expected = "empty secret")]
     fn empty_secret_is_a_bug() {
         scrub("text", &[String::new()]);
