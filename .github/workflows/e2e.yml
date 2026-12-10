@@ -195,15 +195,17 @@ jobs:
         if: always()
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
+          PYTHONDONTWRITEBYTECODE: '1'
         run: |
           target/debug/xtask build-wheel "$RUNNER_TEMP/dist"
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/python" -m pip install --quiet "$RUNNER_TEMP"/dist/troupekit-*-abi3-*.whl "pytest==9.2.0"
           cd "$RUNNER_TEMP"
           if [ "$E2E_RECORD" = true ]; then
-            "$GITHUB_WORKSPACE/target/debug/xtask" record-each "$E2E_RECORD_DIR/python" pytest -- "$RUNNER_TEMP/py/bin/python" "$GITHUB_WORKSPACE/crates/troupekit-py/tests/test_real_model.py"
+            "$GITHUB_WORKSPACE/target/debug/xtask" record-each "$E2E_RECORD_DIR/python" pytest -- "$RUNNER_TEMP/py/bin/python" "$GITHUB_WORKSPACE/crates/troupekit-py/tests/real/test_real_model.py"
           else
-            "$RUNNER_TEMP/py/bin/python" -m pytest "$GITHUB_WORKSPACE/crates/troupekit-py/tests/test_real_model.py"
+            "$RUNNER_TEMP/py/bin/python" -m pytest --noconftest --disable-plugin-autoload -p no:cacheprovider -c "$GITHUB_WORKSPACE/crates/troupekit-py/tests/real/pytest.ini" --rootdir "$GITHUB_WORKSPACE/crates/troupekit-py/tests/real" "$GITHUB_WORKSPACE/crates/troupekit-py/tests/real"
           fi
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         if: always()
@@ -225,11 +227,11 @@ jobs:
             status=0
             for t in kotlinAgentAnswersFromTheRealModel kotlinRunBudgetPausesAfterRealSpend kotlinKilledRunResumesInANewProcess; do
               "$GITHUB_WORKSPACE/target/debug/xtask" record "$E2E_RECORD_DIR/kotlin" "RealModelTest.$t" -- \
-                ./gradlew --no-daemon :troupekit:testDebugUnitTest --tests "dev.troupekit.contract.RealModelTest.$t" || status=1
+                ./gradlew --no-daemon :troupekit:testDebugUnitTest --tests "dev.troupekit.real.RealModelTest.$t" || status=1
             done
             exit "$status"
           else
-            ./gradlew --no-daemon :troupekit:testDebugUnitTest --tests dev.troupekit.contract.RealModelTest
+            ./gradlew --no-daemon :troupekit:testDebugUnitTest --tests dev.troupekit.real.RealModelTest
           fi
       - name: examples
         id: examples

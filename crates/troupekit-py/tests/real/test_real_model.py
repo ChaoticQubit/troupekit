@@ -42,7 +42,7 @@ def record(feature, test, line, status, started):
     row = {
         "feature": feature,
         "test": test,
-        "source": f"crates/troupekit-py/tests/test_real_model.py:{line}",
+        "source": f"crates/troupekit-py/tests/real/test_real_model.py:{line}",
         "mode": "online",
         "status": status,
         "duration_ms": int((time.monotonic() - started) * 1000),

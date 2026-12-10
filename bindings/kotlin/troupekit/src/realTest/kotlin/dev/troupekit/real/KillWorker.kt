@@ -1,4 +1,4 @@
-package dev.troupekit.contract
+package dev.troupekit.real
 
 import dev.troupekit.AgentBuilder
 import dev.troupekit.AgentHandle
@@ -66,7 +66,7 @@ internal suspend fun keeper(database: String, tool: LockboxTool): AgentHandle =
 fun main(args: Array<String>) = runBlocking {
     check(args.size == 3) { "usage: KillWorkerKt <database> <marker> <run id file>" }
     val (database, marker, idFile) = args
-    ContractRuntime.ready()
+    RealRuntime.ready()
     val agent = keeper(database, LockboxTool("unused", File(marker)))
     val runId = agent.start("Open the lockbox.")
     File(idFile).writeText(runId)
