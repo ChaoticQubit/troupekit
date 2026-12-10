@@ -317,16 +317,19 @@ fn ledger_target() -> Option<Ledger> {
     ))
 }
 
+const NONE_RAN: &str = "no paid example ran, the e2e ledger was not written";
+
 /// The end-of-run ledger summary. Input: the ledger, if any, and the total
 /// the run reserved itself. Output: the ledger's real total read back, or
 /// that no paid example was reserved, or that the ledger is unreadable.
 fn ledger_total_line(ledger: Option<&Ledger>, spent: u64) -> String {
     match ledger {
+        Some((path, _)) if !path.exists() && spent == 0 => NONE_RAN.to_string(),
         Some((path, key)) => match super::e2e_ledger::total(path, key) {
             Ok(total) => format!("e2e ledger total {total}"),
             Err(_) => "e2e ledger total unreadable".to_string(),
         },
-        None if spent == 0 => "no paid example ran, the e2e ledger was not written".to_string(),
+        None if spent == 0 => NONE_RAN.to_string(),
         None => format!("e2e ledger total {spent}"),
     }
 }
@@ -911,7 +914,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = (dir.path().join("gone.db"), "run-1".to_string());
         let line = ledger_total_line(Some(&missing), 0);
-        assert!(!line.contains("total 0"), "{line}");
+        assert_eq!(line, ledger_total_line(None, 0));
+        assert!(!line.contains("unreadable"), "{line}");
     }
 
     #[cfg(feature = "ledger")]
@@ -1179,23 +1183,18 @@ mod tests {
             .nth(1)
             .expect("workflow has the e2e job");
         let condition = job
+            .split("    if: >-\n")
+            .nth(1)
+            .expect("the job has a folded condition")
             .split("runs-on:")
             .next()
             .expect("the job has a condition before its runner")
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        for pinned in [
-            "github.event_name == 'workflow_dispatch'",
-            "github.event_name == 'pull_request'",
-            "github.base_ref == 'main'",
-            "startsWith(github.head_ref, 'release/')",
-            "github.event.pull_request.head.repo.full_name == github.repository",
-        ] {
-            assert!(
-                condition.contains(pinned),
-                "the e2e condition lost {pinned}"
-            );
-        }
+        assert_eq!(
+            condition,
+            "github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository)"
+        );
     }
 }
