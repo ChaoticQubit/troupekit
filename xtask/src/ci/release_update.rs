@@ -2,7 +2,8 @@
 //! (or $RELEASE_PLZ) with git_only and the v{{ version }} tag name added to
 //! a copy of release-plz.toml, checks it changed only manifests, the lock
 //! file and the changelog, raised the workspace version and wrote its
-//! changelog section, then commits on release-update/<version> and prints
+//! changelog section (on a patch ref release/0.N.P, any other version is
+//! replaced by 0.N.P through `set-version`), then commits on release-update/<version> and prints
 //! that branch. Prints nothing when there is nothing to release.
 
 use std::collections::HashSet;
@@ -95,6 +96,13 @@ fn release_ref(reference: &str) -> bool {
                 .iter()
                 .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
     })
+}
+
+/// The version a patch ref names. Input: the ref. Output: "0.N.P" for
+/// "release/0.N.P", None for a minor ref "release/0.N".
+fn patch_target(reference: &str) -> Option<String> {
+    let rest = reference.strip_prefix("release/")?;
+    (rest.split('.').count() == 3).then(|| rest.to_string())
 }
 
 /// The update config: release-plz.toml with git_only and git_tag_name set
@@ -249,6 +257,35 @@ fn undo(dir: &Path, clean: bool) {
     }
 }
 
+/// Checks the working tree holds only release files and a CHANGELOG.md
+/// change, undoing the edits when it does not. Input: the repository.
+/// Output: nothing, or the exit code.
+fn check_files(dir: &Path) -> Result<(), u8> {
+    let porcelain = capture(&mut git(dir, &["status", "--porcelain"]))?;
+    let changed: Vec<&str> = porcelain
+        .lines()
+        .map(|l| l.get(3..).unwrap_or(""))
+        .collect();
+    let outside: Vec<&str> = changed
+        .iter()
+        .copied()
+        .filter(|p| !release_file(p))
+        .collect();
+    if !outside.is_empty() {
+        let message = format!(
+            "release-plz changed files outside manifests and changelog:\n{}",
+            outside.join("\n")
+        );
+        undo(dir, true);
+        return Err(fail(1, &message));
+    }
+    if !changed.contains(&"CHANGELOG.md") {
+        undo(dir, false);
+        return Err(fail(1, "release-plz wrote no CHANGELOG.md section"));
+    }
+    Ok(())
+}
+
 /// Runs the update. Input: the repository, the release branch and the
 /// release-plz program, and where its stdout goes (stderr, so stdout carries
 /// only the branch). Output: the new branch, None when nothing changed, or
@@ -295,6 +332,16 @@ fn update(
         ),
         None => (head.clone(), head_num),
     };
+    let target = patch_target(reference);
+    if let Some(t) = &target {
+        let t_num = parse(t).expect("release_ref accepts digits only");
+        if t_num <= before_num {
+            return Err(fail(
+                1,
+                &format!("{reference} is not above the last tag v{before}"),
+            ));
+        }
+    }
     let mut config =
         tempfile::NamedTempFile::new().map_err(|e| fail(1, &format!("temp config: {e}")))?;
     config
@@ -315,33 +362,43 @@ fn update(
     }
 
     let porcelain = capture(&mut git(dir, &["status", "--porcelain"]))?;
-    let changed: Vec<&str> = porcelain
-        .lines()
-        .map(|l| l.get(3..).unwrap_or(""))
-        .collect();
-    if changed.is_empty() {
+    if porcelain.is_empty() {
         eprintln!("nothing to release on {reference}");
         return Ok(None);
     }
-    let outside: Vec<&str> = changed
-        .iter()
-        .copied()
-        .filter(|p| !release_file(p))
-        .collect();
-    if !outside.is_empty() {
-        let message = format!(
-            "release-plz update changed files outside manifests and changelog:\n{}",
-            outside.join("\n")
-        );
-        undo(dir, true);
-        return Err(fail(1, &message));
+    check_files(dir)?;
+    let read_version =
+        || workspace_version(&std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default());
+    let mut version = read_version();
+    if let Some(t) = target.as_deref().filter(|t| *t != version) {
+        let wrong = version.clone();
+        let set = Command::new(release_plz)
+            .current_dir(dir)
+            .args(["set-version", t])
+            .stdin(Stdio::null())
+            .stderr(Stdio::inherit())
+            .output()
+            .map_err(|e| {
+                undo(dir, true);
+                fail(127, &format!("{release_plz}: {e}"))
+            })?;
+        let _ = chatter.write_all(&set.stdout);
+        if !set.status.success() {
+            undo(dir, true);
+            return Err(status_code(set.status));
+        }
+        check_files(dir)?;
+        version = read_version();
+        if version != t {
+            undo(dir, true);
+            return Err(fail(
+                1,
+                &format!(
+                    "release-plz update gave {wrong} and set-version {t} left {version}; {reference} must ship {t}"
+                ),
+            ));
+        }
     }
-    if !changed.contains(&"CHANGELOG.md") {
-        undo(dir, false);
-        return Err(fail(1, "release-plz update wrote no CHANGELOG.md section"));
-    }
-    let manifest = std::fs::read_to_string(dir.join("Cargo.toml")).unwrap_or_default();
-    let version = workspace_version(&manifest);
     let Some(version_num) = parse(&version) else {
         undo(dir, false);
         return Err(fail(
