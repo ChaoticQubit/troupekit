@@ -1379,3 +1379,17 @@ fn a_ttl_breakdown_without_a_write_count_is_still_billed_as_writes() {
     assert_eq!(usage.cache_write_1h_tokens, 4000);
     assert_eq!(usage.cache_write_tokens, 5000);
 }
+
+#[test]
+fn a_30_minute_breakdown_alone_is_still_billed_as_writes() {
+    let mut body = text_reply("ok");
+    let details = &mut body["usage"]["input_tokens_details"];
+    details
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_write_tokens");
+    details["cache_write_tokens_details"] = json!({"ttl_30m_tokens": 5000});
+    let usage = unary(&body).usage;
+    assert_eq!(usage.cache_write_1h_tokens, 0);
+    assert_eq!(usage.cache_write_tokens, 5000);
+}
