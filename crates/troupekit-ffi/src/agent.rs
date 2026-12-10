@@ -125,9 +125,18 @@ impl AgentBuilder {
     /// under `key` past `max_usd_micros` (millionths of a US dollar). Agents
     /// on the same file and key share one total. The persona's `call_usd`
     /// and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
-    /// fails `build` with `InvalidArgument`.
-    pub fn spend_ledger(&self, path: String, key: String, max_usd_micros: u64) -> Arc<Self> {
-        Self::wrap(self.0.spend_ledger(path, key, max_usd_micros))
+    /// fails `build` with `InvalidArgument`. `hold_ms` is how long a call's
+    /// hold on the cap lasts if it never finishes; a zero value fails
+    /// `build` too, and the default is the store's one hour.
+    #[uniffi::method(default(hold_ms = None))]
+    pub fn spend_ledger(
+        &self,
+        path: String,
+        key: String,
+        max_usd_micros: u64,
+        hold_ms: Option<u64>,
+    ) -> Arc<Self> {
+        Self::wrap(self.0.spend_ledger(path, key, max_usd_micros, hold_ms))
     }
 
     pub fn lease_ms(&self, lease_ms: u64) -> Arc<Self> {

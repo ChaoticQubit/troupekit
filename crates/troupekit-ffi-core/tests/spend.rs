@@ -1,9 +1,12 @@
 #![cfg(feature = "sqlite")]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use troupekit_core::clock::FixedClock;
+use troupekit_core::store::UsageLedger;
 use troupekit_ffi_core::{
     AgentBuilder, ErrorCode, HostError, HostModel, HostModelCaps, HostReply, HostRequest, TokenSink,
 };
+use troupekit_store_sqlite::SqliteStore;
 
 const PRICE_MICROS_PER_MTOK: u64 = 1_000_000;
 const INPUT_TOKENS: u64 = 1_000;
@@ -42,7 +45,7 @@ fn agent(db: &str, key: &str, cap: u64) -> Arc<AgentBuilder> {
             PRICE_MICROS_PER_MTOK,
             PRICE_MICROS_PER_MTOK,
         )
-        .spend_ledger(db.into(), key.into(), cap)
+        .spend_ledger(db.into(), key.into(), cap, None)
 }
 
 fn db_path(dir: &tempfile::TempDir) -> String {
@@ -111,7 +114,7 @@ async fn persona_run_cap_still_stops_a_run_under_a_large_period_cap() {
             PRICE_MICROS_PER_MTOK,
             PRICE_MICROS_PER_MTOK,
         )
-        .spend_ledger(db.clone(), "period-big".into(), 1_000_000_000)
+        .spend_ledger(db.clone(), "period-big".into(), 1_000_000_000, None)
         .build()
         .await
         .unwrap();
@@ -139,4 +142,105 @@ async fn bad_spend_ledger_input_is_refused_at_build() {
         assert_eq!(err.code, ErrorCode::InvalidArgument, "{what}: {err}");
         assert!(err.message.contains(what), "{err}");
     }
+}
+
+const HOUR_MS: i64 = 3_600_000;
+
+struct Probe {
+    db: String,
+    key: String,
+    seen: Arc<Mutex<Option<u64>>>,
+}
+
+impl HostModel for Probe {
+    fn id(&self) -> String {
+        "host/fixed".into()
+    }
+
+    fn capabilities(&self) -> HostModelCaps {
+        HostModelCaps::default()
+    }
+
+    fn generate(
+        &self,
+        _request: HostRequest,
+        _sink: Arc<TokenSink>,
+    ) -> Result<HostReply, HostError> {
+        let (db, key) = (self.db.clone(), self.key.clone());
+        let later = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64
+            + HOUR_MS
+            + 60_000;
+        let held = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let store = SqliteStore::builder(db)
+                    .clock(Arc::new(FixedClock::new(later)))
+                    .open()
+                    .await
+                    .unwrap();
+                store.held(&key).await.unwrap()
+            })
+        })
+        .join()
+        .unwrap();
+        *self.seen.lock().unwrap() = Some(held);
+        let mut reply = HostReply::default();
+        reply.text = "ok".into();
+        reply.input_tokens = INPUT_TOKENS;
+        Ok(reply)
+    }
+}
+
+async fn held_an_hour_into_a_call(hold_ms: Option<u64>) -> u64 {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db_path(&dir);
+    let seen = Arc::new(Mutex::new(None));
+    let probe = Probe {
+        db: db.clone(),
+        key: "period-hold".into(),
+        seen: seen.clone(),
+    };
+    let built = AgentBuilder::new("spender".into())
+        .instructions("Answer.".into())
+        .max_tokens(MAX_TOKENS)
+        .host_model_priced(
+            Arc::new(probe),
+            PRICE_MICROS_PER_MTOK,
+            PRICE_MICROS_PER_MTOK,
+        )
+        .spend_ledger(db, "period-hold".into(), 1_000_000, hold_ms)
+        .build()
+        .await
+        .unwrap();
+    built.run_outcome("hi".into()).await.unwrap();
+    seen.lock().unwrap().expect("the model call ran")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_hold_set_to_two_hours_still_counts_after_one() {
+    let held = held_an_hour_into_a_call(Some(2 * HOUR_MS as u64)).await;
+    assert!(held > 0, "the hold expired inside its two hours");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_default_hold_lasts_one_hour() {
+    assert_eq!(held_an_hour_into_a_call(None).await, 0);
+}
+
+#[tokio::test]
+async fn a_zero_hold_is_refused_at_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = agent(&db_path(&dir), "k", 5)
+        .spend_ledger(db_path(&dir), "k".into(), 5, Some(0))
+        .build()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument, "{err}");
+    assert!(err.message.contains("hold_ms"), "{err}");
 }

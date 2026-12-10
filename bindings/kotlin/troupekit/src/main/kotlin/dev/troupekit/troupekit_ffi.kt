@@ -1221,7 +1221,7 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_role(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
-    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_spend_ledger(`ptr`: Long,`path`: RustBuffer.ByValue,`key`: RustBuffer.ByValue,`maxUsdMicros`: Long,uniffi_out_err: Pointer, 
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_spend_ledger(`ptr`: Long,`path`: RustBuffer.ByValue,`key`: RustBuffer.ByValue,`maxUsdMicros`: Long,`holdMs`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_sqlite(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
@@ -1665,7 +1665,7 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_role() and 0xFFFF) != 10518) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_spend_ledger() and 0xFFFF) != 18286) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_spend_ledger() and 0xFFFF) != 17689) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite() and 0xFFFF) != 8104) {
@@ -2614,9 +2614,11 @@ public interface AgentBuilderInterface {
      * under `key` past `max_usd_micros` (millionths of a US dollar). Agents
      * on the same file and key share one total. The persona's `call_usd`
      * and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
-     * fails `build` with `InvalidArgument`.
+     * fails `build` with `InvalidArgument`. `hold_ms` is how long a call's
+     * hold on the cap lasts if it never finishes; a zero value fails
+     * `build` too, and the default is the store's one hour.
      */
-    fun `spendLedger`(`path`: kotlin.String, `key`: kotlin.String, `maxUsdMicros`: kotlin.ULong): AgentBuilder
+    fun `spendLedger`(`path`: kotlin.String, `key`: kotlin.String, `maxUsdMicros`: kotlin.ULong, `holdMs`: kotlin.ULong? = null): AgentBuilder
     
     /**
      * Keeps checkpoints in the SQLite file at `path`, so runs survive
@@ -3279,8 +3281,10 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
      * under `key` past `max_usd_micros` (millionths of a US dollar). Agents
      * on the same file and key share one total. The persona's `call_usd`
      * and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
-     * fails `build` with `InvalidArgument`.
-     */override fun `spendLedger`(`path`: kotlin.String, `key`: kotlin.String, `maxUsdMicros`: kotlin.ULong): AgentBuilder {
+     * fails `build` with `InvalidArgument`. `hold_ms` is how long a call's
+     * hold on the cap lasts if it never finishes; a zero value fails
+     * `build` too, and the default is the store's one hour.
+     */override fun `spendLedger`(`path`: kotlin.String, `key`: kotlin.String, `maxUsdMicros`: kotlin.ULong, `holdMs`: kotlin.ULong?): AgentBuilder {
             return FfiConverterTypeAgentBuilder.lift(
     callWithHandle {
     uniffiRustCall() { _status ->
@@ -3289,7 +3293,8 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
         
         FfiConverterString.lower(`path`),
         FfiConverterString.lower(`key`),
-        FfiConverterULong.lower(`maxUsdMicros`),_status)
+        FfiConverterULong.lower(`maxUsdMicros`),
+        FfiConverterOptionalULong.lower(`holdMs`),_status)
 }
     }
     )
@@ -10975,6 +10980,38 @@ public object FfiConverterTypeTroupekitError : FfiConverterRustBuffer<TroupekitE
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
     }
 
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterOptionalULong: FfiConverterRustBuffer<kotlin.ULong?> {
+    override fun read(buf: ByteBuffer): kotlin.ULong? {
+        if (buf.get().toInt() == 0) {
+            return null
+        }
+        return FfiConverterULong.read(buf)
+    }
+
+    override fun allocationSize(value: kotlin.ULong?): ULong {
+        if (value == null) {
+            return 1UL
+        } else {
+            return 1UL + FfiConverterULong.allocationSize(value)
+        }
+    }
+
+    override fun write(value: kotlin.ULong?, buf: ByteBuffer) {
+        if (value == null) {
+            buf.put(0)
+        } else {
+            buf.put(1)
+            FfiConverterULong.write(value, buf)
+        }
+    }
 }
 
 
