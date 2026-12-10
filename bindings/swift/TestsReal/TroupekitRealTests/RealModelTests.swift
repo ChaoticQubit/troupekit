@@ -3,7 +3,7 @@ import XCTest
 @testable import Troupekit
 
 let realKeyEnv = "ANTHROPIC_API_KEY"
-let realSource = "bindings/swift/Tests/TroupekitTests/RealModelTests.swift"
+let realSource = "bindings/swift/TestsReal/TroupekitRealTests/RealModelTests.swift"
 let huntTurns = 30
 
 let greeterPersona = """
@@ -95,7 +95,7 @@ final class RealModelTests: XCTestCase {
         let line = #line
         let started = Date()
         try needRealKey(test, line, started)
-        let tool = RecordingTool(name: "next_hint", behaviour: .output("Not done yet, call next_hint again."))
+        let tool = HintTool(name: "next_hint", output: "Not done yet, call next_hint again.")
         let agent = try await AgentBuilder.fromToml(text: hunterPersona)
             .apiKeyEnv(name: realKeyEnv).tool(tool: tool).build()
         let (code, message) = await expectFailure {

@@ -352,11 +352,11 @@ jobs:
             status=0
             for t in RealModelTests/testSwiftAgentAnswersFromTheRealModel RealModelTests/testSwiftRunBudgetPausesAfterRealSpend KillResumeRealTests/testSwiftKilledRunResumesInANewProcess; do
               target/debug/xtask record "$RUNNER_TEMP/recordings/swift" "${t%%/*}.${t##*/}" -- \
-                swift test --filter "$t" || status=1
+                swift test --filter "^TroupekitRealTests\.$t\$" || status=1
             done
             exit "$status"
           else
-            swift test --filter 'RealModelTests|KillResumeRealTests'
+            swift test --filter '^TroupekitRealTests\.'
           fi
       - name: scan results and recordings for secrets
         id: scan
