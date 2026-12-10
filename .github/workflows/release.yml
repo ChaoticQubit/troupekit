@@ -37,7 +37,7 @@ jobs:
             echo "tag $TAG points at $COMMIT, not the pushed commit $GITHUB_SHA"
             exit 1
           fi
-          if ! git cat-file tag "$TAGOBJ" | grep -Fqx "tag $TAG"; then
+          if [ "$(git cat-file tag "$TAGOBJ" | sed -n '/^$/,$d;s/^tag //p')" != "$TAG" ]; then
             echo "tag object $TAGOBJ does not name $TAG"
             exit 1
           fi

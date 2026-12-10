@@ -260,6 +260,43 @@ mod tests {
     }
 
     #[test]
+    fn tag_name_check_survives_a_large_tag_object_under_pipefail() {
+        let yml = include_str!("../../../.github/workflows/release.yml");
+        let start = yml.find("- name: tag object").expect("tag object step");
+        let step = yml[start..].split("\n      - ").next().expect("step body");
+        let line = step
+            .lines()
+            .find(|l| l.contains("git cat-file tag \"$TAGOBJ\""))
+            .expect("tag body read")
+            .trim();
+        let dir = repo();
+        commit_tagged(dir.path(), "a", "v0.4.0");
+        let body = "x".repeat(200_000);
+        run_git(dir.path(), &["tag", "-a", "-m", &body, "v0.4.1"]);
+        let obj = run_git(dir.path(), &["rev-parse", "v0.4.1"]);
+        let script = format!("set -eo pipefail\n{line}\n  exit 1\nfi\necho ok");
+        for _ in 0..5 {
+            let out = std::process::Command::new("bash")
+                .args(["-c", &script])
+                .current_dir(dir.path())
+                .env("TAGOBJ", obj.trim())
+                .env("TAG", "v0.4.1")
+                .output()
+                .expect("bash");
+            assert!(out.status.success(), "{script}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+        }
+        let wrong = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .current_dir(dir.path())
+            .env("TAGOBJ", obj.trim())
+            .env("TAG", "v0.4.2")
+            .output()
+            .expect("bash");
+        assert!(!wrong.status.success());
+    }
+
+    #[test]
     fn release_workflow_rechecks_tag_object_after_fetch() {
         let yml = include_str!("../../../.github/workflows/release.yml");
         let start = yml
