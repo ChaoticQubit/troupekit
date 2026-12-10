@@ -96,25 +96,17 @@ fn reserve_amount(args: &[String]) -> Option<Result<u64, String>> {
 #[cfg(feature = "ledger")]
 const BUSY_MS: u64 = 10_000;
 
-/// The hold-expiry cutoff: now in milliseconds. Output: the cutoff, or why
-/// the clock cannot give one.
-#[cfg(feature = "ledger")]
-fn clock_ms() -> Result<i64, String> {
-    let d = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|e| format!("clock: {e}"))?;
-    i64::try_from(d.as_millis()).map_err(|_| "clock overflow".to_string())
-}
-
 /// Reads the run's total inside the caller's transaction, so spend and holds
-/// come from one snapshot. Input: a connection or transaction, the ledger key
-/// and the hold-expiry cutoff, sampled before the transaction began so a hold
-/// that settled meanwhile is still counted once. Output: micro-dollars, 0 for
-/// no row; the holds count when both of the store's hold tables exist, and
-/// exactly one of them is an error. Errors name the reason only; the caller
-/// adds the prefix and the path.
+/// come from one snapshot. Input: a connection or transaction and the ledger
+/// key. Output: micro-dollars, 0 for no row. Every unreleased hold counts,
+/// expired or not (`expires_at_ms > 0`; a released hold stores a negative
+/// time), so a hold whose call was killed before it settled still counts.
+/// This is deliberately stricter than the store's `read_held`, which counts
+/// only unexpired holds. The holds count when both of the store's hold tables
+/// exist, and exactly one of them is an error. Errors name the reason only;
+/// the caller adds the prefix and the path.
 #[cfg(feature = "ledger")]
-fn read_total(db: &rusqlite::Connection, key: &str, cutoff_ms: i64) -> Result<i64, String> {
+fn read_total(db: &rusqlite::Connection, key: &str) -> Result<i64, String> {
     use rusqlite::OptionalExtension;
     let row: Option<Option<i64>> = db
         .query_row(
@@ -140,8 +132,8 @@ fn read_total(db: &rusqlite::Connection, key: &str, cutoff_ms: i64) -> Result<i6
         db.query_row(
             "SELECT coalesce(sum(h.amount), 0) FROM usage_hold_key k \
              JOIN usage_hold h ON h.id = k.hold \
-             WHERE k.ledger_key = ?1 AND h.expires_at_ms > ?2",
-            rusqlite::params![key, cutoff_ms],
+             WHERE k.ledger_key = ?1 AND h.expires_at_ms > 0",
+            [key],
             |r| r.get(0),
         )
         .map_err(|e| format!("read holds: {e}"))?
@@ -154,24 +146,12 @@ fn read_total(db: &rusqlite::Connection, key: &str, cutoff_ms: i64) -> Result<i6
         .ok_or_else(|| "spend and holds overflow".to_string())
 }
 
-/// The ledger total for one run: the `usage_total` cost plus the live holds
-/// on the key, read in one transaction. Input: the database and ledger key.
+/// The ledger total for one run: the `usage_total` cost plus every unreleased
+/// hold on the key, read in one transaction. Input: the database and ledger key.
 /// Output: micro-dollars, see `read_total`.
 #[cfg(feature = "ledger")]
 pub(crate) fn total(path: &std::path::Path, key: &str) -> Result<i64, u8> {
-    total_at(path, key, clock_ms)
-}
-
-/// `total` with the cutoff clock injected; it is called once, before the
-/// read transaction begins.
-#[cfg(feature = "ledger")]
-fn total_at(
-    path: &std::path::Path,
-    key: &str,
-    clock: impl FnOnce() -> Result<i64, String>,
-) -> Result<i64, u8> {
     use rusqlite::{Connection, OpenFlags};
-    let cutoff = clock().map_err(|why| fail(1, &format!("e2e-ledger: {why}")))?;
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|e| fail(1, &format!("e2e-ledger: open {}: {e}", path.display())))?;
     db.busy_timeout(std::time::Duration::from_millis(BUSY_MS))
@@ -179,8 +159,7 @@ fn total_at(
     let tx = db
         .transaction()
         .map_err(|e| fail(1, &format!("e2e-ledger: read {}: {e}", path.display())))?;
-    read_total(&tx, key, cutoff)
-        .map_err(|why| fail(1, &format!("e2e-ledger: {}: {why}", path.display())))
+    read_total(&tx, key).map_err(|why| fail(1, &format!("e2e-ledger: {}: {why}", path.display())))
 }
 
 /// Reserves a worst-case spend in the run's ledger row before the spend
@@ -200,19 +179,6 @@ pub(crate) fn reserve(
     key: &str,
     micros: u64,
     cap: u64,
-) -> Result<u64, String> {
-    reserve_at(path, key, micros, cap, clock_ms)
-}
-
-/// `reserve` with the cutoff clock injected; it is called once, before the
-/// reservation transaction begins.
-#[cfg(feature = "ledger")]
-fn reserve_at(
-    path: &std::path::Path,
-    key: &str,
-    micros: u64,
-    cap: u64,
-    clock: impl FnOnce() -> Result<i64, String>,
 ) -> Result<u64, String> {
     use rusqlite::{Connection, OpenFlags, TransactionBehavior};
     let amount = i64::try_from(micros).map_err(|_| "its worst case overflows".to_string())?;
@@ -238,7 +204,6 @@ fn reserve_at(
         }
         Ok(_) => {}
     }
-    let cutoff = clock()?;
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|e| unreadable(&e))?;
     db.busy_timeout(std::time::Duration::from_millis(BUSY_MS))
@@ -246,7 +211,7 @@ fn reserve_at(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| unreadable(&e))?;
-    let spent = read_total(&tx, key, cutoff).map_err(|why| unreadable(&why))?;
+    let spent = read_total(&tx, key).map_err(|why| unreadable(&why))?;
     let spent =
         u64::try_from(spent).map_err(|_| "e2e ledger holds a negative total".to_string())?;
     if cap.saturating_sub(spent) < micros {
@@ -264,7 +229,7 @@ fn reserve_at(
         rusqlite::params![key, amount],
     )
     .map_err(|e| not_recorded(&e))?;
-    let after = read_total(&tx, key, cutoff).map_err(|why| not_recorded(&why))?;
+    let after = read_total(&tx, key).map_err(|why| not_recorded(&why))?;
     tx.commit().map_err(|e| not_recorded(&e))?;
     Ok(u64::try_from(after).unwrap_or(u64::MAX))
 }
@@ -405,8 +370,21 @@ mod tests {
         .unwrap()
     }
 
+    fn add_hold(db: &rusqlite::Connection, id: i64, amount: i64, expires: i64, key: &str) {
+        db.execute(
+            "insert into usage_hold (id, amount, expires_at_ms) values (?1, ?2, ?3)",
+            rusqlite::params![id, amount, expires],
+        )
+        .unwrap();
+        db.execute(
+            "insert into usage_hold_key (hold, ledger_key) values (?1, ?2)",
+            rusqlite::params![id, key],
+        )
+        .unwrap();
+    }
+
     #[test]
-    fn total_counts_live_holds_and_ignores_expired_and_other_keys() {
+    fn total_counts_every_unreleased_hold_and_ignores_released_and_other_keys() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let db = rusqlite::Connection::open(&path).unwrap();
@@ -414,31 +392,45 @@ mod tests {
         db.execute("insert into usage_total values ('run-1', 0, 0, 1000)", [])
             .unwrap();
         let now = now_ms();
-        for (id, amount, expires, key) in [
-            (1, 300, now + 3_600_000, "run-1"),
-            (2, 70, now - 1_000, "run-1"),
-            (3, 5_000, now + 3_600_000, "run-2"),
-            (4, 20, now + 3_600_000, "run-1"),
-        ] {
-            db.execute(
-                "insert into usage_hold (id, amount, expires_at_ms) values (?1, ?2, ?3)",
-                rusqlite::params![id, amount, expires],
-            )
-            .unwrap();
-            db.execute(
-                "insert into usage_hold_key (hold, ledger_key) values (?1, ?2)",
-                rusqlite::params![id, key],
-            )
-            .unwrap();
-        }
+        add_hold(&db, 1, 300, now + 3_600_000, "run-1");
+        add_hold(&db, 2, 70, now - 1_000, "run-1");
+        add_hold(&db, 3, 5_000, now + 3_600_000, "run-2");
+        add_hold(&db, 4, 20, now + 3_600_000, "run-1");
+        add_hold(&db, 5, 4_000, -(now - 500), "run-1");
+        add_hold(&db, 6, 600, i64::MAX, "run-1");
         drop(db);
-        assert_eq!(total(&path, "run-1"), Ok(1_320));
+        assert_eq!(total(&path, "run-1"), Ok(1_990));
         assert_eq!(total(&path, "run-2"), Ok(5_000));
         assert_eq!(total(&path, "none"), Ok(0));
     }
 
     #[test]
-    fn a_live_hold_alone_counts_without_a_total_row() {
+    fn an_expired_unreleased_hold_counts_and_a_released_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
+        add_hold(&db, 1, 90, 1, "run-1");
+        add_hold(&db, 2, 40, -1, "run-1");
+        drop(db);
+        assert_eq!(total(&path, "run-1"), Ok(90));
+    }
+
+    #[test]
+    fn reserve_counts_an_expired_unreleased_hold_and_not_a_released_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
+        add_hold(&db, 1, 400_000, 1, "run-1");
+        add_hold(&db, 2, 300_000, -1, "run-1");
+        drop(db);
+        assert!(reserve(&path, "run-1", 200_000, 500_000).is_err());
+        assert_eq!(reserve(&path, "run-1", 100_000, 500_000), Ok(500_000));
+    }
+
+    #[test]
+    fn an_unreleased_hold_alone_counts_without_a_total_row() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let db = rusqlite::Connection::open(&path).unwrap();
@@ -489,7 +481,7 @@ mod tests {
     }
 
     #[test]
-    fn reserve_counts_a_live_hold_against_the_cap() {
+    fn reserve_counts_an_unexpired_hold_against_the_cap() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let db = rusqlite::Connection::open(&path).unwrap();
@@ -545,50 +537,6 @@ mod tests {
         assert!(!why.contains("does not exist"), "{why}");
     }
 
-    fn settle_hold(path: &std::path::Path) -> Result<i64, String> {
-        let db = rusqlite::Connection::open(path).unwrap();
-        db.execute_batch(
-            "update usage_total set cost_usd_micros = 1100; delete from usage_hold_key; delete from usage_hold;",
-        )
-        .unwrap();
-        Ok(HOLD_EXPIRES_MS + 1)
-    }
-
-    const HOLD_EXPIRES_MS: i64 = 5_000;
-
-    fn held_db(path: &std::path::Path) {
-        let db = rusqlite::Connection::open(path).unwrap();
-        db.pragma_update(None, "journal_mode", "wal").unwrap();
-        db.execute_batch(HOLD_SCHEMA).unwrap();
-        db.execute_batch(
-            "insert into usage_total values ('run-1', 0, 0, 1000);
-             insert into usage_hold (id, amount, expires_at_ms) values (1, 100, 5000);
-             insert into usage_hold_key values (1, 'run-1');",
-        )
-        .unwrap();
-    }
-
-    #[test]
-    fn total_samples_the_cutoff_before_the_snapshot_starts() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("spend.db");
-        held_db(&path);
-        let p = path.clone();
-        assert_eq!(total_at(&path, "run-1", move || settle_hold(&p)), Ok(1_100));
-    }
-
-    #[test]
-    fn reserve_samples_the_cutoff_before_the_snapshot_starts() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("spend.db");
-        held_db(&path);
-        let p = path.clone();
-        assert_eq!(
-            reserve_at(&path, "run-1", 50, u64::MAX, move || settle_hold(&p)),
-            Ok(1_150)
-        );
-    }
-
     #[test]
     fn errors_carry_one_prefix_and_one_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -615,7 +563,7 @@ mod tests {
 
     fn read_total_message(path: &std::path::Path) -> String {
         let db = rusqlite::Connection::open(path).unwrap();
-        read_total(&db, "run-1", 0).unwrap_err()
+        read_total(&db, "run-1").unwrap_err()
     }
 
     #[test]
