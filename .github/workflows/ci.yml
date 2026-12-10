@@ -275,7 +275,7 @@ jobs:
   test:
     name: test ${{ matrix.runner }}
     needs: changes
-    if: ${{ !cancelled() && github.event_name == 'pull_request' && !startsWith(github.head_ref, 'release/') && needs.changes.outputs.code != 'false' }}
+    if: ${{ !cancelled() && github.event_name == 'pull_request' && !(startsWith(github.head_ref, 'release/') && github.base_ref == 'main') && needs.changes.outputs.code != 'false' }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
