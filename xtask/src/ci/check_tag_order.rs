@@ -239,6 +239,22 @@ mod tests {
     }
 
     #[test]
+    fn release_workflow_reads_only_the_tag_header() {
+        let yml = include_str!("../../../.github/workflows/release.yml");
+        let start = yml.find("- name: tag object").expect("tag object step");
+        let step = yml[start..].split("\n      - ").next().expect("step body");
+        let kind = step
+            .find("git cat-file -t \"$TAGOBJ\"")
+            .expect("object type checked");
+        assert!(step.contains("not an annotated tag"), "{step}");
+        let header = step
+            .find("sed -n '/^$/q;s/^tag //p'")
+            .expect("header-only read");
+        assert!(!step.contains("grep -Fqx"), "{step}");
+        assert!(kind < header, "{step}");
+    }
+
+    #[test]
     fn release_workflow_binds_tag_object_to_commit() {
         let yml = include_str!("../../../.github/workflows/release.yml");
         let start = yml.find("- name: tag object").expect("tag object step");

@@ -37,7 +37,12 @@ jobs:
             echo "tag $TAG points at $COMMIT, not the pushed commit $GITHUB_SHA"
             exit 1
           fi
-          if ! git cat-file tag "$TAGOBJ" | grep -Fqx "tag $TAG"; then
+          if [ "$(git cat-file -t "$TAGOBJ")" != "tag" ]; then
+            echo "$TAG is not an annotated tag"
+            exit 1
+          fi
+          NAMED=$(git cat-file tag "$TAGOBJ" | sed -n '/^$/q;s/^tag //p')
+          if [ "$NAMED" != "$TAG" ]; then
             echo "tag object $TAGOBJ does not name $TAG"
             exit 1
           fi
