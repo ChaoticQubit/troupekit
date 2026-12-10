@@ -896,6 +896,9 @@ impl Catalog {
                         v.id, m.id
                     ));
                 }
+                if let Some(problem) = price_order_problem(&m.price()) {
+                    return invalid(format!("vendor {} model {} {problem}", v.id, m.id));
+                }
             }
         }
         self.validate_embeddings()
@@ -941,6 +944,47 @@ impl Catalog {
         }
         Ok(())
     }
+}
+
+/// The first way `price` breaks the order the billing code relies on, or
+/// `None`. Resolved rates must satisfy cache read at most input, input at
+/// most a short write and a short at most a long write, and every
+/// long-context rate must be at least its base rate. Under that order a
+/// usage that is larger per count never costs less.
+fn price_order_problem(price: &Price) -> Option<String> {
+    let base = price.rates(0);
+    let ordered = |r: &Rates, tier: &str| {
+        if r.cache_read > r.input {
+            return Some(format!("{tier} cache read price is above its input price"));
+        }
+        if r.input > r.cache_write {
+            return Some(format!("{tier} cache write price is below its input price"));
+        }
+        (r.cache_write > r.cache_write_long)
+            .then(|| format!("{tier} long cache write price is below its short one"))
+    };
+    if let Some(problem) = ordered(&base, "base") {
+        return Some(problem);
+    }
+    let lc = price.long_context?;
+    let high = price.rates(lc.above_input_tokens.saturating_add(1));
+    if let Some(problem) = ordered(&high, "long-context") {
+        return Some(problem);
+    }
+    [
+        ("input", base.input, high.input),
+        ("output", base.output, high.output),
+        ("cache read", base.cache_read, high.cache_read),
+        ("cache write", base.cache_write, high.cache_write),
+        (
+            "long cache write",
+            base.cache_write_long,
+            high.cache_write_long,
+        ),
+    ]
+    .into_iter()
+    .find(|(_, b, h)| h < b)
+    .map(|(name, ..)| format!("long-context {name} price is below its base price"))
 }
 
 fn invalid(message: String) -> Result<(), CatalogError> {

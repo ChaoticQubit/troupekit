@@ -636,3 +636,74 @@ fn a_long_cache_write_never_bills_below_the_short_write_rate() {
     assert_eq!(price.cost_usd_micros(&long), 3_000_000);
     assert_eq!(price.rates(1_000_000).cache_write_long, 3_000_000);
 }
+
+fn priced(fields: &str, long_context: &str) -> String {
+    vendor(&format!(
+        "[[vendor.model]]\nid = \"m\"\ncontext_window = 1000000\ninput_usd_micros_per_mtok = 1000\noutput_usd_micros_per_mtok = 2000\nprice_verified = false\n{fields}\n{long_context}\n"
+    ))
+}
+
+fn long(fields: &str) -> String {
+    format!(
+        "long_context = {{ above_input_tokens = 800, input_usd_micros_per_mtok = 1500, output_usd_micros_per_mtok = 3000{fields} }}"
+    )
+}
+
+#[test]
+fn a_price_order_the_billing_code_cannot_bound_is_refused() {
+    let refused = [
+        priced("cache_read_usd_micros_per_mtok = 1001", ""),
+        priced("cache_write_usd_micros_per_mtok = 999", ""),
+        priced("", &long(", cache_read_usd_micros_per_mtok = 1501")),
+        priced("", &long(", cache_write_usd_micros_per_mtok = 1499")),
+        priced(
+            "",
+            &long("").replace(
+                "input_usd_micros_per_mtok = 1500",
+                "input_usd_micros_per_mtok = 999",
+            ),
+        ),
+        priced(
+            "",
+            &long("").replace(
+                "output_usd_micros_per_mtok = 3000",
+                "output_usd_micros_per_mtok = 1999",
+            ),
+        ),
+        priced(
+            "cache_read_usd_micros_per_mtok = 500",
+            &long(", cache_read_usd_micros_per_mtok = 499"),
+        ),
+        priced(
+            "cache_write_usd_micros_per_mtok = 4000",
+            &long(", cache_write_usd_micros_per_mtok = 3999"),
+        ),
+        priced("cache_write_usd_micros_per_mtok = 4000", &long("")),
+    ];
+    for text in refused {
+        assert!(
+            matches!(Catalog::load(&text), Err(CatalogError::Invalid(_))),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn an_ordered_price_is_accepted_at_every_boundary() {
+    let accepted = [
+        priced("", ""),
+        priced(
+            "cache_read_usd_micros_per_mtok = 1000\ncache_write_usd_micros_per_mtok = 1000",
+            &long(
+                ", cache_read_usd_micros_per_mtok = 1500, cache_write_usd_micros_per_mtok = 1500",
+            ),
+        ),
+        priced(
+            "cache_read_usd_micros_per_mtok = 100\ncache_write_usd_micros_per_mtok = 4000\ncache_write_long_input_permille = 2500",
+            &long(", cache_read_usd_micros_per_mtok = 100, cache_write_usd_micros_per_mtok = 4000"),
+        ),
+    ];
+    for text in accepted {
+        assert!(Catalog::load(&text).is_ok(), "{text}");
+    }
+}
