@@ -530,7 +530,9 @@ impl HttpModel {
             .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
         let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
             let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
-            if declared(&error) {
+            let unbilled =
+                usage == Usage::default() && wire::body_has_output(self.endpoint.protocol, &value);
+            if declared(&error) && !unbilled {
                 FailedCall { error, usage }
             } else {
                 FailedCall {
@@ -597,7 +599,10 @@ impl HttpModel {
         .await;
         let usage = match &read {
             Ok(()) if fold.stopped() => self.whole(req, fold.usage()),
-            Err(StreamError { declared: true, .. }) => fold.usage(),
+            Err(StreamError { declared: true, .. }) if fold.usage() != Usage::default() => {
+                fold.usage()
+            }
+            Err(StreamError { declared: true, .. }) if !fold.has_content() => fold.usage(),
             _ => self.cut_off(req, fold.usage()),
         };
         read.map_err(|e| e.error)

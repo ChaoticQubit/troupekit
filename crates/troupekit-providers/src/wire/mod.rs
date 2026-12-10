@@ -207,6 +207,15 @@ pub(crate) fn body_usage(protocol: Protocol, body: &Value) -> Delta {
     }
 }
 
+/// Reports whether a whole reply `body` of `protocol` carries output
+/// content, so a declared error with no usage cannot be read as free.
+pub(crate) fn body_has_output(protocol: Protocol, body: &Value) -> bool {
+    match protocol {
+        Protocol::OpenAiResponses => openai_responses::body_has_output(body),
+        _ => false,
+    }
+}
+
 /// The streaming decoder for one reply, chosen by protocol.
 ///
 /// Make a new one per reply; it keeps per-reply state such as which tool

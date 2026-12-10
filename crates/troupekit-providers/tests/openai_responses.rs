@@ -905,7 +905,55 @@ async fn a_failed_stream_is_a_declared_error_and_bills_only_what_was_reported() 
         .await
         .unwrap_err();
     assert_eq!(late.error.kind, ProviderErrorKind::Server);
-    assert_eq!(late.usage, Usage::default());
+    assert_eq!(
+        late.usage,
+        bound_for(&req),
+        "output streamed, usage unreadable"
+    );
+}
+
+fn bound_for(req: &CompletionRequest) -> Usage {
+    Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: u64::from(req.max_tokens),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn an_error_event_after_output_with_no_usage_is_billed_the_bound() {
+    let error = json!({"type": "error", "code": "server_error", "message": "boom"});
+    let (model, _) = scripted_model(
+        Protocol::OpenAiResponses,
+        vec![Scripted::chunked(&sse(&text_events(&["par"], error)), 16)],
+    );
+    let req = CompletionRequest::user("hi", 10);
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(failed.usage, bound_for(&req));
+}
+
+#[tokio::test]
+async fn a_unary_failed_body_with_output_and_no_usage_is_billed_the_bound() {
+    let failed = json!({"status": "failed", "usage": null,
+                        "output": [{"type": "message", "content": [{"type": "output_text", "text": "par"}]}],
+                        "error": {"code": "server_error", "message": "boom"}});
+    let empty = json!({"status": "failed", "usage": null, "output": [],
+                       "error": {"code": "server_error", "message": "boom"}});
+    let (model, _) = scripted_model(
+        Protocol::OpenAiResponses,
+        vec![
+            Scripted::body(200, failed.to_string()),
+            Scripted::body(200, empty.to_string()),
+        ],
+    );
+    let req = CompletionRequest::user("hi", 10);
+    let with_output = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(with_output.usage, bound_for(&req));
+    let without = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(without.usage, Usage::default());
 }
 
 #[tokio::test]

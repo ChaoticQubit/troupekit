@@ -234,6 +234,11 @@ pub(crate) fn body_usage(body: &Value) -> Delta {
     usage(&body["usage"])
 }
 
+/// Reports whether a whole Responses `body` carries any output item.
+pub(crate) fn body_has_output(body: &Value) -> bool {
+    body["output"].as_array().is_some_and(|o| !o.is_empty())
+}
+
 /// Decodes one Responses stream.
 ///
 /// A function call starts on `response.output_item.added` and its
