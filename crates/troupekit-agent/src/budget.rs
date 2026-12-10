@@ -3,12 +3,13 @@
 use crate::persona::Budget;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
+use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::store::Hold;
@@ -100,22 +101,69 @@ impl Limits {
 
 pub use troupekit_core::store::UsageLedger;
 
+/// The shortest time `InMemoryLedger` keeps a record-once op: 30 days, as
+/// the SQL stores do.
+const OP_HORIZON_MS: i64 = 30 * 24 * 3_600_000;
+
+/// The record-once ops of one `InMemoryLedger`: the set to look an op up
+/// in and the same ops in the order they were taken, with their time.
+#[derive(Debug, Default)]
+struct Ops {
+    seen: HashSet<(String, String)>,
+    order: VecDeque<(i64, (String, String))>,
+}
+
+impl Ops {
+    /// Forgets every op taken before `cutoff_ms`, oldest first.
+    fn drop_before(&mut self, cutoff_ms: i64) {
+        while self.order.front().is_some_and(|(at, _)| *at < cutoff_ms) {
+            if let Some((_, id)) = self.order.pop_front() {
+                self.seen.remove(&id);
+            }
+        }
+        assert_eq!(self.seen.len(), self.order.len());
+    }
+}
+
 /// In-memory `UsageLedger` for tests and examples.
 /// It has one period that never ends; `usage` reads a key's totals.
-/// `record_once` keeps every op it took for the ledger's life.
+/// `record_once` keeps each op for 30 days on its clock, the system
+/// clock unless `with_clock` sets one, then forgets it, so a long-lived
+/// ledger does not grow without bound.
 /// Safe to share across threads.
-#[derive(Debug, Default)]
-pub struct InMemoryLedger(
-    Mutex<HashMap<String, Usage>>,
-    Mutex<HashSet<(String, String)>>,
-);
+pub struct InMemoryLedger {
+    totals: Mutex<HashMap<String, Usage>>,
+    ops: Mutex<Ops>,
+    clock: Arc<dyn Clock>,
+}
+
+impl Default for InMemoryLedger {
+    fn default() -> Self {
+        InMemoryLedger::with_clock(Arc::new(SystemClock))
+    }
+}
+
+impl std::fmt::Debug for InMemoryLedger {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InMemoryLedger").finish_non_exhaustive()
+    }
+}
 
 impl InMemoryLedger {
+    /// Returns an empty ledger that dates its record-once ops by `clock`.
+    pub fn with_clock(clock: Arc<dyn Clock>) -> InMemoryLedger {
+        InMemoryLedger {
+            totals: Mutex::default(),
+            ops: Mutex::default(),
+            clock,
+        }
+    }
+
     /// Returns the usage recorded under `key`.
     /// A key never recorded reads as zero usage.
     /// Tests use it to check what a run charged.
     pub fn usage(&self, key: &str) -> Usage {
-        self.0
+        self.totals
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(key)
@@ -146,13 +194,16 @@ impl UsageLedger for InMemoryLedger {
 
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
         troupekit_core::store::check_record_op(op)?;
-        let mut ops = self.1.lock().unwrap_or_else(|p| p.into_inner());
+        let now = self.clock.now_ms();
+        let mut ops = self.ops.lock().unwrap_or_else(|p| p.into_inner());
+        ops.drop_before(now.saturating_sub(OP_HORIZON_MS));
         let id = (op.to_string(), key.to_string());
-        if ops.contains(&id) {
+        if ops.seen.contains(&id) {
             return Ok(());
         }
         self.add(key, usage)?;
-        ops.insert(id);
+        ops.seen.insert(id.clone());
+        ops.order.push_back((now, id));
         Ok(())
     }
 }
@@ -161,7 +212,7 @@ impl InMemoryLedger {
     /// Adds `usage` to `key`'s totals, refusing a total above `i64::MAX`.
     /// Output: `Ok`, or `CoreError::Store` naming the counter.
     fn add(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
-        let mut totals = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut totals = self.totals.lock().unwrap_or_else(|p| p.into_inner());
         let total = totals.get(key).copied().unwrap_or_default();
         let sum = Usage {
             input_tokens: add_total("input_tokens", total.input_tokens, usage.input_tokens)?,
@@ -1931,5 +1982,90 @@ mod tests {
         assert_eq!(reserved(id, "split:user"), 5);
         drop(r);
         assert_eq!(reserved(id, "split:user"), 0);
+    }
+
+    struct Idle;
+
+    #[async_trait]
+    impl troupekit_providers::Model for Idle {
+        fn id(&self) -> &str {
+            "fake/m"
+        }
+
+        async fn complete(
+            &self,
+            _req: &CompletionRequest,
+        ) -> Result<troupekit_providers::CompletionResponse, troupekit_core::error::ProviderError>
+        {
+            unreachable!("the run never calls the model")
+        }
+
+        async fn stream(
+            &self,
+            _req: &CompletionRequest,
+            _on_delta: &mut (dyn for<'d> FnMut(&'d troupekit_providers::Delta) + Send),
+        ) -> Result<troupekit_providers::CompletionResponse, troupekit_core::error::ProviderError>
+        {
+            unreachable!("the run never calls the model")
+        }
+    }
+
+    /// A member that hands its debt over and then cannot save takes it
+    /// back, with the call op each entry was billed under, so the entries
+    /// it reports are the ones it owed before: an op lost on the way would
+    /// be rebuilt from a later step number and bill the call twice.
+    #[tokio::test]
+    async fn a_debt_taken_back_keeps_its_call_op() {
+        use crate::io::SimpleIo;
+        use crate::run::AgentRun;
+        use troupekit_core::message::{Message, Role};
+
+        let persona = crate::persona::Persona::parse(
+            "test/coach.toml",
+            "name = 'coach'\ndisplay_name = 'Coach'\nrole = 'Plans.'\ngoal = 'A plan.'\ninstructions = 'Plan it.'\nmodel = 'fake/m'\n",
+        )
+        .unwrap();
+        let price = Price {
+            input_usd_micros_per_mtok: 1_000_000,
+            output_usd_micros_per_mtok: 2_000_000,
+            verified: true,
+            long_context: None,
+            search_usd_micros: 0,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
+        };
+        let io = SimpleIo::new(troupekit_tools::ToolRegistry::new()).with_model(
+            "fake/m",
+            Arc::new(Idle),
+            price,
+        );
+        let run = AgentRun::new(
+            &persona,
+            vec![Message::text(Role::User, "Plan it")],
+            Limits::default(),
+            &io,
+        )
+        .await
+        .unwrap();
+        let usage = serde_json::to_value(Usage {
+            cost_usd_micros: 5,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut cp = run.checkpoint();
+        cp.state["unrecorded"] = serde_json::json!([
+            ["goal:1", usage, null, 123, "op-a"],
+            ["user:1", usage, null, 123, "op-b"]
+        ]);
+        let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+        let before = run.owed_entries();
+        assert_eq!(before.len(), 2);
+        let taken = run.hand_over_owed(&["goal:1".into(), "user:1".into()], None);
+        assert_eq!(taken.len(), 2);
+        assert!(run.owed_entries().is_empty());
+        run.take_back_owed(taken, false);
+        assert_eq!(run.owed_entries(), before);
+        assert_eq!(run.owed_entries()[0].op.as_deref(), Some("op-a"));
+        assert_eq!(run.owed_entries()[1].op.as_deref(), Some("op-b"));
     }
 }
