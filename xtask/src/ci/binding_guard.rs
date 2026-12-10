@@ -8,8 +8,10 @@ use std::path::{Path, PathBuf};
 const PYTHON_DIR: &str = "crates/troupekit-py/tests/real";
 const KOTLIN_DIR: &str = "bindings/kotlin/troupekit/src/realTest";
 
-const PYTHON_PIN: u64 = 0xc7938e4b13662cd0;
-const KOTLIN_PIN: u64 = 0x69a4641ad308f579;
+const PYTHON_PIN: u64 = 0x63dd8f847463dfdf;
+const KOTLIN_PIN: u64 = 0x675ca3918216a045;
+
+const WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
 
 const HARNESS: &str = include_str!("../../../crates/troupekit-e2e/tests/e2e/harness.rs");
 
@@ -22,31 +24,52 @@ fn repo() -> PathBuf {
         .to_path_buf()
 }
 
+/// Reads every file under `dir`. Input: the directory relative to the repo.
+/// Output: the files; panics when the tree is not closed, see `read_tree_at`.
 fn read_tree(dir: &str) -> Files {
-    let root = repo().join(dir);
-    let mut files: Files = walkdir::WalkDir::new(&root)
-        .into_iter()
-        .map(|entry| entry.expect("a readable tree"))
-        .filter(|entry| entry.file_type().is_file() && entry.file_name() != ".DS_Store")
-        .filter(|entry| {
-            !entry
-                .path()
-                .components()
-                .any(|c| c.as_os_str() == "__pycache__")
-        })
-        .map(|entry| {
-            let rel = entry
-                .path()
-                .strip_prefix(&root)
-                .expect("under the root")
-                .to_string_lossy()
-                .replace('\\', "/");
-            (rel, std::fs::read(entry.path()).expect("a readable file"))
-        })
-        .collect();
+    read_tree_at(&repo().join(dir)).unwrap_or_else(|why| panic!("{dir}: {why}"))
+}
+
+/// Reads a closed tree: directories and regular files only, no link followed.
+/// Input: the root. Output: the sorted relative paths and contents, or why the
+/// tree is not closed: a symlink or other special file would let a loader
+/// reach code the digest never read, and a `__pycache__` holds code Python
+/// runs without a source.
+fn read_tree_at(root: &Path) -> Result<Files, String> {
+    let mut files: Files = Vec::new();
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .follow_root_links(false)
+    {
+        let entry = entry.map_err(|e| format!("unreadable entry: {e}"))?;
+        let kind = entry.file_type();
+        let shown = entry.path().display();
+        if kind.is_dir() {
+            if entry.file_name() == "__pycache__" {
+                return Err(format!("{shown} is bytecode the digest cannot pin"));
+            }
+            continue;
+        }
+        if !kind.is_file() {
+            return Err(format!("{shown} is not a regular file or directory"));
+        }
+        if entry.file_name() == ".DS_Store" {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .strip_prefix(root)
+            .map_err(|e| format!("{shown} is outside the root: {e}"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        let bytes = std::fs::read(entry.path()).map_err(|e| format!("{shown}: {e}"))?;
+        files.push((rel, bytes));
+    }
     files.sort();
-    assert!(!files.is_empty(), "{dir} holds the real-model tests");
-    files
+    if files.is_empty() {
+        return Err("holds no files".to_string());
+    }
+    Ok(files)
 }
 
 fn feed(hash: &mut u64, bytes: &[u8]) {
@@ -165,8 +188,25 @@ fn python_helper(files: &Files) -> Result<(), String> {
             "return builder",
             "\"E2E_SPEND_DB\"",
             "\"E2E_RUN_KEY\"",
-            "pytest.fail(",
-            "return builder.spend_ledger(path, run_key, LEDGER_CAP_USD_MICROS)",
+            "pytest.fail(\"E2E_SPEND_DB",
+            "github_identity_error(path, run_key)",
+            "pytest.fail(why)",
+            "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS)",
+        ],
+    )?;
+    let identity = &text[text
+        .find("def github_identity_error(")
+        .ok_or("no identity check")?..];
+    in_order(
+        identity,
+        &[
+            "os.environ.get(\"GITHUB_ACTIONS\")",
+            "return None",
+            "\"GITHUB_RUN_ID\"",
+            "\"GITHUB_RUN_ATTEMPT\"",
+            "\"RUNNER_TEMP\"",
+            "run_key != f\"{run_id}-{attempt}\"",
+            "path != os.path.join(temp, \"e2e-spend.db\")",
         ],
     )?;
     every_builder_is_wrapped(
@@ -195,8 +235,26 @@ fn kotlin_helper(files: &Files) -> Result<(), String> {
             "return builder",
             "\"E2E_SPEND_DB\"",
             "\"E2E_RUN_KEY\"",
-            "check(",
+            "check(path.isNotEmpty()",
+            "githubIdentityError(System.getenv(), path, runKey)",
+            "check(why == null)",
             "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS)",
+        ],
+    )?;
+    let identity = &text[text
+        .find("fun githubIdentityError(")
+        .ok_or("no identity check")?..];
+    in_order(
+        identity,
+        &[
+            "env[\"GITHUB_ACTIONS\"]",
+            "return null",
+            "env[\"GITHUB_RUN_ID\"]",
+            "env[\"GITHUB_RUN_ATTEMPT\"]",
+            "env[\"RUNNER_TEMP\"]",
+            "runKey != \"$runId-$attempt\"",
+            "java.io.File(temp, \"e2e-spend.db\").path",
+            "path != own",
         ],
     )?;
     every_builder_is_wrapped(
@@ -212,7 +270,7 @@ fn group(n: u64, sep: char) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
-        if i > 0 && (digits.len() - i) % 3 == 0 {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
             out.push(sep);
         }
         out.push(c);
@@ -233,6 +291,81 @@ fn with_replaced(files: &Files, path: &str, from: &str, to: &str) -> Files {
             }
         })
         .collect()
+}
+
+fn job_block<'a>(workflow: &'a str, name: &str, next: &str) -> &'a str {
+    let start = workflow
+        .find(&format!("\n  {name}:\n"))
+        .unwrap_or_else(|| panic!("job {name}"))
+        + 1;
+    let rest = &workflow[start..];
+    let end = rest.find(&format!("\n  {next}:\n")).unwrap_or(rest.len());
+    &rest[..end]
+}
+
+fn header(job: &str) -> &str {
+    job.split("\n    steps:\n").next().expect("a job header")
+}
+
+const RUN_KEY_LINE: &str = "      E2E_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}\n";
+const SPEND_DB_LINE: &str =
+    "          echo \"E2E_SPEND_DB=$RUNNER_TEMP/e2e-spend.db\" >> \"$GITHUB_ENV\"\n";
+const GUARD_RUN: &str = "        run: cargo test -p xtask --locked -- ci::binding_guard\n";
+
+/// The ledger identity the helpers and the reserve check against: the e2e job
+/// sets the run key and the ledger path exactly once, to the values the
+/// runner's own variables give, and nothing else assigns them.
+fn identity_workflow(workflow: &str) -> Result<(), String> {
+    let e2e = job_block(workflow, "e2e", "swift");
+    if !header(e2e).contains(RUN_KEY_LINE) {
+        return Err("the e2e job must set E2E_RUN_KEY to run_id-run_attempt".into());
+    }
+    if !e2e.contains(SPEND_DB_LINE) {
+        return Err("the e2e job must set E2E_SPEND_DB to $RUNNER_TEMP/e2e-spend.db".into());
+    }
+    for (name, assigns) in [
+        ("E2E_RUN_KEY", ["E2E_RUN_KEY:", "E2E_RUN_KEY="]),
+        ("E2E_SPEND_DB", ["E2E_SPEND_DB:", "E2E_SPEND_DB="]),
+    ] {
+        let count: usize = assigns.iter().map(|a| workflow.matches(a).count()).sum();
+        if count != 1 {
+            return Err(format!(
+                "{name} is assigned {count} times; it must be assigned once"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The guard job runs the guard tests with no secrets, and the paid e2e job
+/// needs its success.
+fn gate_workflow(workflow: &str) -> Result<(), String> {
+    let gate = job_block(workflow, "binding-guard", "e2e");
+    if !gate.contains(GUARD_RUN) {
+        return Err(
+            "the binding-guard job must run `cargo test -p xtask --locked -- ci::binding_guard`"
+                .into(),
+        );
+    }
+    for banned in [
+        "secrets.",
+        "environment:",
+        "if:",
+        "continue-on-error",
+        "needs:",
+    ] {
+        if gate.contains(banned) {
+            return Err(format!("the binding-guard job must not use `{banned}`"));
+        }
+    }
+    let head = header(job_block(workflow, "e2e", "swift"));
+    if !head.contains("\n    needs: [changes, binding-guard]\n") {
+        return Err("the e2e job must need the binding-guard job".into());
+    }
+    if !head.contains("needs.binding-guard.result == 'success'") {
+        return Err("the e2e job must run only when the binding-guard job succeeded".into());
+    }
+    Ok(())
 }
 
 const PY_FILE: &str = "test_real_model.py";
@@ -274,7 +407,7 @@ fn the_python_helper_records_every_agent_in_the_ledger_and_fails_closed() {
     for (what, from, to) in [
         (
             "no ledger call",
-            "return builder.spend_ledger(path, run_key, LEDGER_CAP_USD_MICROS)",
+            "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS)",
             "return builder",
         ),
         (
@@ -286,6 +419,31 @@ fn the_python_helper_records_every_agent_in_the_ledger_and_fails_closed() {
             "skip instead of fail",
             "pytest.fail(\"E2E_SPEND_DB",
             "pytest.skip(\"E2E_SPEND_DB",
+        ),
+        (
+            "no identity check",
+            "    why = github_identity_error(path, run_key)\n    if why:\n        pytest.fail(why)\n",
+            "",
+        ),
+        (
+            "an identity mismatch that skips",
+            "pytest.fail(why)",
+            "pytest.skip(why)",
+        ),
+        (
+            "a key that ignores the attempt",
+            "run_key != f\"{run_id}-{attempt}\"",
+            "run_key != run_id",
+        ),
+        (
+            "a path outside the runner temp",
+            "path != os.path.join(temp, \"e2e-spend.db\")",
+            "path != path",
+        ),
+        (
+            "an identity check outside actions only by name",
+            "os.environ.get(\"GITHUB_ACTIONS\")",
+            "os.environ.get(\"CI_ACTIONS\")",
         ),
         (
             "an unwrapped greeter",
@@ -341,6 +499,24 @@ fn the_kotlin_helper_records_every_agent_in_the_ledger_and_fails_closed() {
             "println(path.isNotEmpty()",
         ),
         (
+            "no identity check",
+            KT_FILE,
+            "    check(why == null) { why.orEmpty() }\n",
+            "",
+        ),
+        (
+            "a key that ignores the attempt",
+            KT_FILE,
+            "runKey != \"$runId-$attempt\"",
+            "runKey != runId",
+        ),
+        (
+            "a path outside the runner temp",
+            KT_FILE,
+            "if (path != own)",
+            "if (path != path)",
+        ),
+        (
             "an unwrapped greeter",
             model,
             "capped(AgentBuilder.fromToml(PERSONA).apiKeyEnv(KEY_ENV)).build()",
@@ -370,4 +546,110 @@ fn the_kotlin_helper_records_every_agent_in_the_ledger_and_fails_closed() {
 fn the_ledger_cap_is_the_rust_harness_cap() {
     assert_eq!(harness_cap(), 5_000_000);
     assert_eq!(group(5_000_000, '_'), "5_000_000");
+}
+
+#[test]
+fn the_workflow_pins_the_ledger_identity_and_gates_the_paid_job_on_the_guard() {
+    identity_workflow(WORKFLOW).unwrap();
+    gate_workflow(WORKFLOW).unwrap();
+    for (what, from, to) in [
+        (
+            "a run key without the attempt",
+            "E2E_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}",
+            "E2E_RUN_KEY: ${{ github.run_id }}",
+        ),
+        (
+            "a ledger outside the runner temp",
+            "echo \"E2E_SPEND_DB=$RUNNER_TEMP/e2e-spend.db\"",
+            "echo \"E2E_SPEND_DB=/tmp/e2e-spend.db\"",
+        ),
+    ] {
+        assert!(WORKFLOW.contains(from), "{what}: `{from}`");
+        assert!(
+            identity_workflow(&WORKFLOW.replacen(from, to, 1)).is_err(),
+            "{what}"
+        );
+    }
+    let reassigned = WORKFLOW.replacen(
+        "      - name: strace for the private egress row",
+        "      - name: late\n        run: echo \"E2E_RUN_KEY=x\" >> \"$GITHUB_ENV\"\n      - name: strace for the private egress row",
+        1,
+    );
+    assert!(
+        identity_workflow(&reassigned).is_err(),
+        "a second assignment"
+    );
+    for (what, from, to) in [
+        (
+            "a guard job that runs no tests",
+            "cargo test -p xtask --locked -- ci::binding_guard",
+            "cargo test -p xtask --locked -- nothing",
+        ),
+        (
+            "a paid job that does not need the guard",
+            "needs: [changes, binding-guard]",
+            "needs: changes",
+        ),
+        (
+            "a paid job that ignores the guard result",
+            "needs.binding-guard.result == 'success' &&",
+            "",
+        ),
+    ] {
+        assert!(WORKFLOW.contains(from), "{what}: `{from}`");
+        assert!(
+            gate_workflow(&WORKFLOW.replacen(from, to, 1)).is_err(),
+            "{what}"
+        );
+    }
+    let secret = WORKFLOW.replacen(
+        "        run: cargo test -p xtask --locked -- ci::binding_guard\n",
+        "        env:\n          K: ${{ secrets.ANTHROPIC_API_KEY }}\n        run: cargo test -p xtask --locked -- ci::binding_guard\n",
+        1,
+    );
+    assert!(gate_workflow(&secret).is_err(), "a secret in the guard job");
+}
+
+#[test]
+fn a_tree_that_is_not_closed_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::write(root.join("a.py"), b"x").unwrap();
+    assert!(read_tree_at(root).is_ok());
+    assert!(read_tree_at(&root.join("missing")).is_err());
+
+    let empty = tempfile::tempdir().unwrap();
+    assert!(read_tree_at(empty.path()).is_err());
+
+    std::fs::create_dir(root.join("__pycache__")).unwrap();
+    assert!(read_tree_at(root).is_err(), "an empty __pycache__");
+    std::fs::write(root.join("__pycache__").join("a.pyc"), b"x").unwrap();
+    assert!(read_tree_at(root).is_err(), "a __pycache__ with bytecode");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlink_in_a_tree_is_refused_whatever_it_points_at() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("loader.py"), b"x").unwrap();
+    let root = dir.path().join("tree");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(root.join("a.py"), b"x").unwrap();
+    assert!(read_tree_at(&root).is_ok());
+    for target in [
+        outside.path().join("loader.py"),
+        root.join("a.py"),
+        outside.path().join("gone"),
+    ] {
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(read_tree_at(&root).is_err(), "link to {}", target.display());
+        std::fs::remove_file(&link).unwrap();
+    }
+    std::os::unix::fs::symlink(outside.path(), root.join("dirlink")).unwrap();
+    assert!(read_tree_at(&root).is_err(), "a link to a directory");
+    let via_root = dir.path().join("rootlink");
+    std::os::unix::fs::symlink(&root, &via_root).unwrap();
+    assert!(read_tree_at(&via_root).is_err(), "a root that is a link");
 }

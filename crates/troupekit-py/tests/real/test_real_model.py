@@ -69,21 +69,46 @@ def need_key(feature, test, line, started):
     pytest.skip(f"SKIP anthropic: {KEY_ENV} is not set")
 
 
+def github_identity_error(path, run_key):
+    """Says why the ledger identity is not the GitHub run's own.
+
+    Input: the E2E_SPEND_DB path and E2E_RUN_KEY. Output: None outside
+    GitHub Actions or when both equal the run's identity, else the reason.
+    GITHUB_* and RUNNER_* cannot be overridden by a step; E2E_* can.
+    """
+    if not os.environ.get("GITHUB_ACTIONS"):
+        return None
+    run_id = os.environ.get("GITHUB_RUN_ID", "")
+    attempt = os.environ.get("GITHUB_RUN_ATTEMPT", "")
+    temp = os.environ.get("RUNNER_TEMP", "")
+    if not run_id or not attempt or not temp:
+        return "GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT and RUNNER_TEMP must be set under GITHUB_ACTIONS"
+    if run_key != f"{run_id}-{attempt}":
+        return f"E2E_RUN_KEY must be {run_id}-{attempt} under GITHUB_ACTIONS"
+    if path != os.path.join(temp, "e2e-spend.db"):
+        return f"E2E_SPEND_DB must be {os.path.join(temp, 'e2e-spend.db')} under GITHUB_ACTIONS"
+    return None
+
+
 def capped(builder):
     """Records every call of the agent in the shared e2e spend ledger.
 
     Input: an agent builder. Output: the builder with the ledger attached
     at the 5 USD e2e cap. Fails, never skips, when a model key is set and
-    E2E_SPEND_DB or E2E_RUN_KEY is missing or empty; without a key it
-    returns the builder, as nothing can spend.
+    E2E_SPEND_DB or E2E_RUN_KEY is missing, empty or, under GitHub
+    Actions, not the run's own; without a key it returns the builder, as
+    nothing can spend.
     """
     if not os.environ.get(KEY_ENV, "").strip():
         return builder
-    path = os.environ.get("E2E_SPEND_DB", "").strip()
-    run_key = os.environ.get("E2E_RUN_KEY", "").strip()
-    if not path or not run_key:
+    path = os.environ.get("E2E_SPEND_DB", "")
+    run_key = os.environ.get("E2E_RUN_KEY", "")
+    if not path.strip() or not run_key.strip():
         pytest.fail("E2E_SPEND_DB and E2E_RUN_KEY are required with a model key: a paid run must record in the e2e ledger")
-    return builder.spend_ledger(path, run_key, LEDGER_CAP_USD_MICROS)
+    why = github_identity_error(path, run_key)
+    if why:
+        pytest.fail(why)
+    return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS)
 
 
 def greeter():
@@ -428,13 +453,52 @@ def test_support_refuses_a_keyed_run_without_the_shared_ledger(monkeypatch):
     when `capped` fails the test before any call is made.
     """
     monkeypatch.setenv(KEY_ENV, "dummy")
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     for name in ("E2E_SPEND_DB", "E2E_RUN_KEY"):
         monkeypatch.delenv(name, raising=False)
     for db, run_key in (("", ""), ("/tmp/x.db", ""), ("", "run-1"), ("  ", "run-1")):
         monkeypatch.setenv("E2E_SPEND_DB", db)
         monkeypatch.setenv("E2E_RUN_KEY", run_key)
-        with pytest.raises(pytest.fail.Exception):
-            capped(troupekit.AgentBuilder.from_toml(PERSONA))
+        assert outcome_of_capped() == "failed", (db, run_key)
+
+
+def outcome_of_capped():
+    """Runs `capped` on a fresh builder and names how it ended.
+
+    Input: none. Output: "failed", "skipped" or "built"; both pytest
+    outcomes are caught so a test can assert it is a failure.
+    """
+    try:
+        capped(troupekit.AgentBuilder.from_toml(PERSONA))
+    except pytest.fail.Exception:
+        return "failed"
+    except pytest.skip.Exception:
+        return "skipped"
+    return "built"
+
+
+def test_support_pins_the_ledger_identity_under_github_actions(monkeypatch, tmp_path):
+    """Under GitHub Actions the key and file must be the run's own.
+
+    Input: a dummy key, GITHUB_* and RUNNER_TEMP, and E2E_* values.
+    Output: passes when any other key or path fails and the run's own
+    pair builds.
+    """
+    monkeypatch.setenv(KEY_ENV, "dummy")
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_RUN_ID", "42")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    own = str(tmp_path / "e2e-spend.db")
+    for db, run_key in ((own, "42-1"), (own, "other"), (str(tmp_path / "x.db"), "42-2"), ("/elsewhere/e2e-spend.db", "42-2")):
+        monkeypatch.setenv("E2E_SPEND_DB", db)
+        monkeypatch.setenv("E2E_RUN_KEY", run_key)
+        assert outcome_of_capped() == "failed", (db, run_key)
+    monkeypatch.setenv("E2E_SPEND_DB", own)
+    monkeypatch.setenv("E2E_RUN_KEY", "42-2")
+    assert outcome_of_capped() == "built"
+    monkeypatch.delenv("RUNNER_TEMP")
+    assert outcome_of_capped() == "failed"
 
 
 def test_support_attaches_the_shared_ledger_cap(monkeypatch, tmp_path):
@@ -445,6 +509,7 @@ def test_support_attaches_the_shared_ledger_cap(monkeypatch, tmp_path):
     """
     database = tmp_path / "spend.db"
     monkeypatch.setenv(KEY_ENV, "dummy")
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     monkeypatch.setenv("E2E_SPEND_DB", str(database))
     monkeypatch.setenv("E2E_RUN_KEY", "run-1")
     capped(troupekit.AgentBuilder.from_toml(PERSONA).api_key_env(KEY_ENV)).build()
@@ -458,6 +523,7 @@ def test_support_leaves_a_keyless_run_alone(monkeypatch):
     returns the builder it was given.
     """
     monkeypatch.delenv(KEY_ENV, raising=False)
+    monkeypatch.delenv("GITHUB_ACTIONS", raising=False)
     for name in ("E2E_SPEND_DB", "E2E_RUN_KEY"):
         monkeypatch.delenv(name, raising=False)
     builder = capped(troupekit.AgentBuilder.from_toml(PERSONA))
