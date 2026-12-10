@@ -136,6 +136,7 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     started: BTreeSet<u32>,
+    error_usage: Option<Delta>,
     output_started: bool,
 }
 
@@ -143,6 +144,11 @@ impl StreamDecoder {
     /// Reports whether a chunk of this stream may have generated tokens.
     pub(crate) fn output_started(&self) -> bool {
         self.output_started
+    }
+
+    /// Takes the usage an error chunk reported, once.
+    pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
+        self.error_usage.take()
     }
 
     /// Decodes one chunk's parsed `data`, reading the first choice only,
@@ -157,6 +163,9 @@ impl StreamDecoder {
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
         self.output_started |= !tokenless(data);
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
+            let reported = usage(&data["usage"]);
+            self.output_started |= !data["usage"].is_null() && !super::usage_complete(&reported);
+            self.error_usage = Some(reported);
             return Err(error_object(err));
         }
         let mut out = Vec::new();
