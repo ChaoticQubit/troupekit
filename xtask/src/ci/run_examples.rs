@@ -288,7 +288,15 @@ pub fn main(args: &[String]) -> Result<u8, String> {
     }
     let results = std::env::var("E2E_RESULTS").unwrap_or_default();
     let record_dir = std::env::var_os("E2E_RECORD_DIR").map(std::path::PathBuf::from);
-    let spent = suite_spend().unwrap_or(SPEND_CAP_USD_MICROS);
+    let ledger = match ledger_target() {
+        Ok(ledger) => ledger,
+        Err(why) => {
+            eprintln!("FAIL {why}");
+            return Ok(1);
+        }
+    };
+    let spend = suite_spend(ledger.as_ref());
+    let spent = spend.unwrap_or(SPEND_CAP_USD_MICROS);
     let mut committed = 0u64;
     for &(krate, name, features, need, rest, bound) in TABLE {
         let mode = if matches!(need, "anthropic" | "openai") {
@@ -332,7 +340,10 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         );
         println!("{status} example {krate}/{name}");
     }
-    println!("examples bounded at {committed} micro-dollars, suite spent {spent}");
+    println!(
+        "examples bounded at {committed} micro-dollars, {}",
+        spend_line(ledger.as_ref(), spend)
+    );
     Ok(failed)
 }
 
@@ -348,7 +359,14 @@ fn run_single(root: &Path, one: &str) -> Result<u8, String> {
         .iter()
         .find(|row| row.0 == krate && row.1 == name)
         .ok_or_else(|| format!("run-examples: {one} is not in the table"))?;
-    let spent = suite_spend().unwrap_or(SPEND_CAP_USD_MICROS);
+    let ledger = match ledger_target() {
+        Ok(ledger) => ledger,
+        Err(why) => {
+            eprintln!("FAIL {why}");
+            return Ok(1);
+        }
+    };
+    let spent = suite_spend(ledger.as_ref()).unwrap_or(SPEND_CAP_USD_MICROS);
     if !fits(spent, 0, bound) {
         eprintln!(
             "FAIL example {krate}/{name}: its worst case of {bound} micro-dollars does not fit under the e2e cap of {SPEND_CAP_USD_MICROS} after {spent} spent by the suite"
@@ -377,25 +395,61 @@ fn recorded(dir: &Path, krate: &str, name: &str) -> Result<bool, String> {
     Ok(super::record::record(dir, &test, &command)? == 0)
 }
 
-/// What the e2e suite already spent, read from the ledger at
-/// `E2E_SPEND_DB` under `E2E_RUN_KEY`. Output: micro-dollars, 0 when
-/// either variable is unset or the file does not exist yet, or the exit
-/// code when the ledger cannot be read, which the caller treats as no
-/// room left.
-fn suite_spend() -> Result<u64, u8> {
-    let (Some(path), Some(key)) = (
+/// The e2e ledger the suite spent into, named by `E2E_SPEND_DB` and
+/// `E2E_RUN_KEY`. Output: its path and key, None when neither is set, or why
+/// the pair is refused: only one set, an empty path or an empty or non-UTF-8
+/// key.
+fn ledger_target() -> Result<Option<(std::path::PathBuf, String)>, String> {
+    ledger_from(
         std::env::var_os("E2E_SPEND_DB"),
         std::env::var_os("E2E_RUN_KEY"),
-    ) else {
+    )
+}
+
+/// `ledger_target` over the given variable values.
+fn ledger_from(
+    path: Option<std::ffi::OsString>,
+    key: Option<std::ffi::OsString>,
+) -> Result<Option<(std::path::PathBuf, String)>, String> {
+    let target = super::e2e_ledger::env_target(path, key)?;
+    if target.is_none() {
         println!("no E2E_SPEND_DB and E2E_RUN_KEY: the suite spend counts as 0");
+    }
+    Ok(target)
+}
+
+/// What the e2e suite already spent, read from the ledger. Input: the target
+/// from `ledger_target`. Output: micro-dollars, 0 when there is no target or
+/// the file does not exist yet, or the exit code when the ledger cannot be
+/// read, which the caller treats as no room left.
+fn suite_spend(ledger: Option<&(std::path::PathBuf, String)>) -> Result<u64, u8> {
+    let Some((path, key)) = ledger else {
         return Ok(0);
     };
-    let path = std::path::PathBuf::from(path);
-    if !path.exists() {
-        return Ok(0);
+    match path.try_exists() {
+        Ok(false) => return Ok(0),
+        Ok(true) => {}
+        Err(e) => {
+            eprintln!("e2e-ledger: cannot read {}: {e}", path.display());
+            return Err(1);
+        }
     }
-    let micros = super::e2e_ledger::total(&path, &key.to_string_lossy())?;
+    let micros = super::e2e_ledger::total(path, key)?;
     Ok(u64::try_from(micros).expect("spend is never negative"))
+}
+
+/// The end-of-run spend summary. Input: the ledger, if any, and what
+/// `suite_spend` returned. Output: the ledger total the run counted, or that
+/// there was no ledger, or that the ledger was unreadable and counted as the
+/// whole cap.
+fn spend_line(ledger: Option<&(std::path::PathBuf, String)>, spend: Result<u64, u8>) -> String {
+    match (ledger, spend) {
+        (None, _) => "no e2e ledger, the suite spend counted as 0".to_string(),
+        (Some(_), Ok(spent)) => format!("e2e ledger total {spent}"),
+        (Some(_), Err(_)) => {
+            format!("e2e ledger unreadable, counted as the whole cap of {SPEND_CAP_USD_MICROS}")
+        }
+    }
 }
 
 /// Whether one more example fits under the e2e cap. Input: the suite's
@@ -652,6 +706,71 @@ mod tests {
             missing(&["troupekit|new_one".into()]),
             ["troupekit|new_one"]
         );
+    }
+
+    const E2E_WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
+
+    #[test]
+    fn the_paid_e2e_job_condition_is_pinned_exactly() {
+        let job = E2E_WORKFLOW
+            .split("\n  e2e:\n")
+            .nth(1)
+            .expect("workflow has the e2e job");
+        let condition = job
+            .split("    if: >-\n")
+            .nth(1)
+            .expect("the job has a folded condition")
+            .split("runs-on:")
+            .next()
+            .expect("the job has a condition before its runner")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            condition,
+            "!cancelled() && needs.changes.outputs.code != 'false' && (github.event_name != 'pull_request' || (startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository))"
+        );
+    }
+
+    #[test]
+    fn one_of_the_ledger_variables_alone_fails_the_run() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert!(ledger_from(os("/x/spend.db"), None).is_err());
+        assert!(ledger_from(None, os("run-1")).is_err());
+        assert!(ledger_from(os(""), os("run-1")).is_err());
+        assert!(ledger_from(os("/x/spend.db"), os("")).is_err());
+        assert!(matches!(ledger_from(None, None), Ok(None)));
+        assert!(matches!(
+            ledger_from(os("/x/spend.db"), os("run-1")),
+            Ok(Some(_))
+        ));
+    }
+
+    #[test]
+    fn a_missing_ledger_file_counts_as_zero_and_an_unreadable_path_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let gone = (dir.path().join("gone.db"), "run-1".to_string());
+        assert_eq!(suite_spend(Some(&gone)), Ok(0));
+        assert_eq!(suite_spend(None), Ok(0));
+        let file = dir.path().join("plain");
+        std::fs::write(&file, b"x").unwrap();
+        let blocked = (file.join("spend.db"), "run-1".to_string());
+        assert_eq!(suite_spend(Some(&blocked)), Err(1));
+    }
+
+    #[test]
+    fn the_summary_prints_the_real_total_not_a_made_up_zero() {
+        let ledger = (std::path::PathBuf::from("/x/spend.db"), "run-1".to_string());
+        assert_eq!(
+            spend_line(Some(&ledger), Ok(450_000)),
+            "e2e ledger total 450000"
+        );
+        let line = spend_line(Some(&ledger), Err(1));
+        assert!(line.contains("unreadable"), "{line}");
+        assert!(!line.contains("total 0"), "{line}");
+        let line = spend_line(None, Ok(0));
+        assert!(line.contains("no e2e ledger"), "{line}");
+        assert!(!line.contains("total 0"), "{line}");
     }
 
     #[test]
