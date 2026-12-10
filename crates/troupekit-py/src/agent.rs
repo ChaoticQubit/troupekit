@@ -80,6 +80,10 @@ impl AgentBuilder {
         AgentBuilder(self.0.sqlite(path))
     }
 
+    fn spend_ledger(&self, path: String, key: String, max_usd_micros: u64) -> Self {
+        AgentBuilder(self.0.spend_ledger(path, key, max_usd_micros))
+    }
+
     fn lease_ms(&self, lease_ms: u64) -> Self {
         AgentBuilder(self.0.lease_ms(lease_ms))
     }

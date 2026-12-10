@@ -966,6 +966,8 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_role(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_spend_ledger(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite_with(
@@ -1218,6 +1220,8 @@ internal object UniffiLib {
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_retries(`ptr`: Long,`retries`: Int,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_role(`ptr`: Long,`text`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_spend_ledger(`ptr`: Long,`path`: RustBuffer.ByValue,`key`: RustBuffer.ByValue,`maxUsdMicros`: Long,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_sqlite(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
@@ -1659,6 +1663,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_role() and 0xFFFF) != 10518) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_spend_ledger() and 0xFFFF) != 18286) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite() and 0xFFFF) != 8104) {
@@ -2602,6 +2609,16 @@ public interface AgentBuilderInterface {
     fun `role`(`text`: kotlin.String): AgentBuilder
     
     /**
+     * Caps spend in one shared period: opens the SQLite file at `path` as
+     * the usage ledger and refuses a model call that would take the total
+     * under `key` past `max_usd_micros` (millionths of a US dollar). Agents
+     * on the same file and key share one total. The persona's `call_usd`
+     * and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
+     * fails `build` with `InvalidArgument`.
+     */
+    fun `spendLedger`(`path`: kotlin.String, `key`: kotlin.String, `maxUsdMicros`: kotlin.ULong): AgentBuilder
+    
+    /**
      * Keeps checkpoints in the SQLite file at `path`, so runs survive
      * a restart. Without it checkpoints live in memory and `start` and
      * `resume_for` are refused.
@@ -3249,6 +3266,30 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
         it,
         
         FfiConverterString.lower(`text`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Caps spend in one shared period: opens the SQLite file at `path` as
+     * the usage ledger and refuses a model call that would take the total
+     * under `key` past `max_usd_micros` (millionths of a US dollar). Agents
+     * on the same file and key share one total. The persona's `call_usd`
+     * and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
+     * fails `build` with `InvalidArgument`.
+     */override fun `spendLedger`(`path`: kotlin.String, `key`: kotlin.String, `maxUsdMicros`: kotlin.ULong): AgentBuilder {
+            return FfiConverterTypeAgentBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_agentbuilder_spend_ledger(
+        it,
+        
+        FfiConverterString.lower(`path`),
+        FfiConverterString.lower(`key`),
+        FfiConverterULong.lower(`maxUsdMicros`),_status)
 }
     }
     )
