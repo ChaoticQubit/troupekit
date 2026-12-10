@@ -215,12 +215,16 @@ pub(crate) async fn hold_debts(
     ids
 }
 
+const RELEASE_RETRIES: u32 = 1;
+
 /// Ends the build's admission `hold`, retrying a failed store release
-/// `retries` more times on the kit backoff; SQLite and Postgres release
-/// idempotently, so a retry ends the hold once. A release still failing
-/// is traced as `budget.release` ok false and the store expires the hold.
+/// at most `RELEASE_RETRIES` times on the kit backoff, however many
+/// `retries` the build has; SQLite and Postgres release idempotently, so
+/// a retry ends the hold once. A release still failing is traced as
+/// `budget.release` ok false and the store expires the hold.
 /// Never records and never fails the build. Output: none.
 pub(crate) async fn release_room(ledger: &dyn UsageLedger, hold: PeriodHold, retries: u32) {
+    let retries = retries.min(RELEASE_RETRIES);
     let stored = hold.stored();
     let mut released = hold.release(ledger).await;
     let mut attempt = 0;
