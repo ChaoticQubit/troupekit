@@ -169,6 +169,12 @@ impl Fold {
         }
     }
 
+    /// Reports whether any content part (text, tool call, hosted block or
+    /// reasoning) was pushed, so output reached the caller.
+    pub(crate) fn has_content(&self) -> bool {
+        !self.parts.is_empty()
+    }
+
     /// Reports whether a stop delta was pushed, which a reply sends at its
     /// end, so a stream read to its end without one was cut off.
     pub(crate) fn stopped(&self) -> bool {
