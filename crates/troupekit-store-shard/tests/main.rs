@@ -293,7 +293,11 @@ async fn directory_routes_tenants_and_refuses_what_would_leak() {
         .link_fork(ForkLink::new(child, run, 0))
         .await
         .unwrap_err();
-    assert!(err.to_string().contains("parent's tenant"), "{err}");
+    assert!(
+        err.to_string()
+            .contains("link the fork before its first save"),
+        "{err}"
+    );
     let assigned = RunId::new();
     store.assign(assigned, "acme").await.unwrap();
     store.save(cp(assigned, 0)).await.unwrap();
