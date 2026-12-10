@@ -1177,3 +1177,48 @@ async fn routes_on_two_pools_never_pass_the_daily_cloud_cap_together() {
     );
     assert_eq!(local.0.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settled_hold_is_not_recorded_again_by_record_held() {
+    let Some(url) = url("a_settled_hold_is_not_recorded_again_by_record_held") else {
+        return;
+    };
+    let store = fresh(&url).await;
+    let id = store.try_hold(&[("k", 100)], 10).await.unwrap().unwrap();
+    store.settle_hold(id, &["k"], cost(4)).await.unwrap();
+    store.record_held("k", cost(4), id).await.unwrap();
+    assert_eq!(store.period_total("k").await.unwrap(), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_debt_hold_expires_once_its_last_key_is_recorded() {
+    let Some(url) = url("a_debt_hold_expires_once_its_last_key_is_recorded") else {
+        return;
+    };
+    let schema = fresh_schema();
+    let store = builder(&url, &schema).open().await.unwrap();
+    let id = store.hold_debt(&["a", "b"], 7).await.unwrap().unwrap();
+    let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let task = tokio::spawn(conn);
+    let sql = format!("SELECT expires_at_ms FROM {schema}.usage_hold WHERE id = $1");
+    let at = i64::try_from(id).unwrap();
+    let expires = || async {
+        client
+            .query_one(&sql, &[&at])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    assert_eq!(expires().await, i64::MAX);
+    store.record_held("a", cost(7), id).await.unwrap();
+    assert_eq!(expires().await, i64::MAX, "a key is still held");
+    store.record_held("b", cost(7), id).await.unwrap();
+    assert!(
+        expires().await <= 0,
+        "the debt hold with no key left never expires"
+    );
+    store.record_held("b", cost(7), id).await.unwrap();
+    assert_eq!(store.period_total("b").await.unwrap(), 7);
+    drop(client);
+    task.await.unwrap().unwrap();
+}

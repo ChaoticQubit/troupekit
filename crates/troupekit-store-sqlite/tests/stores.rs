@@ -1167,3 +1167,34 @@ async fn record_once_refuses_an_op_outside_1_to_512_chars() {
     store.record_once("user:7", paid(10), &wide).await.unwrap();
     assert_eq!(store.period_total("user:7").await.unwrap(), 10);
 }
+
+#[tokio::test]
+async fn a_debt_hold_expires_once_its_last_key_is_recorded() {
+    let t = temp();
+    let store = t.open().await;
+    let id = store
+        .hold_debt(&["user:8", "team:8"], 70)
+        .await
+        .unwrap()
+        .unwrap();
+    let conn = rusqlite::Connection::open(&t.path).unwrap();
+    let expires = || -> i64 {
+        conn.query_row(
+            "SELECT expires_at_ms FROM usage_hold WHERE id = ?1",
+            [i64::try_from(id).unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(expires(), i64::MAX);
+    store.record_held("user:8", paid(70), id).await.unwrap();
+    assert_eq!(expires(), i64::MAX, "a key is still held");
+    store.record_held("team:8", paid(70), id).await.unwrap();
+    assert!(
+        expires() <= 0,
+        "the debt hold with no key left never expires and is never swept"
+    );
+    store.record_held("team:8", paid(70), id).await.unwrap();
+    assert_eq!(store.period_total("team:8").await.unwrap(), 70);
+    assert_eq!(store.held("user:8").await.unwrap(), 0);
+}

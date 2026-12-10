@@ -38,6 +38,29 @@ async fn end_hold(tx: &Transaction<'_>, s: &str, id: i64, now_ms: i64) -> Result
     Ok(())
 }
 
+/// Ends hold `id` as `end_hold` does once no key row of it is left, so a
+/// debt hold, which expires at `i64::MAX`, is swept after the retention
+/// instead of staying for good. A hold with a key left is untouched.
+async fn end_keyless_hold(
+    tx: &Transaction<'_>,
+    s: &str,
+    id: i64,
+    now_ms: i64,
+) -> Result<(), CoreError> {
+    assert!(now_ms > 0, "an end time is after the epoch");
+    tx.execute_typed(
+        &format!(
+            "UPDATE {s}.usage_hold SET expires_at_ms = -LEAST(expires_at_ms, $2) \
+             WHERE id = $1 AND expires_at_ms > 0 \
+             AND NOT EXISTS (SELECT 1 FROM {s}.usage_hold_key WHERE hold = $1)"
+        ),
+        &[(&id, INT8), (&now_ms, INT8)],
+    )
+    .await
+    .map_err(pg)?;
+    Ok(())
+}
+
 /// Returns `keys` sorted by byte and without repeats: the one order every
 /// transaction locks ledger rows in, so two writers never wait on each
 /// other in a cycle.
@@ -253,7 +276,8 @@ impl PgStore {
     /// Adds `usage` under each of the distinct `keys` and ends the hold
     /// `id` in one transaction, so no reader sees the cost both recorded
     /// and held. The hold's row is kept, ended, as `release_hold` keeps
-    /// it. An unknown or expired id still records. An error records
+    /// it; its rows for `keys` go, so a later `record_held` of the same id
+    /// and key adds nothing. An unknown or expired id still records. An error records
     /// nothing and keeps the hold until it expires.
     pub async fn settle_hold(&self, id: u64, keys: &[&str], usage: Usage) -> Result<(), CoreError> {
         let s = self.schema();
@@ -263,10 +287,19 @@ impl PgStore {
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
         lock_keys(&tx, s, &keys).await?;
+        let id = i64::try_from(id).ok();
         for key in &keys {
+            if let Some(id) = id {
+                tx.execute_typed(
+                    &format!("DELETE FROM {s}.usage_hold_key WHERE hold = $1 AND ledger_key = $2"),
+                    &[(&id, INT8), (key, TEXT)],
+                )
+                .await
+                .map_err(pg)?;
+            }
             add_usage(&tx, s, key, usage).await?;
         }
-        if let Ok(id) = i64::try_from(id) {
+        if let Some(id) = id {
             let now = self.now_in(&tx).await?;
             end_hold(&tx, s, id, now).await?;
         }
@@ -387,6 +420,8 @@ impl UsageLedger for PgStore {
             }
         }
         add_usage(&tx, s, key, usage).await?;
+        let now = self.now_in(&tx).await?;
+        end_keyless_hold(&tx, s, id, now).await?;
         tx.commit().await.map_err(pg)
     }
 
