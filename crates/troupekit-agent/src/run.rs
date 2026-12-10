@@ -1974,13 +1974,15 @@ impl AgentRun {
         let foreign = self.handed.clone();
         self.prune_handed();
         let turn = budget::settling(&self.kept.0).await;
-        while self.unrecorded.first().is_some() {
+        while !self.unrecorded.is_empty() {
             let run_id = self.run_id;
-            if let Some(first) = self.unrecorded.first_mut() {
-                if first.hold.is_none() && first.op.is_none() && first.slot.is_none() {
-                    first.op = Some(call_op(run_id));
-                    first.at_ms.get_or_insert_with(|| io.clock().now_ms());
-                }
+            if let Some(first) = self
+                .unrecorded
+                .first_mut()
+                .filter(|f| f.hold.is_none() && f.op.is_none() && f.slot.is_none())
+            {
+                first.op = Some(call_op(run_id));
+                first.at_ms.get_or_insert_with(|| io.clock().now_ms());
             }
             let o = self.unrecorded[0].clone();
             match (o.hold, &o.op, o.slot) {
