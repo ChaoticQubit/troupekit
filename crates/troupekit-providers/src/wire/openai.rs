@@ -136,11 +136,15 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     started: BTreeSet<u32>,
-    finished: bool,
-    pub(crate) final_usage: bool,
+    output_started: bool,
 }
 
 impl StreamDecoder {
+    /// Reports whether a chunk of this stream may have generated tokens.
+    pub(crate) fn output_started(&self) -> bool {
+        self.output_started
+    }
+
     /// Decodes one chunk's parsed `data`, reading the first choice only,
     /// and returns its deltas.
     ///
@@ -154,6 +158,7 @@ impl StreamDecoder {
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
             return Err(error_object(err));
         }
+        self.output_started |= !tokenless(data);
         let mut out = Vec::new();
         if let Some(choice) = data.pointer("/choices/0") {
             let delta = &choice["delta"];
@@ -181,18 +186,51 @@ impl StreamDecoder {
                 }
             }
             if let Some(reason) = str_at(choice, "/finish_reason") {
-                self.finished = true;
                 out.push(Delta::Stop {
                     reason: finish_reason(reason),
                 });
             }
         }
         if data.get("usage").is_some_and(Value::is_object) {
-            self.final_usage |= self.finished;
             out.push(usage(&data["usage"]));
         }
         Ok(out)
     }
+}
+
+/// The few chunks that carry no generated tokens: no choices (a usage-only
+/// chunk), or choices whose delta holds only a role, an empty content or a
+/// null refusal. Any other choice or delta field, such as
+/// `reasoning_content`, may carry output.
+fn tokenless(data: &Value) -> bool {
+    let Some(choices) = data.get("choices") else {
+        return true;
+    };
+    let Some(choices) = choices.as_array() else {
+        return false;
+    };
+    choices.iter().all(|choice| {
+        let known = choice.as_object().is_some_and(|o| {
+            o.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "index" | "delta" | "finish_reason" | "logprobs" | "content_filter_results"
+                )
+            })
+        });
+        let delta = match choice.get("delta") {
+            None => true,
+            Some(d) => d.as_object().is_some_and(|o| {
+                o.iter().all(|(k, v)| match k.as_str() {
+                    "role" => true,
+                    "content" => v.is_null() || v.as_str() == Some(""),
+                    "refusal" => v.is_null(),
+                    _ => false,
+                })
+            }),
+        };
+        known && delta
+    })
 }
 
 fn user_content(m: &Message) -> Result<Value, ProviderError> {

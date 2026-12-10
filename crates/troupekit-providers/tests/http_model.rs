@@ -491,29 +491,6 @@ async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
     assert_eq!(unary.usage, Usage::default());
 }
 
-#[tokio::test]
-async fn a_chat_error_after_output_with_no_usage_is_billed_the_bound() {
-    let body = concat!(
-        "data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}]}\n\n",
-        "data: {\"error\":{\"code\":429,\"message\":\"slow down\"}}\n\n",
-    );
-    let (model, _) = scripted_model(Protocol::OpenAi, vec![Scripted::chunked(body, 16)]);
-    let req = CompletionRequest::user("hi", 10);
-    let failed = model
-        .stream_billed(&req, &mut |_: &Delta| {})
-        .await
-        .unwrap_err();
-    assert_eq!(failed.error.kind, ProviderErrorKind::RateLimited);
-    assert_eq!(
-        failed.usage,
-        Usage {
-            input_tokens: req.max_input_tokens(),
-            output_tokens: 10,
-            ..Default::default()
-        }
-    );
-}
-
 /// A transport whose accepted stream sends `first` and then fails its
 /// next chunk with `kind`, as the bindings' host sink does at its reply
 /// cap.
@@ -1024,165 +1001,186 @@ async fn a_declared_error_body_with_complete_usage_is_billed_exactly() {
     }
 }
 
-#[tokio::test]
-async fn a_declared_stream_error_after_partial_usage_is_billed_the_bound() {
-    let req = CompletionRequest::user("hi", 10);
-    let cases = [
-        (
-            Protocol::OpenAi,
-            concat!(
-                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500}}\n\n",
-                "data: {\"error\":{\"code\":429,\"message\":\"slow down\"}}\n\n",
-            ),
-        ),
-        (
-            Protocol::Anthropic,
-            concat!(
-                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":500}}}\n\n",
-                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
-            ),
-        ),
-        (
-            Protocol::Gemini,
-            concat!(
-                "data: {\"usageMetadata\":{\"promptTokenCount\":500}}\n\n",
-                "data: {\"error\":{\"code\":503,\"message\":\"boom\",\"status\":\"UNAVAILABLE\"}}\n\n",
-            ),
-        ),
-    ];
-    for (protocol, body) in cases {
-        let (model, _) = scripted_model(protocol, vec![Scripted::chunked(body, 16)]);
-        let failed = model
-            .stream_billed(&req, &mut |_: &Delta| {})
-            .await
-            .unwrap_err();
-        assert_eq!(
-            (failed.usage.input_tokens, failed.usage.output_tokens),
-            (req.max_input_tokens().max(500), 10),
-            "{protocol:?}: partial stream usage was billed as reported"
-        );
+#[derive(Clone, Copy, Debug)]
+enum Seen {
+    Absent,
+    Empty,
+    InputOnly,
+    OutputOnly,
+    Complete,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Out {
+    Nothing,
+    Text,
+    Reasoning,
+    ToolCall,
+}
+
+fn usage_json(keys: (&str, &str), seen: Seen) -> Option<Value> {
+    let (input, output) = match seen {
+        Seen::Absent => return None,
+        Seen::Empty => (None, None),
+        Seen::InputOnly => (Some(500), None),
+        Seen::OutputOnly => (None, Some(70)),
+        Seen::Complete => (Some(5), Some(2)),
+    };
+    let mut object = serde_json::Map::new();
+    if let Some(n) = input {
+        object.insert(keys.0.into(), n.into());
     }
+    if let Some(n) = output {
+        object.insert(keys.1.into(), n.into());
+    }
+    Some(Value::Object(object))
 }
 
-fn stream_cases_with_provisional_usage() -> Vec<(Protocol, String)> {
-    vec![
-        (
-            Protocol::OpenAi,
-            concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"par\"}}],\"usage\":{\"prompt_tokens\":500,\"completion_tokens\":1}}\n\n",
-                "data: {\"choices\":[{\"delta\":{\"content\":\"tial\"}}]}\n\n",
-                "data: {\"error\":{\"code\":429,\"message\":\"slow down\"}}\n\n",
-            )
-            .to_owned(),
-        ),
-        (
-            Protocol::Anthropic,
-            concat!(
-                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":500,\"output_tokens\":1}}}\n\n",
-                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
-                "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"par\"}}\n\n",
-                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
-            )
-            .to_owned(),
-        ),
-        (
-            Protocol::Gemini,
-            concat!(
-                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"par\"}]}}],\"usageMetadata\":{\"promptTokenCount\":500,\"candidatesTokenCount\":1}}\n\n",
-                "data: {\"error\":{\"code\":503,\"message\":\"boom\",\"status\":\"UNAVAILABLE\"}}\n\n",
-            )
-            .to_owned(),
-        ),
-        (
-            Protocol::OpenAiResponses,
-            concat!(
-                "data: {\"type\":\"response.created\",\"response\":{\"usage\":null}}\n\n",
-                "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"par\"}\n\n",
-                "data: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"boom\"}\n\n",
-            )
-            .to_owned(),
-        ),
-    ]
+fn failure_stream(protocol: Protocol, seen: Seen, out: Out, error_usage: bool) -> String {
+    use serde_json::json;
+    let mut events: Vec<Value> = Vec::new();
+    match protocol {
+        Protocol::OpenAi | Protocol::OpenAiCompatible => {
+            events.push(json!({"choices":[{"index":0,"delta":{"role":"assistant","content":""}}]}));
+            let delta = match out {
+                Out::Nothing => None,
+                Out::Text => Some(json!({"content":"par"})),
+                Out::Reasoning => Some(json!({"reasoning_content":"hm"})),
+                Out::ToolCall => Some(json!({"tool_calls":[
+                    {"index":0,"id":"c1","type":"function","function":{"name":"f","arguments":""}}
+                ]})),
+            };
+            events.extend(delta.map(|d| json!({"choices":[{"index":0,"delta":d}]})));
+            events.extend(
+                usage_json(("prompt_tokens", "completion_tokens"), seen)
+                    .map(|u| json!({"choices":[],"usage":u})),
+            );
+            events.push(json!({"error":{"code":429,"message":"slow down"}}));
+        }
+        Protocol::Anthropic => {
+            events.push(json!({"type":"message_start","message":{}}));
+            events.push(json!({"type":"ping"}));
+            let blocks = match out {
+                Out::Nothing => vec![],
+                Out::Text => vec![
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"par"}}),
+                ],
+                Out::Reasoning => vec![
+                    json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}),
+                    json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hm"}}),
+                ],
+                Out::ToolCall => vec![json!({"type":"content_block_start","index":0,
+                    "content_block":{"type":"tool_use","id":"c1","name":"f","input":{}}})],
+            };
+            events.extend(blocks);
+            events.extend(
+                usage_json(("input_tokens", "output_tokens"), seen)
+                    .map(|u| json!({"type":"message_delta","delta":{},"usage":u})),
+            );
+            events.push(
+                json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+            );
+        }
+        Protocol::Gemini => {
+            events.push(json!({"candidates":[{"content":{"role":"model","parts":[{"text":""}]}}]}));
+            let part = match out {
+                Out::Nothing => None,
+                Out::Text => Some(json!({"text":"par"})),
+                Out::Reasoning => Some(json!({"thought":true,"text":"hm"})),
+                Out::ToolCall => Some(json!({"functionCall":{"name":"f","args":{}}})),
+            };
+            events.extend(part.map(|p| json!({"candidates":[{"content":{"parts":[p]}}]})));
+            events.extend(
+                usage_json(("promptTokenCount", "candidatesTokenCount"), seen)
+                    .map(|u| json!({"usageMetadata":u})),
+            );
+            events.push(json!({"error":{"code":503,"message":"boom","status":"UNAVAILABLE"}}));
+        }
+        Protocol::OpenAiResponses => {
+            events.push(json!({"type":"response.created","response":{}}));
+            events.push(json!({"type":"response.in_progress","response":{}}));
+            events.extend(match out {
+                Out::Nothing => Some(json!({"type":"response.output_item.added","output_index":0,
+                    "item":{"type":"message","content":[]}})),
+                Out::Text => Some(
+                    json!({"type":"response.output_text.delta","output_index":0,"delta":"par"}),
+                ),
+                Out::Reasoning => {
+                    Some(json!({"type":"response.output_item.added","output_index":0,
+                    "item":{"type":"reasoning","id":"r1"}}))
+                }
+                Out::ToolCall => Some(json!({"type":"response.output_item.added","output_index":0,
+                    "item":{"type":"function_call","call_id":"c1","name":"f","arguments":""}})),
+            });
+            let mut response = json!({"error":{"code":"server_error","message":"boom"}});
+            if error_usage {
+                response["usage"] = json!({"input_tokens":5,"output_tokens":2});
+            }
+            events.push(json!({"type":"response.failed","response":response}));
+        }
+    }
+    events.iter().map(|e| format!("data: {e}\n\n")).collect()
 }
 
+/// A stream that fails with an error the provider declares is billed:
+/// the usage the error itself carries when complete, else the bound
+/// (usage seen earlier only as a per-count floor) once any output started,
+/// else what it reported before any output (complete exactly, partial the
+/// bound, none zero). Every row is protocol x usage seen x output.
 #[tokio::test]
-async fn a_stream_error_after_content_and_provisional_usage_is_billed_the_bound() {
+async fn a_stream_that_fails_is_billed_by_the_deny_by_default_rule() {
     let req = CompletionRequest::user("hi", 10);
+    let max_in = req.max_input_tokens();
+    let seens = [
+        Seen::Absent,
+        Seen::Empty,
+        Seen::InputOnly,
+        Seen::OutputOnly,
+        Seen::Complete,
+    ];
+    let outs = [Out::Nothing, Out::Text, Out::Reasoning, Out::ToolCall];
+    let mut rows = Vec::new();
+    for protocol in [
+        Protocol::OpenAi,
+        Protocol::OpenAiCompatible,
+        Protocol::Anthropic,
+        Protocol::Gemini,
+    ] {
+        for seen in seens {
+            for out in outs {
+                rows.push((protocol, seen, out, false));
+            }
+        }
+    }
+    for out in outs {
+        rows.push((Protocol::OpenAiResponses, Seen::Absent, out, false));
+        rows.push((Protocol::OpenAiResponses, Seen::Absent, out, true));
+    }
+    assert_eq!(rows.len(), 88);
     let mut wrong = Vec::new();
-    for (protocol, body) in stream_cases_with_provisional_usage() {
+    for (protocol, seen, out, error_usage) in rows {
+        let started = !matches!(out, Out::Nothing);
+        let want = match (error_usage, seen, started) {
+            (true, _, _) => (5, 2),
+            (_, Seen::Absent | Seen::Empty, false) => (0, 0),
+            (_, Seen::Complete, false) => (5, 2),
+            (_, Seen::Absent | Seen::Empty | Seen::Complete, true) => (max_in, 10),
+            (_, Seen::InputOnly, _) => (max_in.max(500), 10),
+            (_, Seen::OutputOnly, _) => (max_in, 70),
+        };
+        let body = failure_stream(protocol, seen, out, error_usage);
         let (model, _) = scripted_model(protocol, vec![Scripted::chunked(&body, 16)]);
         let failed = model
             .stream_billed(&req, &mut |_: &Delta| {})
             .await
             .unwrap_err();
-        let billed = (failed.usage.input_tokens, failed.usage.output_tokens);
-        if billed != (req.max_input_tokens().max(500), 10) {
-            wrong.push(format!("{protocol:?} billed {billed:?}"));
+        let got = (failed.usage.input_tokens, failed.usage.output_tokens);
+        if got != want {
+            wrong.push(format!(
+                "{protocol:?} usage {seen:?} output {out:?} error usage {error_usage}: billed {got:?}, want {want:?}"
+            ));
         }
     }
-    assert!(
-        wrong.is_empty(),
-        "provisional usage billed as final: {wrong:?}"
-    );
-}
-
-#[tokio::test]
-async fn a_stream_error_after_final_usage_is_billed_exactly() {
-    let req = CompletionRequest::user("hi", 10);
-    let cases = [
-        (
-            Protocol::OpenAi,
-            concat!(
-                "data: {\"choices\":[{\"delta\":{\"content\":\"par\"},\"finish_reason\":\"stop\"}]}\n\n",
-                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":2}}\n\n",
-                "data: {\"error\":{\"code\":429,\"message\":\"slow down\"}}\n\n",
-            ),
-        ),
-        (
-            Protocol::Anthropic,
-            concat!(
-                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
-                "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"par\"}}\n\n",
-                "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n",
-                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
-            ),
-        ),
-        (
-            Protocol::Gemini,
-            concat!(
-                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"par\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":5,\"candidatesTokenCount\":2}}\n\n",
-                "data: {\"error\":{\"code\":503,\"message\":\"boom\",\"status\":\"UNAVAILABLE\"}}\n\n",
-            ),
-        ),
-    ];
-    for (protocol, body) in cases {
-        let (model, _) = scripted_model(protocol, vec![Scripted::chunked(body, 16)]);
-        let failed = model
-            .stream_billed(&req, &mut |_: &Delta| {})
-            .await
-            .unwrap_err();
-        assert_eq!(
-            (failed.usage.input_tokens, failed.usage.output_tokens),
-            (5, 2),
-            "{protocol:?}: final usage was not billed exactly"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_stream_error_before_any_content_keeps_its_provisional_usage() {
-    let req = CompletionRequest::user("hi", 10);
-    let body = concat!(
-        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n",
-        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
-    );
-    let (model, _) = scripted_model(Protocol::Anthropic, vec![Scripted::chunked(body, 16)]);
-    let failed = model
-        .stream_billed(&req, &mut |_: &Delta| {})
-        .await
-        .unwrap_err();
-    assert_eq!(
-        (failed.usage.input_tokens, failed.usage.output_tokens),
-        (5, 1)
-    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
