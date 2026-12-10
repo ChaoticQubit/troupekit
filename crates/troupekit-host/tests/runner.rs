@@ -504,3 +504,39 @@ async fn a_failed_graph_that_owes_backs_off_while_the_ledger_is_down() {
     );
     assert!(s.saved(id).await.owes());
 }
+
+#[tokio::test]
+async fn a_failed_job_keeps_error_text_out_of_the_trace_with_content_off() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let lease = troupekit_host::Lease {
+        run_id: RunId::new(),
+        token: 1,
+        attempts: 0,
+    };
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    let error = tracer
+        .in_scope(async { s.runner().process(&lease).await.unwrap_err().to_string() })
+        .await;
+    drop(tracer);
+    let records: Vec<serde_json::Value> = sink
+        .lines()
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let failed: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| r["t"] == "end" && r["ok"] == false)
+        .collect();
+    assert_eq!(failed.len(), 1, "{records:?}");
+    assert_eq!(failed[0]["err"], "job failed");
+    assert_eq!(failed[0]["fields"]["error"]["bytes"], error.len());
+    assert!(
+        sink.lines().iter().all(|l| !l.contains(&error)),
+        "the job error text reached a trace with content off"
+    );
+}
