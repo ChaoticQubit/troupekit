@@ -337,7 +337,7 @@ impl StreamDecoder {
             "response.failed" => {
                 let reported = usage(&data["response"]["usage"]);
                 self.error_usage_unreadable =
-                    !data["response"]["usage"].is_null() && !super::has_counts(&reported);
+                    !data["response"]["usage"].is_null() && !super::usage_complete(&reported);
                 self.error_usage = Some(reported);
                 return Err(provider_error(&data["response"]["error"]));
             }

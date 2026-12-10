@@ -479,12 +479,12 @@ async fn an_error_the_provider_declares_in_band_keeps_the_reported_usage() {
     assert_eq!(
         streamed.usage,
         Usage {
-            input_tokens: 7,
-            output_tokens: 0,
+            input_tokens: req.max_input_tokens(),
+            output_tokens: 10,
             cost_usd_micros: 0,
             ..Default::default()
         },
-        "a declared error was billed as a cut-off reply"
+        "a declared error with no output count was billed its partial usage"
     );
     let unary = model.complete_billed(&req).await.unwrap_err();
     assert_eq!(unary.error.kind, ProviderErrorKind::Server);
@@ -960,6 +960,106 @@ async fn a_declared_error_body_with_unreadable_usage_is_billed_the_bound() {
             (failed.usage.input_tokens, failed.usage.output_tokens),
             (req.max_input_tokens(), 10),
             "{protocol:?}: unreadable usage was billed zero"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_declared_error_body_with_partial_usage_is_billed_the_bound() {
+    let req = CompletionRequest::user("hi", 10);
+    let cases = [
+        (
+            Protocol::OpenAi,
+            r#"{"error":{"message":"boom","type":"server_error"},"usage":{"prompt_tokens":500}}"#,
+        ),
+        (
+            Protocol::OpenAiCompatible,
+            r#"{"error":{"message":"boom","type":"server_error"},"usage":{"prompt_tokens":500}}"#,
+        ),
+        (
+            Protocol::Anthropic,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"boom"},"usage":{"input_tokens":500}}"#,
+        ),
+        (
+            Protocol::Gemini,
+            r#"{"error":{"code":503,"message":"boom","status":"UNAVAILABLE"},"usageMetadata":{"promptTokenCount":500}}"#,
+        ),
+    ];
+    for (protocol, body) in cases {
+        let (model, _) = scripted_model(protocol, vec![Scripted::body(200, body)]);
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(
+            (failed.usage.input_tokens, failed.usage.output_tokens),
+            (req.max_input_tokens().max(500), 10),
+            "{protocol:?}: partial usage was billed as reported"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_declared_error_body_with_complete_usage_is_billed_exactly() {
+    let req = CompletionRequest::user("hi", 10);
+    let cases = [
+        (
+            Protocol::OpenAi,
+            r#"{"error":{"message":"boom","type":"server_error"},"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+        ),
+        (
+            Protocol::Anthropic,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"boom"},"usage":{"input_tokens":5,"output_tokens":2}}"#,
+        ),
+        (
+            Protocol::Gemini,
+            r#"{"error":{"code":503,"message":"boom","status":"UNAVAILABLE"},"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}"#,
+        ),
+    ];
+    for (protocol, body) in cases {
+        let (model, _) = scripted_model(protocol, vec![Scripted::body(200, body)]);
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(
+            (failed.usage.input_tokens, failed.usage.output_tokens),
+            (5, 2),
+            "{protocol:?}: complete usage was not billed exactly"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_declared_stream_error_after_partial_usage_is_billed_the_bound() {
+    let req = CompletionRequest::user("hi", 10);
+    let cases = [
+        (
+            Protocol::OpenAi,
+            concat!(
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":500}}\n\n",
+                "data: {\"error\":{\"code\":429,\"message\":\"slow down\"}}\n\n",
+            ),
+        ),
+        (
+            Protocol::Anthropic,
+            concat!(
+                "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":500}}}\n\n",
+                "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+            ),
+        ),
+        (
+            Protocol::Gemini,
+            concat!(
+                "data: {\"usageMetadata\":{\"promptTokenCount\":500}}\n\n",
+                "data: {\"error\":{\"code\":503,\"message\":\"boom\",\"status\":\"UNAVAILABLE\"}}\n\n",
+            ),
+        ),
+    ];
+    for (protocol, body) in cases {
+        let (model, _) = scripted_model(protocol, vec![Scripted::chunked(body, 16)]);
+        let failed = model
+            .stream_billed(&req, &mut |_: &Delta| {})
+            .await
+            .unwrap_err();
+        assert_eq!(
+            (failed.usage.input_tokens, failed.usage.output_tokens),
+            (req.max_input_tokens().max(500), 10),
+            "{protocol:?}: partial stream usage was billed as reported"
         );
     }
 }
