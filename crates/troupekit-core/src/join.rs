@@ -84,12 +84,13 @@ mod tests {
     impl Future for After {
         type Output = u32;
 
-        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<u32> {
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
             self.log.borrow_mut().push(self.value);
             if self.polls_left == 0 {
                 return Poll::Ready(self.value);
             }
             self.polls_left -= 1;
+            cx.waker().wake_by_ref();
             Poll::Pending
         }
     }
@@ -145,6 +146,48 @@ mod tests {
         assert!(poll_once(&mut all).is_pending());
         drop(all);
         assert_eq!(*drops.borrow(), 3);
+    }
+
+    struct Gate {
+        polls: Rc<RefCell<u32>>,
+        open: Rc<RefCell<bool>>,
+        waker: Rc<RefCell<Option<Waker>>>,
+    }
+
+    impl Future for Gate {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            *self.polls.borrow_mut() += 1;
+            if *self.open.borrow() {
+                return Poll::Ready(());
+            }
+            *self.waker.borrow_mut() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn each_child_is_polled_once_per_own_wake() {
+        const N: usize = 64;
+        let polls: Vec<_> = (0..N).map(|_| Rc::new(RefCell::new(0u32))).collect();
+        let opens: Vec<_> = (0..N).map(|_| Rc::new(RefCell::new(false))).collect();
+        let wakers: Vec<_> = (0..N).map(|_| Rc::new(RefCell::new(None))).collect();
+        let mut all = join_all((0..N).map(|i| Gate {
+            polls: polls[i].clone(),
+            open: opens[i].clone(),
+            waker: wakers[i].clone(),
+        }));
+        assert!(poll_once(&mut all).is_pending());
+        for i in 0..N {
+            *opens[i].borrow_mut() = true;
+            wakers[i].borrow().as_ref().expect("stored").wake_by_ref();
+            let done = poll_once(&mut all);
+            assert_eq!(done.is_ready(), i == N - 1);
+        }
+        for (i, count) in polls.iter().enumerate() {
+            assert_eq!(*count.borrow(), 2, "child {i} polls");
+        }
     }
 
     #[test]
