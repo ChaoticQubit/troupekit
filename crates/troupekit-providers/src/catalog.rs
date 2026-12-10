@@ -54,13 +54,46 @@ pub struct LongContextPrice {
 /// cost as a multiple of the input rate, in thousandths.
 ///
 /// Anthropic bills 1-hour writes at 2000 permille and OpenAI Responses
-/// 12-hour writes at 2500; unset means 2000. Reads and writes in the TOML
-/// catalog as a bare integer while no long multiple is set.
+/// 12-hour writes at 2500; unset means 2000. A multiple below 1000 would
+/// bill a write below plain input, so [`CacheWritePrice::new`] and
+/// deserialization refuse it. Reads and writes in the TOML catalog as a bare
+/// integer while no long multiple is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "CacheWriteRepr", into = "CacheWriteRepr")]
+#[serde(try_from = "CacheWriteRepr", into = "CacheWriteRepr")]
 pub struct CacheWritePrice {
     pub usd_micros_per_mtok: u64,
-    pub long_input_permille: Option<u64>,
+    long_input_permille: Option<u64>,
+}
+
+const MIN_LONG_WRITE_PERMILLE: u64 = 1000;
+
+impl CacheWritePrice {
+    /// Builds a price from the short-lived rate and an optional long-lived
+    /// multiple of the input rate in thousandths.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message to show when the multiple is below 1000.
+    pub fn new(usd_micros_per_mtok: u64, long_input_permille: Option<u64>) -> Result<Self, String> {
+        if let Some(permille) = long_input_permille
+            && permille < MIN_LONG_WRITE_PERMILLE
+        {
+            return Err(format!(
+                "cache_write_long_input_permille {permille} is below {MIN_LONG_WRITE_PERMILLE}, \
+                 which would bill a long cache write under plain input"
+            ));
+        }
+        Ok(Self {
+            usd_micros_per_mtok,
+            long_input_permille,
+        })
+    }
+
+    /// The long-lived write rate as a multiple of the input rate in
+    /// thousandths, or `None` when the default applies.
+    pub fn long_input_permille(&self) -> Option<u64> {
+        self.long_input_permille
+    }
 }
 
 impl From<u64> for CacheWritePrice {
@@ -82,17 +115,16 @@ enum CacheWriteRepr {
     },
 }
 
-impl From<CacheWriteRepr> for CacheWritePrice {
-    fn from(repr: CacheWriteRepr) -> Self {
+impl TryFrom<CacheWriteRepr> for CacheWritePrice {
+    type Error = String;
+
+    fn try_from(repr: CacheWriteRepr) -> Result<Self, String> {
         match repr {
-            CacheWriteRepr::Bare(rate) => rate.into(),
+            CacheWriteRepr::Bare(rate) => Ok(rate.into()),
             CacheWriteRepr::Tiered {
                 usd_micros_per_mtok,
                 long_input_permille,
-            } => Self {
-                usd_micros_per_mtok,
-                long_input_permille: Some(long_input_permille),
-            },
+            } => Self::new(usd_micros_per_mtok, Some(long_input_permille)),
         }
     }
 }
@@ -246,7 +278,7 @@ impl Price {
         };
         let permille = self
             .cache_write_usd_micros_per_mtok
-            .and_then(|w| w.long_input_permille)
+            .and_then(|w| w.long_input_permille())
             .unwrap_or(DEFAULT_LONG_WRITE_PERMILLE);
         let long = u128::from(input) * u128::from(permille);
         Rates {
@@ -327,10 +359,8 @@ impl ModelSpec {
             search_usd_micros: 0,
             cache_read_usd_micros_per_mtok: self.cache_read_usd_micros_per_mtok,
             cache_write_usd_micros_per_mtok: self.cache_write_usd_micros_per_mtok.map(|rate| {
-                CacheWritePrice {
-                    usd_micros_per_mtok: rate,
-                    long_input_permille: self.cache_write_long_input_permille,
-                }
+                CacheWritePrice::new(rate, self.cache_write_long_input_permille)
+                    .unwrap_or_else(|_| rate.into())
             }),
         }
     }
@@ -777,6 +807,11 @@ impl Catalog {
                         "vendor {} model {} sets cache_write_long_input_permille without a cache write price",
                         v.id, m.id
                     ));
+                }
+                if let Some(rate) = m.cache_write_usd_micros_per_mtok
+                    && let Err(why) = CacheWritePrice::new(rate, m.cache_write_long_input_permille)
+                {
+                    return invalid(format!("vendor {} model {}: {why}", v.id, m.id));
                 }
                 if !chat && m.api.is_some() {
                     return invalid(format!(
