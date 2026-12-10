@@ -121,9 +121,17 @@ impl Spend {
 
     /// Opens the suite ledger and builds the limits. Output: the spend.
     async fn open_once() -> Spend {
-        let path = std::env::var_os(SPEND_DB)
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("troupekit-e2e-spend.db"));
+        let path = match std::env::var_os(SPEND_DB).map(PathBuf::from) {
+            Some(path) => {
+                assert!(
+                    path.is_absolute(),
+                    "{SPEND_DB} must be an absolute path, got {}",
+                    path.display()
+                );
+                path
+            }
+            None => std::env::temp_dir().join("troupekit-e2e-spend.db"),
+        };
         let key =
             std::env::var(RUN_KEY).unwrap_or_else(|_| format!("local-{}", std::process::id()));
         let store = SqliteStore::open(&path)
