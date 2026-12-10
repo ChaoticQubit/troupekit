@@ -443,8 +443,19 @@ fn usage(u: &Value) -> Delta {
     let long_write = u64_at(
         u,
         "/input_tokens_details/cache_write_tokens_details/ttl_12h_tokens",
-    )
-    .map(|n| n.min(write.unwrap_or(0)));
+    );
+    let short_write = u64_at(
+        u,
+        "/input_tokens_details/cache_write_tokens_details/ttl_30m_tokens",
+    );
+    let write = match long_write {
+        Some(long) => Some(
+            write
+                .unwrap_or(0)
+                .max(long.saturating_add(short_write.unwrap_or(0))),
+        ),
+        None => write,
+    };
     Delta::Usage {
         input_tokens: Some(input),
         output_tokens: Some(output),

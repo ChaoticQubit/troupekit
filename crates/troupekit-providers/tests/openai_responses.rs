@@ -1357,9 +1357,25 @@ fn ttl_12h_cache_write_tokens_are_the_long_write_tier() {
 }
 
 #[test]
-fn a_ttl_breakdown_larger_than_the_writes_is_clamped() {
+fn a_ttl_breakdown_larger_than_the_writes_raises_the_writes() {
     let mut body = text_reply("ok");
     body["usage"]["input_tokens_details"]["cache_write_tokens_details"] =
         json!({"ttl_30m_tokens": 0, "ttl_12h_tokens": 9000});
-    assert_eq!(unary(&body).usage.cache_write_1h_tokens, 7000);
+    let usage = unary(&body).usage;
+    assert_eq!(usage.cache_write_1h_tokens, 9000);
+    assert_eq!(usage.cache_write_tokens, 9000);
+}
+
+#[test]
+fn a_ttl_breakdown_without_a_write_count_is_still_billed_as_writes() {
+    let mut body = text_reply("ok");
+    let details = &mut body["usage"]["input_tokens_details"];
+    details
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_write_tokens");
+    details["cache_write_tokens_details"] = json!({"ttl_30m_tokens": 1000, "ttl_12h_tokens": 4000});
+    let usage = unary(&body).usage;
+    assert_eq!(usage.cache_write_1h_tokens, 4000);
+    assert_eq!(usage.cache_write_tokens, 5000);
 }
