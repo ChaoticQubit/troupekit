@@ -154,3 +154,81 @@ async fn key_never_appears_in_debug_or_errors() {
         .unwrap_err();
     assert!(!failed.to_string().contains(key));
 }
+
+fn responses_sse(events: &[serde_json::Value]) -> String {
+    events
+        .iter()
+        .map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap()))
+        .collect()
+}
+
+fn responses_usage(input: u64, output: u64) -> serde_json::Value {
+    serde_json::json!({"input_tokens": input, "output_tokens": output,
+        "input_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}})
+}
+
+fn vault_call_item() -> serde_json::Value {
+    serde_json::json!({"type": "function_call", "id": "fc_1", "call_id": "call_1",
+        "name": "add", "arguments": "{\"a\":2,\"b\":40}", "status": "completed"})
+}
+
+fn sol_replies() -> Vec<troupekit_providers::transport::Scripted> {
+    use serde_json::json;
+    use troupekit_providers::transport::Scripted;
+    let answer = json!({"type": "message", "id": "msg_1", "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "The sum is 42", "annotations": []}]});
+    let call = responses_sse(&[
+        json!({"type": "response.output_item.added", "output_index": 0,
+               "item": {"type": "function_call", "id": "fc_1", "call_id": "call_1",
+                        "name": "add", "arguments": "", "status": "in_progress"}}),
+        json!({"type": "response.function_call_arguments.delta", "output_index": 0,
+               "delta": "{\"a\":2,\"b\":40}"}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": vault_call_item()}),
+        json!({"type": "response.completed",
+               "response": {"status": "completed", "usage": responses_usage(100, 20)}}),
+    ]);
+    let text = responses_sse(&[
+        json!({"type": "response.output_text.delta", "output_index": 0, "delta": "The sum is 42"}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": answer}),
+        json!({"type": "response.completed",
+               "response": {"status": "completed", "usage": responses_usage(150, 10)}}),
+    ]);
+    vec![Scripted::body(200, call), Scripted::body(200, text)]
+}
+
+#[tokio::test]
+async fn sol_runs_a_streamed_tool_call_over_the_responses_api_and_bills_both_calls() {
+    use std::sync::Arc;
+    use troupekit_providers::transport::ScriptedTransport;
+    {
+        let transport = Arc::new(ScriptedTransport::new(sol_replies()));
+        let outcome = calc()
+            .model("openai/gpt-6.2-sol")
+            .api_key(secret("k"))
+            .tool(add_tool())
+            .transport(transport.clone())
+            .run_with("What is 2 + 40?")
+            .await
+            .unwrap();
+        assert_eq!(outcome.text(), "The sum is 42");
+        let sent = transport.sent();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[0].url.ends_with("/responses"), "{}", sent[0].url);
+        let first: serde_json::Value =
+            serde_json::from_slice(sent[0].body.as_deref().unwrap()).unwrap();
+        assert_eq!(first["tools"][0]["name"], "add");
+        let second: serde_json::Value =
+            serde_json::from_slice(sent[1].body.as_deref().unwrap()).unwrap();
+        let kinds: Vec<&str> = second["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["type"].as_str())
+            .collect();
+        assert_eq!(kinds, ["function_call", "function_call_output"]);
+        let usage = outcome.usage();
+        assert_eq!((usage.input_tokens, usage.output_tokens), (250, 30));
+        assert_eq!(usage.cost_usd_micros, 800);
+    }
+}
