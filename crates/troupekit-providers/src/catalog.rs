@@ -300,6 +300,7 @@ impl Price {
     /// The per-million-token rates that apply to a call with
     /// `input_tokens` of prompt: the long-context ones above their
     /// threshold, else the base ones, with unset cache rates filled in.
+    /// The long write rate is never below the short one.
     /// Output: the rates.
     pub fn rates(&self, input_tokens: u64) -> Rates {
         let (input, output, read, write) = match self.long_context {
@@ -322,12 +323,14 @@ impl Price {
             .and_then(|w| w.long_input_permille())
             .unwrap_or(DEFAULT_LONG_WRITE_PERMILLE);
         let long = u128::from(input) * u128::from(permille);
+        let cache_write = write.unwrap_or(input.saturating_mul(2));
+        let cache_write_long = u64::try_from(long.div_ceil(1000)).unwrap_or(u64::MAX);
         Rates {
             input,
             output,
             cache_read: read.unwrap_or(input),
-            cache_write: write.unwrap_or(input.saturating_mul(2)),
-            cache_write_long: u64::try_from(long.div_ceil(1000)).unwrap_or(u64::MAX),
+            cache_write,
+            cache_write_long: cache_write_long.max(cache_write),
         }
     }
 }

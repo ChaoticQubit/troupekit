@@ -570,7 +570,7 @@ fn a_long_write_rate_below_the_input_rate_is_refused() {
         cache_write_1h_tokens: 1000,
         ..Default::default()
     };
-    assert_eq!(price.cost_usd_micros(&usage), 1000);
+    assert_eq!(price.cost_usd_micros(&usage), 1250);
 }
 
 #[test]
@@ -609,4 +609,30 @@ fn a_model_row_with_a_long_write_rate_below_the_input_rate_does_not_deserialize(
         );
         assert!(toml::from_str::<ModelSpec>(&text).is_err(), "{permille}");
     }
+}
+
+#[test]
+fn a_long_cache_write_never_bills_below_the_short_write_rate() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 1_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: Some(CacheWritePrice::from(3_000_000)),
+    };
+    let long = Usage {
+        input_tokens: 1_000_000,
+        cache_write_tokens: 1_000_000,
+        cache_write_1h_tokens: 1_000_000,
+        ..Default::default()
+    };
+    let short = Usage {
+        cache_write_1h_tokens: 0,
+        ..long
+    };
+    assert_eq!(price.cost_usd_micros(&short), 3_000_000);
+    assert_eq!(price.cost_usd_micros(&long), 3_000_000);
+    assert_eq!(price.rates(1_000_000).cache_write_long, 3_000_000);
 }
