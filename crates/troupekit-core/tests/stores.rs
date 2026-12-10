@@ -138,6 +138,19 @@ async fn blobs_round_trip() {
     assert!(matches!(b.get("nope").await, Err(CoreError::NotFound(_))));
 }
 
+#[tokio::test]
+async fn blobs_above_the_cap_are_refused() {
+    let b = InMemBlobs::with_max(4);
+    b.put("at", vec![0; 4]).await.unwrap();
+    let err = b.put("over", vec![0; 5]).await.unwrap_err();
+    assert!(matches!(&err, CoreError::TooLarge(m) if m.contains("max_blob_bytes")));
+    assert!(matches!(b.get("over").await, Err(CoreError::NotFound(_))));
+    InMemBlobs::default()
+        .put("small", vec![0; 1])
+        .await
+        .unwrap();
+}
+
 #[test]
 fn cosine_basics() {
     assert!((cosine(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-6);

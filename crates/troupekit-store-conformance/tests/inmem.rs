@@ -6,7 +6,9 @@ use troupekit_core::clock::FixedClock;
 use troupekit_core::error::CoreError;
 use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory, InMemVectors};
 use troupekit_host::InMemQueue;
-use troupekit_store_conformance::{Cap, Cases, DIMS, Opened, START_MS, StoreFactory, Stores, run};
+use troupekit_store_conformance::{
+    BLOB_CAP, Cap, Cases, DIMS, Opened, START_MS, StoreFactory, Stores, run,
+};
 
 /// The in-memory backends of core, host and agent as one backend.
 struct Memory;
@@ -47,6 +49,7 @@ impl StoreFactory for Memory {
             Cap::Forks,
             Cap::Memory,
             Cap::Blobs,
+            Cap::BlobCap,
             Cap::Queue,
             Cap::Ledger,
             Cap::Vectors,
@@ -58,7 +61,7 @@ impl StoreFactory for Memory {
         let stores = Stores {
             checkpoints: Some(Arc::new(InMemCheckpoints::with_history())),
             memory: Some(Arc::new(InMemMemory::default())),
-            blobs: Some(Arc::new(InMemBlobs::default())),
+            blobs: Some(Arc::new(InMemBlobs::with_max(BLOB_CAP))),
             queue: Some(Arc::new(InMemQueue::new(clock.clone()))),
             ledger: Some(Arc::new(InMemoryLedger::default())),
             vectors: Some(Arc::new(InMemVectors::new(DIMS))),
@@ -75,7 +78,6 @@ impl StoreFactory for Memory {
 async fn memory_backend_passes_the_suite() {
     let report = run(&Memory, Cases::all()).await;
     report.assert_clean(&[
-        "blob_above_the_cap_is_too_large",
         "ledger_record_against_a_live_hold_counts_once",
         "ledger_record_retried_after_its_hold_was_released_counts_once",
         "ledger_record_retried_after_its_hold_expired_counts_once",
