@@ -12,21 +12,23 @@ SELECTOR = f"{stub_server.VENDOR_ID}/{stub_server.MODEL_ID}"
 ANSWER = ["Hello", " from", " the stub"]
 PAUSED = 12
 INVALID_ARGUMENT = 16
-RUNS_MAX = 200
-CAP_MICROS = 100
+RUNS_MAX = 1000
+CAP_MICROS = 3200
 MAX_TOKENS = 10
 
 
 def priced_catalog(base_url):
-    """Builds the stub catalog with one micro per million tokens priced.
+    """Builds the stub catalog priced at one micro per token.
 
     Input: the stub base URL. Output: catalog TOML text where every token
-    costs one millionth of a US dollar, so each stub reply is billed.
+    costs one millionth of a US dollar, so each stub reply is billed. The
+    vendor carries a price source, so the price counts as verified.
     """
     return (
         stub_server.catalog_for(base_url)
         .replace("input_usd_micros_per_mtok = 0", "input_usd_micros_per_mtok = 1000000")
         .replace("output_usd_micros_per_mtok = 0", "output_usd_micros_per_mtok = 1000000")
+        .replace('auth = "none"', 'auth = "none"\nprice_source = "https://example.com/prices"')
     )
 
 
