@@ -1712,7 +1712,7 @@ impl Model for ZeroFailures {
 }
 
 #[test]
-fn a_route_with_a_free_local_target_reserves_no_extra_try() {
+fn a_route_reserves_the_free_local_target_a_cloud_failure_can_move_the_call_to() {
     let (local, _) = scripted("local", vec![]);
     let (cloud, _) = scripted("cloud", vec![]);
     let model = RoutedModel::builder(pair_policy(""))
@@ -1723,8 +1723,8 @@ fn a_route_with_a_free_local_target_reserves_no_extra_try() {
     assert!(model.failures_carry_usage(), "the cloud target's can");
     assert_eq!(
         model.extra_calls(&req()),
-        0,
-        "a device failure bills nothing, so only the cloud try is reserved"
+        1,
+        "a cloud failure's spend joins the local reply's usage, which a parent prices, so the local try is reserved"
     );
 }
 
