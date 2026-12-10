@@ -244,3 +244,15 @@ async fn a_zero_hold_is_refused_at_build() {
     assert_eq!(err.code, ErrorCode::InvalidArgument, "{err}");
     assert!(err.message.contains("hold_ms"), "{err}");
 }
+
+#[tokio::test]
+async fn a_hold_above_i64_max_is_refused_at_build() {
+    let dir = tempfile::tempdir().unwrap();
+    let err = agent(&db_path(&dir), "k", 5)
+        .spend_ledger(db_path(&dir), "k".into(), 5, Some(u64::MAX))
+        .build()
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidArgument, "{err}");
+    assert!(err.message.contains("hold_ms"), "{err}");
+}

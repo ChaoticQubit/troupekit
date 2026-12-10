@@ -2399,6 +2399,8 @@ dependencies = [
 name = "troupekit-ffi"
 version = "0.4.1"
 dependencies = [
+ "tempfile",
+ "tokio",
  "troupekit-ffi-core",
  "uniffi",
 ]
