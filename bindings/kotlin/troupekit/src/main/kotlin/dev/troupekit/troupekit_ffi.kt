@@ -9977,7 +9977,7 @@ data class RunResult (
     , 
     var `runId`: kotlin.String
     , 
-    var `memberRuns`: List<kotlin.String>
+    var `memberRuns`: List<kotlin.String> = listOf() 
     
 ){
     

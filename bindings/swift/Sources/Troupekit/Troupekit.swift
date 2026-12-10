@@ -6123,7 +6123,7 @@ public struct RunResult: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(text: String, outputJson: String, usage: Usage, modelCalls: UInt32, runId: String, memberRuns: [String]) {
+    public init(text: String, outputJson: String, usage: Usage, modelCalls: UInt32, runId: String, memberRuns: [String] = []) {
         self.text = text
         self.outputJson = outputJson
         self.usage = usage
