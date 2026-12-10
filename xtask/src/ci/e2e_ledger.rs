@@ -58,7 +58,7 @@ pub(crate) fn run_key(raw: std::ffi::OsString) -> Result<String, String> {
 
 /// The e2e ledger named by the environment. Input: the raw `E2E_SPEND_DB` and
 /// `E2E_RUN_KEY`. Output: None when neither is set, the path and key when both
-/// are valid, or why not: exactly one set, an empty path, or a bad key.
+/// are valid, or why not: exactly one set, an empty or relative path, or a bad key.
 pub(crate) fn env_target(
     path: Option<std::ffi::OsString>,
     key: Option<std::ffi::OsString>,
@@ -71,6 +71,12 @@ pub(crate) fn env_target(
     };
     if path.is_empty() {
         return Err("E2E_SPEND_DB is empty".to_string());
+    }
+    if !std::path::Path::new(&path).is_absolute() {
+        return Err(format!(
+            "E2E_SPEND_DB must be an absolute path, got {}",
+            path.to_string_lossy()
+        ));
     }
     Ok(Some((std::path::PathBuf::from(path), run_key(key)?)))
 }
@@ -700,6 +706,17 @@ mod env_tests {
             let why = env_target(path, key).unwrap_err();
             assert!(
                 why.contains("E2E_SPEND_DB") && why.contains("E2E_RUN_KEY"),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_path_is_refused_naming_the_variable() {
+        for raw in ["spend.db", "./spend.db", "../x/spend.db"] {
+            let why = env_target(os(raw), os("run-1")).unwrap_err();
+            assert!(
+                why.contains("E2E_SPEND_DB") && why.contains("absolute") && why.contains(raw),
                 "{why}"
             );
         }
