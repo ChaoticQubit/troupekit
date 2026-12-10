@@ -166,6 +166,8 @@ jobs:
             exit "$code"
           fi
           cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
+      - name: xtask tests with the ledger
+        run: cargo test -p xtask --locked --features ledger
       - name: check every troupekit example
         run: cargo xtask no-warnings cargo check --locked -p troupekit --features knowledge --examples
 
@@ -547,7 +549,7 @@ jobs:
         run: |
           set -euo pipefail
           test -f gradle/verification-metadata.xml
-          ./gradlew --no-daemon :troupekit:testDebugUnitTest
+          ./gradlew --no-daemon :troupekit:testDebugUnitTest -PskipRealModel
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: always()
         with:

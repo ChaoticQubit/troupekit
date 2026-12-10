@@ -38,6 +38,9 @@ android {
         unitTests.all {
             it.systemProperty("troupekit.repo", repo.path)
             it.systemProperty("jna.library.path", repo.resolve("target/release").path)
+            if (project.hasProperty("skipRealModel")) {
+                it.filter.excludeTestsMatching("dev.troupekit.contract.RealModelTest")
+            }
         }
     }
 }

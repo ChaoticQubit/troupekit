@@ -188,4 +188,41 @@ mod tests {
             "the test job skips a release head into a release branch: {cond}"
         );
     }
+
+    fn ci_yml() -> String {
+        std::fs::read_to_string(crate::ci::repo_root().join(".github/workflows/ci.yml")).unwrap()
+    }
+
+    #[test]
+    fn the_test_job_runs_the_ledger_feature_xtask_tests() {
+        let text = ci_yml();
+        let job = text
+            .split("\n  test:\n")
+            .nth(1)
+            .and_then(|r| r.split("\n  ci-ok:").next())
+            .expect("test job");
+        assert!(
+            job.contains("cargo test -p xtask --locked --features ledger"),
+            "the PR test job skips the ledger-feature xtask tests"
+        );
+    }
+
+    #[test]
+    fn the_gradle_unit_run_excludes_the_paid_real_model_test() {
+        let text = ci_yml();
+        let line = text
+            .lines()
+            .find(|l| l.contains("testDebugUnitTest") && !l.contains("--tests"))
+            .expect("a plain gradle unit run");
+        assert!(
+            line.contains("-PskipRealModel"),
+            "the gradle unit run can reach RealModelTest: {line}"
+        );
+        let build = include_str!("../../../bindings/kotlin/troupekit/build.gradle.kts");
+        assert!(
+            build.contains("skipRealModel")
+                && build.contains("excludeTestsMatching(\"dev.troupekit.contract.RealModelTest\")"),
+            "the build file does not honor skipRealModel"
+        );
+    }
 }
