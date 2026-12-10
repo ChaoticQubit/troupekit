@@ -463,6 +463,9 @@ fn usage(u: &Value) -> Delta {
         let Some(tokens) = value.as_u64() else {
             continue;
         };
+        if !(key.starts_with("ttl_") && key.ends_with("_tokens")) {
+            continue;
+        }
         let slot = if key == "ttl_30m_tokens" {
             &mut short_write
         } else {
