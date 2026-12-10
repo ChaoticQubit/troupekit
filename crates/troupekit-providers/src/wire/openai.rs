@@ -155,10 +155,10 @@ impl StreamDecoder {
     /// Returns the error an error chunk carries, or a [`ProviderError`] of
     /// kind `Decode` for a malformed chunk.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
+        self.output_started |= !tokenless(data);
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
             return Err(error_object(err));
         }
-        self.output_started |= !tokenless(data);
         let mut out = Vec::new();
         if let Some(choice) = data.pointer("/choices/0") {
             let delta = &choice["delta"];
@@ -200,8 +200,9 @@ impl StreamDecoder {
 
 /// The few chunks that carry no generated tokens: no choices (a usage-only
 /// chunk), or choices whose delta holds only a role, an empty content or a
-/// null refusal. Any other choice or delta field, such as
-/// `reasoning_content`, may carry output.
+/// null refusal, and whose `logprobs` and `content_filter_results` hold no
+/// value. Any other choice or delta field, such as `reasoning_content`, may
+/// carry output.
 fn tokenless(data: &Value) -> bool {
     let Some(choices) = data.get("choices") else {
         return true;
@@ -218,6 +219,9 @@ fn tokenless(data: &Value) -> bool {
                 )
             })
         });
+        let metadata = ["logprobs", "content_filter_results"]
+            .iter()
+            .all(|k| choice.get(k).is_none_or(super::blank));
         let delta = match choice.get("delta") {
             None => true,
             Some(d) => d.as_object().is_some_and(|o| {
@@ -229,7 +233,7 @@ fn tokenless(data: &Value) -> bool {
                 })
             }),
         };
-        known && delta
+        known && metadata && delta
     })
 }
 
