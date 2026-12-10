@@ -1199,3 +1199,61 @@ async fn a_team_refuses_a_member_persona_that_turns_on_its_own_tracing() {
         .await
         .expect("a member persona without trace keys builds");
 }
+
+/// A later `members` or `manages` call with another mode than the first is
+/// refused at build, not silently applied; the same mode twice joins the
+/// lists.
+#[tokio::test]
+async fn a_second_different_team_mode_is_refused() {
+    let desk = || team_agent("desk", delegate_then_answer());
+    let members = |names: [&str; 1]| names.map(|n| team_agent(n, echo_model()));
+    let err = desk()
+        .members(members(["a"]), TeamMode::Route)
+        .members(members(["b"]), TeamMode::Collaborate)
+        .build()
+        .await
+        .expect_err("two team modes built");
+    let message = team_config(err);
+    assert!(
+        message.contains("route") && message.contains("collaborate"),
+        "{message}"
+    );
+    let err = desk()
+        .members(members(["a"]), TeamMode::Route)
+        .manages(members(["b"]))
+        .build()
+        .await
+        .expect_err("members then manages built");
+    assert!(team_config(err).contains("coordinate"));
+    desk()
+        .members(members(["a"]), TeamMode::Collaborate)
+        .members(members(["b"]), TeamMode::Collaborate)
+        .build()
+        .await
+        .expect("the same mode twice builds");
+}
+
+fn fan(depth: u32, width: u32, name: &str) -> Agent {
+    let agent = team_agent(name, echo_model());
+    if depth == 0 {
+        return agent;
+    }
+    (0..width).fold(agent, |a, i| {
+        a.agent_tool(fan(depth - 1, width, &format!("{name}-{i}")))
+    })
+}
+
+/// Member builds are capped across the whole tree, not only per leader.
+#[tokio::test]
+async fn member_builds_are_capped_across_the_tree() {
+    let err = fan(3, 7, "root")
+        .build()
+        .await
+        .expect_err("a tree of 399 members built");
+    let message = team_config(err);
+    assert!(message.contains("member agents"), "{message}");
+    fan(3, 3, "root")
+        .build()
+        .await
+        .expect("a tree of 39 members builds");
+}
