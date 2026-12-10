@@ -1,6 +1,6 @@
 //! `cargo xtask e2e-ledger` (built with `--features ledger`): prints the
 //! e2e run's spend in micro-dollars, read from the usage_total row keyed
-//! $E2E_RUN_KEY in the SQLite file $E2E_SPEND_DB plus the live holds on that
+//! $E2E_RUN_KEY in the SQLite file $E2E_SPEND_DB plus the unreleased holds on that
 //! key; 0 when the file is missing. The e2e workflow feeds it to the results
 //! file. It takes no arguments.
 
