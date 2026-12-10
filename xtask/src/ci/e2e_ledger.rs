@@ -306,7 +306,7 @@ mod tests {
     fn settle_hold(path: &std::path::Path) -> Result<i64, String> {
         let db = rusqlite::Connection::open(path).unwrap();
         db.execute_batch(
-            "update usage_total set cost_usd_micros = 1100; delete from usage_hold_key; delete from usage_hold;",
+            "update usage_total set cost_usd_micros = 2000; delete from usage_hold_key; delete from usage_hold;",
         )
         .unwrap();
         Ok(HOLD_EXPIRES_MS + 1)
@@ -330,7 +330,7 @@ mod tests {
         let path = dir.path().join("spend.db");
         held_db(&path);
         let p = path.clone();
-        assert_eq!(total_at(&path, "run-1", move || settle_hold(&p)), Ok(1_100));
+        assert_eq!(total_at(&path, "run-1", move || settle_hold(&p)), Ok(2_000));
     }
 
     #[test]
