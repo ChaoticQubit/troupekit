@@ -188,4 +188,68 @@ mod tests {
             "the test job skips a release head into a release branch: {cond}"
         );
     }
+
+    fn ci_yml() -> String {
+        std::fs::read_to_string(crate::ci::repo_root().join(".github/workflows/ci.yml")).unwrap()
+    }
+
+    #[test]
+    fn the_test_job_runs_the_ledger_feature_xtask_tests() {
+        let text = ci_yml();
+        let job = text
+            .split("\n  test:\n")
+            .nth(1)
+            .and_then(|r| r.split("\n  ci-ok:").next())
+            .expect("test job");
+        assert!(
+            job.contains("cargo test -p xtask --locked --features ledger"),
+            "the PR test job skips the ledger-feature xtask tests"
+        );
+    }
+
+    fn declares_class(dir: &std::path::Path, package: &str, class: &str) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        entries.flatten().any(|entry| {
+            let path = entry.path();
+            if path.is_dir() {
+                return declares_class(&path, package, class);
+            }
+            std::fs::read_to_string(&path).is_ok_and(|text| {
+                path.extension().is_some_and(|e| e == "kt")
+                    && text
+                        .lines()
+                        .any(|l| l.trim() == format!("package {package}"))
+                    && text.contains(&format!("class {class}"))
+            })
+        })
+    }
+
+    #[test]
+    fn the_gradle_unit_run_excludes_the_paid_real_model_test() {
+        let text = ci_yml();
+        let line = text
+            .lines()
+            .find(|l| l.contains("testDebugUnitTest") && !l.contains("--tests"))
+            .expect("a plain gradle unit run");
+        assert!(
+            line.contains("-PskipRealModel"),
+            "the gradle unit run can reach RealModelTest: {line}"
+        );
+        let build = include_str!("../../../bindings/kotlin/troupekit/build.gradle.kts");
+        let fqcn = build
+            .split("excludeTestsMatching(\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("the build file does not honor skipRealModel");
+        assert!(build.contains("skipRealModel"), "skipRealModel is not read");
+        let (package, class) = fqcn.rsplit_once('.').expect("a qualified test class");
+        let root = crate::ci::repo_root().join("bindings/kotlin/troupekit/src");
+        assert!(
+            declares_class(&root, package, class),
+            "no Kotlin file under {} declares {fqcn}; the exclusion filters nothing",
+            root.display()
+        );
+    }
 }

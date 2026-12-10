@@ -696,7 +696,10 @@ impl LocalModel for LlamaModel {
                     span.record("peak_ram_bytes", b);
                 }
             }
-            Err(e) => span.fail(e.to_string()),
+            Err(e) => {
+                span.fail("local generate failed");
+                span.record("error", troupekit_trace::content(e.to_string()));
+            }
         }
         result
     }
@@ -711,7 +714,10 @@ impl LocalModel for LlamaModel {
         let result = self.score_inner(tokens);
         match &result {
             Ok(sum) => span.record("logprob_sum", *sum),
-            Err(e) => span.fail(e.to_string()),
+            Err(e) => {
+                span.fail("local score failed");
+                span.record("error", troupekit_trace::content(e.to_string()));
+            }
         }
         result
     }

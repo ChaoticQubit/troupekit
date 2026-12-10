@@ -2826,7 +2826,8 @@ impl AgentRun {
         let handle = match io.model(&selector).await {
             Ok(h) => h,
             Err(e) => {
-                span.fail(e.to_string());
+                span.fail("judge model unavailable");
+                span.record("error", content(e.to_string()));
                 return Err(self.fail(format!("judge: {e}")));
             }
         };
