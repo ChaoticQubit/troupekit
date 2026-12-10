@@ -1494,3 +1494,33 @@ async fn a_stream_that_fails_after_awkward_output_shapes_is_billed_the_bound() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// An error chunk that repeats the folded counts and adds cache reads must
+/// not lower the bill: reads are billed below input, so the merge keeps the
+/// smaller read count. Input: none. Output: none.
+#[tokio::test]
+async fn a_stream_error_that_reports_cache_reads_never_lowers_the_bill() {
+    use serde_json::json;
+    use troupekit_providers::catalog::Price;
+    let price = Price {
+        input_usd_micros_per_mtok: 3_000_000,
+        output_usd_micros_per_mtok: 15_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: Some(300_000),
+        cache_write_usd_micros_per_mtok: None,
+    };
+    let req = CompletionRequest::user("hi", 10);
+    let events = [
+        json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":9}}),
+        json!({"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":1000,"completion_tokens":9,"prompt_tokens_details":{"cached_tokens":1000}}}),
+    ];
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    let (model, _) = scripted_model(Protocol::OpenAi, vec![Scripted::chunked(&body, 16)]);
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(price.cost_usd_micros(&failed.usage), 3135);
+}
