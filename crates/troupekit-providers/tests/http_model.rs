@@ -935,3 +935,31 @@ async fn a_key_that_re_forms_across_the_marker_is_redacted_without_panic() {
         assert!(err.message.contains("[redacted]"), "{}", err.message);
     }
 }
+
+#[tokio::test]
+async fn a_declared_error_body_with_unreadable_usage_is_billed_the_bound() {
+    let req = CompletionRequest::user("hi", 10);
+    let cases = [
+        (
+            Protocol::OpenAi,
+            r#"{"error":{"message":"boom","type":"server_error"},"usage":{}}"#,
+        ),
+        (
+            Protocol::Anthropic,
+            r#"{"type":"error","error":{"type":"overloaded_error","message":"boom"},"usage":{}}"#,
+        ),
+        (
+            Protocol::Gemini,
+            r#"{"error":{"code":503,"message":"boom","status":"UNAVAILABLE"},"usageMetadata":{}}"#,
+        ),
+    ];
+    for (protocol, body) in cases {
+        let (model, _) = scripted_model(protocol, vec![Scripted::body(200, body)]);
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(
+            (failed.usage.input_tokens, failed.usage.output_tokens),
+            (req.max_input_tokens(), 10),
+            "{protocol:?}: unreadable usage was billed zero"
+        );
+    }
+}
