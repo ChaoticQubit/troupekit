@@ -261,6 +261,7 @@ pub struct StreamDecoder {
     error_usage: Option<Delta>,
     error_usage_unreadable: bool,
     reasoning_started: bool,
+    pub(crate) final_usage: bool,
 }
 
 impl StreamDecoder {
@@ -329,21 +330,24 @@ impl StreamDecoder {
                 }
             }
             "response.completed" => {
+                self.final_usage = true;
                 out.push(usage(&data["response"]["usage"]));
                 out.push(Delta::Stop {
                     reason: StopReason::EndTurn,
                 });
             }
             "response.incomplete" => {
+                self.final_usage = true;
                 out.push(usage(&data["response"]["usage"]));
                 out.push(Delta::Stop {
                     reason: incomplete_stop(&data["response"]),
                 });
             }
             "response.failed" => {
+                self.final_usage = true;
                 let reported = usage(&data["response"]["usage"]);
                 self.error_usage_unreadable =
-                    !data["response"]["usage"].is_null() && !super::has_counts(&reported);
+                    !data["response"]["usage"].is_null() && !super::usage_complete(&reported);
                 self.error_usage = Some(reported);
                 return Err(provider_error(&data["response"]["error"]));
             }
