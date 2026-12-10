@@ -14,6 +14,7 @@ import troupekit
 
 KEY_ENV = "ANTHROPIC_API_KEY"
 EVENTS_MAX = 10_000
+LEDGER_CAP_USD_MICROS = 5_000_000
 PERSONA = """
 name = "greeter"
 display_name = "Greeter"
@@ -68,12 +69,29 @@ def need_key(feature, test, line, started):
     pytest.skip(f"SKIP anthropic: {KEY_ENV} is not set")
 
 
+def capped(builder):
+    """Records every call of the agent in the shared e2e spend ledger.
+
+    Input: an agent builder. Output: the builder with the ledger attached
+    at the 5 USD e2e cap. Fails, never skips, when a model key is set and
+    E2E_SPEND_DB or E2E_RUN_KEY is missing or empty; without a key it
+    returns the builder, as nothing can spend.
+    """
+    if not os.environ.get(KEY_ENV, "").strip():
+        return builder
+    path = os.environ.get("E2E_SPEND_DB", "").strip()
+    run_key = os.environ.get("E2E_RUN_KEY", "").strip()
+    if not path or not run_key:
+        pytest.fail("E2E_SPEND_DB and E2E_RUN_KEY are required with a model key: a paid run must record in the e2e ledger")
+    return builder.spend_ledger(path, run_key, LEDGER_CAP_USD_MICROS)
+
+
 def greeter():
     """Builds the persona agent a Python user writes, keyed from the env.
 
     Input: none. Output: a built `AgentHandle`.
     """
-    return troupekit.AgentBuilder.from_toml(PERSONA).api_key_env(KEY_ENV).build()
+    return capped(troupekit.AgentBuilder.from_toml(PERSONA).api_key_env(KEY_ENV)).build()
 
 
 def test_python_agent_answers_from_the_real_model():
@@ -183,7 +201,7 @@ def test_python_run_budget_pauses_after_real_spend():
     need_key("bindings.python.budget", test, line, started)
     try:
         tool = HintTool()
-        agent = troupekit.AgentBuilder.from_toml(HUNTER).api_key_env(KEY_ENV).tool(tool).build()
+        agent = capped(troupekit.AgentBuilder.from_toml(HUNTER).api_key_env(KEY_ENV)).tool(tool).build()
         with pytest.raises(troupekit.TroupekitError) as excinfo:
             agent.run("Start the hunt.")
         assert excinfo.value.code == 12, excinfo.value.message
@@ -223,8 +241,7 @@ async def cancel_resume_after_first_call(database, tool):
     from troupekit import aio
 
     agent = await (
-        aio.AgentBuilder.from_toml(ROAMER)
-        .api_key_env(KEY_ENV)
+        capped(aio.AgentBuilder.from_toml(ROAMER).api_key_env(KEY_ENV))
         .sqlite(str(database))
         .tool(tool)
         .build()
@@ -327,8 +344,7 @@ def keeper(database, tool):
     Output: a built `AgentHandle`.
     """
     return (
-        troupekit.AgentBuilder.from_toml(KEEPER)
-        .api_key_env(KEY_ENV)
+        capped(troupekit.AgentBuilder.from_toml(KEEPER).api_key_env(KEY_ENV))
         .sqlite(str(database))
         .lease_ms(1_000)
         .tool(tool)
@@ -403,6 +419,49 @@ def test_python_killed_run_resumes_in_a_new_process(tmp_path):
         record("bindings.python.durable", test, line, "fail", started)
         raise
     record("bindings.python.durable", test, line, "pass", started)
+
+
+def test_support_refuses_a_keyed_run_without_the_shared_ledger(monkeypatch):
+    """A model key without the e2e ledger variables fails, never spends.
+
+    Input: a dummy key and no E2E_SPEND_DB or E2E_RUN_KEY. Output: passes
+    when `capped` fails the test before any call is made.
+    """
+    monkeypatch.setenv(KEY_ENV, "dummy")
+    for name in ("E2E_SPEND_DB", "E2E_RUN_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    for db, run_key in (("", ""), ("/tmp/x.db", ""), ("", "run-1"), ("  ", "run-1")):
+        monkeypatch.setenv("E2E_SPEND_DB", db)
+        monkeypatch.setenv("E2E_RUN_KEY", run_key)
+        with pytest.raises(pytest.fail.Exception):
+            capped(troupekit.AgentBuilder.from_toml(PERSONA))
+
+
+def test_support_attaches_the_shared_ledger_cap(monkeypatch, tmp_path):
+    """A keyed run with the e2e variables builds against the shared ledger.
+
+    Input: a dummy key and a ledger file. Output: passes when the agent
+    builds and the ledger file exists, so no call can spend outside it.
+    """
+    database = tmp_path / "spend.db"
+    monkeypatch.setenv(KEY_ENV, "dummy")
+    monkeypatch.setenv("E2E_SPEND_DB", str(database))
+    monkeypatch.setenv("E2E_RUN_KEY", "run-1")
+    capped(troupekit.AgentBuilder.from_toml(PERSONA).api_key_env(KEY_ENV)).build()
+    assert database.exists()
+
+
+def test_support_leaves_a_keyless_run_alone(monkeypatch):
+    """Without a model key nothing can spend, so no ledger is required.
+
+    Input: no key and no ledger variables. Output: passes when `capped`
+    returns the builder it was given.
+    """
+    monkeypatch.delenv(KEY_ENV, raising=False)
+    for name in ("E2E_SPEND_DB", "E2E_RUN_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    builder = capped(troupekit.AgentBuilder.from_toml(PERSONA))
+    assert capped(builder) is builder
 
 
 if __name__ == "__main__" and len(sys.argv) == 5 and sys.argv[1] == "keeper-worker":
