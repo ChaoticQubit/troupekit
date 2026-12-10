@@ -118,7 +118,7 @@ final class KillResumeRealTests: XCTestCase {
             let worker = Process()
             worker.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
             worker.arguments = [
-                "xctest", "-XCTest", "TroupekitTests.KillResumeRealTests/testKeeperWorker",
+                "xctest", "-XCTest", "TroupekitRealTests.KillResumeRealTests/testKeeperWorker",
                 Bundle(for: KillResumeRealTests.self).bundlePath,
             ]
             var env = ProcessInfo.processInfo.environment
