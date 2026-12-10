@@ -957,6 +957,38 @@ async fn a_unary_failed_body_with_output_and_no_usage_is_billed_the_bound() {
 }
 
 #[tokio::test]
+async fn only_transient_error_codes_are_retryable() {
+    let cases = [
+        ("server_error", ProviderErrorKind::Server),
+        ("vector_store_timeout", ProviderErrorKind::Server),
+        ("rate_limit_exceeded", ProviderErrorKind::RateLimited),
+        (
+            "image_content_policy_violation",
+            ProviderErrorKind::BadRequest,
+        ),
+        ("data_residency_mismatch", ProviderErrorKind::BadRequest),
+        ("invalid_prompt", ProviderErrorKind::BadRequest),
+        ("", ProviderErrorKind::Server),
+    ];
+    for (code, kind) in cases {
+        let event = json!({"type": "error", "code": code, "message": "m"});
+        let failed = json!({"type": "response.failed",
+            "response": {"status": "failed", "error": {"code": code, "message": "m"}}});
+        for terminal in [event, failed] {
+            let (model, _) = scripted_model(
+                Protocol::OpenAiResponses,
+                vec![Scripted::chunked(&sse(&[terminal]), 16)],
+            );
+            let err = model
+                .stream_billed(&CompletionRequest::user("hi", 10), &mut |_: &Delta| {})
+                .await
+                .unwrap_err();
+            assert_eq!(err.error.kind, kind, "code {code:?}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn an_error_event_ends_the_stream_with_its_code_and_message() {
     let (model, _) = scripted_model(
         Protocol::OpenAiResponses,
