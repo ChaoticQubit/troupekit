@@ -73,9 +73,11 @@ pub trait Model: Send + Sync {
     /// Reports whether a failed call can carry billable usage, as an HTTP
     /// call cut after the provider started work does.
     ///
-    /// A route reserves a try for a free target that reports true, since a
-    /// re-pricing parent can bill that usage. A model that runs on the
-    /// device returns false. Default true.
+    /// A route with no billing target reserves nothing for a free target
+    /// that reports false, as a model that runs on the device does. A route
+    /// with a billing target reserves a try for every target, since a
+    /// re-pricing parent bills a free target's reply together with the
+    /// failed tries before it. Default true.
     fn failures_carry_usage(&self) -> bool {
         true
     }

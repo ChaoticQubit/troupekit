@@ -1651,8 +1651,8 @@ fn a_routed_view_reports_the_extra_calls_of_the_targets_it_reaches() {
         .unwrap();
     assert_eq!(
         model.extra_calls(&req()),
-        1,
-        "a routed call was budgeted as one call"
+        2,
+        "the cloud target's two calls and the free local target's reply"
     );
     let extra: Vec<(String, u32)> = model
         .views("r")
@@ -1662,7 +1662,7 @@ fn a_routed_view_reports_the_extra_calls_of_the_targets_it_reaches() {
     assert_eq!(
         extra,
         [
-            ("r".to_owned(), 1),
+            ("r".to_owned(), 2),
             ("r:private".to_owned(), 0),
             ("r:small".to_owned(), 0),
             ("r:large".to_owned(), 1),
@@ -1712,7 +1712,7 @@ impl Model for ZeroFailures {
 }
 
 #[test]
-fn a_route_with_a_free_local_target_reserves_no_extra_try() {
+fn a_route_reserves_the_free_local_target_a_cloud_failure_can_move_the_call_to() {
     let (local, _) = scripted("local", vec![]);
     let (cloud, _) = scripted("cloud", vec![]);
     let model = RoutedModel::builder(pair_policy(""))
@@ -1723,8 +1723,8 @@ fn a_route_with_a_free_local_target_reserves_no_extra_try() {
     assert!(model.failures_carry_usage(), "the cloud target's can");
     assert_eq!(
         model.extra_calls(&req()),
-        0,
-        "a device failure bills nothing, so only the cloud try is reserved"
+        1,
+        "a cloud failure's spend joins the local reply's usage, which a parent prices, so the local try is reserved"
     );
 }
 
