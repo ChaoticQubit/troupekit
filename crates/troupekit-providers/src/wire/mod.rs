@@ -213,34 +213,35 @@ pub(crate) fn body_usage(protocol: Protocol, body: &Value) -> Delta {
 }
 
 /// Reports whether a whole reply `body` of `protocol` may have been billed
-/// though it reports no readable usage: it carries output content, or its
-/// usage object is present but yields no count (partial or malformed). A
-/// declared error with no usage and neither of these is free; any other is
-/// billed the bound.
+/// though it reports no complete usage: it carries output content, or its
+/// usage object is present but misses the input or the output count
+/// (partial or malformed). A declared error with no usage and no output is
+/// free, one with complete usage is billed that usage, any other is billed
+/// the bound.
 pub(crate) fn body_may_be_billed(protocol: Protocol, body: &Value) -> bool {
     let key = match protocol {
         Protocol::Gemini => "usageMetadata",
         _ => "usage",
     };
     let present = body.get(key).is_some_and(|u| !u.is_null());
-    let unreadable = present && !has_counts(&body_usage(protocol, body));
+    let partial = present && !usage_complete(&body_usage(protocol, body));
     let output = match protocol {
         Protocol::OpenAiResponses => openai_responses::body_has_output(body),
         _ => false,
     };
-    output || unreadable
+    output || partial
 }
 
-/// Reports whether a usage `delta` carries at least one count.
-pub(crate) fn has_counts(delta: &Delta) -> bool {
-    !matches!(
+/// Reports whether a usage `delta` carries both the input and the output
+/// count, the one rule every protocol shares for billing a declared error
+/// exactly. A delta missing either is partial and bills the bound.
+pub(crate) fn usage_complete(delta: &Delta) -> bool {
+    matches!(
         delta,
         Delta::Usage {
-            input_tokens: None,
-            output_tokens: None,
-            cache_read_tokens: None,
-            cache_write_tokens: None,
-            cache_write_1h_tokens: None,
+            input_tokens: Some(_),
+            output_tokens: Some(_),
+            ..
         }
     )
 }
@@ -314,6 +315,20 @@ impl Decoder {
         match self {
             Decoder::OpenAiResponses(d) => d.may_be_billed(),
             _ => false,
+        }
+    }
+
+    /// Reports whether the usage the stream reported is the protocol's
+    /// final tally: Anthropic `message_delta` usage, the Chat usage after
+    /// the finish chunk, Gemini usage once a `finishReason` came, a
+    /// Responses terminal event. Earlier usage is provisional and a failed
+    /// stream that sent content after it bills the bound.
+    pub(crate) fn usage_final(&self) -> bool {
+        match self {
+            Decoder::Anthropic(d) => d.final_usage,
+            Decoder::OpenAi(d) => d.final_usage,
+            Decoder::Gemini(d) => d.final_usage,
+            Decoder::OpenAiResponses(d) => d.final_usage,
         }
     }
 

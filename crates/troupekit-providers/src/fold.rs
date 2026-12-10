@@ -34,6 +34,7 @@ pub struct Fold {
     hosted: BTreeMap<u32, (usize, String)>,
     reasoning: BTreeMap<u32, usize>,
     usage: Usage,
+    counted: (bool, bool),
     stop: Option<StopReason>,
 }
 
@@ -128,6 +129,8 @@ impl Fold {
                 cache_write_tokens,
                 cache_write_1h_tokens,
             } => {
+                self.counted.0 |= input_tokens.is_some();
+                self.counted.1 |= output_tokens.is_some();
                 let u = &mut self.usage;
                 for (slot, value) in [
                     (&mut u.input_tokens, input_tokens),
@@ -169,6 +172,13 @@ impl Fold {
         }
     }
 
+    /// Reports whether usage deltas have set both the input and the output
+    /// count, so the totals are complete and a failed reply is billed them
+    /// exactly; a fold missing either bills the bound.
+    pub(crate) fn usage_complete(&self) -> bool {
+        self.counted.0 && self.counted.1
+    }
+
     /// Reports whether any content part (text, tool call, hosted block or
     /// reasoning) was pushed, so output reached the caller.
     pub(crate) fn has_content(&self) -> bool {
@@ -198,6 +208,7 @@ impl Fold {
             hosted,
             reasoning: _,
             usage,
+            counted: _,
             stop,
         } = self;
         let Some(mut stop) = stop else {

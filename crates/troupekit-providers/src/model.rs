@@ -530,8 +530,8 @@ impl HttpModel {
             .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
         let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
             let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
-            let unbilled = usage == Usage::default()
-                && wire::body_may_be_billed(self.endpoint.protocol, &value);
+            let complete = wire::usage_complete(&wire::body_usage(self.endpoint.protocol, &value));
+            let unbilled = !complete && wire::body_may_be_billed(self.endpoint.protocol, &value);
             if declared(&error) && !unbilled {
                 FailedCall { error, usage }
             } else {
@@ -599,11 +599,14 @@ impl HttpModel {
         .await;
         let usage = match &read {
             Ok(()) if fold.stopped() => self.whole(req, fold.usage()),
-            Err(StreamError { declared: true, .. }) if fold.usage() != Usage::default() => {
+            Err(StreamError { declared: true, .. })
+                if fold.usage_complete()
+                    && (decoder.usage_final() || !output_started(&fold, &decoder)) =>
+            {
                 fold.usage()
             }
             Err(StreamError { declared: true, .. })
-                if !fold.has_content() && !decoder.may_be_billed() =>
+                if fold.usage() == Usage::default() && !output_started(&fold, &decoder) =>
             {
                 fold.usage()
             }
@@ -614,6 +617,12 @@ impl HttpModel {
             .map(|reply| self.billed(req, reply))
             .map_err(|error| FailedCall { error, usage })
     }
+}
+
+/// Reports whether output reached the caller or began on the provider's
+/// side, so a stream that fails now may have been billed for it.
+fn output_started(fold: &Fold, decoder: &Decoder) -> bool {
+    fold.has_content() || decoder.may_be_billed()
 }
 
 /// An error that ended an accepted stream. `declared` is true only for an
