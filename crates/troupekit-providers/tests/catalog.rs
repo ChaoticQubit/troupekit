@@ -1,5 +1,5 @@
 use troupekit_core::event::Usage;
-use troupekit_providers::catalog::{CacheWritePrice, Catalog, CatalogError, Price};
+use troupekit_providers::catalog::{CacheWritePrice, Catalog, CatalogError, ModelSpec, Price};
 use troupekit_providers::wire::{AuthStyle, MaxTokensField, Protocol, SchemaMode};
 
 const CATALOG: &str = troupekit_providers::BUILTIN_CATALOG;
@@ -556,7 +556,7 @@ fn a_long_write_rate_below_the_input_rate_is_refused() {
     for permille in [0, 1, 999] {
         let err = Catalog::load(&long_write_model(permille)).unwrap_err();
         assert!(
-            matches!(&err, CatalogError::Invalid(m) if m.contains("cache_write_long_input_permille")),
+            err.to_string().contains("cache_write_long_input_permille"),
             "{permille}: {err}"
         );
     }
@@ -598,5 +598,15 @@ fn the_cache_write_price_refuses_a_long_rate_below_the_input_rate() {
             serde_json::from_str::<CacheWritePrice>(&text).is_err(),
             "{permille}"
         );
+    }
+}
+
+#[test]
+fn a_model_row_with_a_long_write_rate_below_the_input_rate_does_not_deserialize() {
+    for permille in [0, 999] {
+        let text = format!(
+            "id = \"m\"\ncontext_window = 1000\ninput_usd_micros_per_mtok = 1\noutput_usd_micros_per_mtok = 1\nprice_verified = true\ncache_write_usd_micros_per_mtok = 1\ncache_write_long_input_permille = {permille}"
+        );
+        assert!(toml::from_str::<ModelSpec>(&text).is_err(), "{permille}");
     }
 }

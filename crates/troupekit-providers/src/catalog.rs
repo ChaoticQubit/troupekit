@@ -67,6 +67,52 @@ pub struct CacheWritePrice {
 
 const MIN_LONG_WRITE_PERMILLE: u64 = 1000;
 
+/// A long cache write rate as a multiple of the input rate in thousandths,
+/// never below 1000.
+///
+/// The only way to build one is [`LongWritePermille::new`] or
+/// deserialization, both of which refuse a multiple that would bill a long
+/// write under plain input, so a [`ModelSpec`] cannot hold an invalid one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct LongWritePermille(u64);
+
+impl LongWritePermille {
+    /// Checks a multiple in thousandths of the input rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message to show when the multiple is below 1000.
+    pub fn new(permille: u64) -> Result<Self, String> {
+        if permille < MIN_LONG_WRITE_PERMILLE {
+            return Err(format!(
+                "cache_write_long_input_permille {permille} is below {MIN_LONG_WRITE_PERMILLE}, \
+                 which would bill a long cache write under plain input"
+            ));
+        }
+        Ok(Self(permille))
+    }
+
+    /// The multiple in thousandths.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for LongWritePermille {
+    type Error = String;
+
+    fn try_from(permille: u64) -> Result<Self, String> {
+        Self::new(permille)
+    }
+}
+
+impl From<LongWritePermille> for u64 {
+    fn from(permille: LongWritePermille) -> u64 {
+        permille.0
+    }
+}
+
 impl CacheWritePrice {
     /// Builds a price from the short-lived rate and an optional long-lived
     /// multiple of the input rate in thousandths.
@@ -75,14 +121,9 @@ impl CacheWritePrice {
     ///
     /// Returns the message to show when the multiple is below 1000.
     pub fn new(usd_micros_per_mtok: u64, long_input_permille: Option<u64>) -> Result<Self, String> {
-        if let Some(permille) = long_input_permille
-            && permille < MIN_LONG_WRITE_PERMILLE
-        {
-            return Err(format!(
-                "cache_write_long_input_permille {permille} is below {MIN_LONG_WRITE_PERMILLE}, \
-                 which would bill a long cache write under plain input"
-            ));
-        }
+        let long_input_permille = long_input_permille
+            .map(|permille| LongWritePermille::new(permille).map(LongWritePermille::get))
+            .transpose()?;
         Ok(Self {
             usd_micros_per_mtok,
             long_input_permille,
@@ -336,7 +377,7 @@ pub struct ModelSpec {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_usd_micros_per_mtok: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_long_input_permille: Option<u64>,
+    pub cache_write_long_input_permille: Option<LongWritePermille>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_reasoning_effort: Option<ReasoningEffort>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,8 +400,10 @@ impl ModelSpec {
             search_usd_micros: 0,
             cache_read_usd_micros_per_mtok: self.cache_read_usd_micros_per_mtok,
             cache_write_usd_micros_per_mtok: self.cache_write_usd_micros_per_mtok.map(|rate| {
-                CacheWritePrice::new(rate, self.cache_write_long_input_permille)
-                    .unwrap_or_else(|_| rate.into())
+                CacheWritePrice {
+                    usd_micros_per_mtok: rate,
+                    long_input_permille: self.cache_write_long_input_permille.map(|p| p.get()),
+                }
             }),
         }
     }
@@ -807,11 +850,6 @@ impl Catalog {
                         "vendor {} model {} sets cache_write_long_input_permille without a cache write price",
                         v.id, m.id
                     ));
-                }
-                if let Some(rate) = m.cache_write_usd_micros_per_mtok
-                    && let Err(why) = CacheWritePrice::new(rate, m.cache_write_long_input_permille)
-                {
-                    return invalid(format!("vendor {} model {}: {why}", v.id, m.id));
                 }
                 if !chat && m.api.is_some() {
                     return invalid(format!(
