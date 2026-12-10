@@ -668,6 +668,8 @@ fileprivate struct FfiConverterData: FfiConverterRustBuffer {
  */
 public protocol AgentBuilderProtocol: AnyObject, Sendable {
     
+    func agentTool(member: AgentBuilder)  -> AgentBuilder
+    
     /**
      * Sets the vendor API key. It is held as a secret and never appears
      * in a handle, record, debug text or error.
@@ -702,6 +704,8 @@ public protocol AgentBuilderProtocol: AnyObject, Sendable {
      */
     func catalogToml(text: String)  -> AgentBuilder
     
+    func delegates(coworkers: [AgentBuilder])  -> AgentBuilder
+    
     /**
      * Sets the name the agent introduces itself by.
      * Defaults to the builder name.
@@ -719,6 +723,8 @@ public protocol AgentBuilderProtocol: AnyObject, Sendable {
      * Has a neutral default.
      */
     func goal(text: String)  -> AgentBuilder
+    
+    func handoffs(agents: [AgentBuilder])  -> AgentBuilder
     
     /**
      * Runs the agent on a model the host provides, such as the phone's
@@ -764,6 +770,10 @@ public protocol AgentBuilderProtocol: AnyObject, Sendable {
      */
     func laws(path: String)  -> AgentBuilder
     
+    func leaseMs(leaseMs: UInt64)  -> AgentBuilder
+    
+    func manages(members: [AgentBuilder])  -> AgentBuilder
+    
     /**
      * Caps the tokens of one model reply.
      * Zero is refused at build.
@@ -775,6 +785,8 @@ public protocol AgentBuilderProtocol: AnyObject, Sendable {
      * Zero or a value over the engine bound is refused at build.
      */
     func maxTurns(turns: UInt32)  -> AgentBuilder
+    
+    func members(members: [AgentBuilder], mode: TeamMode)  -> AgentBuilder
     
     /**
      * Gives the agent fact memory for the user and session of `config`,
@@ -806,6 +818,8 @@ public protocol AgentBuilderProtocol: AnyObject, Sendable {
      * `resume_for` are refused.
      */
     func sqlite(path: String)  -> AgentBuilder
+    
+    func sqliteWith(path: String, options: SqliteOptions, key: StoreKey?)  -> AgentBuilder
     
     /**
      * Adds a host tool the model may call.
@@ -945,6 +959,16 @@ public static func fromTomlFile(path: String) -> AgentBuilder  {
     
 
     
+open func agentTool(member: AgentBuilder) -> AgentBuilder  {
+    return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_agentbuilder_agent_tool(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeAgentBuilder_lower(member),uniffiCallStatus
+    )
+})
+}
+    
     /**
      * Sets the vendor API key. It is held as a secret and never appears
      * in a handle, record, debug text or error.
@@ -1025,6 +1049,16 @@ open func catalogToml(text: String) -> AgentBuilder  {
 })
 }
     
+open func delegates(coworkers: [AgentBuilder]) -> AgentBuilder  {
+    return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_agentbuilder_delegates(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeAgentBuilder.lower(coworkers),uniffiCallStatus
+    )
+})
+}
+    
     /**
      * Sets the name the agent introduces itself by.
      * Defaults to the builder name.
@@ -1063,6 +1097,16 @@ open func goal(text: String) -> AgentBuilder  {
     uniffi_troupekit_ffi_fn_method_agentbuilder_goal(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+    
+open func handoffs(agents: [AgentBuilder]) -> AgentBuilder  {
+    return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_agentbuilder_handoffs(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeAgentBuilder.lower(agents),uniffiCallStatus
     )
 })
 }
@@ -1170,6 +1214,26 @@ open func laws(path: String) -> AgentBuilder  {
 })
 }
     
+open func leaseMs(leaseMs: UInt64) -> AgentBuilder  {
+    return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_agentbuilder_lease_ms(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(leaseMs),uniffiCallStatus
+    )
+})
+}
+    
+open func manages(members: [AgentBuilder]) -> AgentBuilder  {
+    return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_agentbuilder_manages(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeAgentBuilder.lower(members),uniffiCallStatus
+    )
+})
+}
+    
     /**
      * Caps the tokens of one model reply.
      * Zero is refused at build.
@@ -1194,6 +1258,17 @@ open func maxTurns(turns: UInt32) -> AgentBuilder  {
     uniffi_troupekit_ffi_fn_method_agentbuilder_max_turns(
             self.uniffiCloneHandle(),
         FfiConverterUInt32.lower(turns),uniffiCallStatus
+    )
+})
+}
+    
+open func members(members: [AgentBuilder], mode: TeamMode) -> AgentBuilder  {
+    return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_agentbuilder_members(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceTypeAgentBuilder.lower(members),
+        FfiConverterTypeTeamMode_lower(mode),uniffiCallStatus
     )
 })
 }
@@ -1265,6 +1340,18 @@ open func sqlite(path: String) -> AgentBuilder  {
     uniffi_troupekit_ffi_fn_method_agentbuilder_sqlite(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(path),uniffiCallStatus
+    )
+})
+}
+    
+open func sqliteWith(path: String, options: SqliteOptions, key: StoreKey? = nil) -> AgentBuilder  {
+    return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_agentbuilder_sqlite_with(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(path),
+        FfiConverterTypeSqliteOptions_lower(options),
+        FfiConverterOptionTypeStoreKey.lower(key),uniffiCallStatus
     )
 })
 }
@@ -1405,11 +1492,16 @@ public func FfiConverterTypeAgentBuilder_lift(_ handle: UInt64) throws -> AgentB
 
 
 /**
- * A built agent: runs, starts, resumes and streams, as the kit's `BuiltAgent`.
  * Wraps the neutral `AgentHandle`; every method forwards unchanged.
  * Safe to share between threads and to run concurrently.
  */
 public protocol AgentHandleProtocol: AnyObject, Sendable {
+    
+    func continueFromCancellable(runId: String, messageIndex: UInt64, input: String, cancel: CancelToken?) async throws  -> RunResult
+    
+    func fork(runId: String, step: UInt64) async throws  -> String
+    
+    func history(runId: String) async throws  -> [Checkpoint]
     
     /**
      * Continues run `run_id` from its last checkpoint to the end.
@@ -1419,7 +1511,7 @@ public protocol AgentHandleProtocol: AnyObject, Sendable {
      * The errors of the neutral `AgentHandle.resume`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func resume(runId: String) async throws  -> String
+    func resumeCancellable(runId: String, cancel: CancelToken?) async throws  -> String
     
     /**
      * Continues run `run_id` for about `budget_ms` milliseconds.
@@ -1429,7 +1521,7 @@ public protocol AgentHandleProtocol: AnyObject, Sendable {
      * The errors of the neutral `AgentHandle.resume_for`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func resumeFor(runId: String, budgetMs: UInt64) async throws  -> Progress
+    func resumeForCancellable(runId: String, budgetMs: UInt64, cancel: CancelToken?) async throws  -> Progress
     
     /**
      * Runs the agent on `input` to the end and returns the answer text.
@@ -1439,7 +1531,7 @@ public protocol AgentHandleProtocol: AnyObject, Sendable {
      * The errors of the neutral `AgentHandle.run`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func run(input: String) async throws  -> String
+    func runCancellable(input: String, cancel: CancelToken?) async throws  -> String
     
     /**
      * Runs the agent on `input` to the end and returns the whole result.
@@ -1449,7 +1541,7 @@ public protocol AgentHandleProtocol: AnyObject, Sendable {
      * The errors of the neutral `AgentHandle.run_outcome`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func runOutcome(input: String) async throws  -> RunResult
+    func runOutcomeCancellable(input: String, cancel: CancelToken?) async throws  -> RunResult
     
     /**
      * Starts a run on `input` with no model call and returns its run id.
@@ -1473,7 +1565,6 @@ public protocol AgentHandleProtocol: AnyObject, Sendable {
     
 }
 /**
- * A built agent: runs, starts, resumes and streams, as the kit's `BuiltAgent`.
  * Wraps the neutral `AgentHandle`; every method forwards unchanged.
  * Safe to share between threads and to run concurrently.
  */
@@ -1530,6 +1621,54 @@ open class AgentHandle: AgentHandleProtocol, @unchecked Sendable {
     
 
     
+open func continueFromCancellable(runId: String, messageIndex: UInt64, input: String, cancel: CancelToken? = nil)async throws  -> RunResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_troupekit_ffi_fn_method_agenthandle_continue_from(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterUInt64.lower(messageIndex),FfiConverterString.lower(input),FfiConverterOptionTypeCancelToken.lower(cancel)
+                )
+            },
+            pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_troupekit_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_troupekit_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeRunResult_lift,
+            errorHandler: FfiConverterTypeTroupekitError_lift
+        )
+}
+    
+open func fork(runId: String, step: UInt64)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_troupekit_ffi_fn_method_agenthandle_fork(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterUInt64.lower(step)
+                )
+            },
+            pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_troupekit_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_troupekit_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeTroupekitError_lift
+        )
+}
+    
+open func history(runId: String)async throws  -> [Checkpoint]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_troupekit_ffi_fn_method_agenthandle_history(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId)
+                )
+            },
+            pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_troupekit_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_troupekit_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeCheckpoint.lift,
+            errorHandler: FfiConverterTypeTroupekitError_lift
+        )
+}
+    
     /**
      * Continues run `run_id` from its last checkpoint to the end.
      *
@@ -1538,12 +1677,12 @@ open class AgentHandle: AgentHandleProtocol, @unchecked Sendable {
      * The errors of the neutral `AgentHandle.resume`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func resume(runId: String)async throws  -> String  {
+open func resumeCancellable(runId: String, cancel: CancelToken? = nil)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_troupekit_ffi_fn_method_agenthandle_resume(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(runId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterOptionTypeCancelToken.lower(cancel)
                 )
             },
             pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
@@ -1562,12 +1701,12 @@ open func resume(runId: String)async throws  -> String  {
      * The errors of the neutral `AgentHandle.resume_for`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func resumeFor(runId: String, budgetMs: UInt64)async throws  -> Progress  {
+open func resumeForCancellable(runId: String, budgetMs: UInt64, cancel: CancelToken? = nil)async throws  -> Progress  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_troupekit_ffi_fn_method_agenthandle_resume_for(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterUInt64.lower(budgetMs)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterUInt64.lower(budgetMs),FfiConverterOptionTypeCancelToken.lower(cancel)
                 )
             },
             pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
@@ -1586,12 +1725,12 @@ open func resumeFor(runId: String, budgetMs: UInt64)async throws  -> Progress  {
      * The errors of the neutral `AgentHandle.run`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func run(input: String)async throws  -> String  {
+open func runCancellable(input: String, cancel: CancelToken? = nil)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_troupekit_ffi_fn_method_agenthandle_run(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(input)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(input),FfiConverterOptionTypeCancelToken.lower(cancel)
                 )
             },
             pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
@@ -1610,12 +1749,12 @@ open func run(input: String)async throws  -> String  {
      * The errors of the neutral `AgentHandle.run_outcome`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func runOutcome(input: String)async throws  -> RunResult  {
+open func runOutcomeCancellable(input: String, cancel: CancelToken? = nil)async throws  -> RunResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_troupekit_ffi_fn_method_agenthandle_run_outcome(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(input)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(input),FfiConverterOptionTypeCancelToken.lower(cancel)
                 )
             },
             pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
@@ -1717,6 +1856,153 @@ public func FfiConverterTypeAgentHandle_lift(_ handle: UInt64) throws -> AgentHa
 #endif
 @Sendable public func FfiConverterTypeAgentHandle_lower(_ value: AgentHandle) -> UInt64 {
     return FfiConverterTypeAgentHandle.lower(value)
+}
+
+
+
+
+
+
+/**
+ * A stop request for one model-running call, set from any thread.
+ * Wraps the neutral `CancelToken`; the Swift wrappers in
+ * `Troupekit+Async.swift` set it when the awaiting `Task` is cancelled.
+ * Kotlin passes none: dropping its future already stops the run.
+ */
+public protocol CancelTokenProtocol: AnyObject, Sendable {
+    
+    func cancel() 
+    
+    func isCancelled()  -> Bool
+    
+}
+/**
+ * A stop request for one model-running call, set from any thread.
+ * Wraps the neutral `CancelToken`; the Swift wrappers in
+ * `Troupekit+Async.swift` set it when the awaiting `Task` is cancelled.
+ * Kotlin passes none: dropping its future already stops the run.
+ */
+open class CancelToken: CancelTokenProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_troupekit_ffi_fn_clone_canceltoken(self.handle, $0) }
+    }
+public convenience init() {
+    let handle =
+        try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_constructor_canceltoken_new(uniffiCallStatus
+    )
+}
+    self.init(unsafeFromHandle: handle)
+}
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_troupekit_ffi_fn_free_canceltoken(handle, $0) }
+    }
+
+    
+
+    
+open func cancel()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_canceltoken_cancel(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+}
+}
+    
+open func isCancelled() -> Bool  {
+    return try!  FfiConverterBool.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_canceltoken_is_cancelled(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
+}
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCancelToken: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = CancelToken
+
+    public static func lift(_ handle: UInt64) throws -> CancelToken {
+        return CancelToken(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: CancelToken) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CancelToken {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: CancelToken, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCancelToken_lift(_ handle: UInt64) throws -> CancelToken {
+    return try FfiConverterTypeCancelToken.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCancelToken_lower(_ value: CancelToken) -> UInt64 {
+    return FfiConverterTypeCancelToken.lower(value)
 }
 
 
@@ -1948,6 +2234,8 @@ public protocol GraphBuilderProtocol: AnyObject, Sendable {
      */
     func agent(id: String, agent: AgentBuilder)  -> GraphBuilder
     
+    func approval(id: String, prompt: String)  -> GraphBuilder
+    
     /**
      * Turns the built-in laws on or off.
      * On by default.
@@ -1970,6 +2258,10 @@ public protocol GraphBuilderProtocol: AnyObject, Sendable {
      */
     func edge(from: String, to: String)  -> GraphBuilder
     
+    func join(id: String, from: [String])  -> GraphBuilder
+    
+    func joinAny(id: String, from: [String])  -> GraphBuilder
+    
     /**
      * Refuses a law given as text: no run enforces explicit laws yet,
      * so `build` returns `Unsupported`. Over-cap text is
@@ -1984,11 +2276,19 @@ public protocol GraphBuilderProtocol: AnyObject, Sendable {
      */
     func laws(path: String)  -> GraphBuilder
     
+    func leaseMs(leaseMs: UInt64)  -> GraphBuilder
+    
     /**
      * Caps the steps of one graph run.
      * Zero is refused at build.
      */
     func maxSteps(steps: UInt32)  -> GraphBuilder
+    
+    func parallel(from: String, to: [String])  -> GraphBuilder
+    
+    func question(id: String, prompt: String, routes: [QuestionRoute])  -> GraphBuilder
+    
+    func reducer(join: String, reducer: Reducer)  -> GraphBuilder
     
     /**
      * Sets how often a failed node is retried.
@@ -2001,6 +2301,8 @@ public protocol GraphBuilderProtocol: AnyObject, Sendable {
      * survive a restart. Needed by `start` and `resume_for`.
      */
     func sqlite(path: String)  -> GraphBuilder
+    
+    func sqliteWith(path: String, options: SqliteOptions, key: StoreKey?)  -> GraphBuilder
     
     /**
      * Adds node `id` that calls host tool `tool`; its argument names
@@ -2127,6 +2429,17 @@ open func agent(id: String, agent: AgentBuilder) -> GraphBuilder  {
 })
 }
     
+open func approval(id: String, prompt: String) -> GraphBuilder  {
+    return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_graphbuilder_approval(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(id),
+        FfiConverterString.lower(prompt),uniffiCallStatus
+    )
+})
+}
+    
     /**
      * Turns the built-in laws on or off.
      * On by default.
@@ -2180,6 +2493,28 @@ open func edge(from: String, to: String) -> GraphBuilder  {
 })
 }
     
+open func join(id: String, from: [String]) -> GraphBuilder  {
+    return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_graphbuilder_join(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(id),
+        FfiConverterSequenceString.lower(from),uniffiCallStatus
+    )
+})
+}
+    
+open func joinAny(id: String, from: [String]) -> GraphBuilder  {
+    return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_graphbuilder_join_any(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(id),
+        FfiConverterSequenceString.lower(from),uniffiCallStatus
+    )
+})
+}
+    
     /**
      * Refuses a law given as text: no run enforces explicit laws yet,
      * so `build` returns `Unsupported`. Over-cap text is
@@ -2210,6 +2545,16 @@ open func laws(path: String) -> GraphBuilder  {
 })
 }
     
+open func leaseMs(leaseMs: UInt64) -> GraphBuilder  {
+    return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_graphbuilder_lease_ms(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt64.lower(leaseMs),uniffiCallStatus
+    )
+})
+}
+    
     /**
      * Caps the steps of one graph run.
      * Zero is refused at build.
@@ -2220,6 +2565,40 @@ open func maxSteps(steps: UInt32) -> GraphBuilder  {
     uniffi_troupekit_ffi_fn_method_graphbuilder_max_steps(
             self.uniffiCloneHandle(),
         FfiConverterUInt32.lower(steps),uniffiCallStatus
+    )
+})
+}
+    
+open func parallel(from: String, to: [String]) -> GraphBuilder  {
+    return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_graphbuilder_parallel(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(from),
+        FfiConverterSequenceString.lower(to),uniffiCallStatus
+    )
+})
+}
+    
+open func question(id: String, prompt: String, routes: [QuestionRoute]) -> GraphBuilder  {
+    return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_graphbuilder_question(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(id),
+        FfiConverterString.lower(prompt),
+        FfiConverterSequenceTypeQuestionRoute.lower(routes),uniffiCallStatus
+    )
+})
+}
+    
+open func reducer(join: String, reducer: Reducer) -> GraphBuilder  {
+    return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_graphbuilder_reducer(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(join),
+        FfiConverterTypeReducer_lower(reducer),uniffiCallStatus
     )
 })
 }
@@ -2248,6 +2627,18 @@ open func sqlite(path: String) -> GraphBuilder  {
     uniffi_troupekit_ffi_fn_method_graphbuilder_sqlite(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(path),uniffiCallStatus
+    )
+})
+}
+    
+open func sqliteWith(path: String, options: SqliteOptions, key: StoreKey? = nil) -> GraphBuilder  {
+    return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_graphbuilder_sqlite_with(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(path),
+        FfiConverterTypeSqliteOptions_lower(options),
+        FfiConverterOptionTypeStoreKey.lower(key),uniffiCallStatus
     )
 })
 }
@@ -2395,6 +2786,16 @@ public func FfiConverterTypeGraphBuilder_lift(_ handle: UInt64) throws -> GraphB
  */
 public protocol GraphHandleProtocol: AnyObject, Sendable {
     
+    func answerCancellable(runId: String, node: String, valueJson: String, cancel: CancelToken?) async throws  -> String
+    
+    func fork(runId: String, step: UInt64) async throws  -> String
+    
+    func forks(runId: String) async throws  -> [ForkLink]
+    
+    func history(runId: String) async throws  -> [Checkpoint]
+    
+    func replayFrom(runId: String, node: String) async throws  -> String
+    
     /**
      * Continues graph run `run_id` from its last checkpoint to the end.
      *
@@ -2403,7 +2804,7 @@ public protocol GraphHandleProtocol: AnyObject, Sendable {
      * The errors of the neutral `GraphHandle.resume`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func resume(runId: String) async throws  -> String
+    func resumeCancellable(runId: String, cancel: CancelToken?) async throws  -> String
     
     /**
      * Continues graph run `run_id` for about `budget_ms` milliseconds.
@@ -2413,7 +2814,7 @@ public protocol GraphHandleProtocol: AnyObject, Sendable {
      * The errors of the neutral `GraphHandle.resume_for`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func resumeFor(runId: String, budgetMs: UInt64) async throws  -> Progress
+    func resumeForCancellable(runId: String, budgetMs: UInt64, cancel: CancelToken?) async throws  -> Progress
     
     /**
      * Runs the graph on `input` to the end and returns the last output as JSON text.
@@ -2423,7 +2824,7 @@ public protocol GraphHandleProtocol: AnyObject, Sendable {
      * The errors of the neutral `GraphHandle.run`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func run(input: String) async throws  -> String
+    func runCancellable(input: String, cancel: CancelToken?) async throws  -> String
     
     /**
      * Runs the graph on `input` to the end and returns the whole result.
@@ -2433,7 +2834,7 @@ public protocol GraphHandleProtocol: AnyObject, Sendable {
      * The errors of the neutral `GraphHandle.run_result`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func runResult(input: String) async throws  -> GraphResult
+    func runResultCancellable(input: String, cancel: CancelToken?) async throws  -> GraphResult
     
     /**
      * Starts a graph run on `input` and returns its run id.
@@ -2454,6 +2855,8 @@ public protocol GraphHandleProtocol: AnyObject, Sendable {
      * `TroupekitError` failure with the code as a number.
      */
     func stream(input: String) async throws  -> RunStream
+    
+    func updateState(runId: String, node: String, valueJson: String) async throws 
     
 }
 /**
@@ -2514,6 +2917,86 @@ open class GraphHandle: GraphHandleProtocol, @unchecked Sendable {
     
 
     
+open func answerCancellable(runId: String, node: String, valueJson: String, cancel: CancelToken? = nil)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_troupekit_ffi_fn_method_graphhandle_answer(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterString.lower(node),FfiConverterString.lower(valueJson),FfiConverterOptionTypeCancelToken.lower(cancel)
+                )
+            },
+            pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_troupekit_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_troupekit_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeTroupekitError_lift
+        )
+}
+    
+open func fork(runId: String, step: UInt64)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_troupekit_ffi_fn_method_graphhandle_fork(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterUInt64.lower(step)
+                )
+            },
+            pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_troupekit_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_troupekit_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeTroupekitError_lift
+        )
+}
+    
+open func forks(runId: String)async throws  -> [ForkLink]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_troupekit_ffi_fn_method_graphhandle_forks(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId)
+                )
+            },
+            pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_troupekit_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_troupekit_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeForkLink.lift,
+            errorHandler: FfiConverterTypeTroupekitError_lift
+        )
+}
+    
+open func history(runId: String)async throws  -> [Checkpoint]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_troupekit_ffi_fn_method_graphhandle_history(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId)
+                )
+            },
+            pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_troupekit_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_troupekit_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeCheckpoint.lift,
+            errorHandler: FfiConverterTypeTroupekitError_lift
+        )
+}
+    
+open func replayFrom(runId: String, node: String)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_troupekit_ffi_fn_method_graphhandle_replay_from(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterString.lower(node)
+                )
+            },
+            pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
+            completeFunc: ffi_troupekit_ffi_rust_future_complete_rust_buffer,
+            freeFunc: ffi_troupekit_ffi_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeTroupekitError_lift
+        )
+}
+    
     /**
      * Continues graph run `run_id` from its last checkpoint to the end.
      *
@@ -2522,12 +3005,12 @@ open class GraphHandle: GraphHandleProtocol, @unchecked Sendable {
      * The errors of the neutral `GraphHandle.resume`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func resume(runId: String)async throws  -> String  {
+open func resumeCancellable(runId: String, cancel: CancelToken? = nil)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_troupekit_ffi_fn_method_graphhandle_resume(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(runId)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterOptionTypeCancelToken.lower(cancel)
                 )
             },
             pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
@@ -2546,12 +3029,12 @@ open func resume(runId: String)async throws  -> String  {
      * The errors of the neutral `GraphHandle.resume_for`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func resumeFor(runId: String, budgetMs: UInt64)async throws  -> Progress  {
+open func resumeForCancellable(runId: String, budgetMs: UInt64, cancel: CancelToken? = nil)async throws  -> Progress  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_troupekit_ffi_fn_method_graphhandle_resume_for(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterUInt64.lower(budgetMs)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterUInt64.lower(budgetMs),FfiConverterOptionTypeCancelToken.lower(cancel)
                 )
             },
             pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
@@ -2570,12 +3053,12 @@ open func resumeFor(runId: String, budgetMs: UInt64)async throws  -> Progress  {
      * The errors of the neutral `GraphHandle.run`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func run(input: String)async throws  -> String  {
+open func runCancellable(input: String, cancel: CancelToken? = nil)async throws  -> String  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_troupekit_ffi_fn_method_graphhandle_run(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(input)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(input),FfiConverterOptionTypeCancelToken.lower(cancel)
                 )
             },
             pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
@@ -2594,12 +3077,12 @@ open func run(input: String)async throws  -> String  {
      * The errors of the neutral `GraphHandle.run_result`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func runResult(input: String)async throws  -> GraphResult  {
+open func runResultCancellable(input: String, cancel: CancelToken? = nil)async throws  -> GraphResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_troupekit_ffi_fn_method_graphhandle_run_result(
-                        self.uniffiCloneHandle(),FfiConverterString.lower(input)
+                        self.uniffiCloneHandle(),FfiConverterString.lower(input),FfiConverterOptionTypeCancelToken.lower(cancel)
                 )
             },
             pollFunc: ffi_troupekit_ffi_rust_future_poll_rust_buffer,
@@ -2654,6 +3137,22 @@ open func stream(input: String)async throws  -> RunStream  {
             completeFunc: ffi_troupekit_ffi_rust_future_complete_u64,
             freeFunc: ffi_troupekit_ffi_rust_future_free_u64,
             liftFunc: FfiConverterTypeRunStream_lift,
+            errorHandler: FfiConverterTypeTroupekitError_lift
+        )
+}
+    
+open func updateState(runId: String, node: String, valueJson: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_troupekit_ffi_fn_method_graphhandle_update_state(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(runId),FfiConverterString.lower(node),FfiConverterString.lower(valueJson)
+                )
+            },
+            pollFunc: ffi_troupekit_ffi_rust_future_poll_void,
+            completeFunc: ffi_troupekit_ffi_rust_future_complete_void,
+            freeFunc: ffi_troupekit_ffi_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeTroupekitError_lift
         )
 }
@@ -3965,7 +4464,7 @@ public protocol RunStreamProtocol: AnyObject, Sendable {
      * The errors of the neutral `RunStream.next`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func next() async throws  -> Event?
+    func nextCancellable() async throws  -> Event?
     
     /**
      * Waits for the run to end and returns its result, once.
@@ -3975,7 +4474,7 @@ public protocol RunStreamProtocol: AnyObject, Sendable {
      * The errors of the neutral `RunStream.result`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func result() async throws  -> RunResult
+    func resultCancellable() async throws  -> RunResult
     
     /**
      * Returns the run id text, known before the first event.
@@ -4087,7 +4586,7 @@ open func droppedDeltas() -> UInt64  {
      * The errors of the neutral `RunStream.next`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func next()async throws  -> Event?  {
+open func nextCancellable()async throws  -> Event?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -4111,7 +4610,7 @@ open func next()async throws  -> Event?  {
      * The errors of the neutral `RunStream.result`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func result()async throws  -> RunResult  {
+open func resultCancellable()async throws  -> RunResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -4200,6 +4699,129 @@ public func FfiConverterTypeRunStream_lift(_ handle: UInt64) throws -> RunStream
 #endif
 @Sendable public func FfiConverterTypeRunStream_lower(_ value: RunStream) -> UInt64 {
     return FfiConverterTypeRunStream.lower(value)
+}
+
+
+
+
+
+
+/**
+ * The SQLCipher key of a checkpoint file. Wraps the neutral `StoreKey`:
+ * built from text, no getter, `Debug` redacted.
+ */
+public protocol StoreKeyProtocol: AnyObject, Sendable {
+    
+}
+/**
+ * The SQLCipher key of a checkpoint file. Wraps the neutral `StoreKey`:
+ * built from text, no getter, `Debug` redacted.
+ */
+open class StoreKey: StoreKeyProtocol, @unchecked Sendable {
+    fileprivate let handle: UInt64
+
+    /// Used to instantiate a [FFIObject] without an actual handle, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoHandle {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromHandle handle: UInt64) {
+        self.handle = handle
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noHandle: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing handle the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noHandle: NoHandle) {
+        self.handle = 0
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiCloneHandle() -> UInt64 {
+        return try! rustCall { uniffi_troupekit_ffi_fn_clone_storekey(self.handle, $0) }
+    }
+public convenience init(text: String)throws  {
+    let handle =
+        try rustCallWithError(FfiConverterTypeTroupekitError_lift) {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_constructor_storekey_new(
+        FfiConverterString.lower(text),uniffiCallStatus
+    )
+}
+    self.init(unsafeFromHandle: handle)
+}
+
+    deinit {
+        if handle == 0 {
+            // Mock objects have handle=0 don't try to free them
+            return
+        }
+
+        try! rustCall { uniffi_troupekit_ffi_fn_free_storekey(handle, $0) }
+    }
+
+    
+
+    
+
+    
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeStoreKey: FfiConverter {
+    typealias FfiType = UInt64
+    typealias SwiftType = StoreKey
+
+    public static func lift(_ handle: UInt64) throws -> StoreKey {
+        return StoreKey(unsafeFromHandle: handle)
+    }
+
+    public static func lower(_ value: StoreKey) -> UInt64 {
+        return value.uniffiCloneHandle()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> StoreKey {
+        let handle: UInt64 = try readInt(&buf)
+        return try lift(handle)
+    }
+
+    public static func write(_ value: StoreKey, into buf: inout [UInt8]) {
+        writeInt(&buf, lower(value))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeStoreKey_lift(_ handle: UInt64) throws -> StoreKey {
+    return try FfiConverterTypeStoreKey.lift(handle)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeStoreKey_lower(_ value: StoreKey) -> UInt64 {
+    return FfiConverterTypeStoreKey.lower(value)
 }
 
 
@@ -4557,6 +5179,68 @@ public func FfiConverterTypeTraceListener_lift(_ handle: UInt64) throws -> Trace
 
 
 /**
+ * One kept checkpoint of a run, mirrored from `FfiCheckpoint`.
+ * The state is JSON text. Output only.
+ */
+public struct Checkpoint: Equatable, Hashable {
+    public var runId: String
+    public var step: UInt64
+    public var stateJson: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(runId: String, step: UInt64, stateJson: String) {
+        self.runId = runId
+        self.step = step
+        self.stateJson = stateJson
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension Checkpoint: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCheckpoint: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Checkpoint {
+        return
+            try Checkpoint(
+                runId: FfiConverterString.read(from: &buf), 
+                step: FfiConverterUInt64.read(from: &buf), 
+                stateJson: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: Checkpoint, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.runId, into: &buf)
+        FfiConverterUInt64.write(value.step, into: &buf)
+        FfiConverterString.write(value.stateJson, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCheckpoint_lift(_ buf: RustBuffer) throws -> Checkpoint {
+    return try FfiConverterTypeCheckpoint.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeCheckpoint_lower(_ value: Checkpoint) -> RustBuffer {
+    return FfiConverterTypeCheckpoint.lower(value)
+}
+
+
+/**
  * One run event, mirrored from `FfiEvent`.
  * `seq` grows by one per event of a run; `at_ms` is Unix time in ms.
  * Output only.
@@ -4620,6 +5304,68 @@ public func FfiConverterTypeEvent_lift(_ buf: RustBuffer) throws -> Event {
 #endif
 @Sendable public func FfiConverterTypeEvent_lower(_ value: Event) -> RustBuffer {
     return FfiConverterTypeEvent.lower(value)
+}
+
+
+/**
+ * A fork link, mirrored from `FfiForkLink`: run `child` was forked
+ * from step `parent_step` of run `parent`. Output only.
+ */
+public struct ForkLink: Equatable, Hashable {
+    public var child: String
+    public var parent: String
+    public var parentStep: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(child: String, parent: String, parentStep: UInt64) {
+        self.child = child
+        self.parent = parent
+        self.parentStep = parentStep
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension ForkLink: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeForkLink: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ForkLink {
+        return
+            try ForkLink(
+                child: FfiConverterString.read(from: &buf), 
+                parent: FfiConverterString.read(from: &buf), 
+                parentStep: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: ForkLink, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.child, into: &buf)
+        FfiConverterString.write(value.parent, into: &buf)
+        FfiConverterUInt64.write(value.parentStep, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeForkLink_lift(_ buf: RustBuffer) throws -> ForkLink {
+    return try FfiConverterTypeForkLink.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeForkLink_lower(_ value: ForkLink) -> RustBuffer {
+    return FfiConverterTypeForkLink.lower(value)
 }
 
 
@@ -5275,6 +6021,64 @@ public func FfiConverterTypeMemoryConfig_lift(_ buf: RustBuffer) throws -> Memor
 
 
 /**
+ * One route of a question node, mirrored from `FfiQuestionRoute`:
+ * answering `label` continues at node `target`. Input only.
+ */
+public struct QuestionRoute: Equatable, Hashable {
+    public var label: String
+    public var target: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(label: String, target: String) {
+        self.label = label
+        self.target = target
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension QuestionRoute: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeQuestionRoute: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> QuestionRoute {
+        return
+            try QuestionRoute(
+                label: FfiConverterString.read(from: &buf), 
+                target: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: QuestionRoute, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.label, into: &buf)
+        FfiConverterString.write(value.target, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeQuestionRoute_lift(_ buf: RustBuffer) throws -> QuestionRoute {
+    return try FfiConverterTypeQuestionRoute.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeQuestionRoute_lower(_ value: QuestionRoute) -> RustBuffer {
+    return FfiConverterTypeQuestionRoute.lower(value)
+}
+
+
+/**
  * Result of one agent run, mirrored from `RunResult`.
  * `output_json` holds the structured output when the agent has a schema.
  * Output only.
@@ -5285,15 +6089,17 @@ public struct RunResult: Equatable, Hashable {
     public var usage: Usage
     public var modelCalls: UInt32
     public var runId: String
+    public var memberRuns: [String]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(text: String, outputJson: String, usage: Usage, modelCalls: UInt32, runId: String) {
+    public init(text: String, outputJson: String, usage: Usage, modelCalls: UInt32, runId: String, memberRuns: [String]) {
         self.text = text
         self.outputJson = outputJson
         self.usage = usage
         self.modelCalls = modelCalls
         self.runId = runId
+        self.memberRuns = memberRuns
     }
 
     
@@ -5316,7 +6122,8 @@ public struct FfiConverterTypeRunResult: FfiConverterRustBuffer {
                 outputJson: FfiConverterString.read(from: &buf), 
                 usage: FfiConverterTypeUsage.read(from: &buf), 
                 modelCalls: FfiConverterUInt32.read(from: &buf), 
-                runId: FfiConverterString.read(from: &buf)
+                runId: FfiConverterString.read(from: &buf), 
+                memberRuns: FfiConverterSequenceString.read(from: &buf)
         )
     }
 
@@ -5326,6 +6133,7 @@ public struct FfiConverterTypeRunResult: FfiConverterRustBuffer {
         FfiConverterTypeUsage.write(value.usage, into: &buf)
         FfiConverterUInt32.write(value.modelCalls, into: &buf)
         FfiConverterString.write(value.runId, into: &buf)
+        FfiConverterSequenceString.write(value.memberRuns, into: &buf)
     }
 }
 
@@ -5409,21 +6217,85 @@ public func FfiConverterTypeRuntimeSettings_lift(_ buf: RustBuffer) throws -> Ru
 
 
 /**
+ * Settings of a SQLite checkpoint file, mirrored from `SqliteOptions`.
+ * The key is not a field: the generated Swift and Kotlin types print
+ * every field, so the key travels as a `StoreKey`.
+ */
+public struct SqliteOptions: Equatable, Hashable {
+    public var durability: StoreDurability
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(durability: StoreDurability) {
+        self.durability = durability
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension SqliteOptions: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSqliteOptions: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SqliteOptions {
+        return
+            try SqliteOptions(
+                durability: FfiConverterTypeStoreDurability.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SqliteOptions, into buf: inout [UInt8]) {
+        FfiConverterTypeStoreDurability.write(value.durability, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSqliteOptions_lift(_ buf: RustBuffer) throws -> SqliteOptions {
+    return try FfiConverterTypeSqliteOptions.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeSqliteOptions_lower(_ value: SqliteOptions) -> RustBuffer {
+    return FfiConverterTypeSqliteOptions.lower(value)
+}
+
+
+/**
  * Token counts and cost of a step or a run, mirrored from `FfiUsage`.
  * Output only: built from the neutral value, never read back.
- * Cost is in millionths of a US dollar.
+ * Cost is in millionths of a US dollar. The cache counts mean what
+ * they mean on `FfiUsage`; `cache_write_1h_tokens` is part of `cache_write_tokens`.
  */
 public struct Usage: Equatable, Hashable {
     public var inputTokens: UInt64
     public var outputTokens: UInt64
     public var costUsdMicros: UInt64
+    public var cacheReadTokens: UInt64
+    public var cacheWriteTokens: UInt64
+    public var cacheWrite1hTokens: UInt64
+    public var localCacheHits: UInt64
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(inputTokens: UInt64, outputTokens: UInt64, costUsdMicros: UInt64) {
+    public init(inputTokens: UInt64, outputTokens: UInt64, costUsdMicros: UInt64, cacheReadTokens: UInt64 = UInt64(0), cacheWriteTokens: UInt64 = UInt64(0), cacheWrite1hTokens: UInt64 = UInt64(0), localCacheHits: UInt64 = UInt64(0)) {
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.costUsdMicros = costUsdMicros
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.cacheWrite1hTokens = cacheWrite1hTokens
+        self.localCacheHits = localCacheHits
     }
 
     
@@ -5444,7 +6316,11 @@ public struct FfiConverterTypeUsage: FfiConverterRustBuffer {
             try Usage(
                 inputTokens: FfiConverterUInt64.read(from: &buf), 
                 outputTokens: FfiConverterUInt64.read(from: &buf), 
-                costUsdMicros: FfiConverterUInt64.read(from: &buf)
+                costUsdMicros: FfiConverterUInt64.read(from: &buf), 
+                cacheReadTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheWriteTokens: FfiConverterUInt64.read(from: &buf), 
+                cacheWrite1hTokens: FfiConverterUInt64.read(from: &buf), 
+                localCacheHits: FfiConverterUInt64.read(from: &buf)
         )
     }
 
@@ -5452,6 +6328,10 @@ public struct FfiConverterTypeUsage: FfiConverterRustBuffer {
         FfiConverterUInt64.write(value.inputTokens, into: &buf)
         FfiConverterUInt64.write(value.outputTokens, into: &buf)
         FfiConverterUInt64.write(value.costUsdMicros, into: &buf)
+        FfiConverterUInt64.write(value.cacheReadTokens, into: &buf)
+        FfiConverterUInt64.write(value.cacheWriteTokens, into: &buf)
+        FfiConverterUInt64.write(value.cacheWrite1hTokens, into: &buf)
+        FfiConverterUInt64.write(value.localCacheHits, into: &buf)
     }
 }
 
@@ -6059,6 +6939,274 @@ public func FfiConverterTypeProgress_lift(_ buf: RustBuffer) throws -> Progress 
 
 
 /**
+ * How a join combines its branches' writes, mirrored from `FfiReducer`.
+ * Input only.
+ */
+
+public enum Reducer: Equatable, Hashable {
+    
+    case append
+    case extend
+    case merge
+    case sum
+    case min
+    case max
+    case last
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension Reducer: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeReducer: FfiConverterRustBuffer {
+    typealias SwiftType = Reducer
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> Reducer {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .append
+        
+        case 2: return .extend
+        
+        case 3: return .merge
+        
+        case 4: return .sum
+        
+        case 5: return .min
+        
+        case 6: return .max
+        
+        case 7: return .last
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: Reducer, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .append:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .extend:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .merge:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .sum:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .min:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .max:
+            writeInt(&buf, Int32(6))
+        
+        
+        case .last:
+            writeInt(&buf, Int32(7))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeReducer_lift(_ buf: RustBuffer) throws -> Reducer {
+    return try FfiConverterTypeReducer.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeReducer_lower(_ value: Reducer) -> RustBuffer {
+    return FfiConverterTypeReducer.lower(value)
+}
+
+
+
+/**
+ * How hard a store commit is pushed to disk, mirrored from
+ * `StoreDurability`. `Full` survives power loss; `Normal` is faster and
+ * can lose the last commits on power loss, never on a process kill.
+ */
+
+public enum StoreDurability: Equatable, Hashable {
+    
+    case full
+    case normal
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension StoreDurability: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeStoreDurability: FfiConverterRustBuffer {
+    typealias SwiftType = StoreDurability
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> StoreDurability {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .full
+        
+        case 2: return .normal
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: StoreDurability, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .full:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .normal:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeStoreDurability_lift(_ buf: RustBuffer) throws -> StoreDurability {
+    return try FfiConverterTypeStoreDurability.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeStoreDurability_lower(_ value: StoreDurability) -> RustBuffer {
+    return FfiConverterTypeStoreDurability.lower(value)
+}
+
+
+
+/**
+ * How a team leader works with its members, mirrored from `FfiTeamMode`.
+ * Input only: `Route` picks one member, `Coordinate` delegates,
+ * `Collaborate` and `Broadcast` brief all, `Tasks` works in passes.
+ */
+
+public enum TeamMode: Equatable, Hashable {
+    
+    case route
+    case coordinate
+    case collaborate
+    case broadcast
+    case tasks
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension TeamMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTeamMode: FfiConverterRustBuffer {
+    typealias SwiftType = TeamMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TeamMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .route
+        
+        case 2: return .coordinate
+        
+        case 3: return .collaborate
+        
+        case 4: return .broadcast
+        
+        case 5: return .tasks
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TeamMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .route:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .coordinate:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .collaborate:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .broadcast:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .tasks:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTeamMode_lift(_ buf: RustBuffer) throws -> TeamMode {
+    return try FfiConverterTypeTeamMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeTeamMode_lower(_ value: TeamMode) -> RustBuffer {
+    return FfiConverterTypeTeamMode.lower(value)
+}
+
+
+
+/**
  * The one error Swift and Kotlin see: the neutral `FfiError` with its code
  * as a number, so a code added later still reaches the app unchanged.
  *
@@ -6170,6 +7318,30 @@ fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeCancelToken: FfiConverterRustBuffer {
+    typealias SwiftType = CancelToken?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCancelToken.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCancelToken.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeHostEmbedder: FfiConverterRustBuffer {
     typealias SwiftType = HostEmbedder?
 
@@ -6186,6 +7358,30 @@ fileprivate struct FfiConverterOptionTypeHostEmbedder: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeHostEmbedder.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeStoreKey: FfiConverterRustBuffer {
+    typealias SwiftType = StoreKey?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeStoreKey.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeStoreKey.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -6268,6 +7464,81 @@ fileprivate struct FfiConverterSequenceString: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeAgentBuilder: FfiConverterRustBuffer {
+    typealias SwiftType = [AgentBuilder]
+
+    public static func write(_ value: [AgentBuilder], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeAgentBuilder.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [AgentBuilder] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [AgentBuilder]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeAgentBuilder.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCheckpoint: FfiConverterRustBuffer {
+    typealias SwiftType = [Checkpoint]
+
+    public static func write(_ value: [Checkpoint], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCheckpoint.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [Checkpoint] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [Checkpoint]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCheckpoint.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeForkLink: FfiConverterRustBuffer {
+    typealias SwiftType = [ForkLink]
+
+    public static func write(_ value: [ForkLink], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeForkLink.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ForkLink] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [ForkLink]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeForkLink.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeHostHeader: FfiConverterRustBuffer {
     typealias SwiftType = [HostHeader]
 
@@ -6310,6 +7581,31 @@ fileprivate struct FfiConverterSequenceTypeHostMessage: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeHostMessage.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeQuestionRoute: FfiConverterRustBuffer {
+    typealias SwiftType = [QuestionRoute]
+
+    public static func write(_ value: [QuestionRoute], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeQuestionRoute.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [QuestionRoute] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [QuestionRoute]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeQuestionRoute.read(from: &buf))
         }
         return seq
     }
@@ -6436,6 +7732,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_func_version() != 41296) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_agent_tool() != 34287) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_api_key() != 29581) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -6451,6 +7750,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_catalog_toml() != 9741) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_delegates() != 40469) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_display_name() != 9369) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -6458,6 +7760,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_goal() != 50251) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_handoffs() != 55910) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_host_model() != 30679) {
@@ -6481,10 +7786,19 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_laws() != 46547) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_lease_ms() != 35149) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_manages() != 2687) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_max_tokens() != 63977) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_max_turns() != 40757) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_members() != 52752) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_memory() != 23928) {
@@ -6500,6 +7814,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite() != 8104) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite_with() != 34186) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_tool() != 50885) {
@@ -6520,16 +7837,25 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_tracing() != 37926) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agenthandle_resume() != 44073) {
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_continue_from() != 55046) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agenthandle_resume_for() != 15941) {
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_fork() != 7043) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agenthandle_run() != 23869) {
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_history() != 59972) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agenthandle_run_outcome() != 54820) {
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_resume() != 49379) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_resume_for() != 38018) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_run() != 10184) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_agenthandle_run_outcome() != 17858) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_agenthandle_start() != 44712) {
@@ -6538,7 +7864,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_agenthandle_stream() != 46442) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_troupekit_ffi_checksum_method_canceltoken_cancel() != 55631) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_canceltoken_is_cancelled() != 1640) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_agent() != 40243) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_approval() != 21771) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_auto_laws() != 17425) {
@@ -6550,19 +7885,40 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_edge() != 24396) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_join() != 59550) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_join_any() != 63608) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_law() != 54296) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_laws() != 14345) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_lease_ms() != 45429) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_max_steps() != 4042) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_parallel() != 2854) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_question() != 15068) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_reducer() != 19363) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_retries() != 18767) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_sqlite() != 56431) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_sqlite_with() != 10941) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_step() != 3478) {
@@ -6583,22 +7939,40 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_tracing() != 35425) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphhandle_resume() != 12273) {
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_answer() != 21398) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphhandle_resume_for() != 14932) {
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_fork() != 6943) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphhandle_run() != 33198) {
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_forks() != 3213) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_graphhandle_run_result() != 47417) {
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_history() != 57565) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_replay_from() != 17735) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_resume() != 35948) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_resume_for() != 31849) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_run() != 44533) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_run_result() != 21951) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_graphhandle_start() != 52110) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_graphhandle_stream() != 12699) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphhandle_update_state() != 26056) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_eventlistener_on_event() != 13089) {
@@ -6673,7 +8047,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_constructor_agentbuilder_new() != 6422) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_troupekit_ffi_checksum_constructor_canceltoken_new() != 48968) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_troupekit_ffi_checksum_constructor_graphbuilder_new() != 42276) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_constructor_storekey_new() != 33384) {
         return InitializationResult.apiChecksumMismatch
     }
 
