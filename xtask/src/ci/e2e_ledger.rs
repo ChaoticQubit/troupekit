@@ -251,19 +251,6 @@ pub(crate) fn reserve(
     micros: u64,
     cap: u64,
 ) -> Result<u64, String> {
-    reserve_at(path, key, micros, cap, clock_ms)
-}
-
-/// `reserve` with the cutoff clock injected; it is called once, before the
-/// reservation transaction begins.
-#[cfg(feature = "ledger")]
-fn reserve_at(
-    path: &std::path::Path,
-    key: &str,
-    micros: u64,
-    cap: u64,
-    clock: impl FnOnce() -> Result<i64, String>,
-) -> Result<u64, String> {
     use rusqlite::{Connection, OpenFlags, TransactionBehavior};
     let amount = i64::try_from(micros).map_err(|_| "its worst case overflows".to_string())?;
     let unreadable = |why: &dyn std::fmt::Display| {
@@ -288,7 +275,6 @@ fn reserve_at(
         }
         Ok(_) => {}
     }
-    let cutoff = clock()?;
     let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .map_err(|e| unreadable(&e))?;
     db.busy_timeout(std::time::Duration::from_millis(BUSY_MS))
@@ -296,7 +282,7 @@ fn reserve_at(
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| unreadable(&e))?;
-    let spent = read_total(&tx, key, cutoff).map_err(|why| unreadable(&why))?;
+    let spent = read_total(&tx, key).map_err(|why| unreadable(&why))?;
     let spent =
         u64::try_from(spent).map_err(|_| "e2e ledger holds a negative total".to_string())?;
     if cap.saturating_sub(spent) < micros {
@@ -314,7 +300,7 @@ fn reserve_at(
         rusqlite::params![key, amount],
     )
     .map_err(|e| not_recorded(&e))?;
-    let after = read_total(&tx, key, cutoff).map_err(|why| not_recorded(&why))?;
+    let after = read_total(&tx, key).map_err(|why| not_recorded(&why))?;
     tx.commit().map_err(|e| not_recorded(&e))?;
     Ok(u64::try_from(after).unwrap_or(u64::MAX))
 }
@@ -592,21 +578,26 @@ mod tests {
     }
 
     #[test]
-    fn reserve_counts_a_live_hold_against_the_cap() {
+    fn reserve_counts_every_unreleased_hold_and_not_a_released_one() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let db = rusqlite::Connection::open(&path).unwrap();
         db.execute_batch(HOLD_SCHEMA).unwrap();
+        db.execute_batch(
+            "insert into usage_hold (id, amount, expires_at_ms) values (1, 200000, 1), (2, 150000, -5000);
+             insert into usage_hold_key values (1, 'run-1'), (2, 'run-1');",
+        )
+        .unwrap();
         db.execute(
-            "insert into usage_hold (id, amount, expires_at_ms) values (1, 400000, ?1)",
+            "insert into usage_hold (id, amount, expires_at_ms) values (3, 100000, ?1)",
             [now_ms() + 3_600_000],
         )
         .unwrap();
-        db.execute("insert into usage_hold_key values (1, 'run-1')", [])
+        db.execute("insert into usage_hold_key values (3, 'run-1')", [])
             .unwrap();
         drop(db);
-        assert!(reserve(&path, "run-1", 200_000, 500_000).is_err());
-        assert_eq!(reserve(&path, "run-1", 100_000, 500_000), Ok(500_000));
+        assert!(reserve(&path, "run-1", 200_001, 500_000).is_err());
+        assert_eq!(reserve(&path, "run-1", 200_000, 500_000), Ok(500_000));
     }
 
     #[test]
@@ -637,18 +628,6 @@ mod tests {
         let why = reserve(&path, "run-1", 1, 500_000).unwrap_err();
         assert!(why.contains("cannot be read"), "{why}");
         assert!(!why.contains("does not exist"), "{why}");
-    }
-
-    #[test]
-    fn reserve_samples_the_cutoff_before_the_snapshot_starts() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("spend.db");
-        held_db(&path);
-        let p = path.clone();
-        assert_eq!(
-            reserve_at(&path, "run-1", 50, u64::MAX, move || settle_hold(&p)),
-            Ok(2_050)
-        );
     }
 
     #[test]
