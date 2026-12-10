@@ -248,8 +248,9 @@ mod tests {
             .expect("object type checked");
         assert!(step.contains("not an annotated tag"), "{step}");
         let header = step
-            .find("sed -n '/^$/q;s/^tag //p'")
+            .find("sed -n '/^$/,$d;s/^tag //p'")
             .expect("header-only read");
+        assert!(step.contains("shell: bash"), "{step}");
         assert!(!step.contains("grep -Fqx"), "{step}");
         assert!(kind < header, "{step}");
     }
@@ -273,6 +274,64 @@ mod tests {
             .expect("tag body read");
         assert!(step.contains("tag $TAG"), "{step}");
         assert!(save < sha && sha < name, "{step}");
+    }
+
+    #[test]
+    fn tag_name_check_survives_a_large_tag_object_under_pipefail() {
+        let yml = include_str!("../../../.github/workflows/release.yml");
+        let start = yml.find("- name: tag object").expect("tag object step");
+        let step = yml[start..].split("\n      - ").next().expect("step body");
+        assert!(step.contains("shell: bash"), "{step}");
+        let lines: Vec<&str> = step.lines().map(str::trim).collect();
+        let first = lines
+            .iter()
+            .position(|l| l.contains("git cat-file tag \"$TAGOBJ\""))
+            .expect("tag body read");
+        let last = first
+            + lines[first..]
+                .iter()
+                .position(|l| *l == "fi")
+                .expect("name check closes");
+        let script = format!(
+            "set -eo pipefail\n{}\necho ok",
+            lines[first..=last].join("\n")
+        );
+        let dir = repo();
+        commit_tagged(dir.path(), "a", "v0.4.0");
+        let body = "x".repeat(200_000);
+        run_git(dir.path(), &["tag", "-a", "-m", &body, "v0.4.1"]);
+        let obj = run_git(dir.path(), &["rev-parse", "v0.4.1"]);
+        let run = |tag: &str| {
+            std::process::Command::new("bash")
+                .args(["-c", &script])
+                .current_dir(dir.path())
+                .env("TAGOBJ", obj.trim())
+                .env("TAG", tag)
+                .output()
+                .expect("bash")
+        };
+        for _ in 0..5 {
+            let out = run("v0.4.1");
+            assert!(out.status.success(), "{script}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ok");
+        }
+        assert!(!run("v0.4.2").status.success());
+        run_git(
+            dir.path(),
+            &["tag", "-a", "-m", "subject\n\ntag v0.4.3", "v0.4.4"],
+        );
+        let obj = run_git(dir.path(), &["rev-parse", "v0.4.4"]);
+        let spoof = std::process::Command::new("bash")
+            .args(["-c", &script])
+            .current_dir(dir.path())
+            .env("TAGOBJ", obj.trim())
+            .env("TAG", "v0.4.3")
+            .output()
+            .expect("bash");
+        assert!(
+            !spoof.status.success(),
+            "message line must not name the tag"
+        );
     }
 
     #[test]

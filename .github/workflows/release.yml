@@ -28,6 +28,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: tag object
+        shell: bash
         run: |
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           TAGOBJ=$(git rev-parse "$TAG")
@@ -41,7 +42,7 @@ jobs:
             echo "$TAG is not an annotated tag"
             exit 1
           fi
-          NAMED=$(git cat-file tag "$TAGOBJ" | sed -n '/^$/q;s/^tag //p')
+          NAMED=$(git cat-file tag "$TAGOBJ" | sed -n '/^$/,$d;s/^tag //p')
           if [ "$NAMED" != "$TAG" ]; then
             echo "tag object $TAGOBJ does not name $TAG"
             exit 1
