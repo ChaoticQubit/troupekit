@@ -1295,6 +1295,133 @@ async fn a_stream_that_fails_after_awkward_output_shapes_is_billed_the_bound() {
             ],
             bound,
         ),
+        (
+            "responses response.created with output items",
+            Protocol::OpenAiResponses,
+            vec![
+                json!({"type":"response.created","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"par"}]}]}}),
+                responses_failed.clone(),
+            ],
+            bound,
+        ),
+        (
+            "responses response.queued with output items",
+            Protocol::OpenAiResponses,
+            vec![
+                json!({"type":"response.queued","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"par"}]}]}}),
+                responses_failed.clone(),
+            ],
+            bound,
+        ),
+        (
+            "responses response.in_progress with output items",
+            Protocol::OpenAiResponses,
+            vec![
+                json!({"type":"response.in_progress","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"par"}]}]}}),
+                responses_failed.clone(),
+            ],
+            bound,
+        ),
+        (
+            "responses response.incomplete with output items",
+            Protocol::OpenAiResponses,
+            vec![
+                json!({"type":"response.incomplete","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"par"}]}]}}),
+                responses_failed.clone(),
+            ],
+            bound,
+        ),
+        (
+            "responses failed with output items and no usage",
+            Protocol::OpenAiResponses,
+            vec![
+                json!({"type":"response.failed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"par"}]}],"error":{"code":"server_error","message":"boom"}}}),
+            ],
+            bound,
+        ),
+        (
+            "responses lifecycle with empty output",
+            Protocol::OpenAiResponses,
+            vec![
+                json!({"type":"response.created","response":{"output":[]}}),
+                responses_failed.clone(),
+            ],
+            (0, 0),
+        ),
+        (
+            "chat error chunk with complete usage, no output",
+            Protocol::OpenAi,
+            vec![
+                json!({"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":5,"completion_tokens":7}}),
+            ],
+            (5, 7),
+        ),
+        (
+            "chat error chunk with complete usage after output",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[{"index":0,"delta":{"content":"par"}}]}),
+                json!({"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":5,"completion_tokens":7}}),
+            ],
+            (5, 7),
+        ),
+        (
+            "chat error chunk with partial usage, no output",
+            Protocol::OpenAi,
+            vec![json!({"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":500}})],
+            floored,
+        ),
+        (
+            "chat error chunk with partial usage after output",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[{"index":0,"delta":{"content":"par"}}]}),
+                json!({"error":{"code":429,"message":"slow down"},"usage":{"prompt_tokens":500}}),
+            ],
+            floored,
+        ),
+        (
+            "gemini error chunk with complete usage, no output",
+            Protocol::Gemini,
+            vec![
+                json!({"error":{"code":503,"message":"boom","status":"UNAVAILABLE"},"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":7}}),
+            ],
+            (5, 7),
+        ),
+        (
+            "gemini error chunk with complete usage after output",
+            Protocol::Gemini,
+            vec![
+                json!({"candidates":[{"content":{"parts":[{"text":"par"}]}}]}),
+                json!({"error":{"code":503,"message":"boom","status":"UNAVAILABLE"},"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":7}}),
+            ],
+            (5, 7),
+        ),
+        (
+            "gemini error chunk with partial usage, no output",
+            Protocol::Gemini,
+            vec![
+                json!({"error":{"code":503,"message":"boom","status":"UNAVAILABLE"},"usageMetadata":{"promptTokenCount":500}}),
+            ],
+            floored,
+        ),
+        (
+            "gemini error chunk with partial usage after output",
+            Protocol::Gemini,
+            vec![
+                json!({"candidates":[{"content":{"parts":[{"text":"par"}]}}]}),
+                json!({"error":{"code":503,"message":"boom","status":"UNAVAILABLE"},"usageMetadata":{"promptTokenCount":500}}),
+            ],
+            floored,
+        ),
+        (
+            "anthropic error event carries no usage",
+            Protocol::Anthropic,
+            vec![
+                json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+            ],
+            (0, 0),
+        ),
     ];
     let mut wrong = Vec::new();
     for (name, protocol, events, want) in cases {

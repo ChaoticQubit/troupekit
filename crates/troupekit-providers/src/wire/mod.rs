@@ -322,10 +322,13 @@ impl Decoder {
 
     /// Takes the usage the error that ended the stream reported, when the
     /// protocol sends usage on its error event and no delta carried it.
+    /// Anthropic `error` events carry none.
     pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
         match self {
+            Decoder::OpenAi(d) => d.take_error_usage(),
+            Decoder::Gemini(d) => d.take_error_usage(),
             Decoder::OpenAiResponses(d) => d.take_error_usage(),
-            _ => None,
+            Decoder::Anthropic(_) => None,
         }
     }
 
