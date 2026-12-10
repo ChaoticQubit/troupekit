@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use troupekit::agent::{Limits, PeriodLimit, UsageLedger};
-use troupekit::{Agent, SqliteStore};
+use troupekit::{Agent, SqliteStore, SqliteStoreBuilder};
 
 pub const REQUIRE: &str = "E2E_REQUIRE";
 pub const SPEND_DB: &str = "E2E_SPEND_DB";
@@ -12,6 +12,8 @@ pub const RUN_CAP_USD_MICROS: u64 = 5_000_000;
 pub const AGENT_RUN_CAP_USD_MICROS: u64 = 200_000;
 pub const MAX_TOKENS: u32 = 400;
 pub const MAX_TURNS: u32 = 4;
+pub const E2E_JOB_TIMEOUT_MINUTES: u64 = 120;
+pub const SPEND_HOLD_MS: u64 = E2E_JOB_TIMEOUT_MINUTES * 60_000;
 
 /// One online provider row: the cheapest catalog model of the vendor and
 /// the environment variable that holds its key. `need` is the name the
@@ -97,6 +99,12 @@ impl Online {
     }
 }
 
+/// Returns the builder of the suite ledger at `path`, with spend holds
+/// that last the whole e2e job, so a model call in flight keeps its room.
+pub fn spend_store(path: &std::path::Path) -> SqliteStoreBuilder {
+    SqliteStore::builder(path).hold_ms(SPEND_HOLD_MS)
+}
+
 /// The run-wide spend cap, enforced by the framework itself: one SQLite
 /// usage ledger file shared by every test and child process of a CI run,
 /// and a scope limit of 5 USD on that run's key plus 0.20 USD per agent
@@ -126,7 +134,8 @@ impl Spend {
             .unwrap_or_else(|| std::env::temp_dir().join("troupekit-e2e-spend.db"));
         let key =
             std::env::var(RUN_KEY).unwrap_or_else(|_| format!("local-{}", std::process::id()));
-        let store = SqliteStore::open(&path)
+        let store = spend_store(&path)
+            .open()
             .await
             .expect("open the spend ledger");
         let limits = Limits {
@@ -351,4 +360,60 @@ pub fn model_turns(sink: &troupekit::trace::MemorySink) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use troupekit::core::clock::FixedClock;
+    use troupekit::core::store::Hold;
+
+    #[tokio::test]
+    async fn an_unreleased_hold_keeps_its_room_for_the_whole_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let clock = Arc::new(FixedClock::new(1_000));
+        let store = spend_store(&dir.path().join("spend.db"))
+            .clock(clock.clone())
+            .open()
+            .await
+            .unwrap();
+        let caps = [("scope", 100)];
+        assert!(matches!(
+            store.hold(&caps, 100).await.unwrap(),
+            Hold::Held(_)
+        ));
+        clock.advance(3_600_000 + 1);
+        assert_eq!(
+            store.hold(&caps, 1).await.unwrap(),
+            Hold::Crossed(0),
+            "a hold expired inside the job and its room was admitted again"
+        );
+        clock.advance(i64::try_from(SPEND_HOLD_MS).unwrap() - 3_600_000 - 2);
+        assert_eq!(store.hold(&caps, 1).await.unwrap(), Hold::Crossed(0));
+    }
+
+    #[test]
+    fn the_hold_covers_the_e2e_job_timeout() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.github/workflows/e2e.yml");
+        let text = std::fs::read_to_string(path).unwrap();
+        let job = text
+            .split("\n  e2e:\n")
+            .nth(1)
+            .expect("the e2e job")
+            .split("\n    steps:")
+            .next()
+            .unwrap();
+        let minutes: u64 = job
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("timeout-minutes:"))
+            .expect("the e2e job timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(
+            SPEND_HOLD_MS >= minutes * 60_000,
+            "the spend hold is shorter than the e2e job timeout of {minutes} minutes"
+        );
+    }
 }
