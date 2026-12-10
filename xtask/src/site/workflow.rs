@@ -115,6 +115,12 @@ fn rules(text: &str) -> Vec<(bool, &'static str)> {
             "build reports whether the version on its commit is published on crates.io",
         ),
         (
+            steps.contains(
+                "id: published\n        if: github.event_name != 'pull_request'\n        shell: bash",
+            ),
+            "a pull request skips the crates.io published check",
+        ),
+        (
             !text.contains("git ls-remote"),
             "no tag lookup stands in for the publish",
         ),
@@ -280,6 +286,15 @@ mod tests {
         assert_eq!(
             failures(&no_check),
             vec!["build reports whether the version on its commit is published on crates.io"]
+        );
+        let pr_checked = DOCS_YML.replacen(
+            "        if: github.event_name != 'pull_request'\n        shell: bash",
+            "        shell: bash",
+            1,
+        );
+        assert_eq!(
+            failures(&pr_checked),
+            vec!["a pull request skips the crates.io published check"]
         );
         let ls_remote = DOCS_YML.replacen(
             "      - name: Test the site tooling",
