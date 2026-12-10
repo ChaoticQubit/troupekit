@@ -249,7 +249,13 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         return Ok(failed);
     }
     let results = std::env::var("E2E_RESULTS").unwrap_or_default();
-    let ledger = ledger_target();
+    let ledger = match ledger_target() {
+        Ok(ledger) => ledger,
+        Err(why) => {
+            eprintln!("FAIL {why}");
+            return Ok(1);
+        }
+    };
     let mut spent = 0u64;
     let mut committed = 0u64;
     for &(krate, name, features, need, rest, bound) in TABLE {
@@ -294,24 +300,52 @@ pub fn main(args: &[String]) -> Result<u8, String> {
         );
         println!("{status} example {krate}/{name}");
     }
-    println!("examples bounded at {committed} micro-dollars, e2e ledger total {spent}");
+    println!(
+        "examples bounded at {committed} micro-dollars, {}",
+        ledger_total_line(ledger.as_ref(), spent)
+    );
     Ok(failed)
 }
 
 /// The e2e ledger to read and write. Output: its path and `E2E_RUN_KEY`, or
-/// None when either `E2E_SPEND_DB` or `E2E_RUN_KEY` is unset.
-fn ledger_target() -> Option<Ledger> {
-    let (Some(path), Some(key)) = (
+/// None when both `E2E_SPEND_DB` and `E2E_RUN_KEY` are unset, or why the pair
+/// is refused: only one set, an empty path or an empty or non-UTF-8 key.
+fn ledger_target() -> Result<Option<Ledger>, String> {
+    ledger_from(
         std::env::var_os("E2E_SPEND_DB"),
         std::env::var_os("E2E_RUN_KEY"),
-    ) else {
+    )
+}
+
+/// `ledger_target` over the given variable values.
+fn ledger_from(
+    path: Option<std::ffi::OsString>,
+    key: Option<std::ffi::OsString>,
+) -> Result<Option<Ledger>, String> {
+    let target = super::e2e_ledger::env_target(path, key)?;
+    if target.is_none() {
         println!("no E2E_SPEND_DB and E2E_RUN_KEY: the e2e ledger starts at 0 and is not written");
-        return None;
-    };
-    Some((
-        std::path::PathBuf::from(path),
-        key.to_string_lossy().into_owned(),
-    ))
+    }
+    Ok(target)
+}
+
+const NONE_RAN: &str = "no paid example ran, the e2e ledger was not written";
+
+/// The end-of-run ledger summary. Input: the ledger, if any, and the total
+/// the run reserved itself. Output: the ledger's real total read back, or
+/// that no paid example was reserved, or that the ledger is unreadable.
+fn ledger_total_line(ledger: Option<&Ledger>, spent: u64) -> String {
+    match ledger {
+        Some((path, _)) if matches!(path.try_exists(), Ok(false)) && spent == 0 => {
+            NONE_RAN.to_string()
+        }
+        Some((path, key)) => match super::e2e_ledger::total(path, key) {
+            Ok(total) => format!("e2e ledger total {total}"),
+            Err(_) => "e2e ledger total unreadable".to_string(),
+        },
+        None if spent == 0 => NONE_RAN.to_string(),
+        None => format!("e2e ledger total {spent}"),
+    }
 }
 
 /// Per-run cap in micro-dollars of the persona in both binding real-model
@@ -628,6 +662,19 @@ fn run_one(root: &Path, krate: &str, name: &str, features: &str, need: &str, res
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn one_of_the_ledger_variables_alone_fails_the_run() {
+        let os = |s: &str| Some(std::ffi::OsString::from(s));
+        assert!(super::ledger_from(os("/x/spend.db"), None).is_err());
+        assert!(super::ledger_from(None, os("run-1")).is_err());
+        assert!(super::ledger_from(os(""), os("run-1")).is_err());
+        assert!(matches!(super::ledger_from(None, None), Ok(None)));
+        assert!(matches!(
+            super::ledger_from(os("/x/spend.db"), os("run-1")),
+            Ok(Some(_))
+        ));
+    }
+
     use super::*;
 
     #[cfg(feature = "ledger")]
@@ -809,11 +856,28 @@ mod tests {
     }
 
     #[cfg(feature = "ledger")]
+    fn store_ledger(ledger: &Ledger) {
+        rusqlite::Connection::open(&ledger.0)
+            .unwrap()
+            .execute_batch(
+                "create table usage_total (ledger_key text not null primary key, input_tokens integer not null check (input_tokens >= 0), output_tokens integer not null check (output_tokens >= 0), cost_usd_micros integer not null check (cost_usd_micros >= 0)) strict;",
+            )
+            .unwrap();
+    }
+
+    #[cfg(feature = "ledger")]
     #[test]
     fn a_ledger_at_the_cap_refuses_an_online_example_and_never_runs_it() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = ledger_in(&dir);
-        super::super::e2e_ledger::add(&ledger.0, &ledger.1, SPEND_CAP_USD_MICROS).unwrap();
+        store_ledger(&ledger);
+        super::super::e2e_ledger::reserve(
+            &ledger.0,
+            &ledger.1,
+            SPEND_CAP_USD_MICROS,
+            SPEND_CAP_USD_MICROS,
+        )
+        .unwrap();
         let mut spent = 0;
         let mut ran = false;
         let out = attempt(Some(&ledger), &mut spent, true, 1, || {
@@ -843,9 +907,10 @@ mod tests {
 
     #[cfg(feature = "ledger")]
     #[test]
-    fn a_missing_ledger_file_reads_as_zero_and_the_example_is_reserved_and_runs() {
+    fn a_store_made_ledger_with_no_row_reads_as_zero_and_the_example_is_reserved_and_runs() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = ledger_in(&dir);
+        store_ledger(&ledger);
         assert_eq!(read_spend(&ledger.0, &ledger.1), 0);
         let mut spent = 0;
         let out = attempt(Some(&ledger), &mut spent, true, 700, || true);
@@ -856,9 +921,60 @@ mod tests {
 
     #[cfg(feature = "ledger")]
     #[test]
+    fn the_summary_prints_the_real_ledger_total_when_every_example_was_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        store_ledger(&ledger);
+        super::super::e2e_ledger::reserve(&ledger.0, &ledger.1, 450_000, SPEND_CAP_USD_MICROS)
+            .unwrap();
+        let line = ledger_total_line(Some(&ledger), 0);
+        assert!(line.contains("450000"), "{line}");
+        assert!(!line.contains("total 0"), "{line}");
+    }
+
+    #[test]
+    fn an_unreadable_ledger_path_is_reported_unreadable_not_as_none_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plain");
+        std::fs::write(&file, b"x").unwrap();
+        let blocked = (file.join("spend.db"), "run-1".to_string());
+        let line = ledger_total_line(Some(&blocked), 0);
+        assert!(line.contains("unreadable"), "{line}");
+        assert!(!line.contains("no paid example"), "{line}");
+    }
+
+    #[test]
+    fn the_summary_says_none_ran_instead_of_a_zero_total() {
+        let line = ledger_total_line(None, 0);
+        assert!(line.contains("no paid example"), "{line}");
+        assert!(!line.contains("total 0"), "{line}");
+        assert_eq!(ledger_total_line(None, 700), "e2e ledger total 700");
+        let dir = tempfile::tempdir().unwrap();
+        let missing = (dir.path().join("gone.db"), "run-1".to_string());
+        let line = ledger_total_line(Some(&missing), 0);
+        assert_eq!(line, ledger_total_line(None, 0));
+        assert!(!line.contains("unreadable"), "{line}");
+    }
+
+    #[cfg(feature = "ledger")]
+    #[test]
+    fn a_missing_ledger_file_refuses_the_example_and_is_not_created() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = ledger_in(&dir);
+        let mut spent = 0;
+        let out = attempt(Some(&ledger), &mut spent, true, 700, || {
+            panic!("must not run")
+        });
+        assert!(matches!(out, Outcome::Refused(_)), "{out:?}");
+        assert!(!ledger.0.exists());
+    }
+
+    #[cfg(feature = "ledger")]
+    #[test]
     fn the_reservation_is_in_the_ledger_before_the_runner_starts() {
         let dir = tempfile::tempdir().unwrap();
         let ledger = ledger_in(&dir);
+        store_ledger(&ledger);
         let mut spent = 0;
         let out = attempt(Some(&ledger), &mut spent, true, 900, || {
             assert_eq!(read_spend(&ledger.0, &ledger.1), 900);
@@ -1096,5 +1212,27 @@ mod tests {
             .expect("pull_request lists branches");
         assert_eq!(branches.trim(), "branches: [main]");
         assert!(on.contains("workflow_dispatch:"), "manual runs stay");
+    }
+
+    #[test]
+    fn the_paid_e2e_job_condition_pins_release_heads_into_main_from_this_repo() {
+        let job = E2E_WORKFLOW
+            .split("\n  e2e:\n")
+            .nth(1)
+            .expect("workflow has the e2e job");
+        let condition = job
+            .split("    if: >-\n")
+            .nth(1)
+            .expect("the job has a folded condition")
+            .split("runs-on:")
+            .next()
+            .expect("the job has a condition before its runner")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert_eq!(
+            condition,
+            "github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository)"
+        );
     }
 }
