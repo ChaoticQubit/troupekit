@@ -1069,6 +1069,59 @@ async fn a_unary_failed_body_with_output_and_no_usage_is_billed_the_bound() {
     assert_eq!(without.usage, Usage::default());
 }
 
+const PARTIAL_USAGES: [&str; 4] = [
+    r#"{"input_tokens": 500}"#,
+    r#"{"output_tokens": 300}"#,
+    r#"{"input_tokens": "many", "output_tokens": 3}"#,
+    "{}",
+];
+
+#[tokio::test]
+async fn a_failed_stream_with_partial_usage_is_billed_the_bound() {
+    let req = CompletionRequest::user("hi", 10);
+    for raw in PARTIAL_USAGES {
+        let usage: Value = serde_json::from_str(raw).unwrap();
+        let failed = json!({"type": "response.failed",
+            "response": {"status": "failed", "output": [], "usage": usage,
+                         "error": {"code": "server_error", "message": "boom"}}});
+        let (model, _) = scripted_model(
+            Protocol::OpenAiResponses,
+            vec![Scripted::chunked(&sse(&[failed]), 16)],
+        );
+        let failed = model
+            .stream_billed(&req, &mut |_: &Delta| {})
+            .await
+            .unwrap_err();
+        assert_eq!(failed.error.kind, ProviderErrorKind::Server);
+        assert_eq!(
+            failed.usage,
+            bound_for(&req),
+            "partial usage {raw} was billed zero"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_unary_failed_body_with_partial_usage_is_billed_the_bound() {
+    let req = CompletionRequest::user("hi", 10);
+    for raw in PARTIAL_USAGES {
+        let usage: Value = serde_json::from_str(raw).unwrap();
+        let failed = json!({"status": "failed", "output": [], "usage": usage,
+                            "error": {"code": "server_error", "message": "boom"}});
+        let (model, _) = scripted_model(
+            Protocol::OpenAiResponses,
+            vec![Scripted::body(200, failed.to_string())],
+        );
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(failed.error.kind, ProviderErrorKind::Server);
+        assert_eq!(
+            failed.usage,
+            bound_for(&req),
+            "partial usage {raw} was billed zero"
+        );
+    }
+}
+
 #[tokio::test]
 async fn only_transient_error_codes_are_retryable() {
     let cases = [
