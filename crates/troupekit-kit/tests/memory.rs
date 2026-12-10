@@ -914,6 +914,30 @@ async fn a_build_whose_room_release_keeps_failing_returns_and_traces_it() {
     assert_eq!(released[0]["fields"]["ok"], json!(false));
 }
 
+/// R5-9-WAIT: a build with a high retry budget whose room release keeps
+/// failing waits one short retry, not the whole retry budget, before it
+/// returns and lets the hold expire.
+#[tokio::test(start_paused = true)]
+async fn a_build_whose_room_release_keeps_failing_waits_one_short_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = release_failing(dir.path(), usize::MAX).await;
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    let start = tokio::time::Instant::now();
+    ingester(dir.path(), embedder, ledger, user_cap(1_000_000))
+        .retries(32)
+        .build()
+        .await
+        .unwrap();
+    let waited = start.elapsed();
+    assert!(
+        waited <= std::time::Duration::from_secs(1),
+        "the release wait is bounded, waited {waited:?}"
+    );
+}
+
 #[tokio::test]
 async fn two_builds_never_both_spend_one_users_room() {
     use troupekit_agent::UsageLedger;
