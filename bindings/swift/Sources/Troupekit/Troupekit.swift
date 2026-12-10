@@ -813,6 +813,16 @@ public protocol AgentBuilderProtocol: AnyObject, Sendable {
     func role(text: String)  -> AgentBuilder
     
     /**
+     * Caps spend in one shared period: opens the SQLite file at `path` as
+     * the usage ledger and refuses a model call that would take the total
+     * under `key` past `max_usd_micros` (millionths of a US dollar). Agents
+     * on the same file and key share one total. The persona's `call_usd`
+     * and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
+     * fails `build` with `InvalidArgument`.
+     */
+    func spendLedger(path: String, key: String, maxUsdMicros: UInt64)  -> AgentBuilder
+    
+    /**
      * Keeps checkpoints in the SQLite file at `path`, so runs survive
      * a restart. Without it checkpoints live in memory and `start` and
      * `resume_for` are refused.
@@ -1325,6 +1335,26 @@ open func role(text: String) -> AgentBuilder  {
     uniffi_troupekit_ffi_fn_method_agentbuilder_role(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(text),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Caps spend in one shared period: opens the SQLite file at `path` as
+     * the usage ledger and refuses a model call that would take the total
+     * under `key` past `max_usd_micros` (millionths of a US dollar). Agents
+     * on the same file and key share one total. The persona's `call_usd`
+     * and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
+     * fails `build` with `InvalidArgument`.
+     */
+open func spendLedger(path: String, key: String, maxUsdMicros: UInt64) -> AgentBuilder  {
+    return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_agentbuilder_spend_ledger(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(path),
+        FfiConverterString.lower(key),
+        FfiConverterUInt64.lower(maxUsdMicros),uniffiCallStatus
     )
 })
 }
@@ -7811,6 +7841,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_role() != 10518) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_spend_ledger() != 18286) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite() != 8104) {

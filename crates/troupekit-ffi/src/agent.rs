@@ -120,6 +120,16 @@ impl AgentBuilder {
         Self::wrap(self.0.sqlite(path))
     }
 
+    /// Caps spend in one shared period: opens the SQLite file at `path` as
+    /// the usage ledger and refuses a model call that would take the total
+    /// under `key` past `max_usd_micros` (millionths of a US dollar). Agents
+    /// on the same file and key share one total. The persona's `call_usd`
+    /// and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
+    /// fails `build` with `InvalidArgument`.
+    pub fn spend_ledger(&self, path: String, key: String, max_usd_micros: u64) -> Arc<Self> {
+        Self::wrap(self.0.spend_ledger(path, key, max_usd_micros))
+    }
+
     pub fn lease_ms(&self, lease_ms: u64) -> Arc<Self> {
         Self::wrap(self.0.lease_ms(lease_ms))
     }
