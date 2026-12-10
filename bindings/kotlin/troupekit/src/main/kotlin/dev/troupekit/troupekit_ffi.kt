@@ -1881,10 +1881,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_dropped_deltas() and 0xFFFF) != 27225) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_next() and 0xFFFF) != 46209) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_next() and 0xFFFF) != 335) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_result() and 0xFFFF) != 50404) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_result() and 0xFFFF) != 15) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_run_id() and 0xFFFF) != 23067) {
@@ -8081,6 +8081,9 @@ public interface RunStreamInterface {
     /**
      * Waits for the next event of the run; `None` once the run is over.
      *
+     * In Swift this is `nextCancellable()`, which ignores `Task`
+     * cancellation. Call the async `next()` instead; it cancels the run.
+     *
      * # Errors
      *
      * The errors of the neutral `RunStream.next`, as a
@@ -8090,6 +8093,9 @@ public interface RunStreamInterface {
     
     /**
      * Waits for the run to end and returns its result, once.
+     *
+     * In Swift this is `resultCancellable()`, which ignores `Task`
+     * cancellation. Call the async `result()` instead; it cancels the run.
      *
      * # Errors
      *
@@ -8267,6 +8273,9 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
     /**
      * Waits for the next event of the run; `None` once the run is over.
      *
+     * In Swift this is `nextCancellable()`, which ignores `Task`
+     * cancellation. Call the async `next()` instead; it cancels the run.
+     *
      * # Errors
      *
      * The errors of the neutral `RunStream.next`, as a
@@ -8295,6 +8304,9 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
     
     /**
      * Waits for the run to end and returns its result, once.
+     *
+     * In Swift this is `resultCancellable()`, which ignores `Task`
+     * cancellation. Call the async `result()` instead; it cancels the run.
      *
      * # Errors
      *

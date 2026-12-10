@@ -14,6 +14,9 @@ pub struct RunStream(pub(crate) Arc<neutral::RunStream>);
 impl RunStream {
     /// Waits for the next event of the run; `None` once the run is over.
     ///
+    /// In Swift this is `nextCancellable()`, which ignores `Task`
+    /// cancellation. Call the async `next()` instead; it cancels the run.
+    ///
     /// # Errors
     ///
     /// The errors of the neutral `RunStream.next`, as a
@@ -53,6 +56,9 @@ impl RunStream {
     }
 
     /// Waits for the run to end and returns its result, once.
+    ///
+    /// In Swift this is `resultCancellable()`, which ignores `Task`
+    /// cancellation. Call the async `result()` instead; it cancels the run.
     ///
     /// # Errors
     ///
