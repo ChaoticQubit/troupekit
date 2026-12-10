@@ -365,6 +365,19 @@ pub(crate) fn push_turn(turns: &mut Vec<Value>, role: &str, key: &str, items: Ve
     turns.push(Value::Object(turn));
 }
 
+/// Whether `value` holds nothing: null, an empty string, or an array or
+/// object whose every element is itself blank. Any other value may carry
+/// generated tokens.
+pub(crate) fn blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(items) => items.iter().all(blank),
+        Value::Object(fields) => fields.values().all(blank),
+        _ => false,
+    }
+}
+
 pub(crate) fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
     value.pointer(pointer).and_then(Value::as_str)
 }

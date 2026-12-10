@@ -148,10 +148,10 @@ impl StreamDecoder {
     /// Returns the error an error chunk carries, or a [`ProviderError`] of
     /// kind `Decode` for a reply with too many function calls.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
+        self.output_started |= !tokenless(data);
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
             return Err(error_object(err));
         }
-        self.output_started |= !tokenless(data);
         let mut out = Vec::new();
         if let Some(candidate) = data.pointer("/candidates/0") {
             for part in candidate

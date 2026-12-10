@@ -395,7 +395,10 @@ fn tokenless(data: &Value, kind: &str) -> bool {
         | "response.incomplete"
         | "response.failed"
         | "error" => true,
-        "response.output_item.added" => str_at(&data["item"], "/type") == Some("message"),
+        "response.output_item.added" => {
+            str_at(&data["item"], "/type") == Some("message")
+                && data["item"].get("content").is_none_or(super::blank)
+        }
         "response.content_part.added" => {
             str_at(&data["part"], "/type") == Some("output_text")
                 && str_at(&data["part"], "/text").is_none_or(str::is_empty)

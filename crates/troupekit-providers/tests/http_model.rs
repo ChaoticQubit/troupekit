@@ -1184,3 +1184,130 @@ async fn a_stream_that_fails_is_billed_by_the_deny_by_default_rule() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// Streams a failed reply must bill by the rule even when the error chunk
+/// carries output itself, the output sits in metadata, or an earlier usage
+/// was only partial. Input: protocol, SSE events, billed usage. Output: none.
+#[tokio::test]
+async fn a_stream_that_fails_after_awkward_output_shapes_is_billed_the_bound() {
+    use serde_json::json;
+    let req = CompletionRequest::user("hi", 10);
+    let bound = (req.max_input_tokens(), 10);
+    let floored = (req.max_input_tokens().max(500), 10);
+    let chat_error = json!({"error":{"code":429,"message":"slow down"}});
+    let gemini_error = json!({"error":{"code":503,"message":"boom","status":"UNAVAILABLE"}});
+    let responses_failed = json!({"type":"response.failed","response":{"error":{"code":"server_error","message":"boom"}}});
+    type Case = (&'static str, Protocol, Vec<Value>, (u64, u64));
+    let cases: Vec<Case> = vec![
+        (
+            "anthropic usage, content, empty delta usage, error",
+            Protocol::Anthropic,
+            vec![
+                json!({"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}),
+                json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+                json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"par"}}),
+                json!({"type":"message_delta","delta":{},"usage":{}}),
+                json!({"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}),
+            ],
+            bound,
+        ),
+        (
+            "gemini usage on a finish chunk, more content, error",
+            Protocol::Gemini,
+            vec![
+                json!({"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2}}),
+                json!({"candidates":[{"content":{"parts":[{"text":"more"}]}}]}),
+                gemini_error.clone(),
+            ],
+            bound,
+        ),
+        (
+            "chat prompt-only usage after a finish chunk, error",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[{"index":0,"delta":{"content":"par"}}]}),
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":500}}),
+                chat_error.clone(),
+            ],
+            floored,
+        ),
+        (
+            "chat prompt-only usage after an empty finish chunk, error",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":500}}),
+                chat_error.clone(),
+            ],
+            floored,
+        ),
+        (
+            "chat first chunk carries content and an error",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[{"index":0,"delta":{"content":"par"}}],"error":{"code":429,"message":"slow down"}}),
+            ],
+            bound,
+        ),
+        (
+            "gemini first chunk carries content and an error",
+            Protocol::Gemini,
+            vec![
+                json!({"candidates":[{"content":{"parts":[{"text":"par"}]}}],"error":{"code":503,"message":"boom","status":"UNAVAILABLE"}}),
+            ],
+            bound,
+        ),
+        (
+            "chat logprobs with tokens",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[{"index":0,"delta":{},"logprobs":{"content":[{"token":"a","logprob":-0.1}]}}]}),
+                chat_error.clone(),
+            ],
+            bound,
+        ),
+        (
+            "chat non-empty content filter results",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[{"index":0,"delta":{},"content_filter_results":{"hate":{"filtered":false}}}]}),
+                chat_error.clone(),
+            ],
+            bound,
+        ),
+        (
+            "chat null logprobs and empty filter results",
+            Protocol::OpenAi,
+            vec![
+                json!({"choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"content_filter_results":{}}]}),
+                chat_error.clone(),
+            ],
+            (0, 0),
+        ),
+        (
+            "responses message item added with content",
+            Protocol::OpenAiResponses,
+            vec![
+                json!({"type":"response.output_item.added","output_index":0,
+                    "item":{"type":"message","content":[{"type":"output_text","text":"par"}]}}),
+                responses_failed.clone(),
+            ],
+            bound,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (name, protocol, events, want) in cases {
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        let (model, _) = scripted_model(protocol, vec![Scripted::chunked(&body, 16)]);
+        let failed = model
+            .stream_billed(&req, &mut |_: &Delta| {})
+            .await
+            .unwrap_err();
+        let got = (failed.usage.input_tokens, failed.usage.output_tokens);
+        if got != want {
+            wrong.push(format!("{name}: billed {got:?}, want {want:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
