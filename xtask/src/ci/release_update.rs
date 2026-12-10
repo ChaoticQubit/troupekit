@@ -499,6 +499,109 @@ mod tests {
         );
     }
 
+    const PATCH_BUMP: &str = r#"sed -i.bak "s/0.4.4/0.4.5/" Cargo.toml && rm Cargo.toml.bak; printf "\n## [0.4.5] - 2026-12-01\n\n### Fixed\n\n- A fix\n" >> CHANGELOG.md"#;
+    const SET_OK: &str = r#"sed -i.bak "s/0.4.5/$2/" Cargo.toml && rm Cargo.toml.bak; sed -i.bak "s/## \[0.4.5\]/## [$2]/" CHANGELOG.md && rm CHANGELOG.md.bak"#;
+
+    fn patch_fake(w: &Work, name: &str, update_body: &str, set_body: &str) -> String {
+        let path = w.path().join(format!("fake-{name}"));
+        let args = w.path().join("set-args");
+        script(
+            &path,
+            &format!(
+                "#!/bin/sh\nset -eu\ncase \"$1\" in\nupdate) {update_body} ;;\nset-version) echo \"$*\" >> \"{}\"; {set_body} ;;\n*) exit 9 ;;\nesac\n",
+                args.display()
+            ),
+        );
+        path.to_string_lossy().into_owned()
+    }
+
+    fn tagged_patch_repo(w: &Work, name: &str) -> PathBuf {
+        let dir = w.repo(name);
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace.package]\nversion = \"0.4.4\"\n",
+        )
+        .unwrap();
+        tgit(&dir, &["commit", "-qam", "chore(release): 0.4.4"]);
+        tgit(&dir, &["tag", "v0.4.4"]);
+        dir
+    }
+
+    fn set_args(w: &Work) -> String {
+        std::fs::read_to_string(w.path().join("set-args")).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_patch_ref_whose_update_lands_below_sets_its_own_version() {
+        let w = Work::new();
+        let fake = patch_fake(&w, "below", PATCH_BUMP, SET_OK);
+        let dir = tagged_patch_repo(&w, "below");
+        assert_eq!(
+            update(&dir, "release/0.4.6", &fake, &mut Vec::new()),
+            Ok(Some("release-update/0.4.6".into()))
+        );
+        assert_eq!(set_args(&w), "set-version 0.4.6\n");
+        assert_eq!(
+            workspace_version(&std::fs::read_to_string(dir.join("Cargo.toml")).unwrap()),
+            "0.4.6"
+        );
+        let log = std::fs::read_to_string(dir.join("CHANGELOG.md")).unwrap();
+        assert!(
+            log.contains("## [0.4.6]") && !log.contains("## [0.4.5]"),
+            "{log}"
+        );
+        assert_eq!(
+            tgit(&dir, &["log", "-1", "--format=%s"]),
+            "chore(release): set the workspace version to 0.4.6 and update the changelog"
+        );
+        assert_eq!(tgit(&dir, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_patch_ref_whose_update_is_right_skips_set_version() {
+        let w = Work::new();
+        let body = PATCH_BUMP.replace("0.4.5", "0.4.6");
+        let fake = patch_fake(&w, "right", &body, "exit 7");
+        let dir = tagged_patch_repo(&w, "right");
+        assert_eq!(
+            update(&dir, "release/0.4.6", &fake, &mut Vec::new()),
+            Ok(Some("release-update/0.4.6".into()))
+        );
+        assert_eq!(set_args(&w), "");
+    }
+
+    #[test]
+    fn a_set_version_that_misses_the_target_is_undone() {
+        let w = Work::new();
+        let fake = patch_fake(&w, "miss", PATCH_BUMP, ":");
+        let dir = tagged_patch_repo(&w, "miss");
+        let before = commits(&dir);
+        assert_eq!(
+            update(&dir, "release/0.4.6", &fake, &mut Vec::new()),
+            Err(1)
+        );
+        assert_eq!(set_args(&w), "set-version 0.4.6\n");
+        assert_eq!(commits(&dir), before);
+        assert_eq!(tgit(&dir, &["status", "--porcelain"]), "");
+    }
+
+    #[test]
+    fn a_patch_ref_not_above_the_last_tag_is_refused_before_release_plz() {
+        let w = Work::new();
+        let dir = tagged_patch_repo(&w, "stale");
+        for reference in ["release/0.4.4", "release/0.4.3"] {
+            assert_eq!(
+                update(&dir, reference, &w.spy(), &mut Vec::new()),
+                Err(1),
+                "{reference} accepted"
+            );
+        }
+        assert!(
+            !w.called().exists(),
+            "release-plz ran for a stale patch ref"
+        );
+    }
+
     #[test]
     fn unreleased_packages_skip_the_git_only_tag_lookup() {
         let text = "[workspace]\nrelease_always = true\n\n[[package]]\nname = \"troupekit\"\nchangelog_update = true\n\n[[package]]\nname = \"xtask\"\nrelease = false\n\n[[package]]\nname = \"troupekit-e2e\"\nrelease = false\n\n[changelog]\nheader = \"h\"\n";
