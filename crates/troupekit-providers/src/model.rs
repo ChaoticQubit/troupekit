@@ -764,32 +764,36 @@ fn reported(deltas: &[Delta]) -> Usage {
     fold.usage()
 }
 
-/// The per-count maximum of two usages, cost zero, so usage an error
-/// carries never lowers what the stream already reported. Input: both usages.
-/// Output: the merged usage.
-fn count_max(a: Usage, b: Usage) -> Usage {
+/// The costlier of two reports of one call, per count, cost zero. A count
+/// that raises the bill (input, output, cache writes, 1-hour writes) takes
+/// the larger report; cache reads are billed below plain input, so they take
+/// the smaller. `local_cache_hits` is not billed and takes the larger.
+/// Input: both usages. Output: the merged usage.
+fn worst_of(a: Usage, b: Usage) -> Usage {
     Usage {
         input_tokens: a.input_tokens.max(b.input_tokens),
         output_tokens: a.output_tokens.max(b.output_tokens),
         cost_usd_micros: 0,
-        cache_read_tokens: a.cache_read_tokens.max(b.cache_read_tokens),
+        cache_read_tokens: a.cache_read_tokens.min(b.cache_read_tokens),
         cache_write_tokens: a.cache_write_tokens.max(b.cache_write_tokens),
         local_cache_hits: a.local_cache_hits.max(b.local_cache_hits),
         cache_write_1h_tokens: a.cache_write_1h_tokens.max(b.cache_write_1h_tokens),
     }
 }
 
-/// A usage delta that restores each count `now` lowered below `before`, so
-/// folding an error's usage keeps the per-count maximum. Counts not lowered
-/// stay unset. Input: the folded usage before and after the error's usage.
+/// A usage delta that restores each count `now` made cheaper than the
+/// `worst_of` the folded usage and `now`, so folding an error's usage keeps
+/// the costlier direction per count. Counts already worst stay unset.
+/// Input: the folded usage before and after the error's usage.
 fn floor_usage(before: Usage, now: Usage) -> Delta {
-    let lowered = |b: u64, n: u64| (b > n).then_some(b);
+    let worst = worst_of(before, now);
+    let restore = |w: u64, n: u64| (w != n).then_some(w);
     Delta::Usage {
-        input_tokens: lowered(before.input_tokens, now.input_tokens),
-        output_tokens: lowered(before.output_tokens, now.output_tokens),
-        cache_read_tokens: lowered(before.cache_read_tokens, now.cache_read_tokens),
-        cache_write_tokens: lowered(before.cache_write_tokens, now.cache_write_tokens),
-        cache_write_1h_tokens: lowered(before.cache_write_1h_tokens, now.cache_write_1h_tokens),
+        input_tokens: restore(worst.input_tokens, now.input_tokens),
+        output_tokens: restore(worst.output_tokens, now.output_tokens),
+        cache_read_tokens: restore(worst.cache_read_tokens, now.cache_read_tokens),
+        cache_write_tokens: restore(worst.cache_write_tokens, now.cache_write_tokens),
+        cache_write_1h_tokens: restore(worst.cache_write_1h_tokens, now.cache_write_1h_tokens),
     }
 }
 
@@ -809,7 +813,7 @@ fn apply(
                     if wire::usage_complete(&delta) {
                         let mut own = Fold::new();
                         let _ = own.push(&delta);
-                        carried = Some(count_max(folded, own.usage()));
+                        carried = Some(worst_of(folded, own.usage()));
                     }
                     let _ = fold.push(&delta);
                     let _ = fold.push(&floor_usage(folded, fold.usage()));
@@ -829,4 +833,62 @@ fn apply(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod worst_of_tests {
+    use super::*;
+
+    /// The merge of two usages never costs less than either, for every
+    /// pairing on a grid that crosses the cache reads, writes and the
+    /// long-context threshold. Input: none. Output: none.
+    #[test]
+    fn the_merge_costs_at_least_the_costlier_report() {
+        let price = Price {
+            input_usd_micros_per_mtok: 3_000_000,
+            output_usd_micros_per_mtok: 15_000_000,
+            verified: true,
+            long_context: Some(crate::catalog::LongContextPrice {
+                above_input_tokens: 800,
+                input_usd_micros_per_mtok: 6_000_000,
+                output_usd_micros_per_mtok: 22_500_000,
+                cache_read_usd_micros_per_mtok: Some(600_000),
+                cache_write_usd_micros_per_mtok: Some(7_500_000),
+            }),
+            search_usd_micros: 0,
+            cache_read_usd_micros_per_mtok: Some(300_000),
+            cache_write_usd_micros_per_mtok: Some(3_750_000),
+        };
+        let mut grid = Vec::new();
+        for input_tokens in [0, 300, 1000] {
+            for output_tokens in [0, 9] {
+                for cache_read_tokens in [0, 300, 1000] {
+                    for cache_write_tokens in [0, 300] {
+                        for cache_write_1h_tokens in [0, 300] {
+                            grid.push(Usage {
+                                input_tokens,
+                                output_tokens,
+                                cost_usd_micros: 0,
+                                cache_read_tokens,
+                                cache_write_tokens,
+                                local_cache_hits: 0,
+                                cache_write_1h_tokens,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut wrong = Vec::new();
+        for a in &grid {
+            for b in &grid {
+                let merged = price.cost_usd_micros(&worst_of(*a, *b));
+                let floor = price.cost_usd_micros(a).max(price.cost_usd_micros(b));
+                if merged < floor {
+                    wrong.push(format!("{a:?} + {b:?}: {merged} < {floor}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
 }
