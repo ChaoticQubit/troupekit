@@ -1256,6 +1256,53 @@ async fn a_responses_body_read_by_the_chat_decoder_errors_and_is_billed_the_boun
     );
 }
 
+fn refusal_reply(text: &str) -> Value {
+    json!({
+        "id": "resp_1", "status": "completed", "error": null, "incomplete_details": null,
+        "output": [{"type": "message", "id": "msg_123", "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "refusal", "refusal": text}]}],
+        "usage": usage_json(),
+    })
+}
+
+fn refusal_events(deltas: &[&str]) -> Vec<Value> {
+    let full: String = deltas.concat();
+    let mut events = vec![
+        json!({"type": "response.output_item.added", "output_index": 0,
+               "item": {"id": "msg_123", "status": "in_progress", "type": "message",
+                        "role": "assistant", "content": []}}),
+        json!({"type": "response.content_part.added", "item_id": "msg_123",
+               "output_index": 0, "content_index": 0,
+               "part": {"type": "refusal", "refusal": ""}}),
+    ];
+    for d in deltas {
+        events.push(json!({"type": "response.refusal.delta", "item_id": "msg_123",
+                           "output_index": 0, "content_index": 0, "delta": d}));
+    }
+    events.push(json!({"type": "response.refusal.done", "item_id": "msg_123",
+                       "output_index": 0, "content_index": 0, "refusal": full}));
+    events.push(json!({"type": "response.output_item.done", "output_index": 0,
+                       "item": {"id": "msg_123", "status": "completed", "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "refusal", "refusal": full}]}}));
+    events.push(completed());
+    events
+}
+
+#[test]
+fn a_refusal_reply_keeps_its_explanation_and_stops_with_refusal() {
+    let unary_reply = unary(&refusal_reply("I cannot help with that."));
+    assert_eq!(unary_reply.message.text_content(), "I cannot help with that.");
+    assert_eq!(unary_reply.stop, StopReason::Refusal);
+    let streamed_reply = streamed(&refusal_events(&["I cannot ", "help with that."]));
+    assert_eq!(streamed_reply, unary_reply);
+    let mut events = refusal_events(&["I cannot help with that."]);
+    events.retain(|e| e["type"] != "response.refusal.delta");
+    assert_eq!(streamed(&events), unary_reply, "a refusal that only arrives on done");
+    assert_eq!(unary(&text_reply("ok")).stop, StopReason::EndTurn);
+}
+
 #[tokio::test]
 async fn http_model_runs_one_unary_and_one_streamed_responses_call() {
     let events = text_events(&["Hel", "lo ", "there"], completed());
@@ -1284,7 +1331,11 @@ async fn http_model_runs_one_unary_and_one_streamed_responses_call() {
         let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(body["model"], "m-1");
         assert_eq!(body["input"], json!([user_text("hi")]));
-        assert_eq!(body.get("stream").is_some(), stream);
+        if stream {
+            assert_eq!(body["stream"], json!(true));
+        } else {
+            assert!(body.get("stream").is_none());
+        }
     }
     assert_eq!(sent[1].header("accept"), Some("text/event-stream"));
 }

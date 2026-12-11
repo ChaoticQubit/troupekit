@@ -164,7 +164,8 @@ fn tool_items(m: &Message, input: &mut Vec<Value>) -> Result<(), ProviderError> 
 
 /// Turns a whole Responses reply into the deltas its stream would yield.
 ///
-/// `message` items give their `output_text` parts as text, `function_call`
+/// `message` items give their `output_text` and `refusal` parts as text, and
+/// a completed reply holding a refusal stops with `Refusal`; `function_call`
 /// items become tool calls, and a `reasoning` item becomes a reasoning
 /// block holding the whole item verbatim, so the encoder can replay it
 /// with its `encrypted_content`. `incomplete_details.reason` of
@@ -195,13 +196,19 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
         .as_array()
         .ok_or_else(|| decode_error("reply has no output"))?;
     let mut out = Vec::new();
+    let mut refused = false;
     for (i, item) in items.iter().enumerate() {
         let index = position(i)?;
         match str_at(item, "/type") {
             Some("message") => {
                 for part in item["content"].as_array().into_iter().flatten() {
-                    if str_at(part, "/type") == Some("output_text") {
-                        out.extend(text_delta(str_at(part, "/text")));
+                    match str_at(part, "/type") {
+                        Some("output_text") => out.extend(text_delta(str_at(part, "/text"))),
+                        Some("refusal") => {
+                            refused = true;
+                            out.extend(text_delta(str_at(part, "/refusal")));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -224,6 +231,11 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
         }
     }
     out.push(usage(&body["usage"]));
+    let stop = if refused && stop == StopReason::EndTurn {
+        StopReason::Refusal
+    } else {
+        stop
+    };
     out.push(Delta::Stop { reason: stop });
     Ok(out)
 }
@@ -252,6 +264,8 @@ pub struct StreamDecoder {
     started: BTreeSet<u32>,
     args_seen: BTreeSet<u32>,
     text_seen: BTreeSet<u32>,
+    refusal_seen: BTreeSet<u32>,
+    refused: bool,
     error_usage: Option<Delta>,
     output_started: bool,
 }
@@ -275,6 +289,14 @@ impl StreamDecoder {
                 let index = index_at(data, "/output_index")?;
                 if let Some(d) = text_delta(str_at(data, "/delta")) {
                     self.text_seen.insert(index);
+                    out.push(d);
+                }
+            }
+            "response.refusal.delta" => {
+                let index = index_at(data, "/output_index")?;
+                self.refused = true;
+                if let Some(d) = text_delta(str_at(data, "/delta")) {
+                    self.refusal_seen.insert(index);
                     out.push(d);
                 }
             }
@@ -309,10 +331,19 @@ impl StreamDecoder {
                         index,
                         block: item.clone(),
                     }),
-                    Some("message") if !self.text_seen.contains(&index) => {
+                    Some("message") => {
                         for part in item["content"].as_array().into_iter().flatten() {
-                            if str_at(part, "/type") == Some("output_text") {
-                                out.extend(text_delta(str_at(part, "/text")));
+                            match str_at(part, "/type") {
+                                Some("output_text") if !self.text_seen.contains(&index) => {
+                                    out.extend(text_delta(str_at(part, "/text")));
+                                }
+                                Some("refusal") => {
+                                    self.refused = true;
+                                    if !self.refusal_seen.contains(&index) {
+                                        out.extend(text_delta(str_at(part, "/refusal")));
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -322,7 +353,11 @@ impl StreamDecoder {
             "response.completed" => {
                 out.push(usage(&data["response"]["usage"]));
                 out.push(Delta::Stop {
-                    reason: StopReason::EndTurn,
+                    reason: if self.refused {
+                        StopReason::Refusal
+                    } else {
+                        StopReason::EndTurn
+                    },
                 });
             }
             "response.incomplete" => {
