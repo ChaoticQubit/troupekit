@@ -1286,15 +1286,21 @@ fn refusal_events(deltas: &[&str]) -> Vec<Value> {
                "part": {"type": "refusal", "refusal": ""}}),
     ];
     for d in deltas {
-        events.push(json!({"type": "response.refusal.delta", "item_id": "msg_123",
-                           "output_index": 0, "content_index": 0, "delta": d}));
+        events.push(
+            json!({"type": "response.refusal.delta", "item_id": "msg_123",
+                           "output_index": 0, "content_index": 0, "delta": d}),
+        );
     }
-    events.push(json!({"type": "response.refusal.done", "item_id": "msg_123",
-                       "output_index": 0, "content_index": 0, "refusal": full}));
-    events.push(json!({"type": "response.output_item.done", "output_index": 0,
+    events.push(
+        json!({"type": "response.refusal.done", "item_id": "msg_123",
+                       "output_index": 0, "content_index": 0, "refusal": full}),
+    );
+    events.push(
+        json!({"type": "response.output_item.done", "output_index": 0,
                        "item": {"id": "msg_123", "status": "completed", "type": "message",
                                 "role": "assistant",
-                                "content": [{"type": "refusal", "refusal": full}]}}));
+                                "content": [{"type": "refusal", "refusal": full}]}}),
+    );
     events.push(completed());
     events
 }
@@ -1302,13 +1308,20 @@ fn refusal_events(deltas: &[&str]) -> Vec<Value> {
 #[test]
 fn a_refusal_reply_keeps_its_explanation_and_stops_with_refusal() {
     let unary_reply = unary(&refusal_reply("I cannot help with that."));
-    assert_eq!(unary_reply.message.text_content(), "I cannot help with that.");
+    assert_eq!(
+        unary_reply.message.text_content(),
+        "I cannot help with that."
+    );
     assert_eq!(unary_reply.stop, StopReason::Refusal);
     let streamed_reply = streamed(&refusal_events(&["I cannot ", "help with that."]));
     assert_eq!(streamed_reply, unary_reply);
     let mut events = refusal_events(&["I cannot help with that."]);
     events.retain(|e| e["type"] != "response.refusal.delta");
-    assert_eq!(streamed(&events), unary_reply, "a refusal that only arrives on done");
+    assert_eq!(
+        streamed(&events),
+        unary_reply,
+        "a refusal that only arrives on done"
+    );
     assert_eq!(unary(&text_reply("ok")).stop, StopReason::EndTurn);
 }
 
