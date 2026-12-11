@@ -28,10 +28,29 @@ pub struct Storage(Kind);
 enum Kind {
     Memory,
     #[cfg(feature = "sqlite")]
-    Sqlite(Box<SqliteStoreBuilder>),
+    Sqlite(Arc<SqliteSlot>),
     #[cfg(feature = "postgres")]
     Postgres(Arc<PgSlot>),
     Custom(Arc<dyn CheckpointStore>, Option<Arc<dyn JobQueue>>),
+}
+
+/// The settings of a SQLite store and the store once opened, shared by
+/// every clone of one `Storage`, so a leader and the agents built from its
+/// clones use one handle. A failed open is retried at the next build.
+#[cfg(feature = "sqlite")]
+struct SqliteSlot {
+    builder: SqliteStoreBuilder,
+    store: tokio::sync::OnceCell<Arc<SqliteStore>>,
+}
+
+#[cfg(feature = "sqlite")]
+impl SqliteSlot {
+    fn new(builder: SqliteStoreBuilder) -> Arc<Self> {
+        Arc::new(SqliteSlot {
+            builder,
+            store: tokio::sync::OnceCell::new(),
+        })
+    }
 }
 
 /// The settings of a Postgres store and the store once opened, shared by
@@ -54,7 +73,7 @@ impl Storage {
     #[cfg(feature = "knowledge")]
     pub(crate) fn sqlite_path(&self) -> Option<&std::path::Path> {
         match &self.0 {
-            Kind::Sqlite(store) => Some(store.path()),
+            Kind::Sqlite(store) => Some(store.builder.path()),
             _ => None,
         }
     }
@@ -69,8 +88,8 @@ impl Storage {
         path: &std::path::Path,
     ) -> Result<SqliteStore, KitError> {
         match &self.0 {
-            Kind::Sqlite(store) if store.path() == path => {
-                Ok(store.as_ref().clone().open().await?)
+            Kind::Sqlite(slot) if slot.builder.path() == path => {
+                Ok(slot.builder.clone().open().await?)
             }
             _ => Ok(SqliteStore::open(path).await?),
         }
@@ -90,7 +109,9 @@ impl Storage {
     /// Needs the `sqlite` feature, on by default.
     #[cfg(feature = "sqlite")]
     pub fn sqlite(path: impl Into<PathBuf>) -> Self {
-        Storage(Kind::Sqlite(Box::new(SqliteStore::builder(path.into()))))
+        Storage(Kind::Sqlite(SqliteSlot::new(SqliteStore::builder(
+            path.into(),
+        ))))
     }
 
     /// Keeps checkpoints in the SQLite file `store` describes, with its
@@ -100,7 +121,7 @@ impl Storage {
     /// is a `Secret`, which does not zeroize. Input: the store builder.
     #[cfg(feature = "sqlite")]
     pub fn sqlite_store(store: SqliteStoreBuilder) -> Self {
-        Storage(Kind::Sqlite(Box::new(store)))
+        Storage(Kind::Sqlite(SqliteSlot::new(store)))
     }
 
     /// Keeps checkpoints in the Postgres database `store` describes, opened
@@ -144,8 +165,12 @@ impl Storage {
         match &self.0 {
             Kind::Memory => Ok((None, None, None, None, None)),
             #[cfg(feature = "sqlite")]
-            Kind::Sqlite(store) => {
-                let store = Arc::new(store.as_ref().clone().open().await?);
+            Kind::Sqlite(slot) => {
+                let store = slot
+                    .store
+                    .get_or_try_init(|| async { slot.builder.clone().open().await.map(Arc::new) })
+                    .await?
+                    .clone();
                 Ok((
                     Some(store.clone()),
                     Some(store.clone()),
@@ -190,9 +215,9 @@ impl Storage {
         assert!(dims > 0, "a cache embedder has a size");
         match &self.0 {
             #[cfg(feature = "sqlite")]
-            Kind::Sqlite(store) => {
+            Kind::Sqlite(slot) => {
                 use troupekit_store_sqlite::VectorSettings;
-                let store = store.as_ref().clone().open().await?;
+                let store = slot.builder.clone().open().await?;
                 let mut settings = VectorSettings::new(dims);
                 if let Some(id) = embedder {
                     settings = settings.with_embedder(id);
@@ -234,7 +259,7 @@ impl fmt::Debug for Storage {
         match &self.0 {
             Kind::Memory => f.write_str("Storage::memory()"),
             #[cfg(feature = "sqlite")]
-            Kind::Sqlite(store) => write!(f, "Storage::sqlite({:?})", store.path()),
+            Kind::Sqlite(store) => write!(f, "Storage::sqlite({:?})", store.builder.path()),
             #[cfg(feature = "postgres")]
             Kind::Postgres(_) => f.write_str("Storage::postgres(..)"),
             Kind::Custom(_, None) => f.write_str("Storage::custom(..)"),
@@ -309,5 +334,22 @@ mod tests {
             .await
             .unwrap();
         assert!(second.latest(run).await.unwrap().is_some());
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod sqlite_tests {
+    use super::Storage;
+
+    #[tokio::test]
+    async fn sqlite_storage_opens_one_store_for_every_clone() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::sqlite(dir.path().join("k.db"));
+        let (first, ..) = storage.open().await.unwrap();
+        let (second, ..) = storage.clone().open().await.unwrap();
+        assert!(
+            std::sync::Arc::ptr_eq(&first.unwrap(), &second.unwrap()),
+            "clones share one store"
+        );
     }
 }

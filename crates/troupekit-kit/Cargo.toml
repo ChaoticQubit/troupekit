@@ -43,7 +43,7 @@ reqwest = ["troupekit-agent/reqwest", "troupekit-graph/reqwest", "troupekit-prov
 [dev-dependencies]
 troupekit-local = { path = "../troupekit-local", version = "0.4.1", default-features = false }
 troupekit-context = { path = "../troupekit-context", version = "0.4.1" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
 tempfile = "3"
 
 [[test]]
