@@ -1718,6 +1718,42 @@ async fn a_failed_response_without_usage_after_a_report_bills_the_report_exactly
     );
 }
 
+/// A `response.failed` with partial usage and a cache write breakdown keeps
+/// every reported count, bills the 30 minute writes short and the rest long,
+/// and raises only the missing output count to the bound. Input: none.
+/// Output: none.
+#[tokio::test]
+async fn a_failed_response_with_partial_usage_bills_its_cache_writes_by_their_split() {
+    use serde_json::json;
+    let failed_event = json!({"type":"response.failed","response":{
+        "status":"failed",
+        "usage":{"input_tokens":2000,
+                 "input_tokens_details":{"cached_tokens":200,"cache_write_tokens":1500,
+                     "cache_write_tokens_details":{"ttl_30m_tokens":500,"ttl_12h_tokens":1000}}},
+        "error":{"code":"server_error","message":"boom"}}});
+    let body = format!("data: {failed_event}\n\n");
+    let (model, _) = scripted_model(
+        Protocol::OpenAiResponses,
+        vec![Scripted::chunked(&body, 16)],
+    );
+    let req = CompletionRequest::user("hi", 10);
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: 2000,
+            output_tokens: u64::from(req.max_tokens),
+            cache_read_tokens: 200,
+            cache_write_tokens: 1500,
+            cache_write_1h_tokens: 1000,
+            ..Default::default()
+        }
+    );
+}
+
 /// A declared error body that carries generated output in the shape of its
 /// own protocol may have been billed, so with no usage it bills the bound.
 /// Input: none. Output: none.
