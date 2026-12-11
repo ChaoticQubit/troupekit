@@ -4,6 +4,47 @@ import XCTest
 
 let codes: [String: UInt32] = ["Config": 1, "Paused": 12]
 
+let swiftSpendCapMicros: UInt64 = 405_200
+
+private let swiftSpendKey = "swift-e2e"
+
+struct SpendLedgerRefused: Error, CustomStringConvertible {
+    let description: String
+}
+
+/// The run identity the e2e job reserved this job's spend under.
+/// Input: the process environment. Output: `GITHUB_RUN_ID-GITHUB_RUN_ATTEMPT`,
+/// or why the environment has no run identity.
+func swiftRunIdentity(_ env: [String: String]) throws -> String {
+    guard let run = env["GITHUB_RUN_ID"], !run.isEmpty,
+          let attempt = env["GITHUB_RUN_ATTEMPT"], !attempt.isEmpty
+    else {
+        throw SpendLedgerRefused(description: "GITHUB_RUN_ID and GITHUB_RUN_ATTEMPT are required with a model key")
+    }
+    return "\(run)-\(attempt)"
+}
+
+/// Records every call of the agent in this job's spend ledger.
+/// Input: an agent builder. Output: the builder with a ledger file in the
+/// temporary directory, shared by every process of the job, capped at
+/// `swiftSpendCapMicros`, the bound the e2e job reserved for these rows. With
+/// a model key set it throws unless `E2E_SWIFT_RESERVED`, passed from the
+/// reserve job's output, equals this run's `GITHUB_RUN_ID-GITHUB_RUN_ATTEMPT`,
+/// so no paid call runs without a reserve made for this run. A ledger that
+/// cannot be opened fails the build.
+func capped(_ builder: AgentBuilder) throws -> AgentBuilder {
+    let env = ProcessInfo.processInfo.environment
+    if let key = env[realKeyEnv], !key.trimmingCharacters(in: .whitespaces).isEmpty {
+        let want = try swiftRunIdentity(env)
+        guard env["E2E_SWIFT_RESERVED"] == want else {
+            throw SpendLedgerRefused(description: "E2E_SWIFT_RESERVED must be \(want): the swift spend was not reserved for this run")
+        }
+    }
+    let path = FileManager.default.temporaryDirectory
+        .appendingPathComponent("troupekit-swift-e2e-spend.db").path
+    return builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros)
+}
+
 /// A host tool that returns fixed output and records each call.
 /// Input: its name and the text it returns. Output: `calls` holds the
 /// decoded arguments of every call.

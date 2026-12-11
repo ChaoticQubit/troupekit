@@ -24,13 +24,13 @@ type Row = (
 /// The e2e spend cap in micro-dollars, the same 5 USD as
 /// `RUN_CAP_USD_MICROS` in crates/troupekit-e2e/tests/e2e/harness.rs and
 /// `cap_usd_micros` in .github/workflows/e2e.yml.
-const SPEND_CAP_USD_MICROS: u64 = 5_000_000;
+pub(crate) const SPEND_CAP_USD_MICROS: u64 = 5_000_000;
 
 /// How far a call's real cost can pass its estimate. The library checks a
 /// run cap against an estimate that counts input as JSON bytes / 4, and a
 /// token is never shorter than one byte, so real input is at most four
 /// times the estimate and a run ends at most four times over its cap.
-const ESTIMATE_SLACK: u64 = 4;
+pub(crate) const ESTIMATE_SLACK: u64 = 4;
 
 /// Worst case of an example with a run cap. Input: the runs the example
 /// starts and the cap of each in micro-dollars. Output: micro-dollars.
