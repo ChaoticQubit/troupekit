@@ -323,6 +323,7 @@ fn identity_workflow(workflow: &str) -> Result<(), String> {
     if !e2e.contains(SPEND_DB_LINE) {
         return Err("the e2e job must set E2E_SPEND_DB to $RUNNER_TEMP/e2e-spend.db".into());
     }
+    ledger_is_job_local(e2e)?;
     for (name, assigns) in [
         ("E2E_RUN_KEY", ["E2E_RUN_KEY:", "E2E_RUN_KEY="]),
         ("E2E_SPEND_DB", ["E2E_SPEND_DB:", "E2E_SPEND_DB="]),
@@ -333,6 +334,37 @@ fn identity_workflow(workflow: &str) -> Result<(), String> {
                 "{name} is assigned {count} times; it must be assigned once"
             ));
         }
+    }
+    Ok(())
+}
+
+/// The store's sweep drops a hold 30 days after it ends, and the ledger total
+/// counts every unreleased hold, so the total is exact only while the ledger
+/// file is born and dies inside one job: a hosted runner, a job timeout far
+/// under the retention, and no cache or artifact that could restore the file.
+fn ledger_is_job_local(e2e: &str) -> Result<(), String> {
+    if !header(e2e).contains("\n    runs-on: ubuntu-latest\n") {
+        return Err("the e2e job must run on a fresh hosted runner: ubuntu-latest".into());
+    }
+    let minutes = header(e2e)
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("timeout-minutes: "))
+        .and_then(|m| m.trim().parse::<u32>().ok())
+        .ok_or("the e2e job must set timeout-minutes")?;
+    if minutes > 360 {
+        return Err(
+            "the e2e job must time out within 6 hours, far under the 30 day hold sweep".into(),
+        );
+    }
+    if e2e.contains("download-artifact") {
+        return Err("the e2e job must not download artifacts: they could carry the ledger".into());
+    }
+    let mut cache_paths = e2e.split("actions/cache@").skip(1);
+    if cache_paths.any(|c| {
+        let block = c.split("\n      - ").next().unwrap_or(c);
+        block.contains("temp") || block.contains("TEMP") || block.contains("e2e-spend")
+    }) {
+        return Err("the e2e job must not cache the runner temp or the ledger file".into());
     }
     Ok(())
 }
@@ -608,6 +640,39 @@ fn the_workflow_pins_the_ledger_identity_and_gates_the_paid_job_on_the_guard() {
         1,
     );
     assert!(gate_workflow(&secret).is_err(), "a secret in the guard job");
+}
+
+#[test]
+fn the_ledger_never_outlives_its_job() {
+    identity_workflow(WORKFLOW).unwrap();
+    for (what, from, to) in [
+        (
+            "a self-hosted runner that keeps the ledger file",
+            "    runs-on: ubuntu-latest\n    environment: e2e\n",
+            "    runs-on: self-hosted\n    environment: e2e\n",
+        ),
+        (
+            "a job timeout past the hold window",
+            "    environment: e2e\n    timeout-minutes: 120\n",
+            "    environment: e2e\n    timeout-minutes: 4000\n",
+        ),
+        (
+            "a restore of the ledger",
+            "      - name: strace for the private egress row",
+            "      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9\n        with:\n          path: ${{ runner.temp }}/e2e-spend.db\n          key: ledger\n      - name: strace for the private egress row",
+        ),
+        (
+            "an artifact download in the paid job",
+            "      - name: strace for the private egress row",
+            "      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333\n      - name: strace for the private egress row",
+        ),
+    ] {
+        assert!(WORKFLOW.contains(from), "{what}: `{from}`");
+        assert!(
+            identity_workflow(&WORKFLOW.replacen(from, to, 1)).is_err(),
+            "{what}"
+        );
+    }
 }
 
 #[test]
