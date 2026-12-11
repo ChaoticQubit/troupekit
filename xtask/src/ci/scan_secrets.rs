@@ -637,9 +637,10 @@ mod tests {
         paths: Vec<ScanPath>,
     }
 
-    /// Resolves `.`, `..` and repeated slashes without touching the disk.
-    /// A `..` after a `$VAR` stays, since the variable's parent is unknown.
-    /// Input: a path. Output: the path in one form.
+    /// Resolves `.` and repeated slashes without touching the disk. A `..`
+    /// is kept, since a symlink may make its lexical parent wrong, and
+    /// `covers` then gives such a path no coverage. Input: a path. Output:
+    /// the path in one form.
     fn collapse(path: &str) -> String {
         let rooted = path.starts_with('/');
         let mut out: Vec<&str> = Vec::new();
@@ -647,12 +648,7 @@ mod tests {
             match part {
                 "" | "." => {}
                 ".." => {
-                    if out
-                        .last()
-                        .is_some_and(|l| *l != ".." && !l.starts_with('$'))
-                    {
-                        out.pop();
-                    } else if !rooted {
+                    if !rooted || !out.is_empty() {
                         out.push("..");
                     }
                 }
@@ -700,6 +696,13 @@ mod tests {
     /// the workspace root (the empty path) for a path inside the workspace.
     /// Input: the scanned path and the upload path. Output: covered or not.
     fn covers(scanned: &str, wanted: &str) -> bool {
+        if scanned
+            .split('/')
+            .chain(wanted.split('/'))
+            .any(|c| c == "..")
+        {
+            return false;
+        }
         if scanned.is_empty() {
             return !wanted.starts_with(['/', '$', '~'])
                 && wanted != ".."
@@ -1365,22 +1368,28 @@ mod tests {
     }
 
     #[test]
-    fn dot_dot_in_a_path_is_resolved_before_it_is_compared() {
-        let escapes = one_job(&format!(
-            "{}{}",
-            scan_step("set -e\ncargo xtask scan-secrets out\n"),
-            upload_step(KEPT, "out/../secrets")
-        ));
-        assert_eq!(
-            upload_gaps(&escapes),
-            ["a: up: path secrets is not in its scan's path list"]
-        );
-        let stays = one_job(&format!(
-            "{}{}",
-            scan_step("set -e\ncargo xtask scan-secrets out/../out\n"),
-            upload_step(KEPT, "out/x/../y")
-        ));
-        assert!(upload_gaps(&stays).is_empty(), "{:?}", upload_gaps(&stays));
+    fn a_parent_traversal_gives_no_scan_coverage_and_is_refused_in_an_upload() {
+        let table = [
+            ("link/../report.txt", "report.txt", false),
+            ("out/../out", "out/x", false),
+            ("out", "out/../secrets", false),
+            ("out", "out/x/../y", false),
+            ("report.txt", "report.txt", true),
+            ("out", "out/x", true),
+        ];
+        for (scan, up, ok) in table {
+            let workflow = one_job(&format!(
+                "{}{}",
+                scan_step(&format!("set -e\ncargo xtask scan-secrets {scan}\n")),
+                upload_step(KEPT, up)
+            ));
+            assert_eq!(
+                upload_gaps(&workflow).is_empty(),
+                ok,
+                "scan {scan} upload {up}: {:?}",
+                upload_gaps(&workflow)
+            );
+        }
     }
 
     #[test]
