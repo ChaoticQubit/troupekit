@@ -26,7 +26,7 @@ pub fn selector_of(agent: &Agent) -> Option<String> {
 pub use troupekit_trace as trace;
 
 thread_local! {
-    static BUILDING: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+    static BUILDING: std::cell::RefCell<Vec<(usize, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// Pops one `#[agent]` fn off the thread's build stack when dropped.
@@ -41,25 +41,28 @@ impl Drop for CycleGuard {
     }
 }
 
-/// Marks `key`, an `#[agent]` fn, as being built on this thread. Panics
-/// with the cycle when `key` is already being built, so a cycle of agent
+/// Marks an `#[agent]` fn as being built on this thread. `key` names it in
+/// the panic text; `id` is a `static` the macro emits inside each fn, whose
+/// address tells definitions apart even when their names match. Panics
+/// with the cycle when the fn is already being built, so a cycle of agent
 /// fns fails with a catchable panic instead of a stack overflow abort.
 /// Not public API.
 ///
 /// # Panics
 ///
-/// When `key` is already on this thread's build stack.
-pub fn cycle_guard(key: &'static str) -> CycleGuard {
+/// When the fn is already on this thread's build stack.
+pub fn cycle_guard(key: &'static str, id: &'static u8) -> CycleGuard {
+    let id = std::ptr::from_ref(id) as usize;
     BUILDING.with(|b| {
         let mut stack = b.borrow_mut();
-        if let Some(at) = stack.iter().position(|k| *k == key) {
-            let mut path: Vec<&str> = stack[at..].to_vec();
+        if let Some(at) = stack.iter().position(|(i, _)| *i == id) {
+            let mut path: Vec<&str> = stack[at..].iter().map(|(_, k)| *k).collect();
             path.push(key);
             let text = path.join(" -> ");
             drop(stack);
             panic!("agent cycle: {text}");
         }
-        stack.push(key);
+        stack.push((id, key));
     });
     CycleGuard
 }

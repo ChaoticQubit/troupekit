@@ -440,3 +440,23 @@ fn macro_agent_cycle_panics_instead_of_overflowing() {
 fn macro_agent_shared_member_is_not_a_cycle() {
     let _ = diamond_top();
 }
+
+struct SameModA;
+struct SameModB;
+
+impl SameModA {
+    /// Same-module lead A.
+    #[agent(model = "fake/m", agents = [SameModB::lead])]
+    fn lead() {}
+}
+
+impl SameModB {
+    /// Same-module lead B.
+    #[agent(model = "fake/m")]
+    fn lead() {}
+}
+
+#[test]
+fn macro_agent_same_fn_name_on_two_types_is_not_a_cycle() {
+    let _ = SameModA::lead();
+}

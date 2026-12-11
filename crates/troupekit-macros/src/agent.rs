@@ -391,7 +391,8 @@ pub fn expand_agent(a: &AgentFn) -> Vec<Piece> {
         .as_deref()
         .expect("parse_agent sets instructions");
     let mut body = vec![Piece::Code(format!(
-        "let __troupekit_cycle = {p}::cycle_guard(concat!(module_path!(), \"::\", {}));\
+        "static __TROUPEKIT_ID: u8 = 0;\
+         let __troupekit_cycle = {p}::cycle_guard(concat!(module_path!(), \"::\", {}), &__TROUPEKIT_ID);\
          {p}::Agent::new({}).instructions({})",
         quote_str(&a.fn_name),
         quote_str(&a.name),
@@ -947,7 +948,7 @@ mod tests {
         assert_eq!(code[1], "() -> ::troupekit::__private::Agent");
         assert_eq!(
             code[2],
-            "let __troupekit_cycle = ::troupekit::__private::cycle_guard(concat!(module_path!(), \"::\", \"calc\"));::troupekit::__private::Agent::new(\"calc\").instructions(\"Adds numbers.\").model.tool"
+            "static __TROUPEKIT_ID: u8 = 0;let __troupekit_cycle = ::troupekit::__private::cycle_guard(concat!(module_path!(), \"::\", \"calc\"), &__TROUPEKIT_ID);::troupekit::__private::Agent::new(\"calc\").instructions(\"Adds numbers.\").model.tool"
         );
     }
 
