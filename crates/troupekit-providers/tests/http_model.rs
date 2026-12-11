@@ -1524,3 +1524,181 @@ async fn a_stream_error_that_reports_cache_reads_never_lowers_the_bill() {
         .unwrap_err();
     assert_eq!(price.cost_usd_micros(&failed.usage), 3135);
 }
+
+/// A usage chunk that reports a zero count and omits the other is a partial
+/// report, not an absent one: a declared error after it with no usage bills
+/// the bound. Input: none. Output: none.
+#[tokio::test]
+async fn a_partial_zero_usage_report_is_not_absent_usage() {
+    use serde_json::json;
+    let req = CompletionRequest::user("hi", 10);
+    let events = [
+        json!({"choices":[],"usage":{"prompt_tokens":0}}),
+        json!({"error":{"code":429,"message":"slow down"}}),
+    ];
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    let (model, _) = scripted_model(Protocol::OpenAi, vec![Scripted::chunked(&body, 16)]);
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: req.max_input_tokens(),
+            output_tokens: u64::from(req.max_tokens),
+            ..Default::default()
+        }
+    );
+}
+
+fn priced_catalog(write: &str, read: &str) -> troupekit_providers::Catalog {
+    let text = format!(
+        "[[vendor]]\nid = \"v\"\nname = \"V\"\nprotocol = \"openai_compatible\"\nbase_url = \"https://v.test/v1\"\nauth = \"bearer\"\nprice_source = \"https://v.test/prices\"\n[[vendor.model]]\nid = \"m\"\ncontext_window = 100000\ninput_usd_micros_per_mtok = 3000000\noutput_usd_micros_per_mtok = 15000000\nprice_verified = true\ncache_read_usd_micros_per_mtok = {read}\ncache_write_usd_micros_per_mtok = {write}\n"
+    );
+    troupekit_providers::Catalog::load(&text).unwrap()
+}
+
+/// An error chunk after a folded usage report never bills below the cost of
+/// either report under the model's own price, even when a cache write is
+/// priced at plain input or a cache read at plain input. Input: none.
+/// Output: none.
+#[tokio::test]
+async fn a_stream_error_never_bills_below_the_cost_of_any_report() {
+    use serde_json::json;
+    let rows = [
+        (
+            "3000000",
+            "300000",
+            json!({"prompt_tokens":100000,"completion_tokens":5}),
+            json!({"prompt_tokens":100000,"completion_tokens":5,
+                   "prompt_tokens_details":{"cache_write_tokens":100000}}),
+        ),
+        (
+            "6000000",
+            "3000000",
+            json!({"prompt_tokens":1000,"completion_tokens":5}),
+            json!({"prompt_tokens":1000,"completion_tokens":5,
+                   "prompt_tokens_details":{"cached_tokens":1000}}),
+        ),
+    ];
+    for (write, read, folded, carried) in rows {
+        let catalog = priced_catalog(write, read);
+        let price = catalog.price("v/m").unwrap();
+        let events = [
+            json!({"choices":[],"usage":folded}),
+            json!({"error":{"code":429,"message":"slow down"},"usage":carried}),
+        ];
+        let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+        let transport = Arc::new(ScriptedTransport::new(vec![Scripted::chunked(&body, 16)]));
+        let model = catalog.connect_with("v/m", test_key(), transport).unwrap();
+        let req = CompletionRequest::user("hi", 10);
+        let failed = model
+            .stream_billed(&req, &mut |_: &Delta| {})
+            .await
+            .unwrap_err();
+        let cost = |u: &Value| {
+            let n = |k: &str| u[k].as_u64().unwrap_or(0);
+            price.cost_usd_micros(&Usage {
+                input_tokens: n("prompt_tokens"),
+                output_tokens: n("completion_tokens"),
+                cache_read_tokens: u["prompt_tokens_details"]["cached_tokens"]
+                    .as_u64()
+                    .unwrap_or(0),
+                cache_write_tokens: u["prompt_tokens_details"]["cache_write_tokens"]
+                    .as_u64()
+                    .unwrap_or(0),
+                ..Default::default()
+            })
+        };
+        let floor = cost(&events[0]["usage"]).max(cost(&events[1]["usage"]));
+        assert!(
+            price.cost_usd_micros(&failed.usage) >= floor,
+            "{:?} bills below {floor}",
+            failed.usage
+        );
+    }
+}
+
+/// A declared error that carries complete usage with cached tokens and no
+/// earlier usage was folded bills that report unchanged, so the cached
+/// input is priced at the cache-read rate. Input: none. Output: none.
+#[tokio::test]
+async fn a_stream_error_with_no_earlier_usage_bills_its_cache_reads_unchanged() {
+    use serde_json::json;
+    let failed_event = json!({"type":"response.failed","response":{
+        "status":"failed",
+        "usage":{"input_tokens":2000,"output_tokens":100,
+                 "input_tokens_details":{"cached_tokens":1500}},
+        "error":{"code":"server_error","message":"boom"}}});
+    let body = format!("data: {failed_event}\n\n");
+    let (model, _) = scripted_model(
+        Protocol::OpenAiResponses,
+        vec![Scripted::chunked(&body, 16)],
+    );
+    let failed = model
+        .stream_billed(&CompletionRequest::user("hi", 10), &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: 2000,
+            output_tokens: 100,
+            cache_read_tokens: 1500,
+            ..Default::default()
+        }
+    );
+}
+
+/// A declared error body that carries generated output in the shape of its
+/// own protocol may have been billed, so with no usage it bills the bound.
+/// Input: none. Output: none.
+#[tokio::test]
+async fn a_declared_error_body_with_output_of_any_protocol_is_billed_the_bound() {
+    use serde_json::json;
+    let req = CompletionRequest::user("hi", 10);
+    let bound = Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: u64::from(req.max_tokens),
+        ..Default::default()
+    };
+    let cases = [
+        (
+            Protocol::OpenAi,
+            json!({"error":{"code":500,"message":"x"},
+                   "choices":[{"message":{"role":"assistant","content":"par"}}]}),
+        ),
+        (
+            Protocol::OpenAi,
+            json!({"error":{"code":500,"message":"x"},
+                   "choices":[{"message":{"tool_calls":[{"id":"c1"}]}}]}),
+        ),
+        (
+            Protocol::Gemini,
+            json!({"error":{"code":503,"message":"x","status":"UNAVAILABLE"},
+                   "candidates":[{"content":{"parts":[{"text":"par"}]}}]}),
+        ),
+        (
+            Protocol::Anthropic,
+            json!({"type":"error","error":{"type":"overloaded_error","message":"x"},
+                   "content":[{"type":"text","text":"par"}]}),
+        ),
+    ];
+    for (protocol, body) in cases {
+        let (model, _) = scripted_model(protocol, vec![Scripted::body(200, body.to_string())]);
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(
+            (failed.usage.input_tokens, failed.usage.output_tokens),
+            (bound.input_tokens, bound.output_tokens),
+            "{protocol:?} {body}"
+        );
+    }
+    let empty = json!({"error":{"code":500,"message":"x"},"choices":[]});
+    let (model, _) = scripted_model(
+        Protocol::OpenAi,
+        vec![Scripted::body(200, empty.to_string())],
+    );
+    let failed = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(failed.usage, Usage::default());
+}

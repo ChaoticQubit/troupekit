@@ -591,10 +591,10 @@ impl HttpModel {
                     )));
                 }
                 let events = parser.push(&chunk).map_err(StreamError::local)?;
-                apply(events, &mut decoder, &mut fold, on_delta)?;
+                apply(events, &mut decoder, &mut fold, self.price, on_delta)?;
             }
             let events = parser.finish().map_err(StreamError::local)?;
-            apply(events, &mut decoder, &mut fold, on_delta)
+            apply(events, &mut decoder, &mut fold, self.price, on_delta)
         }
         .await;
         let usage = match &read {
@@ -605,7 +605,7 @@ impl HttpModel {
                 ..
             }) => *carried,
             Err(StreamError { declared: true, .. }) if !decoder.output_started() => {
-                if fold.usage_complete() || fold.usage() == Usage::default() {
+                if fold.usage_complete() || !fold.usage_reported() {
                     fold.usage()
                 } else {
                     self.cut_off(req, fold.usage())
@@ -764,7 +764,8 @@ fn reported(deltas: &[Delta]) -> Usage {
     fold.usage()
 }
 
-/// The costlier of two reports of one call, per count, cost zero. A count
+/// A candidate merge of two reports of one call, per count, cost zero; a
+/// caller keeps the costliest of it and both reports. A count
 /// that raises the bill (input, output, cache writes, 1-hour writes) takes
 /// the larger report; cache reads are billed below plain input, so they take
 /// the smaller. `local_cache_hits` is not billed and takes the larger.
@@ -781,19 +782,38 @@ fn worst_of(a: Usage, b: Usage) -> Usage {
     }
 }
 
-/// A usage delta that restores each count `now` made cheaper than the
-/// `worst_of` the folded usage and `now`, so folding an error's usage keeps
-/// the costlier direction per count. Counts already worst stay unset.
-/// Input: the folded usage before and after the error's usage.
-fn floor_usage(before: Usage, now: Usage) -> Delta {
-    let worst = worst_of(before, now);
+/// The usage to bill for an error's own report `own` after the `folded`
+/// usage of earlier reports. With no earlier report (`had_folded` false) it
+/// is `own` unchanged, so cached input stays a reported subset priced at the
+/// cache-read rate. With two reports it is the costliest of `folded`, `own`
+/// and their `worst_of` merge under `price`, so the bill never falls below
+/// either report; with no price it is the merge.
+/// Input: the price, both usages, whether any earlier usage was folded.
+/// Output: the usage to bill.
+fn merge_reports(price: Option<Price>, folded: Usage, own: Usage, had_folded: bool) -> Usage {
+    if !had_folded {
+        return own;
+    }
+    let merged = worst_of(folded, own);
+    match price {
+        Some(price) => [folded, own, merged]
+            .into_iter()
+            .max_by_key(|u| price.cost_usd_micros(u))
+            .expect("three candidates"),
+        None => merged,
+    }
+}
+
+/// A usage delta that moves the folded usage `now` to `chosen`, setting only
+/// the counts that differ. Input: the usage to keep and the folded usage.
+fn restore_usage(chosen: Usage, now: Usage) -> Delta {
     let restore = |w: u64, n: u64| (w != n).then_some(w);
     Delta::Usage {
-        input_tokens: restore(worst.input_tokens, now.input_tokens),
-        output_tokens: restore(worst.output_tokens, now.output_tokens),
-        cache_read_tokens: restore(worst.cache_read_tokens, now.cache_read_tokens),
-        cache_write_tokens: restore(worst.cache_write_tokens, now.cache_write_tokens),
-        cache_write_1h_tokens: restore(worst.cache_write_1h_tokens, now.cache_write_1h_tokens),
+        input_tokens: restore(chosen.input_tokens, now.input_tokens),
+        output_tokens: restore(chosen.output_tokens, now.output_tokens),
+        cache_read_tokens: restore(chosen.cache_read_tokens, now.cache_read_tokens),
+        cache_write_tokens: restore(chosen.cache_write_tokens, now.cache_write_tokens),
+        cache_write_1h_tokens: restore(chosen.cache_write_1h_tokens, now.cache_write_1h_tokens),
     }
 }
 
@@ -801,6 +821,7 @@ fn apply(
     events: Vec<SseEvent>,
     decoder: &mut Decoder,
     fold: &mut Fold,
+    price: Option<Price>,
     on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
 ) -> Result<(), StreamError> {
     for event in &events {
@@ -810,13 +831,15 @@ fn apply(
                 let mut carried = None;
                 if let Some(delta) = decoder.take_error_usage() {
                     let folded = fold.usage();
+                    let had_folded = fold.usage_reported();
+                    let mut own = Fold::new();
+                    let _ = own.push(&delta);
+                    let chosen = merge_reports(price, folded, own.usage(), had_folded);
                     if wire::usage_complete(&delta) {
-                        let mut own = Fold::new();
-                        let _ = own.push(&delta);
-                        carried = Some(worst_of(folded, own.usage()));
+                        carried = Some(chosen);
                     }
                     let _ = fold.push(&delta);
-                    let _ = fold.push(&floor_usage(folded, fold.usage()));
+                    let _ = fold.push(&restore_usage(chosen, fold.usage()));
                     on_delta(&delta);
                 }
                 let declared = declared(&error);

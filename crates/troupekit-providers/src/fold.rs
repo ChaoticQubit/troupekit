@@ -35,6 +35,7 @@ pub struct Fold {
     reasoning: BTreeMap<u32, usize>,
     usage: Usage,
     counted: (bool, bool),
+    reported: bool,
     stop: Option<StopReason>,
 }
 
@@ -131,6 +132,15 @@ impl Fold {
             } => {
                 self.counted.0 |= input_tokens.is_some();
                 self.counted.1 |= output_tokens.is_some();
+                self.reported |= [
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cache_write_1h_tokens,
+                ]
+                .iter()
+                .any(|n| n.is_some());
                 let u = &mut self.usage;
                 for (slot, value) in [
                     (&mut u.input_tokens, input_tokens),
@@ -179,6 +189,12 @@ impl Fold {
         self.counted.0 && self.counted.1
     }
 
+    /// Reports whether any usage delta has set any count, even to zero, so
+    /// a partial report of zero is told apart from no report at all.
+    pub(crate) fn usage_reported(&self) -> bool {
+        self.reported
+    }
+
     /// Reports whether a stop delta was pushed, which a reply sends at its
     /// end, so a stream read to its end without one was cut off.
     pub(crate) fn stopped(&self) -> bool {
@@ -203,6 +219,7 @@ impl Fold {
             reasoning: _,
             usage,
             counted: _,
+            reported: _,
             stop,
         } = self;
         let Some(mut stop) = stop else {
