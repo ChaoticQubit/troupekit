@@ -1,8 +1,11 @@
+use super::openai::arguments;
 use super::{Quirks, SchemaMode, openai};
-use crate::request::{CompletionRequest, Delta};
+use super::{index_at, position, str_at, text_delta, u64_at};
+use crate::request::{CompletionRequest, Delta, StopReason};
 use crate::status::{bad_request, decode_error};
 use serde_json::{Value, json};
-use troupekit_core::error::ProviderError;
+use std::collections::BTreeSet;
+use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
 
 /// Encodes `req` as an OpenAI Responses API body for `model`, shaped by
@@ -159,63 +162,346 @@ fn tool_items(m: &Message, input: &mut Vec<Value>) -> Result<(), ProviderError> 
     Ok(())
 }
 
-/// Stand-in for the Responses reply decoder, which a later change adds.
+/// Turns a whole Responses reply into the deltas its stream would yield.
 ///
-/// Always errors, so a Responses reply is never read as a reply with zero
-/// usage.
+/// `message` items give their `output_text` and `refusal` parts as text, and
+/// a completed reply holding a refusal stops with `Refusal`; `function_call`
+/// items become tool calls, and a `reasoning` item becomes a reasoning
+/// block holding the whole item verbatim, so the encoder can replay it
+/// with its `encrypted_content`. `incomplete_details.reason` of
+/// `max_output_tokens` stops with `MaxTokens` and `content_filter` with
+/// `Refusal`.
 ///
 /// # Errors
 ///
-/// Returns a [`ProviderError`] of kind `Decode`.
-pub fn decode_body(_body: &Value) -> Result<Vec<Delta>, ProviderError> {
-    Err(unsupported())
-}
-
-/// The usage a Responses body reports: none, until the decoder lands. The
-/// counts are `None`, not zero.
-pub(crate) fn body_usage(_body: &Value) -> Delta {
-    Delta::Usage {
-        input_tokens: None,
-        output_tokens: None,
-        cache_read_tokens: None,
-        cache_write_tokens: None,
-        cache_write_1h_tokens: None,
+/// Returns a [`ProviderError`] of kind `Decode` for a body without a
+/// terminal `status` (`completed`, `incomplete` or `failed`), and the
+/// error a failed body or a non-null `error` carries.
+pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
+    if let Some(err) = body.get("error").filter(|e| !e.is_null()) {
+        return Err(provider_error(err));
     }
+    let status = str_at(body, "/status").unwrap_or_default();
+    let stop = match status {
+        "completed" => StopReason::EndTurn,
+        "incomplete" => incomplete_stop(body),
+        "failed" => return Err(provider_error(&Value::Null)),
+        other => {
+            return Err(decode_error(format!(
+                "reply status {other:?} is not a finished reply"
+            )));
+        }
+    };
+    let items = body["output"]
+        .as_array()
+        .ok_or_else(|| decode_error("reply has no output"))?;
+    let mut out = Vec::new();
+    let mut refused = false;
+    for (i, item) in items.iter().enumerate() {
+        let index = position(i)?;
+        match str_at(item, "/type") {
+            Some("message") => {
+                for part in item["content"].as_array().into_iter().flatten() {
+                    match str_at(part, "/type") {
+                        Some("output_text") => out.extend(text_delta(str_at(part, "/text"))),
+                        Some("refusal") => {
+                            refused = true;
+                            out.extend(text_delta(str_at(part, "/refusal")));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Some("function_call") => {
+                out.push(Delta::ToolCallStarted {
+                    index,
+                    id: str_at(item, "/call_id").unwrap_or_default().to_owned(),
+                    name: str_at(item, "/name").unwrap_or_default().to_owned(),
+                });
+                out.push(Delta::ToolCallArgs {
+                    index,
+                    json: arguments(&item["arguments"]),
+                });
+            }
+            Some("reasoning") => out.push(Delta::ReasoningStarted {
+                index,
+                block: item.clone(),
+            }),
+            _ => {}
+        }
+    }
+    out.push(usage(&body["usage"]));
+    let stop = if refused && stop == StopReason::EndTurn {
+        StopReason::Refusal
+    } else {
+        stop
+    };
+    out.push(Delta::Stop { reason: stop });
+    Ok(out)
 }
 
-/// Stand-in for the Responses stream decoder; every event errors.
+/// The usage a whole Responses `body` reports, read even when the body
+/// declares an error. All counts are `None` when it reports none.
+pub(crate) fn body_usage(body: &Value) -> Delta {
+    reported_usage(&body["usage"])
+}
+
+/// Reports whether a whole Responses `body` carries any output item.
+pub(crate) fn body_has_output(body: &Value) -> bool {
+    body["output"].as_array().is_some_and(|o| !o.is_empty())
+}
+
+/// Decodes one Responses stream.
+///
+/// A function call starts on `response.output_item.added` and its
+/// arguments arrive as fragments; a reasoning item is complete only on
+/// `response.output_item.done`. Usage and the stop reason arrive on the
+/// terminal event, so a stream that ends without
+/// `response.completed` or `response.incomplete` never reads as finished.
+/// Events of unknown types are ignored. Make one per streamed reply.
 #[derive(Debug, Default)]
-pub struct StreamDecoder;
+pub struct StreamDecoder {
+    started: BTreeSet<u32>,
+    args_seen: BTreeSet<u32>,
+    text_seen: BTreeSet<u32>,
+    refusal_seen: BTreeSet<u32>,
+    refused: bool,
+    error_usage: Option<Delta>,
+    output_started: bool,
+}
 
 impl StreamDecoder {
-    /// Rejects one event.
+    /// Decodes one event's parsed `data` and returns its deltas.
     ///
     /// # Errors
     ///
-    /// Returns a [`ProviderError`] of kind `Decode`.
-    pub fn event(&mut self, _data: &Value) -> Result<Vec<Delta>, ProviderError> {
-        Err(unsupported())
+    /// Returns the error an `error` or `response.failed` event carries,
+    /// or a [`ProviderError`] of kind `Decode` for an event without a
+    /// `type` or with a bad `output_index`.
+    pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
+        let Some(kind) = str_at(data, "/type") else {
+            return Err(decode_error("stream event has no type"));
+        };
+        self.output_started |= !tokenless(data, kind);
+        let mut out = Vec::new();
+        match kind {
+            "response.output_text.delta" => {
+                let index = index_at(data, "/output_index")?;
+                if let Some(d) = text_delta(str_at(data, "/delta")) {
+                    self.text_seen.insert(index);
+                    out.push(d);
+                }
+            }
+            "response.refusal.delta" => {
+                let index = index_at(data, "/output_index")?;
+                self.refused = true;
+                if let Some(d) = text_delta(str_at(data, "/delta")) {
+                    self.refusal_seen.insert(index);
+                    out.push(d);
+                }
+            }
+            "response.output_item.added" => {
+                let item = &data["item"];
+                if str_at(item, "/type") == Some("function_call") {
+                    let index = index_at(data, "/output_index")?;
+                    self.start_call(index, item, &mut out);
+                }
+            }
+            "response.function_call_arguments.delta" => {
+                let index = index_at(data, "/output_index")?;
+                let json = arguments(&data["delta"]);
+                if !json.is_empty() {
+                    self.args_seen.insert(index);
+                    out.push(Delta::ToolCallArgs { index, json });
+                }
+            }
+            "response.function_call_arguments.done" => {
+                let index = index_at(data, "/output_index")?;
+                self.finish_args(index, &data["arguments"], &mut out);
+            }
+            "response.output_item.done" => {
+                let index = index_at(data, "/output_index")?;
+                let item = &data["item"];
+                match str_at(item, "/type") {
+                    Some("function_call") => {
+                        self.start_call(index, item, &mut out);
+                        self.finish_args(index, &item["arguments"], &mut out);
+                    }
+                    Some("reasoning") => out.push(Delta::ReasoningStarted {
+                        index,
+                        block: item.clone(),
+                    }),
+                    Some("message") => {
+                        for part in item["content"].as_array().into_iter().flatten() {
+                            match str_at(part, "/type") {
+                                Some("output_text") if !self.text_seen.contains(&index) => {
+                                    out.extend(text_delta(str_at(part, "/text")));
+                                }
+                                Some("refusal") => {
+                                    self.refused = true;
+                                    if !self.refusal_seen.contains(&index) {
+                                        out.extend(text_delta(str_at(part, "/refusal")));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "response.completed" => {
+                out.push(usage(&data["response"]["usage"]));
+                out.push(Delta::Stop {
+                    reason: if self.refused {
+                        StopReason::Refusal
+                    } else {
+                        StopReason::EndTurn
+                    },
+                });
+            }
+            "response.incomplete" => {
+                out.push(usage(&data["response"]["usage"]));
+                out.push(Delta::Stop {
+                    reason: incomplete_stop(&data["response"]),
+                });
+            }
+            "response.failed" => {
+                let reported = reported_usage(&data["response"]["usage"]);
+                self.output_started |=
+                    !data["response"]["usage"].is_null() && !super::usage_complete(&reported);
+                self.error_usage = Some(reported);
+                return Err(provider_error(&data["response"]["error"]));
+            }
+            "error" => return Err(provider_error(data)),
+            _ => {}
+        }
+        Ok(out)
+    }
+
+    /// Reports whether an event of this stream may have generated tokens,
+    /// or a `response.failed` carried a usage object that is present but
+    /// partial or malformed.
+    pub(crate) fn output_started(&self) -> bool {
+        self.output_started
+    }
+
+    /// Takes the usage a `response.failed` event reported, once. The event
+    /// ends the stream with an error, so its usage cannot ride in the
+    /// returned deltas.
+    pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
+        self.error_usage.take()
+    }
+
+    fn start_call(&mut self, index: u32, item: &Value, out: &mut Vec<Delta>) {
+        if self.started.insert(index) {
+            out.push(Delta::ToolCallStarted {
+                index,
+                id: str_at(item, "/call_id").unwrap_or_default().to_owned(),
+                name: str_at(item, "/name").unwrap_or_default().to_owned(),
+            });
+        }
+    }
+
+    fn finish_args(&mut self, index: u32, full: &Value, out: &mut Vec<Delta>) {
+        let json = arguments(full);
+        if !json.is_empty() && self.args_seen.insert(index) {
+            out.push(Delta::ToolCallArgs { index, json });
+        }
     }
 }
 
-fn unsupported() -> ProviderError {
-    decode_error("OpenAI Responses replies cannot be decoded yet")
+/// The few events that carry no generated tokens: the response lifecycle
+/// (created, queued, in progress, completed, incomplete, failed, error), a
+/// message item start and an empty content part start. A lifecycle event that
+/// carries output items in its `response` is not tokenless. Any other event,
+/// known or not, may carry output.
+fn tokenless(data: &Value, kind: &str) -> bool {
+    match kind {
+        "response.created"
+        | "response.queued"
+        | "response.in_progress"
+        | "response.completed"
+        | "response.incomplete"
+        | "response.failed"
+        | "error" => !body_has_output(&data["response"]),
+        "response.output_item.added" => {
+            str_at(&data["item"], "/type") == Some("message")
+                && data["item"].get("content").is_none_or(super::blank)
+        }
+        "response.content_part.added" => {
+            str_at(&data["part"], "/type") == Some("output_text")
+                && str_at(&data["part"], "/text").is_none_or(str::is_empty)
+        }
+        _ => false,
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// The stop reason of an incomplete `response`: `max_output_tokens` is
+/// `MaxTokens`, `content_filter` is `Refusal`, and any other or missing
+/// reason is kept as `Other`.
+fn incomplete_stop(response: &Value) -> StopReason {
+    match str_at(response, "/incomplete_details/reason") {
+        Some("max_output_tokens") => StopReason::MaxTokens,
+        Some("content_filter") => StopReason::Refusal,
+        Some(other) => StopReason::Other(other.to_owned()),
+        None => StopReason::Other("incomplete".to_owned()),
+    }
+}
 
-    #[test]
-    fn stand_in_usage_is_unknown_not_zero() {
-        let Delta::Usage {
-            input_tokens,
-            output_tokens,
+/// Maps a Responses `error` object, or a stream `error` event, to a
+/// provider error. `rate_limit_exceeded` is `RateLimited`, `server_error`
+/// and `vector_store_timeout` are `Server`, and a missing code is `Server`
+/// as the Chat decoder maps an unknown error. Every other code, such as
+/// `invalid_*` or a policy or size refusal, is `BadRequest`, never retried.
+fn provider_error(error: &Value) -> ProviderError {
+    let code = str_at(error, "/code").unwrap_or_default();
+    let kind = match code {
+        "rate_limit_exceeded" => ProviderErrorKind::RateLimited,
+        "" | "server_error" | "vector_store_timeout" => ProviderErrorKind::Server,
+        _ => ProviderErrorKind::BadRequest,
+    };
+    ProviderError::new(
+        kind,
+        str_at(error, "/message")
+            .unwrap_or("provider error")
+            .to_owned(),
+    )
+}
+
+/// Maps a Responses `usage` object to a usage delta. `input_tokens` is the
+/// whole input; `input_tokens_details.cached_tokens` and `cache_write_tokens`
+/// are parts of it, as `Price::cost_usd_micros` expects. `output_tokens`
+/// already counts the reasoning tokens, which bill as output. When either
+/// total is missing or not a number, no count is taken, so a finished reply
+/// with partial or malformed usage is billed the bound and never zero.
+fn usage(u: &Value) -> Delta {
+    match reported_usage(u) {
+        delta @ Delta::Usage {
+            input_tokens: Some(_),
+            output_tokens: Some(_),
             ..
-        } = body_usage(&json!({"usage": {"input_tokens": 9, "output_tokens": 9}}))
-        else {
-            panic!("usage delta");
-        };
-        assert_eq!((input_tokens, output_tokens), (None, None));
+        } => delta,
+        _ => Delta::Usage {
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+        },
+    }
+}
+
+/// Maps a Responses `usage` object of a failed reply to a usage delta, each
+/// count read on its own: a count that is missing or not a number is `None`
+/// and the rest are kept, so a failed reply is billed every reported count
+/// and the bound only for what it left out.
+fn reported_usage(u: &Value) -> Delta {
+    Delta::Usage {
+        input_tokens: u64_at(u, "/input_tokens"),
+        output_tokens: u64_at(u, "/output_tokens"),
+        cache_read_tokens: u64_at(u, "/input_tokens_details/cached_tokens"),
+        cache_write_tokens: u64_at(u, "/input_tokens_details/cache_write_tokens"),
+        cache_write_1h_tokens: None,
     }
 }

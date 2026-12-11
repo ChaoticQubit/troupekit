@@ -207,6 +207,43 @@ pub(crate) fn body_usage(protocol: Protocol, body: &Value) -> Delta {
     }
 }
 
+/// Reports whether a whole reply `body` of `protocol` may have been billed
+/// though it reports no complete usage: it carries output content in its
+/// protocol's shape (items, choices, content blocks or candidates), or its
+/// usage object is present but misses the input or the output count
+/// (partial or malformed). A declared error with no usage and no output is
+/// free, one with complete usage is billed that usage, any other is billed
+/// the bound.
+pub(crate) fn body_may_be_billed(protocol: Protocol, body: &Value) -> bool {
+    let key = match protocol {
+        Protocol::Gemini => "usageMetadata",
+        _ => "usage",
+    };
+    let present = body.get(key).is_some_and(|u| !u.is_null());
+    let partial = present && !usage_complete(&body_usage(protocol, body));
+    let output = match protocol {
+        Protocol::OpenAiResponses => openai_responses::body_has_output(body),
+        Protocol::OpenAi | Protocol::OpenAiCompatible => !blank(&body["choices"]),
+        Protocol::Anthropic => !blank(&body["content"]),
+        Protocol::Gemini => !blank(&body["candidates"]),
+    };
+    output || partial
+}
+
+/// Reports whether a usage `delta` carries both the input and the output
+/// count, the one rule every protocol shares for billing a declared error
+/// exactly. A delta missing either is partial and bills the bound.
+pub(crate) fn usage_complete(delta: &Delta) -> bool {
+    matches!(
+        delta,
+        Delta::Usage {
+            input_tokens: Some(_),
+            output_tokens: Some(_),
+            ..
+        }
+    )
+}
+
 /// The streaming decoder for one reply, chosen by protocol.
 ///
 /// Make a new one per reply; it keeps per-reply state such as which tool
@@ -269,6 +306,30 @@ impl Decoder {
         }
     }
 
+    /// Reports whether any event so far may have generated tokens, so a
+    /// stream that fails now may have been billed for output. Each decoder
+    /// lists the few events that carry none; every other event counts.
+    pub(crate) fn output_started(&self) -> bool {
+        match self {
+            Decoder::Anthropic(d) => d.output_started(),
+            Decoder::OpenAi(d) => d.output_started(),
+            Decoder::Gemini(d) => d.output_started(),
+            Decoder::OpenAiResponses(d) => d.output_started(),
+        }
+    }
+
+    /// Takes the usage the error that ended the stream reported, when the
+    /// protocol sends usage on its error event and no delta carried it.
+    /// Anthropic `error` events carry none.
+    pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
+        match self {
+            Decoder::OpenAi(d) => d.take_error_usage(),
+            Decoder::Gemini(d) => d.take_error_usage(),
+            Decoder::OpenAiResponses(d) => d.take_error_usage(),
+            Decoder::Anthropic(_) => None,
+        }
+    }
+
     /// Decodes one server-sent `event`: skips empty data and the OpenAI
     /// `[DONE]` marker, parses the JSON and hands it to
     /// [`event`](Decoder::event).
@@ -303,6 +364,19 @@ pub(crate) fn push_turn(turns: &mut Vec<Value>, role: &str, key: &str, items: Ve
     turn.insert("role".into(), Value::from(role));
     turn.insert(key.into(), Value::Array(items));
     turns.push(Value::Object(turn));
+}
+
+/// Whether `value` holds nothing: null, an empty string, or an array or
+/// object whose every element is itself blank. Any other value may carry
+/// generated tokens.
+pub(crate) fn blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(items) => items.iter().all(blank),
+        Value::Object(fields) => fields.values().all(blank),
+        _ => false,
+    }
 }
 
 pub(crate) fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {

@@ -679,6 +679,14 @@ impl Catalog {
                     v.id
                 ));
             }
+            let responses = v.protocol == Protocol::OpenAiResponses
+                || v.models.iter().any(|m| m.api == Some(OpenAiApi::Responses));
+            if v.quirks.store && !responses {
+                return invalid(format!(
+                    "vendor {} sets store, which only the Responses API takes",
+                    v.id
+                ));
+            }
             let mut model_ids = HashSet::new();
             for m in &v.models {
                 if !chat && m.api.is_some() {
@@ -690,6 +698,12 @@ impl Catalog {
                 if !chat && m.tools_reasoning_effort.is_some() {
                     return invalid(format!(
                         "vendor {} model {} sets tools_reasoning_effort, which only the openai and openai_compatible protocols take",
+                        v.id, m.id
+                    ));
+                }
+                if m.api == Some(OpenAiApi::Responses) && m.tools_reasoning_effort.is_some() {
+                    return invalid(format!(
+                        "vendor {} model {} sets tools_reasoning_effort with api = \"responses\", which that wire ignores",
                         v.id, m.id
                     ));
                 }
