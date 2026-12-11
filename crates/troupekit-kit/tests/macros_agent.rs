@@ -460,3 +460,31 @@ impl SameModB {
 fn macro_agent_same_fn_name_on_two_types_is_not_a_cycle() {
     let _ = SameModA::lead();
 }
+
+/// Module-level factory named lead.
+#[agent(model = "fake/m")]
+fn lead() {}
+
+struct Team;
+
+impl Team {
+    /// Team lead listing the module-level lead.
+    #[agent(model = "fake/m", agents = [lead])]
+    fn lead() {}
+}
+
+#[test]
+fn macro_agent_member_with_own_name_resolves_to_module_fn() {
+    let _ = Team::lead();
+}
+
+/// Free fn listing itself.
+#[agent(model = "fake/m", agents = [free_self])]
+fn free_self() {}
+
+#[test]
+fn macro_agent_free_fn_listing_itself_panics() {
+    let err = std::panic::catch_unwind(free_self).unwrap_err();
+    let text = err.downcast_ref::<String>().cloned().unwrap_or_default();
+    assert!(text.contains("agent cycle"), "{text}");
+}

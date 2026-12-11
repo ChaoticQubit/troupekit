@@ -585,9 +585,10 @@ fn list(arg: &Arg, message: &str) -> Result<Vec<Vec<Tok>>, Error> {
     }
 }
 
-/// Returns an error when `path` is the fn `own` itself, written as `own`
-/// or `self::own`, listed under `key`. Cycles through other fns cannot be
-/// seen here; the expanded fn guards those at run time.
+/// Returns an error when `path` provably names the fn `own` itself, which
+/// only `Self::own` does. A bare `own` or `self::own` may be a module-level
+/// fn beside an associated one, so those and cycles through other fns are
+/// left to the guard in the expanded fn at run time.
 fn refuse_self(path: &[Tok], own: &str, key: &str) -> Result<(), Error> {
     let idents: Vec<&str> = path
         .iter()
@@ -596,9 +597,7 @@ fn refuse_self(path: &[Tok], own: &str, key: &str) -> Result<(), Error> {
             _ => None,
         })
         .collect();
-    let own_alone = matches!(idents.as_slice(), [one] if *one == own);
-    let own_in_self = matches!(idents.as_slice(), ["self", one] if *one == own);
-    if own_alone || own_in_self {
+    if matches!(idents.as_slice(), ["Self", one] if *one == own) {
         return Err(Error::new(
             path[0].span(),
             format!("an agent cannot list itself in {key}"),
@@ -957,10 +956,12 @@ mod tests {
         let item = format!("{DOC}fn lead() {{}}");
         for key in ["agents", "delegates", "handoffs", "manages", "members"] {
             let expected = format!("an agent cannot list itself in {key}");
-            rejects(&format!("{key} = [lead]"), &item, &expected);
-            rejects(&format!("{key} = [other, self::lead]"), &item, &expected);
+            rejects(&format!("{key} = [Self::lead]"), &item, &expected);
+            rejects(&format!("{key} = [other, Self::lead]"), &item, &expected);
         }
-        assert!(parse("delegates = [other::lead]", &item).is_ok());
+        for list in ["lead", "self::lead", "other::lead", "Other::lead"] {
+            assert!(parse(&format!("delegates = [{list}]"), &item).is_ok());
+        }
     }
 
     #[test]
