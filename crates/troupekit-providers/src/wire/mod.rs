@@ -213,7 +213,8 @@ pub(crate) fn body_usage(protocol: Protocol, body: &Value) -> Delta {
 }
 
 /// Reports whether a whole reply `body` of `protocol` may have been billed
-/// though it reports no complete usage: it carries output content, or its
+/// though it reports no complete usage: it carries output content in its
+/// protocol's shape (items, choices, content blocks or candidates), or its
 /// usage object is present but misses the input or the output count
 /// (partial or malformed). A declared error with no usage and no output is
 /// free, one with complete usage is billed that usage, any other is billed
@@ -227,7 +228,9 @@ pub(crate) fn body_may_be_billed(protocol: Protocol, body: &Value) -> bool {
     let partial = present && !usage_complete(&body_usage(protocol, body));
     let output = match protocol {
         Protocol::OpenAiResponses => openai_responses::body_has_output(body),
-        _ => false,
+        Protocol::OpenAi | Protocol::OpenAiCompatible => !blank(&body["choices"]),
+        Protocol::Anthropic => !blank(&body["content"]),
+        Protocol::Gemini => !blank(&body["candidates"]),
     };
     output || partial
 }

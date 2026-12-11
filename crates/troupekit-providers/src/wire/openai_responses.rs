@@ -170,7 +170,8 @@ fn tool_items(m: &Message, input: &mut Vec<Value>) -> Result<(), ProviderError> 
 
 /// Turns a whole Responses reply into the deltas its stream would yield.
 ///
-/// `message` items give their `output_text` parts as text, `function_call`
+/// `message` items give their `output_text` and `refusal` parts as text, and
+/// a completed reply holding a refusal stops with `Refusal`; `function_call`
 /// items become tool calls, and a `reasoning` item becomes a reasoning
 /// block holding the whole item verbatim, so the encoder can replay it
 /// with its `encrypted_content`. `incomplete_details.reason` of
@@ -201,13 +202,19 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
         .as_array()
         .ok_or_else(|| decode_error("reply has no output"))?;
     let mut out = Vec::new();
+    let mut refused = false;
     for (i, item) in items.iter().enumerate() {
         let index = position(i)?;
         match str_at(item, "/type") {
             Some("message") => {
                 for part in item["content"].as_array().into_iter().flatten() {
-                    if str_at(part, "/type") == Some("output_text") {
-                        out.extend(text_delta(str_at(part, "/text")));
+                    match str_at(part, "/type") {
+                        Some("output_text") => out.extend(text_delta(str_at(part, "/text"))),
+                        Some("refusal") => {
+                            refused = true;
+                            out.extend(text_delta(str_at(part, "/refusal")));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -230,6 +237,11 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
         }
     }
     out.push(usage(&body["usage"]));
+    let stop = if refused && stop == StopReason::EndTurn {
+        StopReason::Refusal
+    } else {
+        stop
+    };
     out.push(Delta::Stop { reason: stop });
     Ok(out)
 }
@@ -237,7 +249,7 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 /// The usage a whole Responses `body` reports, read even when the body
 /// declares an error. All counts are `None` when it reports none.
 pub(crate) fn body_usage(body: &Value) -> Delta {
-    usage(&body["usage"])
+    reported_usage(&body["usage"])
 }
 
 /// Reports whether a whole Responses `body` carries any output item.
@@ -258,6 +270,8 @@ pub struct StreamDecoder {
     started: BTreeSet<u32>,
     args_seen: BTreeSet<u32>,
     text_seen: BTreeSet<u32>,
+    refusal_seen: BTreeSet<u32>,
+    refused: bool,
     error_usage: Option<Delta>,
     output_started: bool,
 }
@@ -281,6 +295,14 @@ impl StreamDecoder {
                 let index = index_at(data, "/output_index")?;
                 if let Some(d) = text_delta(str_at(data, "/delta")) {
                     self.text_seen.insert(index);
+                    out.push(d);
+                }
+            }
+            "response.refusal.delta" => {
+                let index = index_at(data, "/output_index")?;
+                self.refused = true;
+                if let Some(d) = text_delta(str_at(data, "/delta")) {
+                    self.refusal_seen.insert(index);
                     out.push(d);
                 }
             }
@@ -315,10 +337,19 @@ impl StreamDecoder {
                         index,
                         block: item.clone(),
                     }),
-                    Some("message") if !self.text_seen.contains(&index) => {
+                    Some("message") => {
                         for part in item["content"].as_array().into_iter().flatten() {
-                            if str_at(part, "/type") == Some("output_text") {
-                                out.extend(text_delta(str_at(part, "/text")));
+                            match str_at(part, "/type") {
+                                Some("output_text") if !self.text_seen.contains(&index) => {
+                                    out.extend(text_delta(str_at(part, "/text")));
+                                }
+                                Some("refusal") => {
+                                    self.refused = true;
+                                    if !self.refusal_seen.contains(&index) {
+                                        out.extend(text_delta(str_at(part, "/refusal")));
+                                    }
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -328,7 +359,11 @@ impl StreamDecoder {
             "response.completed" => {
                 out.push(usage(&data["response"]["usage"]));
                 out.push(Delta::Stop {
-                    reason: StopReason::EndTurn,
+                    reason: if self.refused {
+                        StopReason::Refusal
+                    } else {
+                        StopReason::EndTurn
+                    },
                 });
             }
             "response.incomplete" => {
@@ -338,7 +373,7 @@ impl StreamDecoder {
                 });
             }
             "response.failed" => {
-                let reported = usage(&data["response"]["usage"]);
+                let reported = reported_usage(&data["response"]["usage"]);
                 self.output_started |=
                     !data["response"]["usage"].is_null() && !super::usage_complete(&reported);
                 self.error_usage = Some(reported);
@@ -444,22 +479,33 @@ fn provider_error(error: &Value) -> ProviderError {
 /// whole input; `input_tokens_details.cached_tokens` and `cache_write_tokens`
 /// are parts of it, as `Price::cost_usd_micros` expects. `output_tokens`
 /// already counts the reasoning tokens, which bill as output. When either
-/// total is missing or not a number, no count is taken, so a reply with
-/// partial or malformed usage is billed the bound and never zero.
+/// total is missing or not a number, no count is taken, so a finished reply
+/// with partial or malformed usage is billed the bound and never zero.
 fn usage(u: &Value) -> Delta {
-    let (Some(input), Some(output)) = (u64_at(u, "/input_tokens"), u64_at(u, "/output_tokens"))
-    else {
-        return Delta::Usage {
+    match reported_usage(u) {
+        delta @ Delta::Usage {
+            input_tokens: Some(_),
+            output_tokens: Some(_),
+            ..
+        } => delta,
+        _ => Delta::Usage {
             input_tokens: None,
             output_tokens: None,
             cache_read_tokens: None,
             cache_write_tokens: None,
             cache_write_1h_tokens: None,
-        };
-    };
+        },
+    }
+}
+
+/// Maps a Responses `usage` object of a failed reply to a usage delta, each
+/// count read on its own: a count that is missing or not a number is `None`
+/// and the rest are kept, so a failed reply is billed every reported count
+/// and the bound only for what it left out.
+fn reported_usage(u: &Value) -> Delta {
     Delta::Usage {
-        input_tokens: Some(input),
-        output_tokens: Some(output),
+        input_tokens: u64_at(u, "/input_tokens"),
+        output_tokens: u64_at(u, "/output_tokens"),
         cache_read_tokens: u64_at(u, "/input_tokens_details/cached_tokens"),
         cache_write_tokens: u64_at(u, "/input_tokens_details/cache_write_tokens"),
         cache_write_1h_tokens: None,
