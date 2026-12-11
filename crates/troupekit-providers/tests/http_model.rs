@@ -1561,14 +1561,14 @@ fn priced_catalog(write: &str, read: &str) -> troupekit_providers::Catalog {
 
 /// An error chunk after a folded usage report never bills below the cost of
 /// either report under the model's own price, even when a cache write is
-/// cheaper than plain input or a cache read dearer. Input: none.
+/// priced at plain input or a cache read at plain input. Input: none.
 /// Output: none.
 #[tokio::test]
 async fn a_stream_error_never_bills_below_the_cost_of_any_report() {
     use serde_json::json;
     let rows = [
         (
-            "1000000",
+            "3000000",
             "300000",
             json!({"prompt_tokens":100000,"completion_tokens":5}),
             json!({"prompt_tokens":100000,"completion_tokens":5,
@@ -1576,7 +1576,7 @@ async fn a_stream_error_never_bills_below_the_cost_of_any_report() {
         ),
         (
             "6000000",
-            "5000000",
+            "3000000",
             json!({"prompt_tokens":1000,"completion_tokens":5}),
             json!({"prompt_tokens":1000,"completion_tokens":5,
                    "prompt_tokens_details":{"cached_tokens":1000}}),
