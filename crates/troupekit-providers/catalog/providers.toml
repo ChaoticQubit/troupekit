@@ -47,6 +47,7 @@ quirks = { max_tokens_field = "max_completion_tokens", temperature = false, prom
 
 [[vendor.model]]
 id = "gpt-6.2-sol"
+api = "responses"
 context_window = 1050000
 input_usd_micros_per_mtok = 2000000
 output_usd_micros_per_mtok = 10000000
@@ -57,6 +58,7 @@ long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 400000
 
 [[vendor.model]]
 id = "gpt-6.1-terra"
+api = "responses"
 context_window = 1050000
 input_usd_micros_per_mtok = 1000000
 output_usd_micros_per_mtok = 5000000

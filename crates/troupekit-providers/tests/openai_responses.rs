@@ -64,6 +64,51 @@ fn system_text_leads_the_input_as_a_developer_message() {
 }
 
 #[test]
+fn a_vendor_without_the_developer_role_gets_system_text_as_a_system_message() {
+    let mut req = CompletionRequest::user("hi", 64);
+    req.system = Some("Be terse.".into());
+    let local = Quirks {
+        developer_role: false,
+        ..Quirks::default()
+    };
+    assert_eq!(
+        enc(&req, &local, false)["input"][0],
+        json!({"role": "system", "content": "Be terse."})
+    );
+    assert_eq!(plain(&req)["input"][0]["role"], json!("developer"));
+}
+
+#[test]
+fn the_catalog_sends_developer_to_openai_and_system_to_compatible_servers() {
+    let catalog = Catalog::load(CATALOG).unwrap();
+    let local = catalog.vendor("local").unwrap().endpoint_for("m");
+    assert_eq!(local.protocol, Protocol::OpenAiResponses);
+    assert!(!local.quirks.developer_role);
+    let acme = catalog.vendor("acme").unwrap();
+    assert!(acme.endpoint_for("resp").quirks.developer_role);
+    let builtin = Catalog::load(troupekit_providers::BUILTIN_CATALOG).unwrap();
+    let openai = builtin.vendor("openai").unwrap();
+    assert!(openai.endpoint_for("gpt-6.2-sol").quirks.developer_role);
+}
+
+#[test]
+fn sol_and_terra_use_the_responses_api_and_luna_stays_on_chat() {
+    let catalog = Catalog::load(troupekit_providers::BUILTIN_CATALOG).unwrap();
+    let openai = catalog.vendor("openai").unwrap();
+    for model in ["gpt-6.2-sol", "gpt-6.1-terra"] {
+        let endpoint = openai.endpoint_for(model);
+        assert_eq!(endpoint.protocol, Protocol::OpenAiResponses, "{model}");
+        assert_eq!(endpoint.quirks.tools_reasoning_effort, None, "{model}");
+    }
+    let luna = openai.endpoint_for("gpt-6-luna");
+    assert_eq!(luna.protocol, Protocol::OpenAi);
+    assert_eq!(
+        luna.quirks.tools_reasoning_effort,
+        Some(ReasoningEffort::None)
+    );
+}
+
+#[test]
 fn images_become_input_image_parts() {
     let mut req = CompletionRequest::user("look", 64);
     req.messages = vec![

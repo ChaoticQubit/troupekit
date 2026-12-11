@@ -334,6 +334,10 @@ name = "agents::tool_call_openai"
 claims = ["P2"]
 
 [[test]]
+name = "agents::tool_call_openai_responses"
+claims = ["P2"]
+
+[[test]]
 name = "agents::tool_call_gemini"
 claims = ["P2"]
 
