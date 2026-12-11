@@ -76,6 +76,32 @@ pub enum SchemaMode {
     Unsupported,
 }
 
+/// The `reasoning_effort` a Chat Completions request asks for.
+///
+/// Serializes as `none`, `minimal`, `low`, `medium`, `high`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    /// The wire string of this effort.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReasoningEffort::None => "none",
+            ReasoningEffort::Minimal => "minimal",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+        }
+    }
+}
+
 /// Per-vendor differences inside one protocol, read from the catalog.
 ///
 /// Every field has a default, so most vendors set none of them; unknown
@@ -88,6 +114,7 @@ pub struct Quirks {
     pub output_schema: SchemaMode,
     pub temperature: bool,
     pub prompt_cache_key: bool,
+    pub tools_reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl Default for Quirks {
@@ -98,16 +125,18 @@ impl Default for Quirks {
             output_schema: SchemaMode::JsonSchema,
             temperature: true,
             prompt_cache_key: false,
+            tools_reasoning_effort: None,
         }
     }
 }
 
 /// Encodes `req` as the JSON body `protocol` expects for wire `model`.
 ///
-/// Pure, so goldens pin the exact shape. OpenAI documents that GPT-6 Luna
-/// accepts tools on Chat Completions only with `reasoning_effort` set to
-/// `none`, so such a body carries it; GPT-6.1 Terra gets the same as a safe
-/// default. GPT-6.2 Sol rejects `none` and is left unchanged.
+/// Pure, so goldens pin the exact shape. The model name never changes the
+/// body beyond its `model` field. On the Chat Completions encoding (`OpenAi`
+/// and `OpenAiCompatible`), a request that carries tools also carries
+/// `reasoning_effort` when [`Quirks::tools_reasoning_effort`] is set; the
+/// catalog sets it per model.
 ///
 /// # Errors
 ///
@@ -124,14 +153,13 @@ pub fn encode(
     let req = &req.sendable(protocol == Protocol::Anthropic)?;
     match protocol {
         Protocol::Anthropic => anthropic::encode(quirks, model, req, stream),
-        Protocol::OpenAi => {
+        Protocol::OpenAi | Protocol::OpenAiCompatible => {
             let mut body = openai::encode(quirks, model, req, stream)?;
-            if !req.tools.is_empty() && matches!(model, "gpt-6-luna" | "gpt-6.1-terra") {
-                body["reasoning_effort"] = Value::from("none");
+            if let (false, Some(effort)) = (req.tools.is_empty(), quirks.tools_reasoning_effort) {
+                body["reasoning_effort"] = Value::from(effort.as_str());
             }
             Ok(body)
         }
-        Protocol::OpenAiCompatible => openai::encode(quirks, model, req, stream),
         Protocol::Gemini => gemini::encode(quirks, model, req, stream),
     }
 }

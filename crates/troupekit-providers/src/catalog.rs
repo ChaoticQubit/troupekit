@@ -2,7 +2,7 @@ use crate::middleware::MeteredModel;
 use crate::model::{Endpoint, HttpModel, Model, valid_model_id};
 use crate::request::{CompletionRequest, CompletionResponse};
 use crate::transport::Transport;
-use crate::wire::{AuthStyle, Protocol, Quirks};
+use crate::wire::{AuthStyle, Protocol, Quirks, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -218,6 +218,8 @@ pub struct ModelSpec {
     pub cache_read_usd_micros_per_mtok: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_usd_micros_per_mtok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_reasoning_effort: Option<ReasoningEffort>,
 }
 
 impl ModelSpec {
@@ -276,6 +278,20 @@ impl VendorSpec {
             auth: self.auth,
             quirks: self.quirks,
         }
+    }
+
+    /// Builds the [`Endpoint`] for `model`: [`endpoint`](VendorSpec::endpoint)
+    /// with the model row's own settings laid over the vendor quirks.
+    ///
+    /// A model the catalog does not list (an `open_models` vendor) gets the
+    /// vendor quirks unchanged.
+    pub fn endpoint_for(&self, model: &str) -> Endpoint {
+        let mut endpoint = self.endpoint();
+        let row = self.models.iter().find(|m| m.id == model);
+        if let Some(effort) = row.and_then(|m| m.tools_reasoning_effort) {
+            endpoint.quirks.tools_reasoning_effort = Some(effort);
+        }
+        endpoint
     }
 }
 
@@ -424,7 +440,8 @@ impl Catalog {
             AuthStyle::NoKey => None,
             _ => Some(key.ok_or_else(|| CatalogError::MissingKey(vendor.id.clone()))?),
         };
-        let http = HttpModel::new(selector, model, vendor.endpoint(), key, transport)
+        let endpoint = vendor.endpoint_for(&model);
+        let http = HttpModel::new(selector, model, endpoint, key, transport)
             .map_err(|e| CatalogError::BadSelector(e.message))?
             .with_price(price);
         Ok(Box::new(MeteredModel::new(Box::new(http), price)))
