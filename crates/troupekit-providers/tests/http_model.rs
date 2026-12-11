@@ -1650,3 +1650,55 @@ async fn a_stream_error_with_no_earlier_usage_bills_its_cache_reads_unchanged() 
         }
     );
 }
+
+/// A declared error body that carries generated output in the shape of its
+/// own protocol may have been billed, so with no usage it bills the bound.
+/// Input: none. Output: none.
+#[tokio::test]
+async fn a_declared_error_body_with_output_of_any_protocol_is_billed_the_bound() {
+    use serde_json::json;
+    let req = CompletionRequest::user("hi", 10);
+    let bound = Usage {
+        input_tokens: req.max_input_tokens(),
+        output_tokens: u64::from(req.max_tokens),
+        ..Default::default()
+    };
+    let cases = [
+        (
+            Protocol::OpenAi,
+            json!({"error":{"code":500,"message":"x"},
+                   "choices":[{"message":{"role":"assistant","content":"par"}}]}),
+        ),
+        (
+            Protocol::OpenAi,
+            json!({"error":{"code":500,"message":"x"},
+                   "choices":[{"message":{"tool_calls":[{"id":"c1"}]}}]}),
+        ),
+        (
+            Protocol::Gemini,
+            json!({"error":{"code":503,"message":"x","status":"UNAVAILABLE"},
+                   "candidates":[{"content":{"parts":[{"text":"par"}]}}]}),
+        ),
+        (
+            Protocol::Anthropic,
+            json!({"type":"error","error":{"type":"overloaded_error","message":"x"},
+                   "content":[{"type":"text","text":"par"}]}),
+        ),
+    ];
+    for (protocol, body) in cases {
+        let (model, _) = scripted_model(protocol, vec![Scripted::body(200, body.to_string())]);
+        let failed = model.complete_billed(&req).await.unwrap_err();
+        assert_eq!(
+            (failed.usage.input_tokens, failed.usage.output_tokens),
+            (bound.input_tokens, bound.output_tokens),
+            "{protocol:?} {body}"
+        );
+    }
+    let empty = json!({"error":{"code":500,"message":"x"},"choices":[]});
+    let (model, _) = scripted_model(
+        Protocol::OpenAi,
+        vec![Scripted::body(200, empty.to_string())],
+    );
+    let failed = model.complete_billed(&req).await.unwrap_err();
+    assert_eq!(failed.usage, Usage::default());
+}
