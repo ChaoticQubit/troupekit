@@ -1022,17 +1022,26 @@ async fn a_unary_failed_body_with_output_and_no_usage_is_billed_the_bound() {
     assert_eq!(without.usage, Usage::default());
 }
 
-const PARTIAL_USAGES: [&str; 4] = [
-    r#"{"input_tokens": 500}"#,
-    r#"{"output_tokens": 300}"#,
-    r#"{"input_tokens": "many", "output_tokens": 3}"#,
-    "{}",
+const PARTIAL_USAGES: [(&str, u64, u64); 4] = [
+    (r#"{"input_tokens": 500}"#, 500, 0),
+    (r#"{"output_tokens": 300}"#, 0, 300),
+    (r#"{"input_tokens": "many", "output_tokens": 3}"#, 0, 3),
+    ("{}", 0, 0),
 ];
 
+fn bound_keeping(req: &CompletionRequest, input: u64, output: u64) -> Usage {
+    let bound = bound_for(req);
+    Usage {
+        input_tokens: bound.input_tokens.max(input),
+        output_tokens: bound.output_tokens.max(output),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
-async fn a_failed_stream_with_partial_usage_is_billed_the_bound() {
+async fn a_failed_stream_with_partial_usage_keeps_each_reported_count_and_bounds_the_rest() {
     let req = CompletionRequest::user("hi", 10);
-    for raw in PARTIAL_USAGES {
+    for (raw, input, output) in PARTIAL_USAGES {
         let usage: Value = serde_json::from_str(raw).unwrap();
         let failed = json!({"type": "response.failed",
             "response": {"status": "failed", "output": [], "usage": usage,
@@ -1048,16 +1057,16 @@ async fn a_failed_stream_with_partial_usage_is_billed_the_bound() {
         assert_eq!(failed.error.kind, ProviderErrorKind::Server);
         assert_eq!(
             failed.usage,
-            bound_for(&req),
-            "partial usage {raw} was billed zero"
+            bound_keeping(&req, input, output),
+            "partial usage {raw} lost a reported count"
         );
     }
 }
 
 #[tokio::test]
-async fn a_unary_failed_body_with_partial_usage_is_billed_the_bound() {
+async fn a_unary_failed_body_with_partial_usage_keeps_each_reported_count_and_bounds_the_rest() {
     let req = CompletionRequest::user("hi", 10);
-    for raw in PARTIAL_USAGES {
+    for (raw, input, output) in PARTIAL_USAGES {
         let usage: Value = serde_json::from_str(raw).unwrap();
         let failed = json!({"status": "failed", "output": [], "usage": usage,
                             "error": {"code": "server_error", "message": "boom"}});
@@ -1069,8 +1078,8 @@ async fn a_unary_failed_body_with_partial_usage_is_billed_the_bound() {
         assert_eq!(failed.error.kind, ProviderErrorKind::Server);
         assert_eq!(
             failed.usage,
-            bound_for(&req),
-            "partial usage {raw} was billed zero"
+            bound_keeping(&req, input, output),
+            "partial usage {raw} lost a reported count"
         );
     }
 }

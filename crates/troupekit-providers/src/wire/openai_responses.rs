@@ -243,7 +243,7 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 /// The usage a whole Responses `body` reports, read even when the body
 /// declares an error. All counts are `None` when it reports none.
 pub(crate) fn body_usage(body: &Value) -> Delta {
-    usage(&body["usage"])
+    reported_usage(&body["usage"])
 }
 
 /// Reports whether a whole Responses `body` carries any output item.
@@ -367,7 +367,7 @@ impl StreamDecoder {
                 });
             }
             "response.failed" => {
-                let reported = usage(&data["response"]["usage"]);
+                let reported = reported_usage(&data["response"]["usage"]);
                 self.output_started |=
                     !data["response"]["usage"].is_null() && !super::usage_complete(&reported);
                 self.error_usage = Some(reported);
@@ -473,22 +473,33 @@ fn provider_error(error: &Value) -> ProviderError {
 /// whole input; `input_tokens_details.cached_tokens` and `cache_write_tokens`
 /// are parts of it, as `Price::cost_usd_micros` expects. `output_tokens`
 /// already counts the reasoning tokens, which bill as output. When either
-/// total is missing or not a number, no count is taken, so a reply with
-/// partial or malformed usage is billed the bound and never zero.
+/// total is missing or not a number, no count is taken, so a finished reply
+/// with partial or malformed usage is billed the bound and never zero.
 fn usage(u: &Value) -> Delta {
-    let (Some(input), Some(output)) = (u64_at(u, "/input_tokens"), u64_at(u, "/output_tokens"))
-    else {
-        return Delta::Usage {
+    match reported_usage(u) {
+        delta @ Delta::Usage {
+            input_tokens: Some(_),
+            output_tokens: Some(_),
+            ..
+        } => delta,
+        _ => Delta::Usage {
             input_tokens: None,
             output_tokens: None,
             cache_read_tokens: None,
             cache_write_tokens: None,
             cache_write_1h_tokens: None,
-        };
-    };
+        },
+    }
+}
+
+/// Maps a Responses `usage` object of a failed reply to a usage delta, each
+/// count read on its own: a count that is missing or not a number is `None`
+/// and the rest are kept, so a failed reply is billed every reported count
+/// and the bound only for what it left out.
+fn reported_usage(u: &Value) -> Delta {
     Delta::Usage {
-        input_tokens: Some(input),
-        output_tokens: Some(output),
+        input_tokens: u64_at(u, "/input_tokens"),
+        output_tokens: u64_at(u, "/output_tokens"),
         cache_read_tokens: u64_at(u, "/input_tokens_details/cached_tokens"),
         cache_write_tokens: u64_at(u, "/input_tokens_details/cache_write_tokens"),
         cache_write_1h_tokens: None,
