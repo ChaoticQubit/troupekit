@@ -30,6 +30,7 @@ A model row looks like this:
 ```toml
 [[vendor.model]]
 id = "gpt-6-luna"
+tools_reasoning_effort = "none"
 context_window = 1050000
 input_usd_micros_per_mtok = 100000
 output_usd_micros_per_mtok = 500000
@@ -38,6 +39,8 @@ cache_read_usd_micros_per_mtok = 10000
 cache_write_usd_micros_per_mtok = 125000
 long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 200000, output_usd_micros_per_mtok = 750000 , cache_read_usd_micros_per_mtok = 20000, cache_write_usd_micros_per_mtok = 250000 }
 ```
+
+`tools_reasoning_effort` is the `reasoning_effort` a request that carries tools sends to this model; GPT-6 Luna accepts tools on Chat Completions only with `none`. Rows without it send no `reasoning_effort`.
 
 The `cache_read_usd_micros_per_mtok` and `cache_write_usd_micros_per_mtok` fields price the input tokens a call reads from and writes to the vendor's prompt cache. The write price is for a standard cache write; a 1-hour cache write is billed at twice the input price instead. Inside `long_context` they replace the model's cache prices above its threshold.
 
