@@ -728,7 +728,7 @@ mod tests {
             .join(" ");
         assert_eq!(
             condition,
-            "!cancelled() && needs.changes.outputs.code != 'false' && (github.event_name != 'pull_request' || (startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository))"
+            "!cancelled() && needs.binding-guard.result == 'success' && needs.changes.outputs.code != 'false' && (github.event_name != 'pull_request' || (startsWith(github.head_ref, 'release/') && github.event.pull_request.head.repo.full_name == github.repository))"
         );
     }
 
