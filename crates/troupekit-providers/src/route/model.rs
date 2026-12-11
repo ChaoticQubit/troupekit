@@ -263,7 +263,8 @@ impl RoutedModelBuilder {
     /// # Errors
     ///
     /// Returns [`RouteError::Bind`] for an id the policy does not name, an
-    /// id bound twice, or a policy target left unbound.
+    /// id bound twice, a policy target left unbound, or a price that breaks
+    /// [`Price::check_order`].
     pub fn build(self) -> Result<RoutedModel, RouteError> {
         let bind_error = |target: &str, message: &str| RouteError::Bind {
             target: target.to_owned(),
@@ -278,6 +279,9 @@ impl RoutedModelBuilder {
                 .any(|o| o.target.id() == b.target.id())
             {
                 return Err(bind_error(b.target.id(), "bound twice"));
+            }
+            if let Err(problem) = b.price.check_order() {
+                return Err(bind_error(b.target.id(), &problem.to_string()));
             }
         }
         for t in self.policy.targets() {

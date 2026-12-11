@@ -29,6 +29,11 @@ pub(crate) struct ModelChoice<'a> {
 pub(crate) fn resolve(choice: ModelChoice<'_>) -> Result<ModelHandle, KitError> {
     let agent = choice.agent;
     let selector = choice.selector;
+    if let Some(price) = &choice.price {
+        price
+            .check_order()
+            .map_err(|problem| KitError::config(agent, format!("price: {problem}")))?;
+    }
     if let Some(model) = choice.client {
         let price = choice
             .price
