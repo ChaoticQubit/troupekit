@@ -16,7 +16,8 @@ impl RunStream {
     ///
     /// This raw export ignores task and coroutine cancellation: a cancelled
     /// caller stops waiting but the run is not cancelled by that. The run
-    /// ends only when the stream is dropped or `cancel()` is called. It is
+    /// ends when its work completes, when the stream is dropped, or when
+    /// `cancel()` is called. It is
     /// exported as `nextIgnoringCancel()` in Swift and Kotlin. Call the
     /// cancel-aware wrapper instead: Swift `RunStream.next()`, Kotlin
     /// `dev.troupekit.next` (import it).
@@ -63,7 +64,8 @@ impl RunStream {
     ///
     /// This raw export ignores task and coroutine cancellation: a cancelled
     /// caller stops waiting but the run is not cancelled by that. The run
-    /// ends only when the stream is dropped or `cancel()` is called. It is
+    /// ends when its work completes, when the stream is dropped, or when
+    /// `cancel()` is called. It is
     /// exported as `resultIgnoringCancel()` in Swift and Kotlin. Call the
     /// cancel-aware wrapper instead: Swift `RunStream.result()`, Kotlin
     /// `dev.troupekit.result` (import it).

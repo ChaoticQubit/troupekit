@@ -309,7 +309,10 @@ impl Runner {
             Ok(Processed::Stepped(_)) => span.record("outcome", "stepped"),
             Ok(Processed::Unchanged(_)) => span.record("outcome", "unchanged"),
             Ok(Processed::Lost) => span.record("outcome", "lost"),
-            Err(e) => span.fail(e.to_string()),
+            Err(e) => {
+                span.fail("job failed");
+                span.record("error", troupekit_trace::content(e.to_string()));
+            }
         }
         result
     }

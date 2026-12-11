@@ -79,8 +79,8 @@ final class RealModelTests: XCTestCase {
         let started = Date()
         try needRealKey(test, line, started)
         do {
-            let agent = try await AgentBuilder.fromToml(text: greeterPersona)
-                .apiKeyEnv(name: realKeyEnv).build()
+            let agent = try await capped(AgentBuilder.fromToml(text: greeterPersona)
+                .apiKeyEnv(name: realKeyEnv)).build()
             let answer = try await agent.run(input: "Hi, I am Ada.")
             XCTAssertTrue(answer.contains("Ada"), answer)
         } catch {
@@ -96,8 +96,8 @@ final class RealModelTests: XCTestCase {
         let started = Date()
         try needRealKey(test, line, started)
         let tool = HintTool(name: "next_hint", output: "Not done yet, call next_hint again.")
-        let agent = try await AgentBuilder.fromToml(text: hunterPersona)
-            .apiKeyEnv(name: realKeyEnv).tool(tool: tool).build()
+        let agent = try await capped(AgentBuilder.fromToml(text: hunterPersona)
+            .apiKeyEnv(name: realKeyEnv)).tool(tool: tool).build()
         let (code, message) = await expectFailure {
             _ = try await agent.run(input: "Start the hunt.")
         }

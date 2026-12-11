@@ -67,6 +67,7 @@ long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 200000
 
 [[vendor.model]]
 id = "gpt-6-luna"
+tools_reasoning_effort = "none"
 context_window = 1050000
 input_usd_micros_per_mtok = 100000
 output_usd_micros_per_mtok = 500000

@@ -247,3 +247,34 @@ fn usage_keeps_hour_writes_and_local_hits() {
     assert_eq!(usage.cache_write_1h_tokens, 5);
     assert_eq!(usage.local_cache_hits, 2);
 }
+
+/// `RunResult` keeps `member_runs` on the wire when the neutral record converts.
+/// Input: a neutral result with two member run ids. Output: passes when the
+/// exported record carries the same ids and the other fields.
+#[test]
+fn run_result_keeps_member_runs() {
+    let mut neutral = neutral::RunResult::default();
+    neutral.text = "done".to_owned();
+    neutral.run_id = "run-1".to_owned();
+    neutral.member_runs = vec!["m-1".to_owned(), "m-2".to_owned()];
+    let exported = troupekit_ffi::RunResult::from(neutral.clone());
+    assert_eq!(exported.text, neutral.text);
+    assert_eq!(exported.run_id, neutral.run_id);
+    assert_eq!(exported.member_runs, neutral.member_runs);
+}
+
+/// The checked-in Kotlin and Swift bindings give `member_runs` an empty-list
+/// default, so callers built against the earlier `RunResult` still compile.
+/// Input: the two generated files. Output: passes when each declares the default.
+#[test]
+fn run_result_member_runs_defaults_in_bindings() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bindings");
+    let kotlin = std::fs::read_to_string(
+        root.join("kotlin/troupekit/src/main/kotlin/dev/troupekit/troupekit_ffi.kt"),
+    )
+    .expect("kotlin binding");
+    let swift = std::fs::read_to_string(root.join("swift/Sources/Troupekit/Troupekit.swift"))
+        .expect("swift binding");
+    assert!(kotlin.contains("`memberRuns`: List<kotlin.String> = listOf()"));
+    assert!(swift.contains("memberRuns: [String] = []"));
+}
