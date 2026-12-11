@@ -1,8 +1,12 @@
 extern crate troupekit_kit as troupekit;
 use troupekit::agent;
 
-/// Lists itself.
-#[agent(model = "fake/m", delegates = [lead])]
-fn lead() {}
+struct Team;
+
+impl Team {
+    /// Lists itself.
+    #[agent(model = "fake/m", delegates = [Self::lead])]
+    fn lead() {}
+}
 
 fn main() {}
