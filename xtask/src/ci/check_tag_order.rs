@@ -299,8 +299,23 @@ mod tests {
         let dir = repo();
         commit_tagged(dir.path(), "a", "v0.4.0");
         let body = "x".repeat(200_000);
-        run_git(dir.path(), &["tag", "-a", "-m", &body, "v0.4.1"]);
+        assert!(
+            body.len() > 131_072,
+            "old -m argument exceeded MAX_ARG_STRLEN"
+        );
+        let msg_file = dir.path().join(".git").join("TAGMSG_LARGE");
+        std::fs::write(&msg_file, &body).expect("write tag message");
+        let msg_path = msg_file.to_str().expect("utf8 path");
+        run_git(dir.path(), &["tag", "-a", "-F", msg_path, "v0.4.1"]);
         let obj = run_git(dir.path(), &["rev-parse", "v0.4.1"]);
+        let size: usize = run_git(dir.path(), &["cat-file", "-s", obj.trim()])
+            .trim()
+            .parse()
+            .expect("object size");
+        assert!(
+            size > 65_536,
+            "tag object must exceed a pipe buffer: {size}"
+        );
         let run = |tag: &str| {
             std::process::Command::new("bash")
                 .args(["-c", &script])
