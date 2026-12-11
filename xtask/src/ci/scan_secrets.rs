@@ -713,6 +713,13 @@ mod tests {
     /// added under a test of another path is conditional on that path.
     type Gate = (Vec<String>, bool, Vec<String>);
 
+    /// The kind of block a `Gate` was opened by, so a closer is matched to it.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Opener {
+        If,
+        Loop,
+    }
+
     /// What a shell `if` condition does to the paths added under it.
     /// Input: the text after `if`. Output: the `Gate`. A test of `-e`, `-d`
     /// or `-f` is kept with its path, and ignored only for that same path;
@@ -746,7 +753,8 @@ mod tests {
     /// set by `|| cmd` other than `|| exit N`, `set +e`, a negated or
     /// conditional scan command, a pipe without pipefail, or a shell
     /// without `-e`. A block opened mid-line (`then for`, `do while`, `{`,
-    /// `case`, `(`) or an unbalanced `fi`/`done`/`esac` makes every path of
+    /// `case`, `(`) or an unbalanced or mismatched `fi`/`done`/`esac`/`}`, or an `elif`/`else`
+    /// outside an `if`, makes every path of
     /// the step opaque, so no upload can rely on it.
     fn scan_of(step: &str, vars: &[(String, String)], job_dir: &str) -> Scan {
         let text = step.replace("\\\n", " ");
@@ -782,6 +790,7 @@ mod tests {
         let or_exit = Regex::new(r"\|\|\s*exit\s+[1-9]").expect("regex");
         let pipe = Regex::new(r"[^|]\|[^|]").expect("regex");
         let mut stack: Vec<Gate> = Vec::new();
+        let mut openers: Vec<Opener> = Vec::new();
         let mut untracked = false;
         let mut masked = Regex::new(r"set\s+\+(?:e|o\s+errexit)\b")
             .expect("regex")
@@ -798,15 +807,28 @@ mod tests {
         for raw in text.split(['\n', ';']) {
             let mut stmt = raw.trim();
             let first = stmt.split_whitespace().next().unwrap_or_default();
-            if matches!(first, "fi" | "done" | "esac") {
-                if stack.pop().is_none() {
+            if matches!(first, "fi" | "done" | "esac" | "}") {
+                let want = match first {
+                    "fi" => Some(Opener::If),
+                    "done" => Some(Opener::Loop),
+                    _ => None,
+                };
+                if want.is_some() && openers.last().copied() == want {
+                    openers.pop();
+                    stack.pop();
+                } else {
                     untracked = true;
                 }
                 continue;
             }
             if first == "if" || first == "elif" || first == "while" || first == "until" {
-                if first == "elif" && stack.pop().is_none() {
-                    untracked = true;
+                if first == "elif" {
+                    if openers.last().copied() == Some(Opener::If) {
+                        openers.pop();
+                        stack.pop();
+                    } else {
+                        untracked = true;
+                    }
                 }
                 let cond = stmt[first.len()..].trim();
                 if let Some((_, after)) = cond.split_once("scan-secrets") {
@@ -818,6 +840,11 @@ mod tests {
                 } else {
                     (Vec::new(), true, Vec::new())
                 });
+                openers.push(if first == "if" || first == "elif" {
+                    Opener::If
+                } else {
+                    Opener::Loop
+                });
                 continue;
             }
             if first == "for" {
@@ -825,11 +852,16 @@ mod tests {
                     push(&c[1], &stack);
                 }
                 stack.push((Vec::new(), true, Vec::new()));
+                openers.push(Opener::Loop);
                 continue;
             }
             if first == "else" {
-                if let Some(top) = stack.last_mut() {
-                    *top = (Vec::new(), true, Vec::new());
+                if openers.last().copied() == Some(Opener::If) {
+                    if let Some(top) = stack.last_mut() {
+                        *top = (Vec::new(), true, Vec::new());
+                    }
+                } else {
+                    untracked = true;
                 }
                 stmt = stmt[first.len()..].trim();
             }
@@ -1238,6 +1270,10 @@ mod tests {
             "set -e\nif [ \"$E2E_RECORD\" = true ]; then\n  done\n  paths+=(out)\nfi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
             "set -e\npaths=(out)\nif [ -d x ]; then :; fi\nfi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
             "set -e\npaths=(out)\nfor p in x; do :;\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -e\nif [ \"$E2E_RECORD\" = true ]; then\n  if [ -d x ]; then\n    done\n  fi\n  paths+=(out)\nfi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -e\nif [ \"$E2E_RECORD\" = true ]; then\n  for p in x; do\n    fi\n  done\n  paths+=(out)\nfi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -e\nif [ \"$E2E_RECORD\" = true ]; then\n  for p in x; do\n    elif [ -d y ]; then :\n  done\n  paths+=(out)\nfi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -e\npaths=(out)\nfor p in x; do\n  else\n  :\ndone\ncargo xtask scan-secrets \"${paths[@]}\"\n",
         ] {
             let workflow = one_job(&format!(
                 "{}{}",
@@ -1253,6 +1289,24 @@ mod tests {
                 "{script}"
             );
         }
+    }
+
+    #[test]
+    fn a_well_formed_nested_if_and_for_still_passes() {
+        let script = "set -e\nif [ \"$E2E_RECORD\" = true ]; then\n  if [ -d x ]; then\n    paths+=(x)\n  elif [ -d y ]; then\n    paths+=(y)\n  else\n    paths+=(z)\n  fi\n  for p in out; do\n    paths+=(\"$p\")\n  done\nfi\ncargo xtask scan-secrets out \"${paths[@]}\"\n";
+        let workflow = one_job(&format!(
+            "{}{}",
+            scan_step(script),
+            upload_step(
+                "always() && env.E2E_RECORD == 'true' && steps.scan.outcome == 'success'",
+                "out"
+            )
+        ));
+        assert!(
+            upload_gaps(&workflow).is_empty(),
+            "{:?}",
+            upload_gaps(&workflow)
+        );
     }
 
     #[test]
