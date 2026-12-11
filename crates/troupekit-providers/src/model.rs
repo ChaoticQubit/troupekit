@@ -817,6 +817,21 @@ fn restore_usage(chosen: Usage, now: Usage) -> Delta {
     }
 }
 
+/// Whether a usage delta carries at least one count. Input: the delta.
+/// Output: false for a delta whose every field is absent.
+fn reports_counts(delta: &Delta) -> bool {
+    !matches!(
+        delta,
+        Delta::Usage {
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+        }
+    )
+}
+
 fn apply(
     events: Vec<SseEvent>,
     decoder: &mut Decoder,
@@ -829,7 +844,7 @@ fn apply(
             Ok(deltas) => deltas,
             Err(error) => {
                 let mut carried = None;
-                if let Some(delta) = decoder.take_error_usage() {
+                if let Some(delta) = decoder.take_error_usage().filter(reports_counts) {
                     let folded = fold.usage();
                     let had_folded = fold.usage_reported();
                     let mut own = Fold::new();
