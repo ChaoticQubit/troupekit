@@ -304,9 +304,10 @@ impl Price {
     /// The rates are always ordered, whatever the price holds: a cache read
     /// is at most the input rate, a short write at least it, a long write at
     /// least the short one, and above the threshold every rate is at least
-    /// its base rate. A hand-built price that breaks the order is billed at
-    /// the nearest ordered rates, never below, so the costlier of two usage
-    /// reports always bills at least as much as either. [`check_order`]
+    /// its base rate. A hand-built price that breaks the order is repaired
+    /// only by raising rates, never lowering one below its stated value, so
+    /// the costlier of two usage reports always bills at least as much as
+    /// either. [`check_order`]
     /// refuses such a price instead.
     ///
     /// [`check_order`]: Price::check_order
@@ -431,10 +432,10 @@ pub struct Rates {
 
 impl Rates {
     fn ordered(self) -> Rates {
-        let cache_read = self.cache_read.min(self.input);
-        let cache_write = self.cache_write.max(self.input);
+        let input = self.input.max(self.cache_read);
+        let cache_write = self.cache_write.max(input);
         Rates {
-            cache_read,
+            input,
             cache_write,
             cache_write_long: self.cache_write_long.max(cache_write),
             ..self

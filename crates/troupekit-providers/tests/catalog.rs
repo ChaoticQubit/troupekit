@@ -766,3 +766,55 @@ fn deserializing_a_catalog_applies_the_same_checks_as_load() {
     assert!(err.to_string().contains("cache read"), "{err}");
     assert!(toml::from_str::<Catalog>(&priced("", "")).is_ok());
 }
+
+#[test]
+fn a_cache_read_above_input_bills_at_least_its_stated_read_cost() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        cache_read_usd_micros_per_mtok: Some(2_000_000),
+        ..Price::FREE
+    };
+    let u = Usage {
+        input_tokens: 1_000_000,
+        cache_read_tokens: 1_000_000,
+        ..Usage::default()
+    };
+    assert!(price.cost_usd_micros(&u) >= 2_000_000);
+}
+
+#[test]
+fn normalising_a_price_never_lowers_a_stated_rate() {
+    let grid = [0u64, 1, 500, 1000, 2000, 5000];
+    for &input in &grid {
+        for &read in &grid {
+            for &write in &grid {
+                for &lc in &grid {
+                    let price = Price {
+                        input_usd_micros_per_mtok: input,
+                        output_usd_micros_per_mtok: 7,
+                        cache_read_usd_micros_per_mtok: Some(read),
+                        cache_write_usd_micros_per_mtok: Some(CacheWritePrice::from(write)),
+                        long_context: Some(troupekit_providers::catalog::LongContextPrice {
+                            above_input_tokens: 100,
+                            input_usd_micros_per_mtok: lc,
+                            output_usd_micros_per_mtok: 7,
+                            cache_read_usd_micros_per_mtok: Some(lc),
+                            cache_write_usd_micros_per_mtok: Some(lc),
+                        }),
+                        ..Price::FREE
+                    };
+                    let base = price.rates(0);
+                    let high = price.rates(101);
+                    let ctx = format!("{input} {read} {write} {lc}");
+                    assert!(base.input >= input && base.input >= read, "{ctx}");
+                    assert!(base.cache_read >= read, "{ctx}");
+                    assert!(base.cache_write >= write, "{ctx}");
+                    assert!(base.cache_read <= base.input, "{ctx}");
+                    assert!(high.input >= lc && high.cache_read >= lc, "{ctx}");
+                    assert!(high.cache_write >= lc, "{ctx}");
+                    assert!(high.input >= base.input, "{ctx}");
+                }
+            }
+        }
+    }
+}
