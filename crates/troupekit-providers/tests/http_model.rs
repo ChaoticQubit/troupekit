@@ -1524,3 +1524,30 @@ async fn a_stream_error_that_reports_cache_reads_never_lowers_the_bill() {
         .unwrap_err();
     assert_eq!(price.cost_usd_micros(&failed.usage), 3135);
 }
+
+/// A usage chunk that reports a zero count and omits the other is a partial
+/// report, not an absent one: a declared error after it with no usage bills
+/// the bound. Input: none. Output: none.
+#[tokio::test]
+async fn a_partial_zero_usage_report_is_not_absent_usage() {
+    use serde_json::json;
+    let req = CompletionRequest::user("hi", 10);
+    let events = [
+        json!({"choices":[],"usage":{"prompt_tokens":0}}),
+        json!({"error":{"code":429,"message":"slow down"}}),
+    ];
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    let (model, _) = scripted_model(Protocol::OpenAi, vec![Scripted::chunked(&body, 16)]);
+    let failed = model
+        .stream_billed(&req, &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: req.max_input_tokens(),
+            output_tokens: u64::from(req.max_tokens),
+            ..Default::default()
+        }
+    );
+}

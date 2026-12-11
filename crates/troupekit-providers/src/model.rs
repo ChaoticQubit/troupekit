@@ -605,7 +605,7 @@ impl HttpModel {
                 ..
             }) => *carried,
             Err(StreamError { declared: true, .. }) if !decoder.output_started() => {
-                if fold.usage_complete() || fold.usage() == Usage::default() {
+                if fold.usage_complete() || !fold.usage_reported() {
                     fold.usage()
                 } else {
                     self.cut_off(req, fold.usage())
