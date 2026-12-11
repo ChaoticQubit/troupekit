@@ -172,7 +172,8 @@ impl CheckpointStore for SqliteStore {
             }))
             .await;
         if let Err(e) = &result {
-            span.fail(e.to_string());
+            span.fail("checkpoint save failed");
+            span.record("error", troupekit_trace::content(e.to_string()));
         }
         result
     }
@@ -203,7 +204,10 @@ impl CheckpointStore for SqliteStore {
         match &result {
             Ok(Some(cp)) => span.record("found_step", cp.step),
             Ok(None) => span.record("found", false),
-            Err(e) => span.fail(e.to_string()),
+            Err(e) => {
+                span.fail("checkpoint load failed");
+                span.record("error", troupekit_trace::content(e.to_string()));
+            }
         }
         result
     }
