@@ -1651,6 +1651,73 @@ async fn a_stream_error_with_no_earlier_usage_bills_its_cache_reads_unchanged() 
     );
 }
 
+/// A declared error that carries no usage counts after a folded report with
+/// cached input leaves that report billed exactly, at the cache-read rate.
+/// Input: none. Output: none.
+#[tokio::test]
+async fn an_error_without_usage_after_a_chat_report_bills_the_report_exactly() {
+    use serde_json::json;
+    let catalog = priced_catalog("3750000", "300000");
+    let price = catalog.price("v/m").unwrap();
+    let events = [
+        json!({"choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":9,
+               "prompt_tokens_details":{"cached_tokens":1000}}}),
+        json!({"error":{"code":429,"message":"slow down"}}),
+    ];
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    let transport = Arc::new(ScriptedTransport::new(vec![Scripted::chunked(&body, 16)]));
+    let model = catalog.connect_with("v/m", test_key(), transport).unwrap();
+    let failed = model
+        .stream_billed(&CompletionRequest::user("hi", 10), &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    let folded = Usage {
+        input_tokens: 1000,
+        output_tokens: 9,
+        cache_read_tokens: 1000,
+        ..Default::default()
+    };
+    assert_eq!(
+        failed.usage,
+        Usage {
+            cost_usd_micros: price.cost_usd_micros(&folded),
+            ..folded
+        }
+    );
+}
+
+/// A `response.failed` with no usage after a usage-carrying event bills the
+/// folded report exactly, keeping its cache reads. Input: none. Output: none.
+#[tokio::test]
+async fn a_failed_response_without_usage_after_a_report_bills_the_report_exactly() {
+    use serde_json::json;
+    let events = [
+        json!({"type":"response.completed","response":{
+            "usage":{"input_tokens":1000,"output_tokens":9,
+                     "input_tokens_details":{"cached_tokens":1000}}}}),
+        json!({"type":"response.failed","response":{
+            "status":"failed","error":{"code":"server_error","message":"boom"}}}),
+    ];
+    let body: String = events.iter().map(|e| format!("data: {e}\n\n")).collect();
+    let (model, _) = scripted_model(
+        Protocol::OpenAiResponses,
+        vec![Scripted::chunked(&body, 16)],
+    );
+    let failed = model
+        .stream_billed(&CompletionRequest::user("hi", 10), &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(
+        failed.usage,
+        Usage {
+            input_tokens: 1000,
+            output_tokens: 9,
+            cache_read_tokens: 1000,
+            ..Default::default()
+        }
+    );
+}
+
 /// A declared error body that carries generated output in the shape of its
 /// own protocol may have been billed, so with no usage it bills the bound.
 /// Input: none. Output: none.
