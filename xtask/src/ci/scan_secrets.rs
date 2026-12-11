@@ -696,26 +696,45 @@ mod tests {
         }
     }
 
+    /// Whether a scanned path covers an upload path: equal, a parent, or
+    /// the workspace root (the empty path) for a path inside the workspace.
+    /// Input: the scanned path and the upload path. Output: covered or not.
+    fn covers(scanned: &str, wanted: &str) -> bool {
+        if scanned.is_empty() {
+            return !wanted.starts_with(['/', '$', '~'])
+                && wanted != ".."
+                && !wanted.starts_with("../");
+        }
+        wanted == scanned || wanted.starts_with(&format!("{scanned}/"))
+    }
+
+    /// One enclosing shell block: the env variables that must be `true`,
+    /// whether it is opaque, and the paths its existence tests name. A path
+    /// added under a test of another path is conditional on that path.
+    type Gate = (Vec<String>, bool, Vec<String>);
+
     /// What a shell `if` condition does to the paths added under it.
-    /// Input: the text after `if`. Output: (env guards, opaque). A test of
-    /// `-e`, `-d` or `-f` is ignored, since a missing path uploads
-    /// nothing; `"$VAR" = true` is a guard; anything else is opaque.
-    fn shell_gate(cond: &str) -> (Vec<String>, bool) {
-        let exists = Regex::new(r"^\[\[?\s+-[edf]\s+.+\]\]?$").expect("regex");
+    /// Input: the text after `if`. Output: the `Gate`. A test of `-e`, `-d`
+    /// or `-f` is kept with its path, and ignored only for that same path;
+    /// `"$VAR" = true` is a guard; anything else is opaque.
+    fn shell_gate(cond: &str) -> Gate {
+        let exists = Regex::new(r"^\[\[?\s+-[edf]\s+(.+?)\s+\]\]?$").expect("regex");
         let equal =
             Regex::new(r#"^\[\[?\s+"?\$\{?([A-Z][A-Z0-9_]*)\}?"?\s*==?\s*"?true"?\s+\]\]?$"#)
                 .expect("regex");
         let mut guards = Vec::new();
+        let mut tests = Vec::new();
         for piece in cond.split("&&").map(str::trim) {
-            if exists.is_match(piece) {
+            if let Some(c) = exists.captures(piece) {
+                tests.push(c[1].to_string());
                 continue;
             }
             match equal.captures(piece) {
                 Some(c) => guards.push(c[1].to_string()),
-                None => return (guards, true),
+                None => return (guards, true, tests),
             }
         }
-        (guards, false)
+        (guards, false, tests)
     }
 
     /// Reads one scan-secrets step. Input: the step text, the job's
@@ -739,22 +758,28 @@ mod tests {
         let list = Regex::new(r"paths\+?=\(([^)]*)\)").expect("regex");
         let for_list = Regex::new(r"for p in ([^;\n]+);").expect("regex");
         let mut paths: Vec<ScanPath> = Vec::new();
-        let mut push = |words: &str, stack: &[(Vec<String>, bool)]| {
-            let guards: Vec<String> = stack.iter().flat_map(|(g, _)| g.clone()).collect();
-            let opaque = stack.iter().any(|(_, o)| *o);
+        let mut push = |words: &str, stack: &[Gate]| {
+            let guards: Vec<String> = stack.iter().flat_map(|(g, _, _)| g.clone()).collect();
             let end = words.split(['|', '&', ';']).next().unwrap_or_default();
             for w in end.split_whitespace().filter(|w| !w.contains("paths[@]")) {
+                let path = rooted(normal_path(w, vars), &dir);
+                let tested_elsewhere = stack.iter().any(|(_, _, tests)| {
+                    tests.iter().any(|t| {
+                        let tested = rooted(normal_path(t, vars), &dir);
+                        !covers(&tested, &path)
+                    })
+                });
                 paths.push(ScanPath {
-                    path: rooted(normal_path(w, vars), &dir),
+                    path,
                     guards: guards.clone(),
-                    opaque,
+                    opaque: stack.iter().any(|(_, o, _)| *o) || tested_elsewhere,
                 });
             }
         };
         let negated = Regex::new(r"(^|\s)!\s").expect("regex");
         let or_exit = Regex::new(r"\|\|\s*exit\s+[1-9]").expect("regex");
         let pipe = Regex::new(r"[^|]\|[^|]").expect("regex");
-        let mut stack: Vec<(Vec<String>, bool)> = Vec::new();
+        let mut stack: Vec<Gate> = Vec::new();
         let mut masked = Regex::new(r"set\s+\+(?:e|o\s+errexit)\b")
             .expect("regex")
             .is_match(&text);
@@ -786,20 +811,20 @@ mod tests {
                 stack.push(if first == "if" || first == "elif" {
                     shell_gate(cond)
                 } else {
-                    (Vec::new(), true)
+                    (Vec::new(), true, Vec::new())
                 });
                 continue;
             }
             if first == "for" {
                 for c in for_list.captures_iter(&format!("{stmt};")) {
-                    push(&c[1], &[]);
+                    push(&c[1], &stack);
                 }
-                stack.push((Vec::new(), true));
+                stack.push((Vec::new(), true, Vec::new()));
                 continue;
             }
             if first == "else" {
                 if let Some(top) = stack.last_mut() {
-                    *top = (Vec::new(), true);
+                    *top = (Vec::new(), true, Vec::new());
                 }
                 stmt = stmt[first.len()..].trim();
             }
@@ -813,7 +838,8 @@ mod tests {
             }
             if let Some((before, after)) = stmt.split_once("scan-secrets") {
                 push(after, &stack);
-                if (stmt.contains("||") && !or_exit.is_match(stmt))
+                if after.contains("&&")
+                    || (stmt.contains("||") && !or_exit.is_match(stmt))
                     || negated.is_match(before)
                     || before.trim_start().starts_with('!')
                     || (pipe.is_match(stmt) && !text.contains("pipefail"))
@@ -949,11 +975,7 @@ mod tests {
                     vec![normal_path(&c[2], &vars)]
                 };
                 for wanted in lines {
-                    let reaches = |have: &ScanPath| {
-                        !have.opaque
-                            && (wanted == have.path
-                                || wanted.starts_with(&format!("{}/", have.path)))
-                    };
+                    let reaches = |have: &ScanPath| !have.opaque && covers(&have.path, &wanted);
                     let hits: Vec<&ScanPath> = gates
                         .iter()
                         .flat_map(|s| &s.paths)
@@ -1055,7 +1077,7 @@ mod tests {
     #[test]
     fn a_path_added_under_an_env_guard_needs_the_upload_to_carry_it() {
         let scan = scan_step(
-            "set -euo pipefail\npaths=(results.json)\nif [ \"$E2E_RECORD\" = true ] && [ -d \"${E2E_RECORD_DIR:-}\" ]; then paths+=(\"$RUNNER_TEMP/rec\"); fi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -euo pipefail\npaths=(results.json)\nif [ \"$E2E_RECORD\" = true ] && [ -d \"$RUNNER_TEMP/rec\" ]; then paths+=(\"$RUNNER_TEMP/rec\"); fi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
         );
         let loose = one_job(&format!(
             "{scan}{}",
@@ -1112,6 +1134,118 @@ mod tests {
             upload_gaps(&workflow).is_empty(),
             "{:?}",
             upload_gaps(&workflow)
+        );
+    }
+
+    #[test]
+    fn a_scan_whose_failure_a_list_suppresses_is_refused() {
+        let gap = "a: up: its scan scan may fail open: || other than exit N, set +e, a negated or conditional scan, a pipe without pipefail, or a shell without -e";
+        for script in [
+            "set -e\ncargo xtask scan-secrets out && echo clean\n",
+            "set -e\ncargo xtask scan-secrets out && echo clean || exit 1\n",
+            "set -e\ncargo xtask scan-secrets out &&\necho clean\n",
+            "set -e\nwhile cargo xtask scan-secrets out; do break; done\n",
+        ] {
+            let workflow = one_job(&format!(
+                "{}{}",
+                scan_step(script),
+                upload_step(KEPT, "out")
+            ));
+            assert_eq!(upload_gaps(&workflow), [gap], "{script}");
+        }
+        let safe = one_job(&format!(
+            "{}{}",
+            scan_step("set -e\ncd sub && cargo xtask scan-secrets out || exit 1\n"),
+            upload_step(KEPT, "out")
+        ));
+        assert!(upload_gaps(&safe).is_empty(), "{:?}", upload_gaps(&safe));
+    }
+
+    #[test]
+    fn an_existence_test_of_another_path_keeps_the_added_path_conditional() {
+        let script = "set -e\npaths=(safe)\nif [ -d sentinel ]; then paths+=(out); fi\ncargo xtask scan-secrets \"${paths[@]}\"\n";
+        let workflow = one_job(&format!(
+            "{}{}",
+            scan_step(script),
+            upload_step(KEPT, "out")
+        ));
+        assert_eq!(
+            upload_gaps(&workflow),
+            ["a: up: path out is not in its scan's path list"]
+        );
+        let same = script.replace("-d sentinel", "-d out");
+        let workflow = one_job(&format!("{}{}", scan_step(&same), upload_step(KEPT, "out")));
+        assert!(
+            upload_gaps(&workflow).is_empty(),
+            "{:?}",
+            upload_gaps(&workflow)
+        );
+    }
+
+    #[test]
+    fn a_loop_list_inside_an_if_keeps_the_enclosing_guard() {
+        let script = "set -e\nif [ \"$E2E_RECORD\" = true ]; then\n  for p in out; do\n    paths+=(\"$p\")\n  done\nfi\ncargo xtask scan-secrets \"${paths[@]}\"\n";
+        let loose = one_job(&format!(
+            "{}{}",
+            scan_step(script),
+            upload_step(KEPT, "out")
+        ));
+        assert_eq!(
+            upload_gaps(&loose),
+            [
+                "a: up: path out is scanned only when E2E_RECORD is true and its if does not require env.E2E_RECORD == 'true'"
+            ]
+        );
+        let tight = one_job(&format!(
+            "{}{}",
+            scan_step(script),
+            upload_step(
+                "always() && env.E2E_RECORD == 'true' && steps.scan.outcome == 'success'",
+                "out"
+            )
+        ));
+        assert!(upload_gaps(&tight).is_empty(), "{:?}", upload_gaps(&tight));
+    }
+
+    #[test]
+    fn a_scan_of_the_workspace_root_covers_every_relative_upload() {
+        for scan in [
+            "set -e\ncargo xtask scan-secrets .\n".to_string(),
+            "set -e\ncargo xtask scan-secrets \"$PWD\"/x .\n".to_string(),
+        ] {
+            let workflow = one_job(&format!("{}{}", scan_step(&scan), upload_step(KEPT, "out")));
+            assert!(
+                upload_gaps(&workflow).is_empty(),
+                "{:?}",
+                upload_gaps(&workflow)
+            );
+        }
+        let dot_dir = format!(
+            "x\njobs:\n  a:\n    steps:\n      - id: scan\n        if: always()\n        working-directory: .\n        run: cargo xtask scan-secrets .\n{}",
+            upload_step(KEPT, "out/a")
+        );
+        assert!(
+            upload_gaps(&dot_dir).is_empty(),
+            "{:?}",
+            upload_gaps(&dot_dir)
+        );
+        let temp = one_job(&format!(
+            "{}{}",
+            scan_step("set -e\ncargo xtask scan-secrets .\n"),
+            upload_step(KEPT, "${{ runner.temp }}/x")
+        ));
+        assert_eq!(
+            upload_gaps(&temp),
+            ["a: up: path $RUNNER_TEMP/x is not in its scan's path list"]
+        );
+        let narrow = one_job(&format!(
+            "{}{}",
+            scan_step("set -e\ncargo xtask scan-secrets out\n"),
+            upload_step(KEPT, "other")
+        ));
+        assert_eq!(
+            upload_gaps(&narrow),
+            ["a: up: path other is not in its scan's path list"]
         );
     }
 
