@@ -199,6 +199,18 @@ pub struct Rates {
     pub cache_write: u64,
 }
 
+/// Which OpenAI API a model row uses: `chat_completions` or `responses`.
+///
+/// Set with `api` on a `[[vendor.model]]` row of an `openai` or
+/// `openai_compatible` vendor; `responses` makes
+/// [`VendorSpec::endpoint_for`] speak [`Protocol::OpenAiResponses`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiApi {
+    ChatCompletions,
+    Responses,
+}
+
 /// One model a vendor serves: its wire id, its context window in tokens
 /// and its prices.
 ///
@@ -220,6 +232,10 @@ pub struct ModelSpec {
     pub cache_write_usd_micros_per_mtok: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<OpenAiApi>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<bool>,
 }
 
 impl ModelSpec {
@@ -283,6 +299,10 @@ impl VendorSpec {
     /// Builds the [`Endpoint`] for `model`: [`endpoint`](VendorSpec::endpoint)
     /// with the model row's own settings laid over the vendor quirks.
     ///
+    /// `api = "responses"` turns an `openai` or `openai_compatible` vendor
+    /// into [`Protocol::OpenAiResponses`] for that model; `store` replaces
+    /// the vendor's [`Quirks::store`].
+    ///
     /// A model the catalog does not list (an `open_models` vendor) gets the
     /// vendor quirks unchanged.
     pub fn endpoint_for(&self, model: &str) -> Endpoint {
@@ -290,6 +310,17 @@ impl VendorSpec {
         let row = self.models.iter().find(|m| m.id == model);
         if let Some(effort) = row.and_then(|m| m.tools_reasoning_effort) {
             endpoint.quirks.tools_reasoning_effort = Some(effort);
+        }
+        if let Some(store) = row.and_then(|m| m.store) {
+            endpoint.quirks.store = store;
+        }
+        if row.and_then(|m| m.api) == Some(OpenAiApi::Responses)
+            && matches!(
+                endpoint.protocol,
+                Protocol::OpenAi | Protocol::OpenAiCompatible
+            )
+        {
+            endpoint.protocol = Protocol::OpenAiResponses;
         }
         endpoint
     }
@@ -641,8 +672,36 @@ impl Catalog {
                     v.id
                 ));
             }
+            let chat = matches!(v.protocol, Protocol::OpenAi | Protocol::OpenAiCompatible);
+            if !chat && v.quirks.tools_reasoning_effort.is_some() {
+                return invalid(format!(
+                    "vendor {} sets tools_reasoning_effort, which only the openai and openai_compatible protocols take",
+                    v.id
+                ));
+            }
             let mut model_ids = HashSet::new();
             for m in &v.models {
+                if !chat && m.api.is_some() {
+                    return invalid(format!(
+                        "vendor {} model {} sets api, which only the openai and openai_compatible protocols take",
+                        v.id, m.id
+                    ));
+                }
+                if !chat && m.tools_reasoning_effort.is_some() {
+                    return invalid(format!(
+                        "vendor {} model {} sets tools_reasoning_effort, which only the openai and openai_compatible protocols take",
+                        v.id, m.id
+                    ));
+                }
+                if m.store.is_some()
+                    && !(m.api == Some(OpenAiApi::Responses)
+                        || v.protocol == Protocol::OpenAiResponses)
+                {
+                    return invalid(format!(
+                        "vendor {} model {} sets store without api = \"responses\"",
+                        v.id, m.id
+                    ));
+                }
                 if !valid_model_id(&m.id) {
                     return invalid(format!(
                         "vendor {} model id {:?} is not allowed",

@@ -7,6 +7,7 @@
 pub mod anthropic;
 pub mod gemini;
 pub mod openai;
+pub mod openai_responses;
 
 use crate::request::{CompletionRequest, Delta};
 use crate::sse::SseEvent;
@@ -18,8 +19,9 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 /// The wire protocols Troupekit speaks.
 ///
 /// OpenAI-compatible vendors use the OpenAI Chat Completions encoding with
-/// their own [`Quirks`]. Serializes as `anthropic`, `openai`, `gemini`,
-/// `openai_compatible`.
+/// their own [`Quirks`]. `OpenAiResponses` is the OpenAI Responses API; a
+/// catalog model row selects it with `api = "responses"`. Serializes as
+/// `anthropic`, `openai`, `gemini`, `openai_compatible`, `openai_responses`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Protocol {
     #[serde(rename = "anthropic")]
@@ -30,6 +32,8 @@ pub enum Protocol {
     Gemini,
     #[serde(rename = "openai_compatible")]
     OpenAiCompatible,
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
 }
 
 /// How a vendor takes its API key: a bearer token, an `x-api-key` or
@@ -104,6 +108,9 @@ impl ReasoningEffort {
 
 /// Per-vendor differences inside one protocol, read from the catalog.
 ///
+/// `store` asks OpenAI to keep the response server-side; it applies to the
+/// Responses API only and defaults to false.
+///
 /// Every field has a default, so most vendors set none of them; unknown
 /// fields are rejected so a typo cannot pass silently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -114,6 +121,7 @@ pub struct Quirks {
     pub output_schema: SchemaMode,
     pub temperature: bool,
     pub prompt_cache_key: bool,
+    pub store: bool,
     pub tools_reasoning_effort: Option<ReasoningEffort>,
 }
 
@@ -125,6 +133,7 @@ impl Default for Quirks {
             output_schema: SchemaMode::JsonSchema,
             temperature: true,
             prompt_cache_key: false,
+            store: false,
             tools_reasoning_effort: None,
         }
     }
@@ -150,16 +159,22 @@ pub fn encode(
     req: &CompletionRequest,
     stream: bool,
 ) -> Result<Value, ProviderError> {
-    let req = &req.sendable(protocol == Protocol::Anthropic)?;
+    let req = &req.sendable_with(
+        protocol == Protocol::Anthropic,
+        protocol == Protocol::OpenAiResponses,
+    )?;
     match protocol {
         Protocol::Anthropic => anthropic::encode(quirks, model, req, stream),
         Protocol::OpenAi | Protocol::OpenAiCompatible => {
             let mut body = openai::encode(quirks, model, req, stream)?;
-            if let (false, Some(effort)) = (req.tools.is_empty(), quirks.tools_reasoning_effort) {
+            if !req.tools.is_empty()
+                && let Some(effort) = quirks.tools_reasoning_effort
+            {
                 body["reasoning_effort"] = Value::from(effort.as_str());
             }
             Ok(body)
         }
+        Protocol::OpenAiResponses => openai_responses::encode(quirks, model, req, stream),
         Protocol::Gemini => gemini::encode(quirks, model, req, stream),
     }
 }
@@ -176,6 +191,7 @@ pub fn decode_body(protocol: Protocol, body: &Value) -> Result<Vec<Delta>, Provi
         Protocol::Anthropic => anthropic::decode_body(body),
         Protocol::OpenAi | Protocol::OpenAiCompatible => openai::decode_body(body),
         Protocol::Gemini => gemini::decode_body(body),
+        Protocol::OpenAiResponses => openai_responses::decode_body(body),
     }
 }
 
@@ -187,6 +203,7 @@ pub(crate) fn body_usage(protocol: Protocol, body: &Value) -> Delta {
         Protocol::Anthropic => anthropic::body_usage(body),
         Protocol::OpenAi | Protocol::OpenAiCompatible => openai::body_usage(body),
         Protocol::Gemini => gemini::body_usage(body),
+        Protocol::OpenAiResponses => openai_responses::body_usage(body),
     }
 }
 
@@ -217,6 +234,7 @@ pub enum Decoder {
     Anthropic(anthropic::StreamDecoder),
     OpenAi(openai::StreamDecoder),
     Gemini(gemini::StreamDecoder),
+    OpenAiResponses(openai_responses::StreamDecoder),
 }
 
 impl Decoder {
@@ -228,6 +246,7 @@ impl Decoder {
             Protocol::Anthropic => Decoder::Anthropic(Default::default()),
             Protocol::OpenAi | Protocol::OpenAiCompatible => Decoder::OpenAi(Default::default()),
             Protocol::Gemini => Decoder::Gemini(Default::default()),
+            Protocol::OpenAiResponses => Decoder::OpenAiResponses(Default::default()),
         }
     }
 
@@ -246,6 +265,7 @@ impl Decoder {
             Decoder::Anthropic(d) => d.event(data),
             Decoder::OpenAi(d) => d.event(data),
             Decoder::Gemini(d) => d.event(data),
+            Decoder::OpenAiResponses(d) => d.event(data),
         }
     }
 
