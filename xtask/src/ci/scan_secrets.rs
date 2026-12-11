@@ -745,7 +745,9 @@ mod tests {
     /// arguments of `scan-secrets`, up to `||`, `&&` or `|`. `masked` is
     /// set by `|| cmd` other than `|| exit N`, `set +e`, a negated or
     /// conditional scan command, a pipe without pipefail, or a shell
-    /// without `-e`.
+    /// without `-e`. A block opened mid-line (`then for`, `do while`, `{`,
+    /// `case`, `(`) or an unbalanced `fi`/`done`/`esac` makes every path of
+    /// the step opaque, so no upload can rely on it.
     fn scan_of(step: &str, vars: &[(String, String)], job_dir: &str) -> Scan {
         let text = step.replace("\\\n", " ");
         let field = |key: &str| {
@@ -780,6 +782,7 @@ mod tests {
         let or_exit = Regex::new(r"\|\|\s*exit\s+[1-9]").expect("regex");
         let pipe = Regex::new(r"[^|]\|[^|]").expect("regex");
         let mut stack: Vec<Gate> = Vec::new();
+        let mut untracked = false;
         let mut masked = Regex::new(r"set\s+\+(?:e|o\s+errexit)\b")
             .expect("regex")
             .is_match(&text);
@@ -796,12 +799,14 @@ mod tests {
             let mut stmt = raw.trim();
             let first = stmt.split_whitespace().next().unwrap_or_default();
             if matches!(first, "fi" | "done" | "esac") {
-                stack.pop();
+                if stack.pop().is_none() {
+                    untracked = true;
+                }
                 continue;
             }
             if first == "if" || first == "elif" || first == "while" || first == "until" {
-                if first == "elif" {
-                    stack.pop();
+                if first == "elif" && stack.pop().is_none() {
+                    untracked = true;
                 }
                 let cond = stmt[first.len()..].trim();
                 if let Some((_, after)) = cond.split_once("scan-secrets") {
@@ -833,6 +838,17 @@ mod tests {
                     stmt = stmt[lead.len()..].trim();
                 }
             }
+            let opens = stmt.split(['&', '|']).any(|piece| {
+                let head = piece.split_whitespace().next().unwrap_or_default();
+                matches!(
+                    head,
+                    "if" | "for" | "while" | "until" | "case" | "select" | "{"
+                ) || head.starts_with('(')
+                    || head.starts_with("$(")
+            });
+            if opens {
+                untracked = true;
+            }
             for c in list.captures_iter(stmt) {
                 push(&c[1], &stack);
             }
@@ -846,6 +862,11 @@ mod tests {
                 {
                     masked = true;
                 }
+            }
+        }
+        if untracked || !stack.is_empty() {
+            for p in &mut paths {
+                p.opaque = true;
             }
         }
         Scan {
@@ -1205,6 +1226,33 @@ mod tests {
             )
         ));
         assert!(upload_gaps(&tight).is_empty(), "{:?}", upload_gaps(&tight));
+    }
+
+    #[test]
+    fn a_block_opened_mid_line_or_an_unbalanced_close_refuses_the_scan() {
+        for script in [
+            "set -e\nif [ \"$E2E_RECORD\" = true ]; then for p in x; do :; done; paths+=(out); fi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -e\nif [ \"$E2E_RECORD\" = true ]; then while false; do :; done; paths+=(out); fi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -e\nif [ \"$E2E_RECORD\" = true ]; then\n  case x in x) :;; esac\n  paths+=(out)\nfi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -e\nif [ \"$E2E_RECORD\" = true ]; then\n  { :; }\n  paths+=(out)\nfi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -e\nif [ \"$E2E_RECORD\" = true ]; then\n  done\n  paths+=(out)\nfi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -e\npaths=(out)\nif [ -d x ]; then :; fi\nfi\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+            "set -e\npaths=(out)\nfor p in x; do :;\ncargo xtask scan-secrets \"${paths[@]}\"\n",
+        ] {
+            let workflow = one_job(&format!(
+                "{}{}",
+                scan_step(script),
+                upload_step(
+                    "always() && env.E2E_RECORD == 'true' && steps.scan.outcome == 'success'",
+                    "out"
+                )
+            ));
+            assert_eq!(
+                upload_gaps(&workflow),
+                ["a: up: path out is not in its scan's path list"],
+                "{script}"
+            );
+        }
     }
 
     #[test]
