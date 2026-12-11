@@ -1071,17 +1071,26 @@ async fn a_unary_failed_body_with_output_and_no_usage_is_billed_the_bound() {
     assert_eq!(without.usage, Usage::default());
 }
 
-const PARTIAL_USAGES: [&str; 4] = [
-    r#"{"input_tokens": 500}"#,
-    r#"{"output_tokens": 300}"#,
-    r#"{"input_tokens": "many", "output_tokens": 3}"#,
-    "{}",
+const PARTIAL_USAGES: [(&str, u64, u64); 4] = [
+    (r#"{"input_tokens": 500}"#, 500, 0),
+    (r#"{"output_tokens": 300}"#, 0, 300),
+    (r#"{"input_tokens": "many", "output_tokens": 3}"#, 0, 3),
+    ("{}", 0, 0),
 ];
 
+fn bound_keeping(req: &CompletionRequest, input: u64, output: u64) -> Usage {
+    let bound = bound_for(req);
+    Usage {
+        input_tokens: bound.input_tokens.max(input),
+        output_tokens: bound.output_tokens.max(output),
+        ..Default::default()
+    }
+}
+
 #[tokio::test]
-async fn a_failed_stream_with_partial_usage_is_billed_the_bound() {
+async fn a_failed_stream_with_partial_usage_keeps_each_reported_count_and_bounds_the_rest() {
     let req = CompletionRequest::user("hi", 10);
-    for raw in PARTIAL_USAGES {
+    for (raw, input, output) in PARTIAL_USAGES {
         let usage: Value = serde_json::from_str(raw).unwrap();
         let failed = json!({"type": "response.failed",
             "response": {"status": "failed", "output": [], "usage": usage,
@@ -1097,16 +1106,16 @@ async fn a_failed_stream_with_partial_usage_is_billed_the_bound() {
         assert_eq!(failed.error.kind, ProviderErrorKind::Server);
         assert_eq!(
             failed.usage,
-            bound_for(&req),
-            "partial usage {raw} was billed zero"
+            bound_keeping(&req, input, output),
+            "partial usage {raw} lost a reported count"
         );
     }
 }
 
 #[tokio::test]
-async fn a_unary_failed_body_with_partial_usage_is_billed_the_bound() {
+async fn a_unary_failed_body_with_partial_usage_keeps_each_reported_count_and_bounds_the_rest() {
     let req = CompletionRequest::user("hi", 10);
-    for raw in PARTIAL_USAGES {
+    for (raw, input, output) in PARTIAL_USAGES {
         let usage: Value = serde_json::from_str(raw).unwrap();
         let failed = json!({"status": "failed", "output": [], "usage": usage,
                             "error": {"code": "server_error", "message": "boom"}});
@@ -1118,8 +1127,8 @@ async fn a_unary_failed_body_with_partial_usage_is_billed_the_bound() {
         assert_eq!(failed.error.kind, ProviderErrorKind::Server);
         assert_eq!(
             failed.usage,
-            bound_for(&req),
-            "partial usage {raw} was billed zero"
+            bound_keeping(&req, input, output),
+            "partial usage {raw} lost a reported count"
         );
     }
 }
@@ -1305,6 +1314,66 @@ async fn a_responses_body_read_by_the_chat_decoder_errors_and_is_billed_the_boun
     );
 }
 
+fn refusal_reply(text: &str) -> Value {
+    json!({
+        "id": "resp_1", "status": "completed", "error": null, "incomplete_details": null,
+        "output": [{"type": "message", "id": "msg_123", "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "refusal", "refusal": text}]}],
+        "usage": usage_json(),
+    })
+}
+
+fn refusal_events(deltas: &[&str]) -> Vec<Value> {
+    let full: String = deltas.concat();
+    let mut events = vec![
+        json!({"type": "response.output_item.added", "output_index": 0,
+               "item": {"id": "msg_123", "status": "in_progress", "type": "message",
+                        "role": "assistant", "content": []}}),
+        json!({"type": "response.content_part.added", "item_id": "msg_123",
+               "output_index": 0, "content_index": 0,
+               "part": {"type": "refusal", "refusal": ""}}),
+    ];
+    for d in deltas {
+        events.push(
+            json!({"type": "response.refusal.delta", "item_id": "msg_123",
+                           "output_index": 0, "content_index": 0, "delta": d}),
+        );
+    }
+    events.push(
+        json!({"type": "response.refusal.done", "item_id": "msg_123",
+                       "output_index": 0, "content_index": 0, "refusal": full}),
+    );
+    events.push(
+        json!({"type": "response.output_item.done", "output_index": 0,
+                       "item": {"id": "msg_123", "status": "completed", "type": "message",
+                                "role": "assistant",
+                                "content": [{"type": "refusal", "refusal": full}]}}),
+    );
+    events.push(completed());
+    events
+}
+
+#[test]
+fn a_refusal_reply_keeps_its_explanation_and_stops_with_refusal() {
+    let unary_reply = unary(&refusal_reply("I cannot help with that."));
+    assert_eq!(
+        unary_reply.message.text_content(),
+        "I cannot help with that."
+    );
+    assert_eq!(unary_reply.stop, StopReason::Refusal);
+    let streamed_reply = streamed(&refusal_events(&["I cannot ", "help with that."]));
+    assert_eq!(streamed_reply, unary_reply);
+    let mut events = refusal_events(&["I cannot help with that."]);
+    events.retain(|e| e["type"] != "response.refusal.delta");
+    assert_eq!(
+        streamed(&events),
+        unary_reply,
+        "a refusal that only arrives on done"
+    );
+    assert_eq!(unary(&text_reply("ok")).stop, StopReason::EndTurn);
+}
+
 #[tokio::test]
 async fn http_model_runs_one_unary_and_one_streamed_responses_call() {
     let events = text_events(&["Hel", "lo ", "there"], completed());
@@ -1333,7 +1402,11 @@ async fn http_model_runs_one_unary_and_one_streamed_responses_call() {
         let body: Value = serde_json::from_slice(request.body.as_deref().unwrap()).unwrap();
         assert_eq!(body["model"], "m-1");
         assert_eq!(body["input"], json!([user_text("hi")]));
-        assert_eq!(body.get("stream").is_some(), stream);
+        if stream {
+            assert_eq!(body["stream"], json!(true));
+        } else {
+            assert!(body.get("stream").is_none());
+        }
     }
     assert_eq!(sent[1].header("accept"), Some("text/event-stream"));
 }
