@@ -11,6 +11,7 @@ import dev.troupekit.result
 import java.util.Collections
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -62,7 +63,7 @@ class CancelTest {
         ContractRuntime.ready()
     }
 
-    private fun gatedStream(): Pair<GatedModel, RunStream> {
+    private suspend fun gatedStream(): Pair<GatedModel, RunStream> {
         val model = GatedModel(listOf(toolReply("echo", mapOf("text" to "hi")), answerReply("done")))
         val agent = hostAgent(model, listOf(RecordingTool())).build()
         return model to agent.stream("echo hi")
@@ -78,7 +79,7 @@ class CancelTest {
     @Test
     fun test_cancelled_next_cancels_the_run() = runBlocking<Unit> {
         val (model, stream) = gatedStream()
-        val waiter = launch(Dispatchers.Default) {
+        val waiter = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) {
             while (stream.next() != null) {
                 continue
             }
@@ -92,7 +93,7 @@ class CancelTest {
     @Test
     fun test_cancelled_result_cancels_the_run() = runBlocking<Unit> {
         val (model, stream) = gatedStream()
-        val waiter = launch(Dispatchers.Default) { stream.result() }
+        val waiter = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) { stream.result() }
         assertTrue(model.entered.await(30, TimeUnit.SECONDS))
         waiter.cancel()
         waiter.join()
