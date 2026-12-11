@@ -1568,7 +1568,7 @@ async fn a_stream_error_never_bills_below_the_cost_of_any_report() {
     use serde_json::json;
     let rows = [
         (
-            "3000000",
+            "6000000",
             "300000",
             json!({"prompt_tokens":100000,"completion_tokens":5}),
             json!({"prompt_tokens":100000,"completion_tokens":5,
@@ -1576,7 +1576,7 @@ async fn a_stream_error_never_bills_below_the_cost_of_any_report() {
         ),
         (
             "6000000",
-            "3000000",
+            "300000",
             json!({"prompt_tokens":1000,"completion_tokens":5}),
             json!({"prompt_tokens":1000,"completion_tokens":5,
                    "prompt_tokens_details":{"cached_tokens":1000}}),
