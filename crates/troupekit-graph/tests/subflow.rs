@@ -246,6 +246,39 @@ async fn an_unknown_human_node_is_refused_with_a_child_waiting() {
     assert_eq!(run.pending_human().len(), 1);
 }
 
+/// A checkpoint whose paused human branch names a node that is not human
+/// is refused at load, at the top level and inside a child run.
+#[tokio::test]
+async fn a_paused_branch_at_a_non_human_node_is_refused_at_load() {
+    let gates = GatedTool::new();
+    let io = asking_flows(&gates);
+    for (root, path) in [
+        ("asks", vec![0]),
+        ("parent", vec![0, 0]),
+        ("outer", vec![0, 0, 0]),
+    ] {
+        let mut run = start(root, &io).await.unwrap();
+        assert!(matches!(
+            drive(&mut run, &io).await,
+            GraphOutcome::Waiting(_)
+        ));
+        let mut cp = run.checkpoint();
+        assert!(GraphRun::from_checkpoint(&cp).is_ok(), "{root}");
+        let mut at = &mut cp.state;
+        for (i, _) in path.iter().enumerate() {
+            at = &mut at["branches"][0];
+            if i + 1 < path.len() {
+                at = &mut at["at"]["run"];
+            }
+        }
+        at["node"] = json!("e");
+        let Err(GraphError::Checkpoint(m)) = GraphRun::from_checkpoint(&cp) else {
+            panic!("{root}: a paused branch at a non-human node must not load");
+        };
+        assert!(m.contains("not a human node"), "{root}: {m}");
+    }
+}
+
 struct Swapped {
     inner: Flows,
     later: BTreeMap<String, String>,

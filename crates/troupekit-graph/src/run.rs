@@ -4510,8 +4510,14 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
         None => Flow::check_stored_workflow(&run.workflow)?,
     }
     for b in &run.branches {
-        if run.workflow.node(&b.node).is_none() {
+        let Some(node) = run.workflow.node(&b.node) else {
             return Err(format!("a branch sits at unknown node `{}`", b.node));
+        };
+        if matches!(b.at, At::Human { .. }) && !matches!(node.kind, NodeKind::Human { .. }) {
+            return Err(format!(
+                "a branch waits for a human at `{}`, which is not a human node",
+                b.node
+            ));
         }
         if let At::Flow { run: child } = &b.at {
             loaded_shape(child, depth + 1).map_err(|m| format!("node `{}`: {m}", b.node))?;
