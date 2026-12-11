@@ -1222,3 +1222,28 @@ async fn a_debt_hold_expires_once_its_last_key_is_recorded() {
     drop(client);
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_record_held_on_two_keys_ends_the_debt_hold() {
+    let Some(url) = url("concurrent_record_held_on_two_keys_ends_the_debt_hold") else {
+        return;
+    };
+    let schema = fresh_schema();
+    let store = builder(&url, &schema).open().await.unwrap();
+    let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let task = tokio::spawn(conn);
+    let sql = format!("SELECT expires_at_ms FROM {schema}.usage_hold WHERE id = $1");
+    for round in 0..20 {
+        let id = store.hold_debt(&["a", "b"], 7).await.unwrap().unwrap();
+        let (s1, s2) = (store.clone(), store.clone());
+        let t1 = tokio::spawn(async move { s1.record_held("a", cost(7), id).await });
+        let t2 = tokio::spawn(async move { s2.record_held("b", cost(7), id).await });
+        t1.await.unwrap().unwrap();
+        t2.await.unwrap().unwrap();
+        let at = i64::try_from(id).unwrap();
+        let expires: i64 = client.query_one(&sql, &[&at]).await.unwrap().get(0);
+        assert!(expires <= 0, "round {round}: the debt hold was left live");
+    }
+    drop(client);
+    task.await.unwrap().unwrap();
+}

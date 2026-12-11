@@ -385,7 +385,8 @@ impl UsageLedger for PgStore {
     }
 
     /// Ends hold `hold` on `key` and adds `usage` to `key` in one
-    /// transaction. A hold whose row is kept, live, expired or released,
+    /// transaction. It locks the key total, then the hold row, so the last
+    /// of concurrent calls on one hold sees no key left and ends it. A hold whose row is kept, live, expired or released,
     /// but no longer holds `key` was recorded before, so nothing is added;
     /// an unknown or swept hold records as `record` does.
     async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
@@ -398,6 +399,14 @@ impl UsageLedger for PgStore {
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
         lock_keys(&tx, s, &[key]).await?;
+        let live = tx
+            .query_typed(
+                &format!("SELECT 1 FROM {s}.usage_hold WHERE id = $1 FOR UPDATE"),
+                &[(&id, INT8)],
+            )
+            .await
+            .map_err(pg)?;
+        assert!(live.len() <= 1);
         let ended = tx
             .execute_typed(
                 &format!("DELETE FROM {s}.usage_hold_key WHERE hold = $1 AND ledger_key = $2"),
@@ -406,18 +415,8 @@ impl UsageLedger for PgStore {
             .await
             .map_err(pg)?;
         assert!(ended <= 1, "a hold holds a key once");
-        if ended == 0 {
-            let live = tx
-                .query_typed(
-                    &format!("SELECT 1 FROM {s}.usage_hold WHERE id = $1"),
-                    &[(&id, INT8)],
-                )
-                .await
-                .map_err(pg)?;
-            assert!(live.len() <= 1);
-            if !live.is_empty() {
-                return tx.commit().await.map_err(pg);
-            }
+        if ended == 0 && !live.is_empty() {
+            return tx.commit().await.map_err(pg);
         }
         add_usage(&tx, s, key, usage).await?;
         let now = self.now_in(&tx).await?;
