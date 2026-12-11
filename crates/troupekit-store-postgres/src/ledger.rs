@@ -278,7 +278,9 @@ impl PgStore {
     /// and held. The hold's row is kept, ended, as `release_hold` keeps
     /// it; its rows for `keys` go, so a later `record_held` of the same id
     /// and key adds nothing. An unknown or expired id still records. An error records
-    /// nothing and keeps the hold until it expires.
+    /// nothing and keeps the hold until it expires. It locks the key totals,
+    /// then the hold row, then deletes the key rows, the order of `record_held`
+    /// and of the expired-hold sweep, so none of them waits in a cycle.
     pub async fn settle_hold(&self, id: u64, keys: &[&str], usage: Usage) -> Result<(), CoreError> {
         let s = self.schema();
         let keys = lock_order(keys.iter().copied());
@@ -288,6 +290,14 @@ impl PgStore {
             .await?;
         lock_keys(&tx, s, &keys).await?;
         let id = i64::try_from(id).ok();
+        if let Some(id) = id {
+            tx.query_typed(
+                &format!("SELECT 1 FROM {s}.usage_hold WHERE id = $1 FOR UPDATE"),
+                &[(&id, INT8)],
+            )
+            .await
+            .map_err(pg)?;
+        }
         for key in &keys {
             if let Some(id) = id {
                 tx.execute_typed(

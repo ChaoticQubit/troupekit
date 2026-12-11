@@ -1247,3 +1247,50 @@ async fn concurrent_record_held_on_two_keys_ends_the_debt_hold() {
     drop(client);
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settle_hold_on_an_expired_hold_never_deadlocks_with_the_sweep() {
+    let Some(url) = url("settle_hold_on_an_expired_hold_never_deadlocks_with_the_sweep") else {
+        return;
+    };
+    let schema = fresh_schema();
+    let store = builder(&url, &schema).open().await.unwrap();
+    let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+    let task = tokio::spawn(conn);
+    let expire = format!("UPDATE {schema}.usage_hold SET expires_at_ms = 1 WHERE id = $1");
+    let rounds = 40u64;
+    for round in 0..rounds {
+        let id = store
+            .try_hold(&[("a", 1_000_000), ("b", 1_000_000)], 3)
+            .await
+            .unwrap()
+            .unwrap();
+        let at = i64::try_from(id).unwrap();
+        client.execute(&expire, &[&at]).await.unwrap();
+        let settle = {
+            let s = store.clone();
+            tokio::spawn(async move { s.settle_hold(id, &["a", "b"], cost(5)).await })
+        };
+        let sweeps: Vec<_> = (0..3)
+            .map(|_| {
+                let s = store.clone();
+                tokio::spawn(async move { s.try_hold(&[("c", 1_000_000)], 1).await })
+            })
+            .collect();
+        settle
+            .await
+            .unwrap()
+            .unwrap_or_else(|e| panic!("round {round}: settle failed: {e}"));
+        for sweep in sweeps {
+            sweep
+                .await
+                .unwrap()
+                .unwrap_or_else(|e| panic!("round {round}: sweep failed: {e}"))
+                .unwrap();
+        }
+    }
+    assert_eq!(store.period_total("a").await.unwrap(), 5 * rounds);
+    assert_eq!(store.period_total("b").await.unwrap(), 5 * rounds);
+    drop(client);
+    task.await.unwrap().unwrap();
+}
