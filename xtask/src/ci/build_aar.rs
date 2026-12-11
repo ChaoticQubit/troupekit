@@ -126,12 +126,29 @@ fn build(root: &Path, ndk: &Path, abis: &[&str], check: bool) -> Result<(), u8> 
     run(Command::new("./gradlew")
         .current_dir(root.join("bindings/kotlin"))
         .args(["--no-daemon", ":troupekit:assembleRelease"]))?;
-    let aars = crate::walk::files(&root.join(MODULE).join("build/outputs/aar"), &|_| false)
-        .unwrap_or_default();
-    for path in aars {
-        if path.extension().is_some_and(|e| e == "aar") {
-            println!("{}", path.strip_prefix(root).unwrap_or(&path).display());
-        }
+    for path in find_aars(&root.join(MODULE).join("build/outputs/aar"))? {
+        println!("{}", path.strip_prefix(root).unwrap_or(&path).display());
     }
     Ok(())
+}
+
+/// Lists the `.aar` files under `dir`. Input: the AAR output folder.
+/// Output: the paths, or exit code 1 when the folder cannot be read.
+fn find_aars(dir: &Path) -> Result<Vec<std::path::PathBuf>, u8> {
+    let files = crate::walk::files(dir, &|_| false).map_err(|e| fail(1, &e))?;
+    Ok(files
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|e| e == "aar"))
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn find_aars_fails_on_an_unreadable_folder() {
+        let missing = std::env::temp_dir().join("troupekit-278-no-such-aar-dir");
+        assert_eq!(find_aars(&missing), Err(1));
+    }
 }
