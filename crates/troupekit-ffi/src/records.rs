@@ -66,6 +66,7 @@ pub struct RunResult {
     pub usage: Usage,
     pub model_calls: u32,
     pub run_id: String,
+    #[uniffi(default = [])]
     pub member_runs: Vec<String>,
 }
 

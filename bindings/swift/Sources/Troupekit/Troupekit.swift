@@ -4489,6 +4489,9 @@ public protocol RunStreamProtocol: AnyObject, Sendable {
     /**
      * Waits for the next event of the run; `None` once the run is over.
      *
+     * In Swift this is `nextCancellable()`, which ignores `Task`
+     * cancellation. Call the async `next()` instead; it cancels the run.
+     *
      * # Errors
      *
      * The errors of the neutral `RunStream.next`, as a
@@ -4498,6 +4501,9 @@ public protocol RunStreamProtocol: AnyObject, Sendable {
     
     /**
      * Waits for the run to end and returns its result, once.
+     *
+     * In Swift this is `resultCancellable()`, which ignores `Task`
+     * cancellation. Call the async `result()` instead; it cancels the run.
      *
      * # Errors
      *
@@ -4611,6 +4617,9 @@ open func droppedDeltas() -> UInt64  {
     /**
      * Waits for the next event of the run; `None` once the run is over.
      *
+     * In Swift this is `nextCancellable()`, which ignores `Task`
+     * cancellation. Call the async `next()` instead; it cancels the run.
+     *
      * # Errors
      *
      * The errors of the neutral `RunStream.next`, as a
@@ -4634,6 +4643,9 @@ open func nextCancellable()async throws  -> Event?  {
     
     /**
      * Waits for the run to end and returns its result, once.
+     *
+     * In Swift this is `resultCancellable()`, which ignores `Task`
+     * cancellation. Call the async `result()` instead; it cancels the run.
      *
      * # Errors
      *
@@ -6123,7 +6135,7 @@ public struct RunResult: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(text: String, outputJson: String, usage: Usage, modelCalls: UInt32, runId: String, memberRuns: [String]) {
+    public init(text: String, outputJson: String, usage: Usage, modelCalls: UInt32, runId: String, memberRuns: [String] = []) {
         self.text = text
         self.outputJson = outputJson
         self.usage = usage
@@ -8059,10 +8071,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_runstream_dropped_deltas() != 27225) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_next() != 46209) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_next() != 335) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_result() != 50404) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_result() != 15) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_runstream_run_id() != 23067) {
