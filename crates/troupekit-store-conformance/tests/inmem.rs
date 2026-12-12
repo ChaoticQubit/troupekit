@@ -86,6 +86,8 @@ async fn memory_backend_passes_the_suite() {
         "ledger_release_within_leaves_a_hold_with_a_key_outside_scope",
         "ledger_release_within_ignores_an_unknown_expired_or_released_hold",
         "ledger_release_within_checks_only_the_keys_a_hold_still_holds",
+        "ledger_release_within_never_ends_a_debt_hold",
+        "ledger_hold_ids_are_not_sequential",
         "keyword_search_ranks_by_bm25",
         "processes_record_spend_without_loss",
         "processes_lease_each_job_once",
