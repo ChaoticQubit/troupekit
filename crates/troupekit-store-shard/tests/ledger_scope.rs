@@ -518,6 +518,12 @@ async fn the_wrapper_over_sqlite_passes_the_ledger_suite() {
         "ledger_sums_spend_per_key",
         "ledger_record_against_a_live_hold_counts_once",
         "ledger_records_an_op_once_per_key",
+        "ledger_release_within_never_ends_a_debt_hold",
+        "ledger_hold_ids_are_not_sequential",
+        "ledger_release_within_ends_a_hold_whose_keys_are_all_in_scope",
+        "ledger_release_within_leaves_a_hold_with_a_key_outside_scope",
+        "ledger_release_within_ignores_an_unknown_expired_or_released_hold",
+        "ledger_release_within_checks_only_the_keys_a_hold_still_holds",
     ] {
         assert!(report.passed.contains(&name), "{name} did not run");
     }
@@ -597,4 +603,101 @@ async fn t1_two_jobs_of_one_tenant_share_one_wrapper_over_a_ledger_without_holds
         costs.push(saved_cost(&env, id).await);
     }
     assert_eq!(costs.iter().filter(|c| **c > 0).count(), 1, "{costs:?}");
+}
+
+struct Refusing {
+    inner: Arc<dyn UsageLedger>,
+    refusing: std::sync::atomic::AtomicBool,
+}
+
+impl Refusing {
+    fn refuse(&self) -> Result<(), CoreError> {
+        if self.refusing.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(CoreError::Store("ledger refused a record".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Refusing {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.refuse()?;
+        self.inner.record(key, usage).await
+    }
+
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
+    fn admission_timeout(&self) -> std::time::Duration {
+        self.inner.admission_timeout()
+    }
+
+    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
+        self.inner.hold(caps, amount).await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.held(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        self.inner.release(id).await
+    }
+
+    async fn release_within(
+        &self,
+        id: u64,
+        scope: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<bool, CoreError> {
+        self.inner.release_within(id, scope).await
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        self.refuse()?;
+        self.inner.record_held(key, usage, hold).await
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        self.refuse()?;
+        self.inner.record_once(key, usage, op).await
+    }
+
+    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        self.inner.hold_debt(keys, amount).await
+    }
+
+    fn records_held_once(&self) -> bool {
+        self.inner.records_held_once()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn h1_an_honest_owed_run_settles_through_the_tenant_ledger() {
+    let env = env(300_000).await;
+    let flaky = Arc::new(Refusing {
+        inner: env.ledger.clone(),
+        refusing: std::sync::atomic::AtomicBool::new(true),
+    });
+    let id = submit(&env, ONE_TOOL, Map::new(), |_| {}).await;
+    let runner = runner_over(&env, env.io.clone(), flaky.clone(), 1_000_000);
+    runner.tick(TickOptions::default()).await.unwrap();
+    assert!(env.ledger.held("acme:day").await.unwrap() > 0);
+    assert_eq!(env.ledger.period_total("acme:day").await.unwrap(), 0);
+    flaky
+        .refusing
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    for _ in 0..6 {
+        env.clock.advance(600_000);
+        runner.tick(TickOptions::default()).await.unwrap();
+    }
+    assert_eq!(saved_cost(&env, id).await, 300_000);
+    assert_eq!(env.ledger.held("acme:day").await.unwrap(), 0);
+    assert_eq!(env.ledger.held("acme:user-1").await.unwrap(), 0);
+    assert_eq!(env.ledger.period_total("acme:day").await.unwrap(), 300_000);
 }
