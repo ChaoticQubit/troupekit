@@ -6,6 +6,10 @@ let codes: [String: UInt32] = ["Config": 1, "Paused": 12]
 
 let swiftSpendCapMicros: UInt64 = 405_200
 
+let swiftJobTimeoutMinutes: UInt64 = 60
+
+let swiftSpendHoldMs: UInt64 = swiftJobTimeoutMinutes * 60_000
+
 private let swiftSpendKey = "swift-e2e"
 
 struct SpendLedgerRefused: Error, CustomStringConvertible {
@@ -42,7 +46,7 @@ func capped(_ builder: AgentBuilder) throws -> AgentBuilder {
     }
     let path = FileManager.default.temporaryDirectory
         .appendingPathComponent("troupekit-swift-e2e-spend.db").path
-    return builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros)
+    return builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros, holdMs: swiftSpendHoldMs)
 }
 
 /// A host tool that returns fixed output and records each call.

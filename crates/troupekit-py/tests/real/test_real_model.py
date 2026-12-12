@@ -15,6 +15,8 @@ import troupekit
 KEY_ENV = "ANTHROPIC_API_KEY"
 EVENTS_MAX = 10_000
 LEDGER_CAP_USD_MICROS = 5_000_000
+E2E_JOB_TIMEOUT_MINUTES = 120
+LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000
 PERSONA = """
 name = "greeter"
 display_name = "Greeter"
@@ -108,7 +110,7 @@ def capped(builder):
     why = github_identity_error(path, run_key)
     if why:
         pytest.fail(why)
-    return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS)
+    return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS, hold_ms=LEDGER_HOLD_MS)
 
 
 def greeter():
