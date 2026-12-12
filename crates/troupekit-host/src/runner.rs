@@ -108,11 +108,26 @@ fn owed_error(run: &GraphRun, tries: u32, base: Option<&str>) -> String {
     }
 }
 
-/// Paid tries in a row whose save failed before the job fails: each retry
-/// runs the unsaved branches again and pays again, while the run total
-/// never records it. Counted by the queue, so it holds across workers,
+/// Claims in a row that ended without the job ending, before a job that does
+/// not owe fails on its next claim instead of running again. The cap is
+/// deliberate: any claim that ends by lease expiry counts (a worker crash
+/// or shutdown mid-step, a `LeaseKeeper::start` error, a queue error after
+/// a good save, a lease lost to another worker), and each such claim may
+/// pay again while the run total never records it. After five in a row a run
+/// that does not owe fails on its sixth claim, never retried forever. A run
+/// that owes is bounded later, at `OWED_TRIES_MAX` more claims, so its debt
+/// can still be recorded. Counted by the queue, so it holds across workers,
 /// restarts and step mode.
 const PAID_STORE_FAILURES_MAX: u32 = 5;
+
+/// The text a job fails with when the store refuses its claim-cap message.
+const CLAIM_CAP_FIXED_TEXT: &str = "the job was claimed too many times without ending";
+
+/// The text a job fails with when the store refuses its saved-try message.
+const PAID_FIXED_TEXT: &str = "paid tries in a row could not be saved";
+
+/// The text a job fails with when the store refuses a step error message.
+const STEP_FIXED_TEXT: &str = "the step failed";
 
 /// What `process` did with one lease. `Stepped`: the run moved and was
 /// saved. `Unchanged`: it was waiting or final, nothing saved. `Lost`:
@@ -335,17 +350,19 @@ impl Runner {
         match handle.await {
             Ok(result) => result,
             Err(e) if e.is_panic() => {
-                let text = format!("the step panicked: {}", panic_text(e.into_panic()));
-                let failed = match self.queue.fail(&lease_for_fail, &text).await {
-                    Ok(()) => Ok(()),
-                    Err(_) => self.queue.fail(&lease_for_fail, PANIC_FIXED_TEXT).await,
-                };
-                match failed {
+                let mut text = format!("the step panicked: {}", panic_text(e.into_panic()));
+                if let Ok(run) =
+                    GraphRun::restore(self.checkpoints.as_ref(), lease_for_fail.run_id).await
+                    && run.owes()
+                {
+                    text = owed_error(&run, run.owed_tries(), Some(&text));
+                }
+                match self
+                    .fail_job(&lease_for_fail, &text, PANIC_FIXED_TEXT)
+                    .await
+                {
                     Ok(()) => Err(CoreError::Store(text).into()),
-                    Err(e) => Err(CoreError::Store(format!(
-                        "{text}; the job could not be failed: {e}"
-                    ))
-                    .into()),
+                    Err(e) => Err(e.into()),
                 }
             }
             Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
@@ -367,6 +384,10 @@ impl Runner {
         result
     }
 
+    /// One claim of a job. A claim past `PAID_STORE_FAILURES_MAX` fails the
+    /// job without stepping, because every claim that ended by lease expiry
+    /// counts and may have paid again; a run that owes gets
+    /// `OWED_TRIES_MAX` more claims, then fails naming its debt.
     async fn process_leased(&self, lease: &Lease) -> Result<Processed, HostError> {
         if !self.queue.renews() {
             let error = match self.queue.renew(lease, self.lease_ms).await {
@@ -401,12 +422,23 @@ impl Runner {
         };
         let before = run.steps();
         let owed = run.owes();
-        if !owed && lease.attempts > PAID_STORE_FAILURES_MAX {
-            let error = format!(
+        let claims_max = if owed {
+            PAID_STORE_FAILURES_MAX + OWED_TRIES_MAX
+        } else {
+            PAID_STORE_FAILURES_MAX
+        };
+        if lease.attempts > claims_max {
+            let base = format!(
                 "the job was claimed {} times without ending; it is not run again",
                 lease.attempts
             );
-            self.queue.fail(lease, &error).await?;
+            let error = if owed {
+                let tries = lease.attempts - PAID_STORE_FAILURES_MAX + 1;
+                owed_error(&run, tries, Some(&base))
+            } else {
+                base
+            };
+            self.fail_job(lease, &error, CLAIM_CAP_FIXED_TEXT).await?;
             return Err(CoreError::Store(error).into());
         }
         let stepped = if run.over_time() {
@@ -536,12 +568,31 @@ impl Runner {
             }
             let base = format!("{e} ({tries} paid tries in a row could not be saved)");
             let error = owed_error(run, owed_tries, Some(&base));
-            let _ = self.queue.fail(lease, &error).await;
-            return e.into();
+            return match self.fail_job(lease, &error, PAID_FIXED_TEXT).await {
+                Ok(()) => e.into(),
+                Err(failed) => failed.into(),
+            };
         }
         let error = format!("{e} ({tries} paid tries in a row could not be saved)");
-        let _ = self.queue.fail(lease, &error).await;
-        e.into()
+        match self.fail_job(lease, &error, PAID_FIXED_TEXT).await {
+            Ok(()) => e.into(),
+            Err(failed) => failed.into(),
+        }
+    }
+
+    /// Fails the job on `lease` with `text`, else with `fixed` when the
+    /// store refuses `text`. Output: `Ok` once either is recorded, else the
+    /// store error naming `text`, both refusals.
+    async fn fail_job(&self, lease: &Lease, text: &str, fixed: &str) -> Result<(), CoreError> {
+        let Err(first) = self.queue.fail(lease, text).await else {
+            return Ok(());
+        };
+        match self.queue.fail(lease, fixed).await {
+            Ok(()) => Ok(()),
+            Err(second) => Err(CoreError::Store(format!(
+                "{text}; the job could not be failed: {first}; nor with the fixed text: {second}"
+            ))),
+        }
     }
 
     /// Queues the outcome of a failed step or store call `e` on `lease`: a
@@ -555,8 +606,8 @@ impl Runner {
                 .queue
                 .reschedule(lease, self.now() + STORE_RETRY_MS)
                 .await;
-        } else {
-            let _ = self.queue.fail(lease, &e.to_string()).await;
+        } else if let Err(failed) = self.fail_job(lease, &e.to_string(), STEP_FIXED_TEXT).await {
+            return failed.into();
         }
         e.into()
     }

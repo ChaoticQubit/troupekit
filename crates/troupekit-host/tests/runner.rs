@@ -1321,3 +1321,103 @@ async fn a_job_whose_fail_is_always_refused_is_not_run_unboundedly() {
     assert!(errors >= 1);
     assert!((1..=5).contains(&ran), "the step ran {ran} times");
 }
+
+async fn owing_panicking_stack(
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+) -> (common::Stack, RunId) {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut tools = troupekit_tools::ToolRegistry::new();
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    tools
+        .register(troupekit_graph::testing::FnTool::new("t", move |_, _| async move {
+            Ok(troupekit_tools::ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    tools
+        .register(troupekit_graph::testing::FnTool::new("p", move |_, _| {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                panic!("tool exploded on purpose");
+                #[allow(unreachable_code)]
+                Ok(troupekit_tools::ToolOutput::text("ok"))
+            }
+        }))
+        .unwrap();
+    let s = common::stack_with_ledger(planner_model(), tools, ledger);
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\ny = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'p'\nwrites = 'y'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'b'\nto = 'e'\n";
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", text).unwrap();
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let run = troupekit_graph::GraphRun::new(wf, Default::default(), limits, s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    (s, id)
+}
+
+#[tokio::test]
+async fn an_owing_run_that_keeps_panicking_and_whose_fail_is_refused_is_bounded() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (s, id) = owing_panicking_stack(calls.clone()).await;
+    let queue = refusing(&s, 0, true);
+    let runner = runner_on(&s, queue.clone());
+    let mut last = String::new();
+    let mut at_cap = 0;
+    for round in 0..420 {
+        let report = runner.tick(TickOptions::default()).await.unwrap();
+        if let Some(e) = report.errors.last() {
+            last = e.clone();
+        }
+        s.clock.advance(600_000);
+        if round == 380 {
+            at_cap = calls.load(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let ran = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ran, at_cap, "the owing run is still stepped after the cap");
+    assert!(ran <= 305, "the step ran {ran} times");
+    assert!(last.contains("still owes"), "{last}");
+    assert!(last.contains("user-1"), "{last}");
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Leased { .. })),
+        "{:?}",
+        s.queue.job(id)
+    );
+}
+
+#[tokio::test]
+async fn an_owing_run_that_keeps_panicking_ends_failed_naming_the_debt() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (s, id) = owing_panicking_stack(calls.clone()).await;
+    let runner = s.runner();
+    for _ in 0..420 {
+        if matches!(s.queue.job(id), Some(JobState::Failed { .. })) {
+            break;
+        }
+        runner.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    eprintln!(
+        "calls {} job {:?}",
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        s.queue.job(id)
+    );
+    match s.queue.job(id) {
+        Some(JobState::Failed { error }) => {
+            assert!(error.contains("still owes"), "{error}");
+            assert!(error.contains("user-1"), "{error}");
+        }
+        other => panic!("the owing run should be failed, got {other:?}"),
+    }
+}
