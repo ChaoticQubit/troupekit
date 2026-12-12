@@ -745,7 +745,7 @@ async fn a_dropped_kept_agent_runs_member_lands_on_the_tenant_shard() {
     }
 }
 
-async fn keyless_agent_checkpoint(e: &Env) -> Checkpoint {
+async fn keyless_agent_checkpoint(e: &Env, released_id: bool) -> Checkpoint {
     let io = desk_io(e, e.view("a"));
     let flow = Flow::parse("test/top.toml", DESK).unwrap();
     let mut run = GraphRun::start(flow, Default::default(), Limits::default(), io.as_ref())
@@ -760,22 +760,22 @@ async fn keyless_agent_checkpoint(e: &Env) -> Checkpoint {
     };
     let at = bare.state["branches"][0]["at"].as_object_mut().unwrap();
     assert!(at.remove("key").is_some(), "the agent branch kept its key");
+    if released_id {
+        let id = bare.state["branches"][0]["at"]["run"]["run_id"].clone();
+        assert!(id.is_string(), "the agent run id is a string: {id}");
+        bare.state["branches"][0]["at"]["run"]["run_id"] = json!(RunId::new().to_string());
+    }
     bare
 }
 
-#[tokio::test]
-async fn a_pre_0_5_agent_branch_without_a_key_steps_to_completion_on_a_plain_store() {
-    let e = env(false).await;
-    let bare = keyless_agent_checkpoint(&e).await;
-    let store: Arc<dyn CheckpointStore> = Arc::new(InMemCheckpoints::with_history());
-    let io = desk_io(&e, store.clone());
-    let mut run = GraphRun::from_checkpoint(&bare).unwrap();
+async fn finish(
+    run: &mut GraphRun,
+    io: &Arc<dyn troupekit_graph::GraphIo>,
+    store: &dyn CheckpointStore,
+) -> serde_json::Value {
     for _ in 0..20 {
-        match run.step_durable(io.as_ref(), store.as_ref()).await.unwrap() {
-            troupekit_graph::GraphOutcome::Done(out) => {
-                assert!(out["out"].to_string().contains("member says hi"), "{out:?}");
-                return;
-            }
+        match run.step_durable(io.as_ref(), store).await.unwrap() {
+            troupekit_graph::GraphOutcome::Done(out) => return serde_json::Value::Object(out),
             troupekit_graph::GraphOutcome::Continue => {}
             other => panic!("{other:?}"),
         }
@@ -784,10 +784,125 @@ async fn a_pre_0_5_agent_branch_without_a_key_steps_to_completion_on_a_plain_sto
 }
 
 #[tokio::test]
+async fn a_pre_0_5_agent_branch_without_a_key_steps_to_completion_on_a_plain_store() {
+    let e = env(false).await;
+    let bare = keyless_agent_checkpoint(&e, true).await;
+    let store: Arc<dyn CheckpointStore> = Arc::new(InMemCheckpoints::with_history());
+    let io = desk_io(&e, store.clone());
+    let mut run = GraphRun::from_checkpoint(&bare).unwrap();
+    let out = finish(&mut run, &io, store.as_ref()).await;
+    assert!(out["out"].to_string().contains("member says hi"), "{out:?}");
+}
+
+#[tokio::test]
+async fn a_derived_agent_run_without_a_key_is_refused_on_every_store() {
+    for (via_view, strict) in [(true, false), (true, true), (false, false), (false, true)] {
+        let e = env(strict).await;
+        let bare = keyless_agent_checkpoint(&e, false).await;
+        let agent = bare.state["branches"][0]["at"]["run"]["run_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let store: Arc<dyn CheckpointStore> = if via_view {
+            e.view("a")
+        } else {
+            Arc::new(e.sharded.clone())
+        };
+        let io = desk_io(&e, store.clone());
+        let mut run = GraphRun::from_checkpoint(&bare).unwrap();
+        let before = e.writes.lock().unwrap().len();
+        let label = format!("via_view={via_view} strict={strict}");
+        let Err(troupekit_graph::GraphError::Checkpoint(m)) =
+            run.step_durable(io.as_ref(), store.as_ref()).await
+        else {
+            panic!("{label}: a derived agent run with no key must be refused");
+        };
+        assert!(
+            m.contains("is derived but has no derivation key"),
+            "{label}: {m}"
+        );
+        assert!(m.contains(&agent), "{label}: {m}");
+        let writes = e.writes.lock().unwrap()[before..].to_vec();
+        assert!(writes.is_empty(), "{label}: {writes:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_worker_reports_a_derived_agent_run_without_a_key_and_writes_outside_no_shard() {
+    for strict in [false, true] {
+        let e = env(strict).await;
+        let io = desk_io(&e, e.view("a"));
+        let (mut run, store) = desk_run(&e, &io, true).await;
+        run.step_durable(io.as_ref(), store.as_ref()).await.unwrap();
+        let mut bare = run.checkpoint();
+        assert_eq!(bare.state["branches"][0]["at"]["at"], "agent");
+        let at = bare.state["branches"][0]["at"].as_object_mut().unwrap();
+        assert!(at.remove("key").is_some(), "the agent branch kept its key");
+        store.save(bare).await.unwrap();
+        let before = e.writes.lock().unwrap().len();
+        let worker = Runner::new(
+            Arc::new(e.sharded.clone()),
+            Arc::new(e.sharded.clone()),
+            io.clone(),
+        );
+        let mut errors = Vec::new();
+        for _ in 0..4 {
+            let r = worker.tick(TickOptions::default()).await.unwrap();
+            errors.extend(r.errors.iter().map(ToString::to_string));
+            e.clock.advance(1_500);
+        }
+        assert!(
+            errors
+                .iter()
+                .any(|m| m.contains("is derived but has no derivation key")),
+            "strict={strict}: {errors:?}"
+        );
+        let writes = e.writes.lock().unwrap()[before..].to_vec();
+        assert!(
+            writes.iter().all(|(shard, _)| *shard == 1),
+            "strict={strict}: {writes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_released_agent_run_id_without_a_key_through_raw_sharded_stays_on_the_default_shard() {
+    for strict in [false, true] {
+        let e = env(strict).await;
+        let bare = keyless_agent_checkpoint(&e, true).await;
+        let store: Arc<dyn CheckpointStore> = Arc::new(e.sharded.clone());
+        let io = desk_io(&e, store.clone());
+        let mut run = GraphRun::from_checkpoint(&bare).unwrap();
+        let before = e.writes.lock().unwrap().len();
+        if strict {
+            let err = run.step_durable(io.as_ref(), store.as_ref()).await;
+            assert!(
+                matches!(&err, Err(troupekit_graph::GraphError::Store(m)) if m.to_string().contains("strict")),
+                "{err:?}"
+            );
+            assert_eq!(e.writes.lock().unwrap().len(), before);
+            continue;
+        }
+        let out = finish(&mut run, &io, store.as_ref()).await;
+        assert!(out["out"].to_string().contains("member says hi"), "{out:?}");
+        let writes = e.writes.lock().unwrap()[before..].to_vec();
+        let label = format!("strict={strict}");
+        assert!(
+            writes.iter().all(|(shard, _)| *shard == 0),
+            "{label}: a released run on a raw Sharded writes to the default shard: {writes:?}"
+        );
+        let mut ids: Vec<RunId> = writes.iter().map(|(_, id)| *id).collect();
+        ids.sort_by_key(ToString::to_string);
+        ids.dedup();
+        assert!(ids.len() >= 2, "{label}: the member saved: {writes:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_keyless_agent_branch_through_a_tenant_view_is_refused_without_a_write_outside_the_tenant()
  {
     let e = env(false).await;
-    let bare = keyless_agent_checkpoint(&e).await;
+    let bare = keyless_agent_checkpoint(&e, true).await;
     let view = e.view("a");
     let io = desk_io(&e, view.clone());
     let mut run = GraphRun::from_checkpoint(&bare).unwrap();

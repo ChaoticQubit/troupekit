@@ -181,7 +181,7 @@ enum At {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         share: Option<u64>,
         /// The key the agent run id was derived with. A branch without one
-        /// comes from a checkpoint written before 0.5 and is not adopted.
+        /// comes from a checkpoint written before 0.5 when its run id is random.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
@@ -334,6 +334,12 @@ fn child_key_of(child: &GraphRun) -> Result<&str, GraphError> {
     child.key.as_deref().ok_or_else(|| {
         GraphError::Checkpoint(format!("child run {} has no derivation key", child.run_id))
     })
+}
+
+/// Returns whether `id` is a version 8 id, the shape `RunId::derived` makes
+/// and `RunId::new` (version 7) never does.
+fn is_derived(id: RunId) -> bool {
+    id.to_bytes()[6] >> 4 == 8
 }
 
 /// Returns the key `child_id` derives the child id with.
@@ -2126,9 +2132,10 @@ impl GraphRun {
     /// their children, to the owner of its parent in `store` before its
     /// first read or write, so a derived id never lands on a shard its
     /// parent does not live on. Each is bound from the key its branch kept.
-    /// An agent branch without a key comes from a checkpoint written before
-    /// 0.5 and is not adopted. Returns the store error, or
-    /// `GraphError::Checkpoint` for a flow child that kept no key.
+    /// An agent branch without a key and with a random (version 7) run id
+    /// comes from a checkpoint written before 0.5 when its run id is random. Returns
+    /// the store error, or `GraphError::Checkpoint` for a flow child that
+    /// kept no key and for an agent run with a derived id that kept none.
     fn adopt_children<'a>(
         &'a self,
         store: &'a dyn CheckpointStore,
@@ -2153,6 +2160,13 @@ impl GraphRun {
                             .adopt_child(self.run_id, key, run.run_id())
                             .await
                             .map_err(GraphError::Store)?;
+                    }
+                    At::Agent { run, key: None, .. } if is_derived(run.run_id()) => {
+                        return Err(GraphError::Checkpoint(format!(
+                            "agent run {} of run {} is derived but has no derivation key",
+                            run.run_id(),
+                            self.run_id
+                        )));
                     }
                     _ => {}
                 }
