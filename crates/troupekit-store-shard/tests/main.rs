@@ -96,7 +96,7 @@ impl StoreFactory for Factory {
 
 /// The cases a sharded store skips: it declares no ledger, vector,
 /// keyword, blob-cap or multi-process capability.
-const SKIPPED: [&str; 22] = [
+const SKIPPED: [&str; 24] = [
     "blob_above_the_cap_is_too_large",
     "ledger_sums_spend_per_key",
     "ledger_refuses_a_total_above_i64_max",
@@ -110,6 +110,8 @@ const SKIPPED: [&str; 22] = [
     "ledger_release_within_ignores_an_unknown_expired_or_released_hold",
     "ledger_release_within_checks_only_the_keys_a_hold_still_holds",
     "ledger_that_records_held_once_counts_a_key_once_per_hold",
+    "ledger_release_within_never_ends_a_debt_hold",
+    "ledger_hold_ids_are_not_sequential",
     "ledger_records_an_op_once_per_key",
     "ledger_refuses_a_record_once_op_outside_1_to_512_characters",
     "ledger_keeps_an_op_for_thirty_days",

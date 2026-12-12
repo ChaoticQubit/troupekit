@@ -99,6 +99,57 @@ async fn end_keyless_hold(
     Ok(())
 }
 
+/// How many random ids `insert_hold` tries before it gives up.
+const HOLD_ID_TRIES: usize = 8;
+
+/// Returns a random hold id in `1..=i64::MAX`. Panics when the OS random
+/// source fails.
+fn random_hold_id() -> i64 {
+    loop {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).expect("the OS random source works");
+        let id = i64::try_from(u64::from_be_bytes(bytes) >> 1).expect("63 bits fit i64");
+        if id > 0 {
+            return id;
+        }
+    }
+}
+
+/// Inserts a hold row under a random id, so no caller can name the hold of
+/// another run by counting, and returns the id. The identity column is
+/// `GENERATED ALWAYS`, so the insert says `OVERRIDING SYSTEM VALUE`. An id
+/// already taken inserts nothing and is drawn again. A row is deleted only
+/// 30 days after its end, and a draw of 63 random bits lands on a deleted id
+/// with a chance of 2^-63 per row, so an id is never reused in practice.
+/// Fails after `HOLD_ID_TRIES` taken ids.
+async fn insert_hold(
+    tx: &Transaction<'_>,
+    s: &str,
+    amount: i64,
+    expires_at_ms: i64,
+) -> Result<i64, CoreError> {
+    let sql = format!(
+        "INSERT INTO {s}.usage_hold (id, amount, expires_at_ms) OVERRIDING SYSTEM VALUE \
+         VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING RETURNING id"
+    );
+    for _ in 0..HOLD_ID_TRIES {
+        let id = random_hold_id();
+        let rows = tx
+            .query_typed(
+                &sql,
+                &[(&id, INT8), (&amount, INT8), (&expires_at_ms, INT8)],
+            )
+            .await
+            .map_err(pg)?;
+        if !rows.is_empty() {
+            return Ok(id);
+        }
+    }
+    Err(CoreError::Store(
+        "no free hold id after repeated draws".into(),
+    ))
+}
+
 /// Returns `keys` sorted by byte and without repeats: the one order every
 /// transaction locks ledger rows in, so two writers never wait on each
 /// other in a cycle.
@@ -254,15 +305,7 @@ impl PgStore {
                 return Ok(Err(at));
             }
         }
-        let id: i64 = tx
-            .query_typed_one(
-                &format!("INSERT INTO {s}.usage_hold (amount, expires_at_ms) VALUES ($1, $2) RETURNING id"),
-                &[(&amount_sql, INT8), (&expires_at_ms, INT8)],
-            )
-            .await
-            .map_err(pg)?
-            .try_get(0)
-            .map_err(pg)?;
+        let id = insert_hold(&tx, s, amount_sql, expires_at_ms).await?;
         for key in &keys {
             tx.execute_typed(
                 &format!("INSERT INTO {s}.usage_hold_key (hold, ledger_key) VALUES ($1, $2)"),
@@ -551,15 +594,7 @@ impl UsageLedger for PgStore {
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
         lock_keys(&tx, s, &keys).await?;
-        let id: i64 = tx
-            .query_typed_one(
-                &format!("INSERT INTO {s}.usage_hold (amount, expires_at_ms) VALUES ($1, $2) RETURNING id"),
-                &[(&amount_sql, INT8), (&i64::MAX, INT8)],
-            )
-            .await
-            .map_err(pg)?
-            .try_get(0)
-            .map_err(pg)?;
+        let id = insert_hold(&tx, s, amount_sql, i64::MAX).await?;
         for key in &keys {
             tx.execute_typed(
                 &format!("INSERT INTO {s}.usage_hold_key (hold, ledger_key) VALUES ($1, $2)"),

@@ -77,6 +77,16 @@ pub(crate) fn cases() -> Vec<Case> {
             body: release_within_keys_left,
         },
         Case {
+            name: "ledger_release_within_never_ends_a_debt_hold",
+            needs: &[Cap::Ledger, Cap::Holds],
+            body: release_within_debt,
+        },
+        Case {
+            name: "ledger_hold_ids_are_not_sequential",
+            needs: &[Cap::Ledger, Cap::Holds],
+            body: hold_ids_unguessable,
+        },
+        Case {
             name: "ledger_that_records_held_once_counts_a_key_once_per_hold",
             needs: &[Cap::Ledger],
             body: records_held_once,
@@ -306,6 +316,61 @@ fn release_within_keys_left(opened: &dyn Opened) -> CaseFuture<'_> {
         ensure!(
             ok(l.held("t6:user").await, "held")? == 0,
             "an ended hold still counts"
+        );
+        Ok(())
+    })
+}
+
+fn release_within_debt(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let l = ledger(opened).await?;
+        let Some(id) = ok(l.hold_debt(&["t7:goal"], 70).await, "hold_debt")? else {
+            return Err("the factory declares Holds but hold_debt kept no hold".into());
+        };
+        let ended = ok(
+            l.release_within(id, &|_: &str| true).await,
+            "release_within",
+        )?;
+        ensure!(!ended, "release_within ended a debt hold");
+        ensure!(
+            ok(l.held("t7:goal").await, "held")? == 70,
+            "a refused release_within stopped the debt counting"
+        );
+        ok(l.record_held("t7:goal", spend(70), id).await, "record_held")?;
+        ensure!(
+            total(l.as_ref(), "t7:goal").await? == 70,
+            "record_held did not record the debt"
+        );
+        ensure!(
+            ok(l.held("t7:goal").await, "held")? == 0,
+            "the debt still counts after it was recorded"
+        );
+        Ok(())
+    })
+}
+
+/// Eight holds taken in a row must carry distinct ids that are not all
+/// one apart, so a caller cannot name the hold of another run by counting
+/// from its own. A sequential store fails; a random one passes unless
+/// eight draws land in a row, which has a negligible chance.
+fn hold_ids_unguessable(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let l = ledger(opened).await?;
+        let mut ids = Vec::new();
+        for n in 0..8 {
+            let key = format!("t8:{n}");
+            match ok(l.hold(&[(key.as_str(), 1_000)], 1).await, "hold")? {
+                Hold::Held(id) => ids.push(id),
+                other => return Err(format!("hold returned {other:?}")),
+            }
+        }
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        ensure!(sorted.len() == ids.len(), "two holds share an id: {ids:?}");
+        ensure!(
+            ids.windows(2).any(|w| w[1] != w[0] + 1),
+            "eight holds in a row took consecutive ids: {ids:?}"
         );
         Ok(())
     })
