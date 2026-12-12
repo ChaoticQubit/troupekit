@@ -318,7 +318,8 @@ impl Runner {
     /// stays with the running step. A panic in the step does not panic
     /// here: the job is failed with the panic message (at most
     /// `PANIC_TEXT_MAX` characters) and the error is returned, so one
-    /// poisoned job never stops the worker or runs again. A spend hold the
+    /// poisoned job never stops the worker or runs again; the job is failed
+    /// even when the caller dropped this future. A spend hold the
     /// ledger keeps in its store stays until the store expires it, so the
     /// caps keep counting it; a hold kept only in process memory is kept
     /// held, so caps on its keys count its bound until the process ends.
@@ -336,28 +337,43 @@ impl Runner {
             return Ok(Processed::Lost);
         };
         let runner = self.clone();
-        let lease_for_fail = lease.clone();
         let lease = lease.clone();
         let scope = troupekit_trace::current();
-        let task = async move {
-            let _claim = claim;
-            runner.process_traced(&lease).await
+        let step = {
+            let runner = runner.clone();
+            let lease = lease.clone();
+            let task = async move {
+                let _claim = claim;
+                runner.process_traced(&lease).await
+            };
+            match scope {
+                Some(scope) => tokio::spawn(scope.in_scope(task)),
+                None => tokio::spawn(task),
+            }
         };
-        let handle = match scope {
-            Some(scope) => tokio::spawn(scope.in_scope(task)),
-            None => tokio::spawn(task),
-        };
-        match handle.await {
+        let supervisor = tokio::spawn(async move { runner.supervise(step, &lease).await });
+        match supervisor.await {
+            Ok(result) => result,
+            Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
+        }
+    }
+
+    /// Awaits the step task and, when it panicked, fails its job. It runs
+    /// on its own task, so a caller that drops `process` after the step
+    /// started still gets the panicked job failed.
+    async fn supervise(
+        &self,
+        step: tokio::task::JoinHandle<Result<Processed, HostError>>,
+        lease: &Lease,
+    ) -> Result<Processed, HostError> {
+        match step.await {
             Ok(result) => result,
             Err(e) if e.is_panic() => {
                 let mut text = format!("the step panicked: {}", panic_text(e.into_panic()));
-                if let Some(owed) = self.name_debt(lease_for_fail.run_id, &text).await {
+                if let Some(owed) = self.name_debt(lease.run_id, &text).await {
                     text = owed;
                 }
-                match self
-                    .fail_job(&lease_for_fail, &text, PANIC_FIXED_TEXT)
-                    .await
-                {
+                match self.fail_job(lease, &text, PANIC_FIXED_TEXT).await {
                     Ok(()) => Err(CoreError::Store(text).into()),
                     Err(e) => Err(e.into()),
                 }

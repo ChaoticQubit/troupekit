@@ -1160,6 +1160,52 @@ async fn a_panicking_step_leaves_its_held_bound_counted_against_the_cap() {
     );
 }
 
+/// A caller that drops `process` after the step started does not stop the
+/// panic from failing the job: the job ends Failed with the panic text, not
+/// leased and claimed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_process_future_still_fails_a_job_whose_step_panics() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = std::sync::Mutex::new(entered_tx);
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let model = troupekit_graph::testing::FnModel::new("fake/m", move |_req| {
+        entered_tx.lock().unwrap().send(()).unwrap();
+        go_rx.lock().unwrap().recv().unwrap();
+        panic!("the step panicked after its caller left");
+    });
+    let (tools, _) = saving_tools(false);
+    let s = stack(model, tools);
+    let id = s.start(LINEAR, "fine").await;
+    let runner = s.runner();
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let caller = tokio::spawn(async move { runner.process(&lease).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()),
+    )
+    .await
+    .expect("the step started")
+    .unwrap();
+    caller.abort();
+    let _ = caller.await;
+    go_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(s.queue.job(id), Some(JobState::Failed { .. })) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the panicked job was failed after its caller dropped");
+    match s.queue.job(id) {
+        Some(JobState::Failed { error }) => {
+            assert!(error.contains("the step panicked"), "{error}");
+            assert!(error.contains("after its caller left"), "{error}");
+        }
+        other => panic!("the job should be failed, got {other:?}"),
+    }
+}
+
 fn panicking_model(
     message: &'static str,
     calls: Arc<std::sync::atomic::AtomicUsize>,
