@@ -305,8 +305,8 @@ impl Runner {
     /// `PANIC_TEXT_MAX` characters) and the error is returned, so one
     /// poisoned job never stops the worker or runs again. A spend hold the
     /// ledger keeps in its store stays until the store expires it, so the
-    /// caps keep counting it; a hold kept only in process memory is freed
-    /// by the unwind.
+    /// caps keep counting it; a hold kept only in process memory is kept
+    /// held, so caps on its keys count its bound until the process ends.
     ///
     /// # Errors
     ///
