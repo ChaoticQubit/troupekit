@@ -996,3 +996,95 @@ async fn c3_a_lease_lost_during_the_ledger_lookup_stops_the_step() {
     assert_eq!(report.lost, 1, "{report:?}");
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }
+
+fn panicking_io(clock: &Arc<FixedClock>) -> Arc<dyn GraphIo> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let model = Arc::new(FnModel::new("fake/m", move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            panic!("the paid call panics");
+        }
+        text_reply(r#"{"steps": ["warm up", "run"]}"#, 10)
+    }));
+    let mut agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    agent.clock = clock.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("planner.toml".to_string(), PERSONA.to_string())],
+    ))]);
+    Arc::new(SimpleGraphIo::new(Arc::new(agent), personas))
+}
+
+async fn queue_plan(sharded: &Sharded, io: &dyn GraphIo) -> RunId {
+    let wf = Workflow::parse("test/wf.toml", PLAN_ONLY).unwrap();
+    let limits = Limits {
+        user: Some(PeriodLimit {
+            key: "acme:user-1".into(),
+            max_usd_micros: 1_000_000_000,
+        }),
+        ..Limits::default()
+    };
+    let run = GraphRun::new(wf, goal(), limits, io).await.unwrap();
+    let id = run.run_id();
+    let acme = sharded.tenant("acme").unwrap();
+    acme.save(run.checkpoint()).await.unwrap();
+    JobQueue::enqueue(&acme, id, 1_000_000).await.unwrap();
+    id
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn t3_a_kept_hold_still_counts_after_the_tenant_has_no_running_job() {
+    let clock = Arc::new(FixedClock::new(1_000_000));
+    let router = Router::Directory(Directory::new("main").tenant("acme", "acme-db").strict());
+    let sharded = Sharded::open(
+        vec![
+            shard("main", Arc::new(InMemQueue::new(clock.clone()))),
+            shard("acme-db", Arc::new(InMemQueue::new(clock.clone()))),
+        ],
+        router,
+    )
+    .await
+    .unwrap();
+    let plain: Arc<dyn UsageLedger> = Arc::new(NoHold::default());
+    let io = panicking_io(&clock);
+    queue_plan(&sharded, io.as_ref()).await;
+    let host_limits = {
+        let sharded = sharded.clone();
+        move |id: RunId| {
+            let sharded = sharded.clone();
+            async move {
+                let tenant = sharded.tenant_of(id).await?.unwrap();
+                Ok(Limits {
+                    user: Some(PeriodLimit {
+                        key: format!("{tenant}:user-1"),
+                        max_usd_micros: 12_000,
+                    }),
+                    ..Limits::default()
+                })
+            }
+        }
+    };
+    let runner = Runner::new(
+        Arc::new(sharded.clone()),
+        Arc::new(sharded.clone()),
+        io.clone(),
+    )
+    .ledger_for(sharded.tenant_ledgers(plain))
+    .limits_for(host_limits);
+    let one = TickOptions {
+        max_jobs: 1,
+        ..TickOptions::default()
+    };
+    runner.tick(one).await.unwrap();
+    let blockers: Vec<Box<[u8; 48]>> = (0..4096).map(|i| Box::new([i as u8; 48])).collect();
+    let second = queue_plan(&sharded, io.as_ref()).await;
+    runner.tick(one).await.unwrap();
+    drop(blockers);
+    let cp = sharded.latest(second).await.unwrap().unwrap();
+    let run = GraphRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(run.usage().cost_usd_micros, 0, "{:?}", run.status());
+    assert!(
+        matches!(run.status(), GraphStatus::WaitingBudget { .. }),
+        "{:?}",
+        run.status()
+    );
+}

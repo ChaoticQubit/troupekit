@@ -80,6 +80,10 @@ impl TenantLedger {
         Ok(Self::new(inner, move |key| key.starts_with(&prefix)))
     }
 
+    /// Returns the one wrapper of `tenant` over `inner` that is alive, or
+    /// builds it. The process-wide registry holds only weak entries, so a
+    /// wrapper lives exactly as long as some caller keeps its [`Arc`]; a
+    /// wrapper dropped and rebuilt has a new address.
     fn shared(inner: Arc<dyn UsageLedger>, tenant: &str) -> Result<Arc<Self>, CoreError> {
         static WRAPPERS: OnceLock<Wrappers> = OnceLock::new();
         let id = LedgerId::of(inner.as_ref());
@@ -118,25 +122,35 @@ impl Sharded {
     /// tenant over one inner ledger gets the same ledger object, also across
     /// functions this method returned, so over a ledger with no store holds
     /// the in-process reservations of concurrent jobs of a tenant are
-    /// counted together. The wrapper lives while a job uses it. The future
-    /// resolves to [`CoreError::NotFound`] for a run with no tenant, so a
-    /// job that belongs to nobody is failed instead of stepped on the shared
-    /// ledger, and to the store's error when the lookup fails.
+    /// counted together. The returned function keeps every wrapper it hands
+    /// out for as long as it lives, so a hold an in-process ledger keeps
+    /// under the wrapper's address still counts for the tenant's next job;
+    /// two functions over one inner ledger share one wrapper while either
+    /// lives. The future resolves to [`CoreError::NotFound`] for a run with
+    /// no tenant, so a job that belongs to nobody is failed instead of
+    /// stepped on the shared ledger, and to the store's error when the
+    /// lookup fails.
     pub fn tenant_ledgers(
         &self,
         inner: Arc<dyn UsageLedger>,
     ) -> impl Fn(RunId) -> LedgerFuture + Send + Sync + 'static {
         let store = self.clone();
+        let kept: Arc<Mutex<HashMap<String, Arc<TenantLedger>>>> = Arc::default();
         move |run_id| {
             let store = store.clone();
             let inner = inner.clone();
+            let kept = kept.clone();
             Box::pin(async move {
                 let Some(tenant) = store.tenant_of(run_id).await? else {
                     return Err(CoreError::NotFound(format!(
                         "run {run_id} belongs to no tenant"
                     )));
                 };
-                let ledger: Arc<dyn UsageLedger> = TenantLedger::shared(inner, &tenant)?;
+                let wrapper = TenantLedger::shared(inner, &tenant)?;
+                kept.lock()
+                    .map_err(|_| CoreError::Store("tenant ledger map poisoned".into()))?
+                    .insert(tenant, wrapper.clone());
+                let ledger: Arc<dyn UsageLedger> = wrapper;
                 Ok(ledger)
             })
         }
