@@ -1,4 +1,4 @@
-use crate::{Sharded, TENANT_PREFIX, check_name};
+use crate::{Sharded, TENANT_PREFIX, check_name, is_derived};
 use async_trait::async_trait;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -10,9 +10,10 @@ use troupekit_core::store::{
 
 /// One tenant's side of a `Router::Directory` store. Every run saved
 /// through it is assigned to the tenant at its first write, so runs the
-/// engines start, fork or derive while using this view (delegate member
-/// runs, forks, kit and runner starts) land on the tenant's shard without
-/// naming a tenant. A run of another tenant reads as empty and refuses
+/// engines start or fork while using this view (kit and runner starts,
+/// forks) land on the tenant's shard without naming a tenant. A run
+/// derived from another run (a child or member run) is bound by
+/// `adopt_child` and refused by a direct write. A run of another tenant reads as empty and refuses
 /// writes, even on the same shard. Log names and blob paths are kept under `tenant:<id>:`. Use it
 /// for every slot where a tenant's runs start, fork or run inline. Its
 /// job queue enqueues and settles this tenant's jobs but refuses
@@ -90,6 +91,12 @@ impl TenantView {
         match self.tenancy(run_id).await? {
             Some(true) => {}
             Some(false) => return Err(self.foreign(run_id)),
+            None if is_derived(run_id) => {
+                return Err(CoreError::Store(format!(
+                    "run {run_id} is derived from another run: only `adopt_child` binds it to tenant `{}`",
+                    self.tenant
+                )));
+            }
             None => self.store.assign(run_id, &self.tenant).await?,
         }
         assert_eq!(self.store.tenant_index(&self.tenant)?, self.index);
@@ -184,6 +191,33 @@ impl CheckpointStore for TenantView {
             return Ok(0);
         }
         self.store.drop_branch_writes(run_id, below).await
+    }
+
+    async fn adopt_child(
+        &self,
+        parent: RunId,
+        key: Option<&str>,
+        child: RunId,
+    ) -> Result<(), CoreError> {
+        match key {
+            Some(key) if child != RunId::derived(parent, key) => {
+                return Err(CoreError::Store(format!(
+                    "run {child} is not derived from run {parent} with key `{key}`"
+                )));
+            }
+            None if is_derived(child) => {
+                return Err(CoreError::Store(format!(
+                    "run {child} is derived but names no key to derive it from run {parent}"
+                )));
+            }
+            _ => {}
+        }
+        self.own(parent).await?;
+        match self.tenancy(child).await? {
+            Some(true) => Ok(()),
+            Some(false) => Err(self.foreign(child)),
+            None => self.store.adopt_child(parent, key, child).await,
+        }
     }
 
     async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
