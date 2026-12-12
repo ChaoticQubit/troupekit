@@ -300,9 +300,83 @@ impl Price {
     /// The per-million-token rates that apply to a call with
     /// `input_tokens` of prompt: the long-context ones above their
     /// threshold, else the base ones, with unset cache rates filled in.
-    /// The long write rate is never below the short one.
-    /// Output: the rates.
+    ///
+    /// The rates are always ordered, whatever the price holds: a cache read
+    /// is at most the input rate, a short write at least it, a long write at
+    /// least the short one, and above the threshold every rate is at least
+    /// its base rate. A hand-built price that breaks the order is repaired
+    /// only by raising rates, never lowering one below its stated value, so
+    /// the costlier of two usage reports always bills at least as much as
+    /// either. [`check_order`]
+    /// refuses such a price instead.
+    ///
+    /// [`check_order`]: Price::check_order
     pub fn rates(&self, input_tokens: u64) -> Rates {
+        let base = self.resolved(0).ordered();
+        match self.long_context {
+            Some(lc) if input_tokens > lc.above_input_tokens => {
+                self.resolved(input_tokens).ordered().at_least(&base)
+            }
+            _ => base,
+        }
+    }
+
+    /// Checks the order [`rates`](Price::rates) would otherwise have to
+    /// repair: cache read at most input, input at most a short write, a
+    /// short write at most a long one, and every long-context rate at least
+    /// its base rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first break, worded for a catalog row or a log line.
+    pub fn check_order(&self) -> Result<(), PriceError> {
+        let base = self.resolved(0);
+        let ordered = |r: &Rates, tier: &str| {
+            if r.cache_read > r.input {
+                return Err(PriceError(format!(
+                    "{tier} cache read price is above its input price"
+                )));
+            }
+            if r.input > r.cache_write {
+                return Err(PriceError(format!(
+                    "{tier} cache write price is below its input price"
+                )));
+            }
+            if r.cache_write > r.cache_write_long {
+                return Err(PriceError(format!(
+                    "{tier} long cache write price is below its short one"
+                )));
+            }
+            Ok(())
+        };
+        ordered(&base, "base")?;
+        let Some(lc) = self.long_context else {
+            return Ok(());
+        };
+        let high = self.resolved(lc.above_input_tokens.saturating_add(1));
+        ordered(&high, "long-context")?;
+        let below = [
+            ("input", base.input, high.input),
+            ("output", base.output, high.output),
+            ("cache read", base.cache_read, high.cache_read),
+            ("cache write", base.cache_write, high.cache_write),
+            (
+                "long cache write",
+                base.cache_write_long,
+                high.cache_write_long,
+            ),
+        ]
+        .into_iter()
+        .find(|(_, b, h)| h < b);
+        match below {
+            Some((name, ..)) => Err(PriceError(format!(
+                "long-context {name} price is below its base price"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn resolved(&self, input_tokens: u64) -> Rates {
         let (input, output, read, write) = match self.long_context {
             Some(lc) if input_tokens > lc.above_input_tokens => (
                 lc.input_usd_micros_per_mtok,
@@ -335,6 +409,14 @@ impl Price {
     }
 }
 
+/// Why a [`Price`] cannot be billed with a bounded cost.
+///
+/// The message names the first rate that breaks the order checked by
+/// [`Price::check_order`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct PriceError(String);
+
 const DEFAULT_LONG_WRITE_PERMILLE: u64 = 2000;
 
 /// Per-million-token rates in millionths of a dollar for one call, cache
@@ -346,6 +428,29 @@ pub struct Rates {
     pub cache_read: u64,
     pub cache_write: u64,
     pub cache_write_long: u64,
+}
+
+impl Rates {
+    fn ordered(self) -> Rates {
+        let input = self.input.max(self.cache_read);
+        let cache_write = self.cache_write.max(input);
+        Rates {
+            input,
+            cache_write,
+            cache_write_long: self.cache_write_long.max(cache_write),
+            ..self
+        }
+    }
+
+    fn at_least(self, floor: &Rates) -> Rates {
+        Rates {
+            input: self.input.max(floor.input),
+            output: self.output.max(floor.output),
+            cache_read: self.cache_read.max(floor.cache_read),
+            cache_write: self.cache_write.max(floor.cache_write),
+            cache_write_long: self.cache_write_long.max(floor.cache_write_long),
+        }
+    }
 }
 
 /// Which OpenAI API a model row uses: `chat_completions` or `responses`.
@@ -544,12 +649,34 @@ pub const BUILTIN_CATALOG: &str = include_str!("../catalog/providers.toml");
 /// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "CatalogRows")]
 pub struct Catalog {
     #[serde(default, rename = "vendor")]
     vendors: Vec<VendorSpec>,
     #[serde(default, rename = "embedding", skip_serializing_if = "Vec::is_empty")]
     embeddings: Vec<EmbeddingSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogRows {
+    #[serde(default, rename = "vendor")]
+    vendors: Vec<VendorSpec>,
+    #[serde(default, rename = "embedding")]
+    embeddings: Vec<EmbeddingSpec>,
+}
+
+impl TryFrom<CatalogRows> for Catalog {
+    type Error = String;
+
+    fn try_from(rows: CatalogRows) -> Result<Self, String> {
+        let catalog = Catalog {
+            vendors: rows.vendors,
+            embeddings: rows.embeddings,
+        };
+        catalog.validate().map_err(|e| e.to_string())?;
+        Ok(catalog)
+    }
 }
 
 impl Catalog {
@@ -562,8 +689,12 @@ impl Catalog {
     /// vendor, and [`CatalogError::Invalid`] for a bad id, URL, bound,
     /// repeated entry, or verified price without a price source.
     pub fn load(text: &str) -> Result<Self, CatalogError> {
-        let catalog: Catalog =
+        let rows: CatalogRows =
             toml::from_str(text).map_err(|e| CatalogError::Parse(e.to_string()))?;
+        let catalog = Catalog {
+            vendors: rows.vendors,
+            embeddings: rows.embeddings,
+        };
         catalog.validate()?;
         Ok(catalog)
     }
@@ -896,7 +1027,7 @@ impl Catalog {
                         v.id, m.id
                     ));
                 }
-                if let Some(problem) = price_order_problem(&m.price()) {
+                if let Err(problem) = m.price().check_order() {
                     return invalid(format!("vendor {} model {} {problem}", v.id, m.id));
                 }
             }
@@ -944,47 +1075,6 @@ impl Catalog {
         }
         Ok(())
     }
-}
-
-/// The first way `price` breaks the order the billing code relies on, or
-/// `None`. Resolved rates must satisfy cache read at most input, input at
-/// most a short write and a short at most a long write, and every
-/// long-context rate must be at least its base rate. Under that order a
-/// usage that is larger per count never costs less.
-fn price_order_problem(price: &Price) -> Option<String> {
-    let base = price.rates(0);
-    let ordered = |r: &Rates, tier: &str| {
-        if r.cache_read > r.input {
-            return Some(format!("{tier} cache read price is above its input price"));
-        }
-        if r.input > r.cache_write {
-            return Some(format!("{tier} cache write price is below its input price"));
-        }
-        (r.cache_write > r.cache_write_long)
-            .then(|| format!("{tier} long cache write price is below its short one"))
-    };
-    if let Some(problem) = ordered(&base, "base") {
-        return Some(problem);
-    }
-    let lc = price.long_context?;
-    let high = price.rates(lc.above_input_tokens.saturating_add(1));
-    if let Some(problem) = ordered(&high, "long-context") {
-        return Some(problem);
-    }
-    [
-        ("input", base.input, high.input),
-        ("output", base.output, high.output),
-        ("cache read", base.cache_read, high.cache_read),
-        ("cache write", base.cache_write, high.cache_write),
-        (
-            "long cache write",
-            base.cache_write_long,
-            high.cache_write_long,
-        ),
-    ]
-    .into_iter()
-    .find(|(_, b, h)| h < b)
-    .map(|(name, ..)| format!("long-context {name} price is below its base price"))
 }
 
 fn invalid(message: String) -> Result<(), CatalogError> {

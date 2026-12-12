@@ -707,3 +707,114 @@ fn an_ordered_price_is_accepted_at_every_boundary() {
         assert!(Catalog::load(&text).is_ok(), "{text}");
     }
 }
+
+fn disordered() -> Price {
+    Price {
+        input_usd_micros_per_mtok: 1000,
+        output_usd_micros_per_mtok: 2000,
+        verified: true,
+        long_context: Some(troupekit_providers::catalog::LongContextPrice {
+            above_input_tokens: 800,
+            input_usd_micros_per_mtok: 900,
+            output_usd_micros_per_mtok: 1500,
+            cache_read_usd_micros_per_mtok: Some(950),
+            cache_write_usd_micros_per_mtok: Some(100),
+        }),
+        search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: Some(5000),
+        cache_write_usd_micros_per_mtok: Some(CacheWritePrice::from(10)),
+    }
+}
+
+#[test]
+fn check_order_names_the_first_break_and_accepts_an_ordered_price() {
+    assert!(Price::FREE.check_order().is_ok());
+    let err = disordered().check_order().unwrap_err();
+    assert!(err.to_string().contains("cache read"), "{err}");
+}
+
+#[test]
+fn a_disordered_hand_built_price_never_bills_below_the_ordered_bound() {
+    let price = disordered();
+    let plain = |input_tokens| usage(input_tokens, 10);
+    let read = |input_tokens| Usage {
+        cache_read_tokens: input_tokens,
+        ..plain(input_tokens)
+    };
+    let write = |input_tokens| Usage {
+        cache_write_tokens: input_tokens,
+        cache_write_1h_tokens: input_tokens,
+        ..plain(input_tokens)
+    };
+    for n in [100, 800, 801, 5000] {
+        let base = price.cost_usd_micros(&plain(n));
+        assert!(price.cost_usd_micros(&read(n)) <= base, "read at {n}");
+        assert!(price.cost_usd_micros(&write(n)) >= base, "write at {n}");
+    }
+    let low = price.cost_usd_micros(&plain(800));
+    assert!(price.cost_usd_micros(&plain(801)) >= low, "long context");
+    let (b, h) = (price.rates(0), price.rates(801));
+    assert!(h.input >= b.input && h.output >= b.output);
+    assert!(h.cache_read >= b.cache_read && h.cache_write >= b.cache_write);
+    assert!(h.cache_write_long >= b.cache_write_long);
+}
+
+#[test]
+fn deserializing_a_catalog_applies_the_same_checks_as_load() {
+    let text = priced("cache_read_usd_micros_per_mtok = 1001", "");
+    let err = toml::from_str::<Catalog>(&text).unwrap_err();
+    assert!(err.to_string().contains("cache read"), "{err}");
+    assert!(toml::from_str::<Catalog>(&priced("", "")).is_ok());
+}
+
+#[test]
+fn a_cache_read_above_input_bills_at_least_its_stated_read_cost() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        cache_read_usd_micros_per_mtok: Some(2_000_000),
+        ..Price::FREE
+    };
+    let u = Usage {
+        input_tokens: 1_000_000,
+        cache_read_tokens: 1_000_000,
+        ..Usage::default()
+    };
+    assert!(price.cost_usd_micros(&u) >= 2_000_000);
+}
+
+#[test]
+fn normalising_a_price_never_lowers_a_stated_rate() {
+    let grid = [0u64, 1, 500, 1000, 2000, 5000];
+    for &input in &grid {
+        for &read in &grid {
+            for &write in &grid {
+                for &lc in &grid {
+                    let price = Price {
+                        input_usd_micros_per_mtok: input,
+                        output_usd_micros_per_mtok: 7,
+                        cache_read_usd_micros_per_mtok: Some(read),
+                        cache_write_usd_micros_per_mtok: Some(CacheWritePrice::from(write)),
+                        long_context: Some(troupekit_providers::catalog::LongContextPrice {
+                            above_input_tokens: 100,
+                            input_usd_micros_per_mtok: lc,
+                            output_usd_micros_per_mtok: 7,
+                            cache_read_usd_micros_per_mtok: Some(lc),
+                            cache_write_usd_micros_per_mtok: Some(lc),
+                        }),
+                        ..Price::FREE
+                    };
+                    let base = price.rates(0);
+                    let high = price.rates(101);
+                    let ctx = format!("{input} {read} {write} {lc}");
+                    assert!(base.input >= input && base.input >= read, "{ctx}");
+                    assert!(base.cache_read >= read, "{ctx}");
+                    assert!(base.cache_write >= write, "{ctx}");
+                    assert!(base.cache_read <= base.input, "{ctx}");
+                    assert!(high.input >= lc && high.cache_read >= lc, "{ctx}");
+                    assert!(high.cache_write >= lc, "{ctx}");
+                    assert!(high.input >= base.input, "{ctx}");
+                }
+            }
+        }
+    }
+}

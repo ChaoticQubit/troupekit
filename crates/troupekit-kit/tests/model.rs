@@ -232,3 +232,22 @@ async fn sol_runs_a_streamed_tool_call_over_the_responses_api_and_bills_both_cal
         assert_eq!(usage.cost_usd_micros, 800);
     }
 }
+
+#[tokio::test]
+async fn a_price_billing_cannot_bound_fails_at_build() {
+    let bad = troupekit_providers::Price {
+        cache_read_usd_micros_per_mtok: Some(9),
+        input_usd_micros_per_mtok: 1,
+        ..troupekit_providers::Price::FREE
+    };
+    let err = calc()
+        .model("fast")
+        .model_client(echo_model())
+        .price(bad)
+        .build()
+        .await
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(err, KitError::Config { .. }), "{err}");
+    assert!(err.to_string().contains("cache read"), "{err}");
+}
