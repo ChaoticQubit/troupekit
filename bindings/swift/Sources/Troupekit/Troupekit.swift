@@ -818,9 +818,11 @@ public protocol AgentBuilderProtocol: AnyObject, Sendable {
      * under `key` past `max_usd_micros` (millionths of a US dollar). Agents
      * on the same file and key share one total. The persona's `call_usd`
      * and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
-     * fails `build` with `InvalidArgument`.
+     * fails `build` with `InvalidArgument`. `hold_ms` is how long a call's
+     * hold on the cap lasts if it never finishes; a zero value fails
+     * `build` too, and the default is the store's one hour.
      */
-    func spendLedger(path: String, key: String, maxUsdMicros: UInt64)  -> AgentBuilder
+    func spendLedger(path: String, key: String, maxUsdMicros: UInt64, holdMs: UInt64?)  -> AgentBuilder
     
     /**
      * Keeps checkpoints in the SQLite file at `path`, so runs survive
@@ -1345,16 +1347,19 @@ open func role(text: String) -> AgentBuilder  {
      * under `key` past `max_usd_micros` (millionths of a US dollar). Agents
      * on the same file and key share one total. The persona's `call_usd`
      * and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
-     * fails `build` with `InvalidArgument`.
+     * fails `build` with `InvalidArgument`. `hold_ms` is how long a call's
+     * hold on the cap lasts if it never finishes; a zero value fails
+     * `build` too, and the default is the store's one hour.
      */
-open func spendLedger(path: String, key: String, maxUsdMicros: UInt64) -> AgentBuilder  {
+open func spendLedger(path: String, key: String, maxUsdMicros: UInt64, holdMs: UInt64? = nil) -> AgentBuilder  {
     return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_troupekit_ffi_fn_method_agentbuilder_spend_ledger(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(path),
         FfiConverterString.lower(key),
-        FfiConverterUInt64.lower(maxUsdMicros),uniffiCallStatus
+        FfiConverterUInt64.lower(maxUsdMicros),
+        FfiConverterOptionUInt64.lower(holdMs),uniffiCallStatus
     )
 })
 }
@@ -7336,6 +7341,30 @@ public func FfiConverterTypeTroupekitError_lift(_ buf: RustBuffer) throws -> Tro
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionUInt64: FfiConverterRustBuffer {
+    typealias SwiftType = UInt64?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterUInt64.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterUInt64.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionString: FfiConverterRustBuffer {
     typealias SwiftType = String?
 
@@ -7855,7 +7884,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_role() != 10518) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_spend_ledger() != 18286) {
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_spend_ledger() != 17689) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_sqlite() != 8104) {

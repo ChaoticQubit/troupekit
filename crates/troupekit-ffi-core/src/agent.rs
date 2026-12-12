@@ -237,13 +237,19 @@ impl AgentBuilder {
     /// # Errors
     ///
     /// `build` returns `InvalidArgument` for an empty or over-cap `path`
-    /// or `key` and for a zero `max_usd_micros`, `Store` when the file
+    /// or `key` and for a zero `max_usd_micros` or `hold_ms`, `Store` when the file
     /// cannot be opened, and `Unsupported` without the `sqlite` feature.
+    ///
+    /// `hold_ms` is how long a model call's hold on the cap lasts when the
+    /// call never finishes; `None` keeps the store's default of one hour.
+    /// Set it above the longest run, or a stalled call's room is admitted
+    /// again before it ends.
     pub fn spend_ledger(
         self: &Arc<Self>,
         path: String,
         key: String,
         max_usd_micros: u64,
+        hold_ms: Option<u64>,
     ) -> Arc<Self> {
         self.update(|agent| {
             check_spend_input("path", &path)?;
@@ -254,7 +260,13 @@ impl AgentBuilder {
                     "spend_ledger max_usd_micros must be above zero",
                 ));
             }
-            spend_ledger(agent, &path, key, max_usd_micros)
+            if hold_ms.is_some_and(|ms| ms == 0 || i64::try_from(ms).is_err()) {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "spend_ledger hold_ms must be 1 to i64::MAX",
+                ));
+            }
+            spend_ledger(agent, &path, key, max_usd_micros, hold_ms)
         })
     }
 
@@ -699,13 +711,20 @@ fn spend_ledger(
     path: &str,
     key: String,
     max_usd_micros: u64,
+    hold_ms: Option<u64>,
 ) -> Result<Agent, FfiError> {
     use troupekit_agent::{Limits, PeriodLimit};
     let runtime = crate::runtime::handle()?;
     let target = path.to_owned();
     let opened = std::thread::Builder::new()
         .name("troupekit-spend-ledger-open".to_owned())
-        .spawn(move || runtime.block_on(troupekit_store_sqlite::SqliteStore::open(target)))
+        .spawn(move || {
+            let mut builder = troupekit_store_sqlite::SqliteStore::builder(target);
+            if let Some(ms) = hold_ms {
+                builder = builder.hold_ms(ms);
+            }
+            runtime.block_on(builder.open())
+        })
         .map_err(|e| {
             FfiError::new(
                 ErrorCode::Internal,
@@ -732,6 +751,7 @@ fn spend_ledger(
     _path: &str,
     _key: String,
     _max_usd_micros: u64,
+    _hold_ms: Option<u64>,
 ) -> Result<Agent, FfiError> {
     Err(FfiError::new(
         ErrorCode::Unsupported,

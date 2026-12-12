@@ -24,6 +24,10 @@ required-features = ["bindgen"]
 troupekit-ffi-core = { path = "../troupekit-ffi-core", version = "0.4.1", default-features = false }
 uniffi = { version = "=0.33.0", default-features = false, features = ["macro-scaffolding"] }
 
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+
 [features]
 default = ["sqlite", "reqwest", "knowledge"]
 sqlite = ["troupekit-ffi-core/sqlite"]

@@ -32,11 +32,11 @@ def priced_catalog(base_url):
     )
 
 
-def capped(base_url, db, key, cap=CAP_MICROS):
+def capped(base_url, db, key, cap=CAP_MICROS, **options):
     """Builds an agent on the stub vendor capped in a shared ledger period.
 
-    Input: the stub URL, the ledger file, the period key and the cap.
-    Output: the built agent.
+    Input: the stub URL, the ledger file, the period key, the cap and any
+    other `spend_ledger` keyword. Output: the built agent.
     """
     return (
         troupekit.AgentBuilder("spender")
@@ -44,7 +44,7 @@ def capped(base_url, db, key, cap=CAP_MICROS):
         .model(SELECTOR)
         .catalog_toml(priced_catalog(base_url))
         .max_tokens(MAX_TOKENS)
-        .spend_ledger(str(db), key, cap)
+        .spend_ledger(str(db), key, cap, **options)
         .build()
     )
 
@@ -104,4 +104,19 @@ def test_zero_cap_is_refused_at_build(stub, tmp_path):
     _, base_url = stub
     with pytest.raises(troupekit.TroupekitError) as excinfo:
         capped(base_url, tmp_path / "spend.db", "period-1", cap=0)
+    assert excinfo.value.code == INVALID_ARGUMENT
+
+
+def test_hold_ms_keyword_is_accepted_and_zero_is_refused(stub, tmp_path):
+    """`hold_ms` is optional; a positive value builds and zero is refused.
+
+    Input: builders with `hold_ms` of two hours and of zero. Output: the first
+    builds and runs, the second raises `TroupekitError` at build.
+    """
+    _, base_url = stub
+    db = tmp_path / "spend.db"
+    agent = capped(base_url, db, "period-hold", hold_ms=7_200_000)
+    assert agent.run_outcome("hi").usage.cost_usd_micros > 0
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        capped(base_url, db, "period-hold", hold_ms=0)
     assert excinfo.value.code == INVALID_ARGUMENT
