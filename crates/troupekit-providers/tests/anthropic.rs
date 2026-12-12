@@ -687,6 +687,83 @@ fn a_stream_with_cache_writes_keeps_them_across_every_message_delta_shape() {
     );
 }
 
+/// Folds `events` and returns the usage and its cost under the Opus 5.5 price.
+fn billed(events: &[serde_json::Value]) -> (troupekit_core::event::Usage, u64) {
+    let mut decoder = Decoder::new(Protocol::Anthropic);
+    let mut deltas = Vec::new();
+    for e in events {
+        deltas.extend(decoder.event(e).unwrap());
+    }
+    let reply = fold_all(&deltas);
+    let cost = opus_5_5().reply_cost_usd_micros(&reply);
+    (reply.usage, cost)
+}
+
+#[test]
+fn billed_usage_never_falls_below_message_start_for_any_message_delta_shape() {
+    let start_usage = json!({"input_tokens": 10, "cache_read_input_tokens": 7,
+        "cache_creation_input_tokens": 100, "output_tokens": 1,
+        "cache_creation": {"ephemeral_5m_input_tokens": 60, "ephemeral_1h_input_tokens": 40}});
+    let shapes = [
+        (
+            "output only",
+            json!({"output_tokens": 5}),
+            (117, 7, 100, 40, 5),
+        ),
+        (
+            "input and output",
+            json!({"input_tokens": 10, "output_tokens": 5}),
+            (117, 7, 100, 40, 5),
+        ),
+        ("same values", start_usage.clone(), (117, 7, 100, 40, 1)),
+        (
+            "cache fields zero",
+            json!({"input_tokens": 0, "cache_read_input_tokens": 0,
+                "cache_creation_input_tokens": 0, "output_tokens": 5,
+                "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 0}}),
+            (117, 7, 100, 40, 5),
+        ),
+        (
+            "larger cumulative",
+            json!({"input_tokens": 12, "cache_read_input_tokens": 9,
+                "cache_creation_input_tokens": 120, "output_tokens": 30,
+                "cache_creation": {"ephemeral_5m_input_tokens": 70, "ephemeral_1h_input_tokens": 50}}),
+            (141, 9, 120, 50, 30),
+        ),
+    ];
+    let (start_only, start_cost) =
+        billed(&[start_with(start_usage.clone()), delta_with(json!({}))]);
+    for (name, delta, (input, read, write, write_1h, output)) in shapes {
+        let (usage, cost) = billed(&[start_with(start_usage.clone()), delta_with(delta)]);
+        assert_eq!(
+            (
+                usage.input_tokens,
+                usage.cache_read_tokens,
+                usage.cache_write_tokens,
+                usage.cache_write_1h_tokens,
+                usage.output_tokens
+            ),
+            (input, read, write, write_1h, output),
+            "{name}"
+        );
+        assert!(usage.input_tokens >= start_only.input_tokens, "{name}");
+        assert!(
+            usage.cache_read_tokens >= start_only.cache_read_tokens,
+            "{name}"
+        );
+        assert!(
+            usage.cache_write_tokens >= start_only.cache_write_tokens,
+            "{name}"
+        );
+        assert!(
+            usage.cache_write_1h_tokens >= start_only.cache_write_1h_tokens,
+            "{name}"
+        );
+        assert!(usage.output_tokens >= start_only.output_tokens, "{name}");
+        assert!(cost >= start_cost, "{name}: {cost} fell below {start_cost}");
+    }
+}
+
 #[test]
 fn a_write_split_without_the_one_hour_key_bills_the_rest_at_one_hour() {
     let usage = json!({"input_tokens": 0, "cache_creation_input_tokens": 1000, "output_tokens": 1,
