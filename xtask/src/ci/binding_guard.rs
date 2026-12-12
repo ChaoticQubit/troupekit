@@ -3,10 +3,12 @@
 //! it, and each directory's support helper must record every paid agent in
 //! the shared e2e spend ledger and fail closed without it.
 //!
-//! The text checks here catch honest mistakes. Deliberate disguised edits
-//! (f-string or interpolation side effects, computed names, string-lexing
-//! tricks) are stopped by the tree digest pins: any helper edit must bump a
-//! pin in this file, and that bump is reviewed.
+//! The workflow and the helper trees are pinned by digest: any edit to
+//! `.github/workflows/e2e.yml` or a helper must bump a pin in this file,
+//! and that bump is reviewed. The pins are the control against deliberate
+//! edits (disguised side effects, computed names, lexing tricks). The text
+//! checks on timeouts, holds and the job-local ledger catch honest mistakes
+//! in a reviewed change.
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +20,8 @@ const PYTHON_PIN: u64 = 0xba27b72ffd6426f8;
 const KOTLIN_PIN: u64 = 0x75e01f1086d971d9;
 
 const SWIFT_PIN: u64 = 0x1a509a9ff8ae5bc;
+
+const WORKFLOW_PIN: u64 = 0x2bce9923c5af26cc;
 
 const WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
 
@@ -916,6 +920,19 @@ const KT_FILE: &str = "kotlin/dev/troupekit/real/RealSupport.kt";
 fn the_real_model_trees_are_the_ones_the_ledger_guard_was_written_for() {
     tree_check("python", &read_tree(PYTHON_DIR), PYTHON_PIN).unwrap();
     tree_check("kotlin", &read_tree(KOTLIN_DIR), KOTLIN_PIN).unwrap();
+}
+
+#[test]
+fn the_e2e_workflow_is_the_one_the_ledger_guard_was_written_for() {
+    let files: Files = vec![(
+        "e2e.yml".to_string(),
+        WORKFLOW.replace("\r\n", "\n").into_bytes(),
+    )];
+    let got = digest(&files);
+    assert_eq!(
+        got, WORKFLOW_PIN,
+        ".github/workflows/e2e.yml changed (digest {got:#x}, pinned {WORKFLOW_PIN:#x}): review the workflow change (paid runs, timeouts, holds, ledger steps), then update WORKFLOW_PIN"
+    );
 }
 
 #[test]
