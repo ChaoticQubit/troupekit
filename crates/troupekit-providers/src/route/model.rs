@@ -62,9 +62,11 @@ struct Shared {
 /// What every route on one ledger shares in this process: spend parked and
 /// not yet written, the in-flight reservations of a ledger without holds
 /// per day key, and the locks that order admissions and writes. One ledger
-/// is one pool, so routes with one policy name admit against one cap.
-#[derive(Default)]
+/// is one pool, so routes with one policy name admit against one cap. The
+/// pool owns its ledger, so a live pool always implies a live ledger and
+/// the ledger's address cannot be reused while the pool is reachable.
 struct Pool {
+    ledger: Arc<dyn UsageLedger>,
     unrecorded: Mutex<Parked>,
     reserved: Mutex<HashMap<String, u64>>,
     admit: tokio::sync::Mutex<()>,
@@ -83,8 +85,8 @@ enum LedgerKey {
 static POOLS: Mutex<Option<HashMap<LedgerKey, std::sync::Weak<Pool>>>> = Mutex::new(None);
 
 /// Returns the pool of `ledger`, shared by every route built on it. A pool
-/// lives while a route holds it, and so does the ledger it is keyed by, so
-/// an address is never reused under a live pool; dead entries are dropped.
+/// keeps its ledger alive, so an address is never reused under a live pool;
+/// dead entries are dropped. A found pool must hold the same ledger.
 fn pool_of(ledger: &Arc<dyn UsageLedger>) -> Arc<Pool> {
     let key = match ledger.instance_id() {
         Some(n) => LedgerKey::Instance(n),
@@ -94,9 +96,20 @@ fn pool_of(ledger: &Arc<dyn UsageLedger>) -> Arc<Pool> {
     let pools = pools.get_or_insert_with(HashMap::new);
     pools.retain(|_, pool| pool.strong_count() > 0);
     if let Some(pool) = pools.get(&key).and_then(std::sync::Weak::upgrade) {
+        assert!(
+            matches!(key, LedgerKey::Instance(_)) || Arc::ptr_eq(&pool.ledger, ledger),
+            "a pool found by address holds that ledger"
+        );
         return pool;
     }
-    let pool = Arc::new(Pool::default());
+    let pool = Arc::new(Pool {
+        ledger: ledger.clone(),
+        unrecorded: Mutex::default(),
+        reserved: Mutex::default(),
+        admit: tokio::sync::Mutex::default(),
+        ledger_io: Arc::default(),
+        drain_waiting: AtomicBool::default(),
+    });
     pools.insert(key, Arc::downgrade(&pool));
     pool
 }
@@ -894,7 +907,9 @@ impl RoutedModel {
                         return Err(held_cap());
                     }
                     amount = worst;
-                    table.insert(key.clone(), reserved.saturating_add(amount));
+                    if amount > 0 {
+                        table.insert(key.clone(), reserved.saturating_add(amount));
+                    }
                     slot = key;
                 }
             }
@@ -1399,5 +1414,19 @@ mod tests {
         let refused = ledger.record("day", spend(1)).await;
         assert!(matches!(refused, Err(CoreError::Store(_))), "{refused:?}");
         assert_eq!(ledger.period_total("day").await.unwrap(), most);
+    }
+
+    #[test]
+    fn a_pool_keeps_its_ledger_alive_and_is_found_for_that_ledger() {
+        let ledger: Arc<dyn UsageLedger> = Arc::new(DayLedger::default());
+        let weak = Arc::downgrade(&ledger);
+        let pool = pool_of(&ledger);
+        assert!(Arc::ptr_eq(&pool.ledger, &ledger));
+        drop(ledger);
+        let held = weak.upgrade().expect("the pool keeps its ledger alive");
+        assert!(Arc::ptr_eq(&pool_of(&held), &pool));
+        drop(held);
+        drop(pool);
+        assert!(weak.upgrade().is_none());
     }
 }
