@@ -1112,14 +1112,15 @@ async fn work_survives_a_job_whose_step_panics() {
         tokio::spawn(async move { runner.work(opts, rx).await })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
-        while s.queue.job(good) != Some(JobState::Done) {
+        while s.queue.job(good) != Some(JobState::Done)
+            || !matches!(s.queue.job(bad), Some(JobState::Failed { .. }))
+        {
             assert!(!worker.is_finished(), "the worker loop died");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
     .await
-    .expect("the worker finishes the healthy job");
-    assert!(matches!(s.queue.job(bad), Some(JobState::Failed { .. })));
+    .expect("the worker finishes the healthy job and fails the poisoned one");
     tx.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(2), worker)
         .await
