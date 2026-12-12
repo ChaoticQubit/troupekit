@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde_json::{Map, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use troupekit_agent::run::{AgentRun, StepOutcome};
 use troupekit_agent::{
     Limits, MemorySource, PeriodLimit, Persona, PersonaLoader, SimpleIo, UsageLedger,
@@ -12,10 +13,10 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
 use troupekit_core::message::{Message, Role};
-use troupekit_core::store::{CheckpointStore, Hold, JobQueue};
+use troupekit_core::store::{CheckpointStore, Hold, JobQueue, JobState};
 use troupekit_graph::testing::{FnModel, FnTool, text_reply};
-use troupekit_graph::{GraphIo, GraphRun, SimpleGraphIo, Workflow};
-use troupekit_host::{InMemQueue, Runner, TickOptions};
+use troupekit_graph::{GraphIo, GraphRun, GraphStatus, SimpleGraphIo, Workflow};
+use troupekit_host::{InMemQueue, Runner, TickOptions, TickReport};
 use troupekit_providers::Price;
 use troupekit_store_conformance::{Cap, Cases, Opened, START_MS, StoreFactory, Stores, run};
 use troupekit_store_shard::{Directory, Router, Shard, Sharded, TenantLedger};
@@ -41,16 +42,17 @@ struct Env {
     ledger: Arc<SqliteStore>,
     io: Arc<dyn GraphIo>,
     clock: Arc<FixedClock>,
+    acme_queue: Arc<InMemQueue>,
     _dir: tempfile::TempDir,
 }
 
-fn shard(name: &str, clock: &Arc<FixedClock>) -> Shard {
+fn shard(name: &str, queue: Arc<InMemQueue>) -> Shard {
     Shard::from_parts(
         name,
         Arc::new(InMemCheckpoints::with_history()),
         Arc::new(InMemMemory::default()),
         Arc::new(InMemBlobs::default()),
-        Arc::new(InMemQueue::new(clock.clone())),
+        queue,
     )
 }
 
@@ -91,16 +93,19 @@ async fn env(tool_cost: u64) -> Env {
             .tenant("globex", "globex-db")
             .strict(),
     );
+    let queue = || Arc::new(InMemQueue::new(clock.clone()));
+    let acme_queue = queue();
     let parts = vec![
-        shard("main", &clock),
-        shard("acme-db", &clock),
-        shard("globex-db", &clock),
+        shard("main", queue()),
+        shard("acme-db", acme_queue.clone()),
+        shard("globex-db", queue()),
     ];
     Env {
         sharded: Sharded::open(parts, router).await.unwrap(),
         ledger,
         io,
         clock,
+        acme_queue,
         _dir: dir,
     }
 }
@@ -199,12 +204,24 @@ async fn submit(
     id
 }
 
-async fn tick(env: &Env, user_cap: u64) {
+async fn tick(env: &Env, user_cap: u64) -> TickReport {
     let report = runner(env, user_cap)
         .tick(TickOptions::default())
         .await
         .unwrap();
     eprintln!("report {report:?}");
+    report
+}
+
+async fn assert_budget_pause(env: &Env, id: RunId, report: &TickReport) {
+    assert_eq!(report.processed, 1, "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    let cp = env.sharded.latest(id).await.unwrap().unwrap();
+    let status = GraphRun::from_checkpoint(&cp).unwrap().status().clone();
+    assert!(
+        matches!(status, GraphStatus::WaitingBudget { .. }),
+        "{status:?}"
+    );
 }
 
 async fn saved_cost(env: &Env, id: RunId) -> u64 {
@@ -227,7 +244,8 @@ async fn s1_a_stored_limits_key_of_another_tenant_does_not_move_the_spend() {
         state["limits"]["user"] = json!({"key": "globex:user-9", "max_usd_micros": u64::MAX});
     })
     .await;
-    tick(&env, COST).await;
+    let report = tick(&env, COST).await;
+    assert_budget_pause(&env, id, &report).await;
     assert_eq!(env.ledger.period_total("globex:user-9").await.unwrap(), 0);
     assert_eq!(env.ledger.period_total("acme:user-1").await.unwrap(), COST);
     assert_eq!(
@@ -245,7 +263,8 @@ async fn s2_emptied_limits_do_not_lift_the_host_cap() {
         state["limits"] = json!({});
     })
     .await;
-    tick(&env, COST).await;
+    let report = tick(&env, COST).await;
+    assert_budget_pause(&env, id, &report).await;
     assert_eq!(env.ledger.period_total("acme:user-1").await.unwrap(), COST);
     assert_eq!(
         saved_cost(&env, id).await,
@@ -277,7 +296,8 @@ async fn s4_an_unchanged_checkpoint_at_a_full_cap_is_refused() {
     let env = env(0).await;
     full_user_cap(&env).await;
     let id = submit(&env, PLAN_ONLY, goal(), |_| {}).await;
-    tick(&env, COST).await;
+    let report = tick(&env, COST).await;
+    assert_budget_pause(&env, id, &report).await;
     assert_eq!(env.ledger.period_total("acme:user-1").await.unwrap(), COST);
     assert_eq!(saved_cost(&env, id).await, 0);
 }
@@ -544,15 +564,23 @@ impl UsageLedger for NoHold {
     }
 }
 
-fn meeting_io(env: &Env) -> Arc<dyn GraphIo> {
-    let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+struct Meeting {
+    io: Arc<dyn GraphIo>,
+    ticks_done: Arc<AtomicUsize>,
+    met: Arc<AtomicBool>,
+}
+
+fn meeting_io(env: &Env) -> Meeting {
+    let ticks_done = Arc::new(AtomicUsize::new(0));
+    let met = Arc::new(AtomicBool::new(false));
+    let (waiting, seen) = (ticks_done.clone(), met.clone());
     let model = Arc::new(FnModel::new("fake/m", move |_| {
-        arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while arrived.load(std::sync::atomic::Ordering::SeqCst) < 2
-            && std::time::Instant::now() < deadline
-        {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while waiting.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if waiting.load(Ordering::SeqCst) >= 1 {
+            seen.store(true, Ordering::SeqCst);
         }
         text_reply(r#"{"steps": ["warm up", "run"]}"#, 10)
     }));
@@ -563,46 +591,120 @@ fn meeting_io(env: &Env) -> Arc<dyn GraphIo> {
         "test",
         [("planner.toml".to_string(), PERSONA.to_string())],
     ))]);
-    Arc::new(SimpleGraphIo::new(Arc::new(agent), personas))
+    Meeting {
+        io: Arc::new(SimpleGraphIo::new(Arc::new(agent), personas)),
+        ticks_done,
+        met,
+    }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn t1_two_jobs_of_one_tenant_share_one_wrapper_over_a_ledger_without_holds() {
-    let env = env(0).await;
-    let plain = Arc::new(NoHold::default());
-    let wide = |state: &mut serde_json::Value| {
-        state["limits"]["user"]["max_usd_micros"] = json!(1_000_000_000u64);
-    };
-    let ids = [
-        submit(&env, PLAN_ONLY, goal(), wide).await,
-        submit(&env, PLAN_ONLY, goal(), wide).await,
-    ];
-    let runner = Arc::new(runner_over(&env, meeting_io(&env), plain.clone(), 12_000));
+async fn overlapping_ticks(
+    env: &Env,
+    meeting: &Meeting,
+    runners: [Arc<Runner>; 2],
+    ids: [RunId; 2],
+) {
     let one_job = TickOptions {
         max_jobs: 1,
         ..TickOptions::default()
     };
-    let ticks: Vec<_> = (0..2)
-        .map(|_| {
-            let runner = runner.clone();
+    let ticks: Vec<_> = runners
+        .into_iter()
+        .map(|runner| {
+            let done = meeting.ticks_done.clone();
             std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap()
                     .block_on(runner.tick(one_job))
-                    .unwrap()
+                    .unwrap();
+                done.fetch_add(1, Ordering::SeqCst);
             })
         })
         .collect();
     for tick in ticks {
         tick.join().unwrap();
     }
+    assert!(
+        meeting.met.load(Ordering::SeqCst),
+        "the paid call ended without the other job's tick finishing during it"
+    );
     let mut costs = Vec::new();
     for id in ids {
-        costs.push(saved_cost(&env, id).await);
+        costs.push(saved_cost(env, id).await);
     }
     assert_eq!(costs.iter().filter(|c| **c > 0).count(), 1, "{costs:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t1_two_jobs_of_one_tenant_share_one_wrapper_over_a_ledger_without_holds() {
+    let env = env(0).await;
+    let plain = Arc::new(NoHold::default());
+    let ids = [
+        submit(&env, PLAN_ONLY, goal(), widen).await,
+        submit(&env, PLAN_ONLY, goal(), widen).await,
+    ];
+    let meeting = meeting_io(&env);
+    let runner = Arc::new(runner_over(&env, meeting.io.clone(), plain, 12_000));
+    overlapping_ticks(&env, &meeting, [runner.clone(), runner], ids).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t2_two_runners_over_one_ledger_without_holds_share_one_tenant_wrapper() {
+    let env = env(0).await;
+    let plain = Arc::new(NoHold::default());
+    let ids = [
+        submit(&env, PLAN_ONLY, goal(), widen).await,
+        submit(&env, PLAN_ONLY, goal(), widen).await,
+    ];
+    let meeting = meeting_io(&env);
+    let runners =
+        [(); 2].map(|()| Arc::new(runner_over(&env, meeting.io.clone(), plain.clone(), 12_000)));
+    overlapping_ticks(&env, &meeting, runners, ids).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x1_a_stored_limit_outside_the_tenant_fails_the_job_instead_of_retrying_it() {
+    let env = env(0).await;
+    let id = submit(&env, PLAN_ONLY, goal(), |state| {
+        widen(state);
+        state["limits"]["scope"] = json!({"key": "globex:day", "max_usd_micros": 1_000_000u64});
+    })
+    .await;
+    let inner: Arc<dyn UsageLedger> = env.ledger.clone();
+    let sharded = env.sharded.clone();
+    let user_only = move |id: RunId| {
+        let sharded = sharded.clone();
+        async move {
+            let tenant = sharded.tenant_of(id).await?.unwrap();
+            Ok(Limits {
+                user: Some(PeriodLimit {
+                    key: format!("{tenant}:user-1"),
+                    max_usd_micros: 1_000_000_000,
+                }),
+                ..Limits::default()
+            })
+        }
+    };
+    let runner = Runner::new(
+        Arc::new(env.sharded.clone()),
+        Arc::new(env.sharded.clone()),
+        env.io.clone(),
+    )
+    .ledger_for(env.sharded.tenant_ledgers(inner))
+    .limits_for(user_only);
+    for _ in 0..3 {
+        runner.tick(TickOptions::default()).await.unwrap();
+        env.clock.advance(2_000);
+    }
+    assert!(
+        matches!(env.acme_queue.job(id), Some(JobState::Failed { .. })),
+        "{:?}",
+        env.acme_queue.job(id)
+    );
+    assert_eq!(saved_cost(&env, id).await, 0);
+    assert_eq!(env.ledger.period_total("globex:day").await.unwrap(), 0);
 }
 
 struct Refusing {
@@ -801,4 +903,96 @@ async fn a_member_on_another_ledger_is_refused_when_it_settles_from_a_stored_run
     .unwrap();
     let leaked = env.ledger.period_total("globex:c").await.unwrap();
     assert_eq!(leaked, 0, "acme's crafted member debt charged globex");
+}
+
+const LEASE_MS: i64 = 300_000;
+
+fn widen(state: &mut serde_json::Value) {
+    state["limits"]["user"]["max_usd_micros"] = json!(1_000_000_000u64);
+}
+
+async fn abandon_claims(env: &Env, claims: u32) {
+    for _ in 0..claims {
+        let leases = env.acme_queue.claim_due(1, LEASE_MS).await.unwrap();
+        assert_eq!(leases.len(), 1);
+        env.clock.advance(LEASE_MS + 1);
+    }
+}
+
+fn counting_io(env: &Env, calls: &Arc<std::sync::atomic::AtomicUsize>) -> Arc<dyn GraphIo> {
+    let calls = calls.clone();
+    let model = Arc::new(FnModel::new("fake/m", move |_| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        text_reply(r#"{"steps": ["warm up", "run"]}"#, 10)
+    }));
+    let mut agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    agent.ledger = env.ledger.clone();
+    agent.clock = env.clock.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("planner.toml".to_string(), PERSONA.to_string())],
+    ))]);
+    Arc::new(SimpleGraphIo::new(Arc::new(agent), personas))
+}
+
+fn bare_runner(env: &Env, io: Arc<dyn GraphIo>) -> Runner {
+    Runner::new(
+        Arc::new(env.sharded.clone()),
+        Arc::new(env.sharded.clone()),
+        io,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c1_a_job_past_its_claim_limit_fails_though_the_ledger_lookup_errors() {
+    let env = env(0).await;
+    let id = submit(&env, PLAN_ONLY, goal(), |_| {}).await;
+    abandon_claims(&env, 5).await;
+    let runner = bare_runner(&env, env.io.clone())
+        .ledger_for(|_| async { Err(CoreError::Store("provider down".into())) });
+    runner.tick(TickOptions::default()).await.unwrap();
+    assert!(
+        matches!(env.acme_queue.job(id), Some(JobState::Failed { .. })),
+        "{:?}",
+        env.acme_queue.job(id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c2_a_job_below_its_claim_limit_still_retries_when_the_ledger_lookup_errors() {
+    let env = env(0).await;
+    let id = submit(&env, PLAN_ONLY, goal(), |_| {}).await;
+    abandon_claims(&env, 2).await;
+    let runner = bare_runner(&env, env.io.clone())
+        .ledger_for(|_| async { Err(CoreError::Store("provider down".into())) });
+    runner.tick(TickOptions::default()).await.unwrap();
+    assert!(
+        matches!(env.acme_queue.job(id), Some(JobState::Pending { .. })),
+        "{:?}",
+        env.acme_queue.job(id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c3_a_lease_lost_during_the_ledger_lookup_stops_the_step() {
+    let env = env(0).await;
+    submit(&env, PLAN_ONLY, goal(), widen).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let thief = env.acme_queue.clone();
+    let clock = env.clock.clone();
+    let ledger: Arc<dyn UsageLedger> = env.ledger.clone();
+    let runner = bare_runner(&env, counting_io(&env, &calls)).ledger_for(move |_| {
+        let thief = thief.clone();
+        let clock = clock.clone();
+        let ledger = ledger.clone();
+        async move {
+            clock.advance(LEASE_MS + 1);
+            let stolen = thief.claim_due(1, LEASE_MS).await.unwrap();
+            assert_eq!(stolen.len(), 1);
+            Ok(ledger)
+        }
+    });
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(report.lost, 1, "{report:?}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

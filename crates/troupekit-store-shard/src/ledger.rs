@@ -3,18 +3,19 @@ use async_trait::async_trait;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{Hold, UsageLedger};
+use troupekit_core::store::{Hold, LedgerId, UsageLedger};
 
 /// A boxed future that resolves to the ledger one job steps on.
 pub type LedgerFuture =
     Pin<Box<dyn Future<Output = Result<Arc<dyn UsageLedger>, CoreError>> + Send>>;
 
 type Scope = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type Wrappers = Mutex<HashMap<(LedgerId, String), Weak<TenantLedger>>>;
 
 /// A [`UsageLedger`] that serves only the keys one tenant owns.
 ///
@@ -23,7 +24,9 @@ type Scope = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// whatever the tenant chose. Give each job a `TenantLedger` and a key
 /// outside its scope is refused before it reaches the shared ledger: no
 /// read, record, hold or release of another tenant's key, and no hold of
-/// another tenant ends.
+/// another tenant ends. The refusal is [`CoreError::InvalidMessage`], not
+/// [`CoreError::Store`], so a host that retries store errors fails the job
+/// instead of retrying a key that no retry makes valid.
 ///
 /// Every trait method is overridden. A hold ends only when every key still
 /// on it is in scope, through [`UsageLedger::release_within`] on the inner
@@ -31,7 +34,8 @@ type Scope = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// `instance_id` forwards to the inner ledger, so in-process holds key by
 /// the real ledger; an inner ledger that returns `None` leaves callers on
 /// their address fallback, which is this wrapper's, so give every job of a
-/// tenant the same wrapper, as `Sharded::tenant_ledgers` does.
+/// tenant over one inner ledger the same wrapper, as
+/// `Sharded::tenant_ledgers` does for the whole process.
 ///
 /// This keeps a tenant's ledger keys and holds out of other tenants' reach.
 /// It does not bind a tenant that writes its own checkpoints to its own
@@ -76,11 +80,33 @@ impl TenantLedger {
         Ok(Self::new(inner, move |key| key.starts_with(&prefix)))
     }
 
+    fn shared(inner: Arc<dyn UsageLedger>, tenant: &str) -> Result<Arc<Self>, CoreError> {
+        static WRAPPERS: OnceLock<Wrappers> = OnceLock::new();
+        let id = LedgerId::of(inner.as_ref());
+        let mut wrappers = WRAPPERS
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|_| CoreError::Store("tenant ledger map poisoned".into()))?;
+        let key = (id, tenant.to_owned());
+        if let Some(live) = wrappers.get(&key).and_then(Weak::upgrade) {
+            assert_eq!(
+                LedgerId::of(live.inner.as_ref()),
+                id,
+                "a live wrapper keeps its inner ledger, so its address is not reused"
+            );
+            return Ok(live);
+        }
+        let wrapper = Arc::new(Self::for_tenant(inner, tenant)?);
+        wrappers.retain(|_, weak| weak.strong_count() > 0);
+        wrappers.insert(key, Arc::downgrade(&wrapper));
+        Ok(wrapper)
+    }
+
     fn check(&self, key: &str) -> Result<(), CoreError> {
         if (self.scope)(key) {
             return Ok(());
         }
-        Err(CoreError::Store(
+        Err(CoreError::InvalidMessage(
             "the ledger key is outside this tenant's scope".into(),
         ))
     }
@@ -89,37 +115,28 @@ impl TenantLedger {
 impl Sharded {
     /// Returns a function that maps a run id to the [`TenantLedger`] of the
     /// run's tenant over `inner`, for `Runner::ledger_for`. Every job of one
-    /// tenant gets the same ledger object, so over a ledger with no store
-    /// holds the in-process reservations of concurrent jobs of a tenant
-    /// are counted together. The future resolves to [`CoreError::NotFound`]
-    /// for a run with no tenant, so a job that belongs to nobody is failed
-    /// instead of stepped on the shared ledger, and to the store's error
-    /// when the lookup fails.
+    /// tenant over one inner ledger gets the same ledger object, also across
+    /// functions this method returned, so over a ledger with no store holds
+    /// the in-process reservations of concurrent jobs of a tenant are
+    /// counted together. The wrapper lives while a job uses it. The future
+    /// resolves to [`CoreError::NotFound`] for a run with no tenant, so a
+    /// job that belongs to nobody is failed instead of stepped on the shared
+    /// ledger, and to the store's error when the lookup fails.
     pub fn tenant_ledgers(
         &self,
         inner: Arc<dyn UsageLedger>,
     ) -> impl Fn(RunId) -> LedgerFuture + Send + Sync + 'static {
         let store = self.clone();
-        let wrappers: Arc<Mutex<HashMap<String, Arc<dyn UsageLedger>>>> = Arc::default();
         move |run_id| {
             let store = store.clone();
             let inner = inner.clone();
-            let wrappers = wrappers.clone();
             Box::pin(async move {
                 let Some(tenant) = store.tenant_of(run_id).await? else {
                     return Err(CoreError::NotFound(format!(
                         "run {run_id} belongs to no tenant"
                     )));
                 };
-                let mut wrappers = wrappers
-                    .lock()
-                    .map_err(|_| CoreError::Store("tenant ledger map poisoned".into()))?;
-                if let Some(ledger) = wrappers.get(&tenant) {
-                    return Ok(ledger.clone());
-                }
-                let ledger: Arc<dyn UsageLedger> =
-                    Arc::new(TenantLedger::for_tenant(inner, &tenant)?);
-                wrappers.insert(tenant, ledger.clone());
+                let ledger: Arc<dyn UsageLedger> = TenantLedger::shared(inner, &tenant)?;
                 Ok(ledger)
             })
         }
