@@ -1881,10 +1881,10 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_dropped_deltas() and 0xFFFF) != 27225) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_next() and 0xFFFF) != 335) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_next() and 0xFFFF) != 18981) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
-    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_result() and 0xFFFF) != 15) {
+    if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_result() and 0xFFFF) != 19036) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_runstream_run_id() and 0xFFFF) != 23067) {
@@ -4188,7 +4188,8 @@ public object FfiConverterTypeAgentHandle: FfiConverter<AgentHandle, Long> {
  * A stop request for one model-running call, set from any thread.
  * Wraps the neutral `CancelToken`; the Swift wrappers in
  * `Troupekit+Async.swift` set it when the awaiting `Task` is cancelled.
- * Kotlin passes none: dropping its future already stops the run.
+ * Kotlin passes none: its `dev.troupekit.next` and `result` wrappers call
+ * `RunStream.cancel()` instead.
  */
 public interface CancelTokenInterface {
     
@@ -4203,7 +4204,8 @@ public interface CancelTokenInterface {
  * A stop request for one model-running call, set from any thread.
  * Wraps the neutral `CancelToken`; the Swift wrappers in
  * `Troupekit+Async.swift` set it when the awaiting `Task` is cancelled.
- * Kotlin passes none: dropping its future already stops the run.
+ * Kotlin passes none: its `dev.troupekit.next` and `result` wrappers call
+ * `RunStream.cancel()` instead.
  */
 open class CancelToken: Disposable, AutoCloseable, CancelTokenInterface
 {
@@ -8086,28 +8088,38 @@ public interface RunStreamInterface {
     /**
      * Waits for the next event of the run; `None` once the run is over.
      *
-     * In Swift this is `nextCancellable()`, which ignores `Task`
-     * cancellation. Call the async `next()` instead; it cancels the run.
+     * This raw export ignores task and coroutine cancellation: a cancelled
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends when its work completes, when the stream is dropped, or when
+     * `cancel()` is called. It is
+     * exported as `nextIgnoringCancel()` in Swift and Kotlin. Call the
+     * cancel-aware wrapper instead: Swift `RunStream.next()`, Kotlin
+     * `dev.troupekit.next` (import it).
      *
      * # Errors
      *
      * The errors of the neutral `RunStream.next`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    suspend fun `next`(): Event?
+    suspend fun `nextIgnoringCancel`(): Event?
     
     /**
      * Waits for the run to end and returns its result, once.
      *
-     * In Swift this is `resultCancellable()`, which ignores `Task`
-     * cancellation. Call the async `result()` instead; it cancels the run.
+     * This raw export ignores task and coroutine cancellation: a cancelled
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends when its work completes, when the stream is dropped, or when
+     * `cancel()` is called. It is
+     * exported as `resultIgnoringCancel()` in Swift and Kotlin. Call the
+     * cancel-aware wrapper instead: Swift `RunStream.result()`, Kotlin
+     * `dev.troupekit.result` (import it).
      *
      * # Errors
      *
      * The errors of the neutral `RunStream.result`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    suspend fun `result`(): RunResult
+    suspend fun `resultIgnoringCancel`(): RunResult
     
     /**
      * Returns the run id text, known before the first event.
@@ -8278,8 +8290,13 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
     /**
      * Waits for the next event of the run; `None` once the run is over.
      *
-     * In Swift this is `nextCancellable()`, which ignores `Task`
-     * cancellation. Call the async `next()` instead; it cancels the run.
+     * This raw export ignores task and coroutine cancellation: a cancelled
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends when its work completes, when the stream is dropped, or when
+     * `cancel()` is called. It is
+     * exported as `nextIgnoringCancel()` in Swift and Kotlin. Call the
+     * cancel-aware wrapper instead: Swift `RunStream.next()`, Kotlin
+     * `dev.troupekit.next` (import it).
      *
      * # Errors
      *
@@ -8288,7 +8305,7 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
      */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `next`() : Event? {
+    override suspend fun `nextIgnoringCancel`() : Event? {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_troupekit_ffi_fn_method_runstream_next(
@@ -8310,8 +8327,13 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
     /**
      * Waits for the run to end and returns its result, once.
      *
-     * In Swift this is `resultCancellable()`, which ignores `Task`
-     * cancellation. Call the async `result()` instead; it cancels the run.
+     * This raw export ignores task and coroutine cancellation: a cancelled
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends when its work completes, when the stream is dropped, or when
+     * `cancel()` is called. It is
+     * exported as `resultIgnoringCancel()` in Swift and Kotlin. Call the
+     * cancel-aware wrapper instead: Swift `RunStream.result()`, Kotlin
+     * `dev.troupekit.result` (import it).
      *
      * # Errors
      *
@@ -8320,7 +8342,7 @@ open class RunStream: Disposable, AutoCloseable, RunStreamInterface
      */
     @Throws(TroupekitException::class)
     @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
-    override suspend fun `result`() : RunResult {
+    override suspend fun `resultIgnoringCancel`() : RunResult {
         return uniffiRustCallAsync(
         callWithHandle { uniffiHandle ->
             UniffiLib.uniffi_troupekit_ffi_fn_method_runstream_result(

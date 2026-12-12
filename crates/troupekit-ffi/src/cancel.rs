@@ -4,7 +4,8 @@ use troupekit_ffi_core as neutral;
 /// A stop request for one model-running call, set from any thread.
 /// Wraps the neutral `CancelToken`; the Swift wrappers in
 /// `Troupekit+Async.swift` set it when the awaiting `Task` is cancelled.
-/// Kotlin passes none: dropping its future already stops the run.
+/// Kotlin passes none: its `dev.troupekit.next` and `result` wrappers call
+/// `RunStream.cancel()` instead.
 #[derive(Debug, uniffi::Object)]
 pub struct CancelToken(pub(crate) Arc<neutral::CancelToken>);
 

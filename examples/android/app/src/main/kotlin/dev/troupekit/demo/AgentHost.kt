@@ -14,6 +14,8 @@ import dev.troupekit.Progress
 import dev.troupekit.TroupekitException
 import dev.troupekit.android.HttpUrlConnectionTransport
 import dev.troupekit.android.OnDeviceModel
+import dev.troupekit.next
+import dev.troupekit.result
 import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger

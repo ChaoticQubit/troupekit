@@ -1902,7 +1902,8 @@ public func FfiConverterTypeAgentHandle_lift(_ handle: UInt64) throws -> AgentHa
  * A stop request for one model-running call, set from any thread.
  * Wraps the neutral `CancelToken`; the Swift wrappers in
  * `Troupekit+Async.swift` set it when the awaiting `Task` is cancelled.
- * Kotlin passes none: dropping its future already stops the run.
+ * Kotlin passes none: its `dev.troupekit.next` and `result` wrappers call
+ * `RunStream.cancel()` instead.
  */
 public protocol CancelTokenProtocol: AnyObject, Sendable {
     
@@ -1915,7 +1916,8 @@ public protocol CancelTokenProtocol: AnyObject, Sendable {
  * A stop request for one model-running call, set from any thread.
  * Wraps the neutral `CancelToken`; the Swift wrappers in
  * `Troupekit+Async.swift` set it when the awaiting `Task` is cancelled.
- * Kotlin passes none: dropping its future already stops the run.
+ * Kotlin passes none: its `dev.troupekit.next` and `result` wrappers call
+ * `RunStream.cancel()` instead.
  */
 open class CancelToken: CancelTokenProtocol, @unchecked Sendable {
     fileprivate let handle: UInt64
@@ -4494,28 +4496,38 @@ public protocol RunStreamProtocol: AnyObject, Sendable {
     /**
      * Waits for the next event of the run; `None` once the run is over.
      *
-     * In Swift this is `nextCancellable()`, which ignores `Task`
-     * cancellation. Call the async `next()` instead; it cancels the run.
+     * This raw export ignores task and coroutine cancellation: a cancelled
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends when its work completes, when the stream is dropped, or when
+     * `cancel()` is called. It is
+     * exported as `nextIgnoringCancel()` in Swift and Kotlin. Call the
+     * cancel-aware wrapper instead: Swift `RunStream.next()`, Kotlin
+     * `dev.troupekit.next` (import it).
      *
      * # Errors
      *
      * The errors of the neutral `RunStream.next`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func nextCancellable() async throws  -> Event?
+    func nextIgnoringCancel() async throws  -> Event?
     
     /**
      * Waits for the run to end and returns its result, once.
      *
-     * In Swift this is `resultCancellable()`, which ignores `Task`
-     * cancellation. Call the async `result()` instead; it cancels the run.
+     * This raw export ignores task and coroutine cancellation: a cancelled
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends when its work completes, when the stream is dropped, or when
+     * `cancel()` is called. It is
+     * exported as `resultIgnoringCancel()` in Swift and Kotlin. Call the
+     * cancel-aware wrapper instead: Swift `RunStream.result()`, Kotlin
+     * `dev.troupekit.result` (import it).
      *
      * # Errors
      *
      * The errors of the neutral `RunStream.result`, as a
      * `TroupekitError` failure with the code as a number.
      */
-    func resultCancellable() async throws  -> RunResult
+    func resultIgnoringCancel() async throws  -> RunResult
     
     /**
      * Returns the run id text, known before the first event.
@@ -4622,15 +4634,20 @@ open func droppedDeltas() -> UInt64  {
     /**
      * Waits for the next event of the run; `None` once the run is over.
      *
-     * In Swift this is `nextCancellable()`, which ignores `Task`
-     * cancellation. Call the async `next()` instead; it cancels the run.
+     * This raw export ignores task and coroutine cancellation: a cancelled
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends when its work completes, when the stream is dropped, or when
+     * `cancel()` is called. It is
+     * exported as `nextIgnoringCancel()` in Swift and Kotlin. Call the
+     * cancel-aware wrapper instead: Swift `RunStream.next()`, Kotlin
+     * `dev.troupekit.next` (import it).
      *
      * # Errors
      *
      * The errors of the neutral `RunStream.next`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func nextCancellable()async throws  -> Event?  {
+open func nextIgnoringCancel()async throws  -> Event?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -4649,15 +4666,20 @@ open func nextCancellable()async throws  -> Event?  {
     /**
      * Waits for the run to end and returns its result, once.
      *
-     * In Swift this is `resultCancellable()`, which ignores `Task`
-     * cancellation. Call the async `result()` instead; it cancels the run.
+     * This raw export ignores task and coroutine cancellation: a cancelled
+     * caller stops waiting but the run is not cancelled by that. The run
+     * ends when its work completes, when the stream is dropped, or when
+     * `cancel()` is called. It is
+     * exported as `resultIgnoringCancel()` in Swift and Kotlin. Call the
+     * cancel-aware wrapper instead: Swift `RunStream.result()`, Kotlin
+     * `dev.troupekit.result` (import it).
      *
      * # Errors
      *
      * The errors of the neutral `RunStream.result`, as a
      * `TroupekitError` failure with the code as a number.
      */
-open func resultCancellable()async throws  -> RunResult  {
+open func resultIgnoringCancel()async throws  -> RunResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -8100,10 +8122,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_runstream_dropped_deltas() != 27225) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_next() != 335) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_next() != 18981) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_troupekit_ffi_checksum_method_runstream_result() != 15) {
+    if (uniffi_troupekit_ffi_checksum_method_runstream_result() != 19036) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_runstream_run_id() != 23067) {
