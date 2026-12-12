@@ -967,3 +967,91 @@ async fn two_runners_given_the_same_lease_make_one_paid_call() {
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
 }
+
+const ASKS: &str = "name = 'asks'\nstart = 'h'\n[state]\ntopic = 'string'\nsummary = 'string?'\napproved = 'bool'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'approved'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'e'\n";
+
+const TWINS: &str = "name = 'twins'\nstart = 's'\n[state]\ntopic = 'string'\nseed = 'string?'\ny1 = 'string?'\ny2 = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'save_plan'\nreads = ['topic']\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'flow'\nflow = 'asks'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'y1'\n[[nodes]]\nid = 'b'\nkind = 'flow'\nflow = 'asks'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'y2'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+struct WithAsks(Arc<troupekit_graph::SimpleGraphIo>);
+
+#[async_trait::async_trait]
+impl troupekit_graph::GraphIo for WithAsks {
+    fn agent(&self) -> &dyn troupekit_agent::AgentIo {
+        self.0.agent()
+    }
+
+    async fn persona(
+        &self,
+        name: &str,
+    ) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
+        self.0.persona(name).await
+    }
+
+    fn conditions(&self) -> &troupekit_graph::Conditions {
+        self.0.conditions()
+    }
+
+    async fn flow(&self, name: &str) -> Result<troupekit_graph::Flow, GraphError> {
+        assert_eq!(name, "asks");
+        troupekit_graph::Flow::parse("test/asks.toml", ASKS)
+            .map_err(|e| GraphError::Setup(e.to_string()))
+    }
+}
+
+fn step(node: &str) -> troupekit_graph::ChildStep {
+    troupekit_graph::ChildStep {
+        node: node.into(),
+        item: None,
+    }
+}
+
+#[tokio::test]
+async fn resume_at_answers_the_child_that_asked() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let io = Arc::new(WithAsks(s.io.clone()));
+    let runner = troupekit_host::Runner::new(s.queue.clone(), s.checkpoints.clone(), io.clone());
+    let flow = troupekit_graph::Flow::parse("test/twins.toml", TWINS).unwrap();
+    let input = [("topic".to_string(), json!("t"))].into_iter().collect();
+    let run =
+        troupekit_graph::GraphRun::start(flow, input, troupekit_agent::Limits::default(), &*io)
+            .await
+            .unwrap();
+    let id = run.run_id();
+    runner.enqueue(&run).await.unwrap();
+    runner.tick(TickOptions::default()).await.unwrap();
+    let paths: Vec<_> = s
+        .saved(id)
+        .await
+        .pending_human()
+        .into_iter()
+        .map(|a| a.path)
+        .collect();
+    assert_eq!(paths, vec![vec![step("a")], vec![step("b")]]);
+
+    let bare = runner.resume(id, "h", json!(true)).await;
+    assert!(matches!(bare, Err(HostError::Graph(GraphError::Resume(_)))));
+    assert_eq!(s.saved(id).await.pending_human().len(), 2);
+
+    runner
+        .resume_at(id, &[step("b")], "h", json!(true))
+        .await
+        .unwrap();
+    let left = s.saved(id).await.pending_human();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].path, vec![step("a")]);
+    let wrong = runner.resume_at(id, &[step("b")], "h", json!(true)).await;
+    assert!(matches!(
+        wrong,
+        Err(HostError::Graph(GraphError::Resume(_)))
+    ));
+
+    runner
+        .resume_at(id, &[step("a")], "h", json!(true))
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        runner.tick(TickOptions::default()).await.unwrap();
+    }
+    assert_eq!(s.saved(id).await.status(), &GraphStatus::Done);
+}

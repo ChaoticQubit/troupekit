@@ -7,7 +7,7 @@ use troupekit_agent::{
 };
 use troupekit_graph::testing::{FnModel, GatedTool, text_reply};
 use troupekit_graph::{
-    Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
+    ChildStep, Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
 };
 use troupekit_providers::Price;
 use troupekit_tools::{ToolOutput, ToolRegistry};
@@ -903,4 +903,95 @@ async fn a_running_parent_owes_what_its_live_child_flow_owes() {
         700,
         "recorded once"
     );
+}
+
+const TWINS: &str = "name = 'twins'\nstart = 's'\n[state]\ntopic = 'string'\nseed = 'string?'\ny1 = 'string?'\ny2 = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'c1'\nreads = ['topic']\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'flow'\nflow = 'asks'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'y1'\n[[nodes]]\nid = 'b'\nkind = 'flow'\nflow = 'asks'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'y2'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+async fn twins_waiting() -> (GraphRun, Flows) {
+    let gates = GatedTool::new();
+    gates.open("c1");
+    let io = io(
+        &gates,
+        model(),
+        &[("twins", TWINS.into()), ("asks", ASKS.into())],
+    );
+    let mut run = start("twins", &io).await.unwrap();
+    assert!(matches!(
+        drive(&mut run, &io).await,
+        GraphOutcome::Waiting(_)
+    ));
+    (run, io)
+}
+
+/// Two child runs of one flow paused at the same human node id: a bare
+/// node name no longer picks one of them.
+#[tokio::test]
+async fn a_bare_node_name_shared_by_two_children_is_refused() {
+    let (mut run, _io) = twins_waiting().await;
+    assert_eq!(run.pending_human().len(), 2);
+    let err = run.resume("h", json!(false)).unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Resume(m) if m.contains("more than one")),
+        "{err}"
+    );
+    assert_eq!(run.pending_human().len(), 2, "nothing was answered");
+}
+
+fn step(node: &str) -> ChildStep {
+    ChildStep {
+        node: node.into(),
+        item: None,
+    }
+}
+
+/// An answer addressed to the second of two children reaches it and leaves
+/// the first waiting, then the first is answered on its own path.
+#[tokio::test]
+async fn an_answer_reaches_the_child_that_asked() {
+    let (mut run, io) = twins_waiting().await;
+    let asks = run.pending_human();
+    let paths: Vec<_> = asks.iter().map(|a| a.path.clone()).collect();
+    assert_eq!(paths, vec![vec![step("a")], vec![step("b")]]);
+    run.resume_at(&[step("b")], "h", json!(true)).unwrap();
+    let left = run.pending_human();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].path, vec![step("a")]);
+    let cp = run.checkpoint();
+    let mut run = GraphRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(run.pending_human(), left, "survives a checkpoint");
+    run.resume_at(&[step("a")], "h", json!(true)).unwrap();
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+}
+
+/// A path no ask sits at is refused, and no other ask takes the answer.
+#[tokio::test]
+async fn an_answer_for_a_path_that_matches_nothing_is_refused() {
+    let (mut run, _io) = twins_waiting().await;
+    for path in [vec![], vec![step("c")], vec![step("a"), step("a")]] {
+        let err = run.resume_at(&path, "h", json!(true)).unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Resume(m) if m.contains("no branch waits")),
+            "{path:?}: {err}"
+        );
+    }
+    assert_eq!(run.pending_human().len(), 2, "nothing was answered");
+}
+
+/// A top-level human node has an empty path and resumes by name as before.
+#[tokio::test]
+async fn a_top_level_ask_has_an_empty_path_and_resumes_by_name() {
+    const TOP: &str = "name = 'top'\nstart = 'h'\n[state]\napproved = 'bool'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'approved'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'e'\n";
+    let gates = GatedTool::new();
+    let io = io(&gates, model(), &[("top", TOP.into())]);
+    let flow = io.flow("top").await.unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &io).await,
+        GraphOutcome::Waiting(_)
+    ));
+    assert!(run.pending_human()[0].path.is_empty());
+    run.resume("h", json!(true)).unwrap();
+    assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
 }
