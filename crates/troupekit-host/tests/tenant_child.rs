@@ -450,3 +450,101 @@ async fn a_graph_agent_nodes_member_lands_on_the_tenant_shard() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_flow_child_without_a_derivation_key_is_refused_at_load() {
+    let e = env(false).await;
+    let flow = Flow::parse("test/nest.toml", NEST).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let mut run = GraphRun::start(flow, input, Limits::default(), e.io.as_ref())
+        .await
+        .unwrap();
+    let cp = loop {
+        let cp = run.checkpoint();
+        if cp.state["branches"][0]["at"]["run"].is_object() {
+            break cp;
+        }
+        run.step(e.io.as_ref()).await;
+    };
+    assert!(
+        GraphRun::from_checkpoint(&cp).is_ok(),
+        "a child made with its key loads"
+    );
+    let mut bare = cp.clone();
+    let child = bare.state["branches"][0]["at"]["run"]
+        .as_object_mut()
+        .unwrap();
+    assert!(child.remove("key").is_some(), "the child kept its key");
+    let Err(troupekit_graph::GraphError::Checkpoint(m)) = GraphRun::from_checkpoint(&bare) else {
+        panic!("a flow child with no key must not load");
+    };
+    assert!(m.contains("no derivation key"), "{m}");
+    assert!(m.contains(&cp.run_id.to_string()), "{m}");
+}
+
+#[tokio::test]
+async fn a_forked_agent_run_id_cannot_meet_another_agent_run_id() {
+    use troupekit_agent::{MemorySource, PersonaLoader, SimpleIo};
+    let model = Arc::new(FnModel::new("fake/m", |_| text_reply("ok", 10)));
+    let agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, common::PRICE);
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [
+            ("writer.toml".to_string(), LEADER.to_string()),
+            (
+                "helper.toml".to_string(),
+                LEADER.replace("writer", "helper"),
+            ),
+        ],
+    ))]);
+    let io = Arc::new(DeskIo(Arc::new(troupekit_graph::SimpleGraphIo::new(
+        Arc::new(agent),
+        personas,
+    ))));
+    let flow = Flow::parse("test/desk.toml", DESK).unwrap();
+    let tight = Limits {
+        run: Some(1),
+        ..Limits::default()
+    };
+    let mut run = GraphRun::start(flow, Default::default(), tight, io.as_ref())
+        .await
+        .unwrap();
+    run.step(io.as_ref()).await;
+    let cp = run.checkpoint();
+    let ids = |v: &serde_json::Value| -> Vec<String> {
+        fn walk(v: &serde_json::Value, out: &mut Vec<String>) {
+            match v {
+                serde_json::Value::Object(m) => {
+                    for (k, x) in m {
+                        match (k.as_str(), x) {
+                            ("run_id", serde_json::Value::String(id)) => out.push(id.clone()),
+                            _ => walk(x, out),
+                        }
+                    }
+                }
+                serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        walk(v, &mut out);
+        out
+    };
+    let before = ids(&cp.state);
+    assert!(before.len() >= 2, "the graph and its agent run: {before:?}");
+    let fork = GraphRun::fork(&cp).unwrap();
+    let after = ids(&fork.checkpoint().state);
+    let derive = |n: u64| RunId::derived(fork.run_id(), &format!("a:agent:{n}")).to_string();
+    let taken = (0..4)
+        .find(|n| after.contains(&derive(*n)))
+        .expect("the forked agent run has an id derived from the fork's run id");
+    assert_eq!(taken, 1, "the fork continues the source's agent count");
+    assert!(
+        !after.contains(&derive(taken + 1)),
+        "the next id stays free"
+    );
+    assert!(
+        (0..4).all(|n| !before.contains(&derive(n))),
+        "the source never holds an id derived from the fork's run id"
+    );
+}

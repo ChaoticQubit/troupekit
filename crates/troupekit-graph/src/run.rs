@@ -319,24 +319,14 @@ fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
     RunId::derived(parent, &child_key(node, nth))
 }
 
-/// Returns the key `child`, a flow child of run `parent` at node `node`,
-/// was derived with: the key it kept, else the first key of a child count
-/// below `children`, at most `KEY_SCAN`, or of a fork branch below
-/// `branches` that derives its id. Returns `None` for an id no such key
-/// derives.
-fn child_key_of(
-    parent: RunId,
-    (children, branches): (u64, usize),
-    node: &str,
-    child: &GraphRun,
-) -> Option<String> {
-    if let Some(key) = &child.key {
-        return Some(key.clone());
-    }
-    (0..children.min(KEY_SCAN))
-        .map(|nth| child_key(node, nth))
-        .chain((0..branches).map(|i| format!("fork:{i}")))
-        .find(|key| RunId::derived(parent, key) == child.run_id)
+/// Returns the key `child`, a flow child of a run, was derived with: the
+/// key it kept. Every flow child is made, forked or loaded with one, so a
+/// missing key is a broken invariant.
+fn child_key_of(child: &GraphRun) -> &str {
+    child
+        .key
+        .as_deref()
+        .expect("a flow child keeps its derivation key")
 }
 
 /// Returns the key `child_id` derives the child id with.
@@ -358,7 +348,6 @@ fn agent_id(parent: RunId, node: &str, nth: u64) -> RunId {
 fn agent_key(node: &str, nth: u64) -> String {
     format!("{node}:agent:{nth}")
 }
-const KEY_SCAN: u64 = 1 << 12;
 const SEQ_STRIDE: u64 = 1 << 32;
 const MAX_SEQ_RANGES: usize = 1 << 16;
 
@@ -2145,9 +2134,9 @@ impl GraphRun {
     /// Binds each child run and agent run this run holds, and the same of
     /// their children, to the owner of its parent in `store` before its
     /// first read or write, so a derived id never lands on a shard its
-    /// parent does not live on. A child no key of its parent derives, and an
-    /// agent run a restored run holds, are left as they are: an agent run
-    /// was bound in the process that made it. Returns the store error.
+    /// parent does not live on. An agent run a restored run holds is left as
+    /// it is: it was bound in the process that made it. Returns the store
+    /// error.
     fn adopt_children<'a>(
         &'a self,
         store: &'a dyn CheckpointStore,
@@ -2157,13 +2146,10 @@ impl GraphRun {
             for b in &self.branches {
                 match &b.at {
                     At::Flow { run: child } => {
-                        let span = (self.children, self.branches.len());
-                        if let Some(key) = child_key_of(self.run_id, span, &b.node, child) {
-                            store
-                                .adopt_child(self.run_id, &key, child.run_id)
-                                .await
-                                .map_err(GraphError::Store)?;
-                        }
+                        store
+                            .adopt_child(self.run_id, child_key_of(child), child.run_id)
+                            .await
+                            .map_err(GraphError::Store)?;
                         child.adopt_children(store).await?;
                     }
                     At::Agent { run, .. } => {
@@ -2192,17 +2178,14 @@ impl GraphRun {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GraphError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let span = (self.children, self.branches.len());
             for b in &mut self.branches {
                 let At::Flow { run: child } = &mut b.at else {
                     continue;
                 };
-                if let Some(key) = child_key_of(self.run_id, span, &b.node, child) {
-                    store
-                        .adopt_child(self.run_id, &key, child.run_id)
-                        .await
-                        .map_err(GraphError::Store)?;
-                }
+                store
+                    .adopt_child(self.run_id, child_key_of(child), child.run_id)
+                    .await
+                    .map_err(GraphError::Store)?;
                 mark_child(child, &b.node, store, false).await?;
                 child.mark_children(store).await?;
             }
@@ -2950,6 +2933,12 @@ impl GraphRun {
                     );
                 }
                 (Finished::Flow { run: kept, .. }, At::Flow { run: current }) => {
+                    if kept.key.is_none() {
+                        return Err(bad(format!(
+                            "child run {} has no derivation key",
+                            kept.run_id
+                        )));
+                    }
                     if kept.run_id == current.run_id
                         && (kept.workflow != current.workflow || kept.flow != current.flow)
                     {
@@ -4638,6 +4627,12 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
             ));
         }
         if let At::Flow { run: child } = &b.at {
+            if child.key.is_none() {
+                return Err(format!(
+                    "node `{}`: child run {} of run {} has no derivation key",
+                    b.node, child.run_id, run.run_id
+                ));
+            }
             loaded_shape(child, depth + 1).map_err(|m| format!("node `{}`: {m}", b.node))?;
         }
     }
