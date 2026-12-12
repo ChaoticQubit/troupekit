@@ -8,7 +8,7 @@ use troupekit_context::embed::{EmbedFailure, Embedded, Embedder};
 use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
 
-use crate::model::{Endpoint, MAX_REPLY_BYTES};
+use crate::model::{Endpoint, MAX_REPLY_BYTES, request_may_have_left};
 use crate::transport::{HttpRequest, Transport, read_body};
 use crate::wire::{AuthStyle, Protocol};
 
@@ -229,16 +229,23 @@ impl HttpEmbedder {
             !batch.is_empty() && batch.len() <= self.max_batch,
             "batch size out of range"
         );
-        let mut reply = self
-            .transport
-            .send(self.request(batch))
-            .await
-            .map_err(|e| self.fail(format!("transport: {:?}", e.kind)))?;
-        let paid = (200..300).contains(&reply.status);
         let charged = |error: ContextError| EmbedFailure {
             error,
             usage: self.batch_usage(&Value::Null, batch),
         };
+        let mut reply = self
+            .transport
+            .send(self.request(batch))
+            .await
+            .map_err(|e| {
+                let error = self.fail(format!("transport: {:?}", e.kind));
+                if request_may_have_left(e.kind) {
+                    charged(error)
+                } else {
+                    error.into()
+                }
+            })?;
+        let paid = (200..300).contains(&reply.status);
         let body = read_body(reply.body.as_mut(), self.reply_limit(batch.len()))
             .await
             .map_err(|e| {
