@@ -2,7 +2,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Wake, Waker};
 
 /// A boxed, sendable future, for trait objects and callbacks that return
 /// one. Input: the lifetime it borrows for. Output: the future's value.
@@ -13,28 +14,98 @@ enum Slot<F: Future> {
     Done(Option<F::Output>),
 }
 
-/// The future `join_all` returns. It polls every pending future on each
-/// wake, and dropping it drops the futures that have not finished.
+struct Woken {
+    queue: Vec<usize>,
+    queued: Vec<bool>,
+    parent: Option<Waker>,
+}
+
+struct Shared {
+    woken: Mutex<Woken>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Woken> {
+        self.woken
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+struct ChildWaker {
+    index: usize,
+    shared: Arc<Shared>,
+}
+
+impl Wake for ChildWaker {
+    fn wake(self: Arc<Self>) {
+        self.wake_by_ref();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        let parent = {
+            let mut woken = self.shared.lock();
+            if woken.queued[self.index] {
+                return;
+            }
+            woken.queued[self.index] = true;
+            woken.queue.push(self.index);
+            woken.parent.clone()
+        };
+        if let Some(parent) = parent {
+            parent.wake();
+        }
+    }
+}
+
+/// The future `join_all` returns. It polls every future once, then only the
+/// futures whose own waker fired, and dropping it drops the futures that
+/// have not finished.
 #[must_use = "futures do nothing unless awaited"]
 pub struct JoinAll<F: Future> {
     slots: Vec<Slot<F>>,
+    wakers: Vec<Waker>,
+    shared: Arc<Shared>,
+    remaining: usize,
 }
 
 impl<F: Future> Unpin for JoinAll<F> {}
 
 /// Runs every future in `futures` concurrently on the current task.
 /// Input: the futures. Output: a future of their outputs, in the order
-/// the futures were given, ready once every one has finished.
+/// the futures were given, ready once every one has finished. Each future
+/// is polled again only after its own waker fires, so `n` futures cost
+/// `O(n)` polls rather than `O(n^2)`.
 pub fn join_all<I>(futures: I) -> JoinAll<I::Item>
 where
     I: IntoIterator,
     I::Item: Future,
 {
+    let slots: Vec<Slot<I::Item>> = futures
+        .into_iter()
+        .map(|f| Slot::Pending(Box::pin(f)))
+        .collect();
+    let count = slots.len();
+    let shared = Arc::new(Shared {
+        woken: Mutex::new(Woken {
+            queue: (0..count).collect(),
+            queued: vec![true; count],
+            parent: None,
+        }),
+    });
+    let wakers = (0..count)
+        .map(|index| {
+            Waker::from(Arc::new(ChildWaker {
+                index,
+                shared: shared.clone(),
+            }))
+        })
+        .collect();
     JoinAll {
-        slots: futures
-            .into_iter()
-            .map(|f| Slot::Pending(Box::pin(f)))
-            .collect(),
+        slots,
+        wakers,
+        shared,
+        remaining: count,
     }
 }
 
@@ -43,16 +114,28 @@ impl<F: Future> Future for JoinAll<F> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let mut pending = false;
-        for slot in &mut this.slots {
-            if let Slot::Pending(future) = slot {
-                match future.as_mut().poll(cx) {
-                    Poll::Ready(value) => *slot = Slot::Done(Some(value)),
-                    Poll::Pending => pending = true,
+        let ready = {
+            let mut woken = this.shared.lock();
+            match &mut woken.parent {
+                Some(parent) => parent.clone_from(cx.waker()),
+                None => woken.parent = Some(cx.waker().clone()),
+            }
+            let ready = std::mem::take(&mut woken.queue);
+            for &index in &ready {
+                woken.queued[index] = false;
+            }
+            ready
+        };
+        for index in ready {
+            if let Slot::Pending(future) = &mut this.slots[index] {
+                let mut child_cx = Context::from_waker(&this.wakers[index]);
+                if let Poll::Ready(value) = future.as_mut().poll(&mut child_cx) {
+                    this.slots[index] = Slot::Done(Some(value));
+                    this.remaining -= 1;
                 }
             }
         }
-        if pending {
+        if this.remaining > 0 {
             return Poll::Pending;
         }
         let outputs: Vec<F::Output> = this
@@ -84,12 +167,13 @@ mod tests {
     impl Future for After {
         type Output = u32;
 
-        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<u32> {
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<u32> {
             self.log.borrow_mut().push(self.value);
             if self.polls_left == 0 {
                 return Poll::Ready(self.value);
             }
             self.polls_left -= 1;
+            cx.waker().wake_by_ref();
             Poll::Pending
         }
     }
@@ -145,6 +229,48 @@ mod tests {
         assert!(poll_once(&mut all).is_pending());
         drop(all);
         assert_eq!(*drops.borrow(), 3);
+    }
+
+    struct Gate {
+        polls: Rc<RefCell<u32>>,
+        open: Rc<RefCell<bool>>,
+        waker: Rc<RefCell<Option<Waker>>>,
+    }
+
+    impl Future for Gate {
+        type Output = ();
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            *self.polls.borrow_mut() += 1;
+            if *self.open.borrow() {
+                return Poll::Ready(());
+            }
+            *self.waker.borrow_mut() = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    #[test]
+    fn each_child_is_polled_once_per_own_wake() {
+        const N: usize = 64;
+        let polls: Vec<_> = (0..N).map(|_| Rc::new(RefCell::new(0u32))).collect();
+        let opens: Vec<_> = (0..N).map(|_| Rc::new(RefCell::new(false))).collect();
+        let wakers: Vec<_> = (0..N).map(|_| Rc::new(RefCell::new(None))).collect();
+        let mut all = join_all((0..N).map(|i| Gate {
+            polls: polls[i].clone(),
+            open: opens[i].clone(),
+            waker: wakers[i].clone(),
+        }));
+        assert!(poll_once(&mut all).is_pending());
+        for i in 0..N {
+            *opens[i].borrow_mut() = true;
+            wakers[i].borrow().as_ref().expect("stored").wake_by_ref();
+            let done = poll_once(&mut all);
+            assert_eq!(done.is_ready(), i == N - 1);
+        }
+        for (i, count) in polls.iter().enumerate() {
+            assert_eq!(*count.borrow(), 2, "child {i} polls");
+        }
     }
 
     #[test]
