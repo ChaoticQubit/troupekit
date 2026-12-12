@@ -1421,3 +1421,52 @@ async fn an_owing_run_that_keeps_panicking_ends_failed_naming_the_debt() {
         other => panic!("the owing run should be failed, got {other:?}"),
     }
 }
+
+/// A kept agent write whose unrecorded entry has no hold and an over-long op
+/// makes naming the debt panic outside the step; the job still ends failed,
+/// `tick` returns and a healthy job in the same loop finishes.
+#[tokio::test]
+async fn panic_while_naming_the_debt_fails_the_job_and_spares_the_loop() {
+    use troupekit_core::store::{BranchWrite, CheckpointStore};
+    let s = common::stack_on(
+        planner_model(),
+        saving_tools(false).0,
+        troupekit_core::inmem::InMemCheckpoints::with_history(),
+    );
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'save_plan'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", text).unwrap();
+    let run = troupekit_graph::GraphRun::new(
+        wf,
+        Default::default(),
+        Default::default(),
+        s.io.as_ref(),
+    )
+    .await
+    .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    let cp = s.checkpoints.latest(id).await.unwrap().unwrap();
+    let usage = json!({"input_tokens": 1, "output_tokens": 1, "cost_usd_micros": 20});
+    let state = json!({
+        "format": 1, "run_id": "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b",
+        "spec": {"persona": "coach", "model": "fake/m", "system": "s", "tools": [], "evals": [], "output": null, "max_turns": 8, "max_tokens": 1024},
+        "limits": {"call": null, "run": 5000, "scope": null, "user": null},
+        "messages": [], "state": {"state": "check", "answer": "Done."},
+        "model_calls": 1, "repaired": false, "usage": usage, "seq": 6, "steps": 1,
+        "unrecorded": [["user:1", usage, null, 1, "x".repeat(513)]]
+    });
+    let write = json!({"kind": "agent", "run": state, "outcome": {"outcome": "done", "output": "x"}});
+    s.checkpoints
+        .save_branch(id, cp.step + 1, BranchWrite::new(0, "a", write))
+        .await
+        .unwrap();
+    let healthy = s.start(LINEAR, "healthy").await;
+    let runner = s.runner();
+    let report = tokio::spawn(async move { runner.tick(TickOptions::default()).await })
+        .await
+        .expect("tick must not panic")
+        .unwrap();
+    assert!(!report.errors.is_empty());
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
+    assert_eq!(s.queue.job(healthy), Some(JobState::Done));
+}

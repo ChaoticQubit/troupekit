@@ -351,11 +351,8 @@ impl Runner {
             Ok(result) => result,
             Err(e) if e.is_panic() => {
                 let mut text = format!("the step panicked: {}", panic_text(e.into_panic()));
-                if let Ok(run) =
-                    GraphRun::restore(self.checkpoints.as_ref(), lease_for_fail.run_id).await
-                    && run.owes()
-                {
-                    text = owed_error(&run, run.owed_tries(), Some(&text));
+                if let Some(owed) = self.name_debt(lease_for_fail.run_id, &text).await {
+                    text = owed;
                 }
                 match self
                     .fail_job(&lease_for_fail, &text, PANIC_FIXED_TEXT)
@@ -367,6 +364,22 @@ impl Runner {
             }
             Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
         }
+    }
+
+    /// Names the debt of a panicked job's run on its own task, so a panic
+    /// while reading the checkpoint is contained. Returns `None` when the
+    /// run owes nothing, cannot be restored or the task panicked.
+    async fn name_debt(&self, run_id: RunId, base: &str) -> Option<String> {
+        let checkpoints = self.checkpoints.clone();
+        let base = base.to_owned();
+        tokio::spawn(async move {
+            let run = GraphRun::restore(checkpoints.as_ref(), run_id).await.ok()?;
+            run.owes()
+                .then(|| owed_error(&run, run.owed_tries(), Some(&base)))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn process_traced(&self, lease: &Lease) -> Result<Processed, HostError> {
