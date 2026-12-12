@@ -440,6 +440,7 @@ impl AgentTool {
                 Err(e) => return self.reply(member, StepOutcome::Failed(e), none),
             },
         };
+        run.set_stop(ctx.stop.clone());
         assert!(
             ctx.max_run_usd_micros()
                 .is_none_or(|max| run.limits().run.is_some_and(|r| r <= max)),
