@@ -15,6 +15,7 @@ pub type LedgerFuture =
     Pin<Box<dyn Future<Output = Result<Arc<dyn UsageLedger>, CoreError>> + Send>>;
 
 type Scope = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+type Wrappers = Mutex<HashMap<(LedgerId, String), Weak<TenantLedger>>>;
 
 /// A [`UsageLedger`] that serves only the keys one tenant owns.
 ///
@@ -80,8 +81,7 @@ impl TenantLedger {
     }
 
     fn shared(inner: Arc<dyn UsageLedger>, tenant: &str) -> Result<Arc<Self>, CoreError> {
-        static WRAPPERS: OnceLock<Mutex<HashMap<(LedgerId, String), Weak<TenantLedger>>>> =
-            OnceLock::new();
+        static WRAPPERS: OnceLock<Wrappers> = OnceLock::new();
         let id = LedgerId::of(inner.as_ref());
         let mut wrappers = WRAPPERS
             .get_or_init(Mutex::default)
