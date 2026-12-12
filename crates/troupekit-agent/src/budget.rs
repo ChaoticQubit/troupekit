@@ -215,6 +215,16 @@ impl UsageLedger for InMemoryLedger {
         ops.order.push_back((now, id));
         Ok(())
     }
+
+    /// Keeps no holds, so no id is live and none ends: always `Ok(false)`.
+    async fn release_within(
+        &self,
+        id: u64,
+        scope: &(dyn Fn(&str) -> bool + Send + Sync),
+    ) -> Result<bool, CoreError> {
+        let _ = (id, scope);
+        Ok(false)
+    }
 }
 
 impl InMemoryLedger {
