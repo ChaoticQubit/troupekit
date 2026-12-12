@@ -1222,6 +1222,13 @@ struct FailsRefused {
     refuse_first: usize,
     refuse_all: bool,
     texts: std::sync::Mutex<Vec<String>>,
+    gate: Option<Arc<FailGate>>,
+}
+
+struct FailGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    first: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -1251,6 +1258,14 @@ impl JobQueue for FailsRefused {
         lease: &troupekit_host::Lease,
         error: &str,
     ) -> Result<(), troupekit_core::error::CoreError> {
+        if let Some(gate) = self
+            .gate
+            .as_ref()
+            .filter(|g| !g.first.swap(true, std::sync::atomic::Ordering::SeqCst))
+        {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
         let seen = {
             let mut texts = self.texts.lock().unwrap();
             texts.push(error.to_string());
@@ -1303,6 +1318,7 @@ fn refusing(s: &common::Stack, refuse_first: usize, refuse_all: bool) -> Arc<Fai
         refuse_first,
         refuse_all,
         texts: std::sync::Mutex::new(Vec::new()),
+        gate: None,
     })
 }
 
@@ -1513,4 +1529,50 @@ async fn panic_while_naming_the_debt_fails_the_job_and_spares_the_loop() {
     assert!(!report.errors.is_empty());
     assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
     assert_eq!(s.queue.job(healthy), Some(JobState::Done));
+}
+
+/// While a panicked step's job is still being failed, a second `process` with
+/// the same lease does not run the step again: the claim is held until the
+/// job is failed, not freed when the step task unwinds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panicked_steps_claim_is_held_until_its_job_is_failed() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _) = saving_tools(false);
+    let s = stack(panicking_model("boom", calls.clone()), tools);
+    let id = s.start(LINEAR, "go").await;
+    let gate = Arc::new(FailGate {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        first: std::sync::atomic::AtomicBool::new(false),
+    });
+    let queue = Arc::new(FailsRefused {
+        inner: s.queue.clone(),
+        refuse_first: 0,
+        refuse_all: false,
+        texts: std::sync::Mutex::new(Vec::new()),
+        gate: Some(gate.clone()),
+    });
+    let runner = runner_on(&s, queue);
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let first = {
+        let runner = runner.clone();
+        let lease = lease.clone();
+        tokio::spawn(async move { runner.process(&lease).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the panicked job reached its fail");
+    let second = tokio::time::timeout(Duration::from_secs(5), runner.process(&lease))
+        .await
+        .expect("the second process returned");
+    let ran = calls.load(std::sync::atomic::Ordering::SeqCst);
+    gate.release.notify_one();
+    let first = first.await.unwrap();
+    assert!(
+        matches!(second, Ok(troupekit_host::Processed::Lost)),
+        "{second:?}"
+    );
+    assert_eq!(ran, 1, "the paid step ran again while its job was failing");
+    assert!(first.is_err(), "{first:?}");
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
 }

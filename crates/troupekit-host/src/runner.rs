@@ -20,9 +20,10 @@ const STORE_RETRY_MS: i64 = 1_000;
 static STEPPING: Mutex<BTreeSet<(RunId, u64)>> = Mutex::new(BTreeSet::new());
 
 /// The right to step one run under one lease in this process, through any
-/// runner. It is taken before a step task spawns and dropped when the task
-/// ends, also on a panic, so a dropped `process` future or a second
-/// runner given the same lease never makes the same paid calls twice. A
+/// runner. It is taken before a step task spawns and held by the supervisor
+/// task until the step's outcome is handled, a panicked job included, so a
+/// dropped `process` future or a second runner given the same lease never
+/// makes the same paid calls twice. A
 /// worker that takes the run over holds a new lease with a new token, so
 /// it is not blocked; other processes are covered by the lease.
 struct StepClaim {
@@ -342,16 +343,16 @@ impl Runner {
         let step = {
             let runner = runner.clone();
             let lease = lease.clone();
-            let task = async move {
-                let _claim = claim;
-                runner.process_traced(&lease).await
-            };
+            let task = async move { runner.process_traced(&lease).await };
             match scope {
                 Some(scope) => tokio::spawn(scope.in_scope(task)),
                 None => tokio::spawn(task),
             }
         };
-        let supervisor = tokio::spawn(async move { runner.supervise(step, &lease).await });
+        let supervisor = tokio::spawn(async move {
+            let _claim = claim;
+            runner.supervise(step, &lease).await
+        });
         match supervisor.await {
             Ok(result) => result,
             Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
