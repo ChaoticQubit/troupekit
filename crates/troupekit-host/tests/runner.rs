@@ -1055,3 +1055,74 @@ async fn resume_at_answers_the_child_that_asked() {
     }
     assert_eq!(s.saved(id).await.status(), &GraphStatus::Done);
 }
+
+fn exploding_model() -> troupekit_graph::testing::FnModel {
+    use troupekit_core::message::Role;
+    troupekit_graph::testing::FnModel::new("fake/m", |req| {
+        let goal = req
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.text_content())
+            .unwrap_or_default();
+        assert!(!goal.contains("explode"), "model exploded on purpose");
+        troupekit_graph::testing::text_reply(r#"{"steps": ["warm up", "run"]}"#, 10)
+    })
+}
+
+#[tokio::test]
+async fn tick_fails_a_job_whose_step_panics_and_runs_the_rest() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(exploding_model(), tools);
+    let bad = s.start(LINEAR, "explode").await;
+    let good = s.start(LINEAR, "fine").await;
+    let runner = s.runner();
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("model exploded on purpose"));
+    match s.queue.job(bad) {
+        Some(JobState::Failed { error }) => {
+            assert!(error.contains("panicked"), "{error}");
+            assert!(error.contains("model exploded on purpose"), "{error}");
+        }
+        other => panic!("the poisoned job should be failed, got {other:?}"),
+    }
+    assert_eq!(s.queue.job(good), Some(JobState::Done));
+    s.clock.advance(600_000);
+    let again = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(again.processed, 0);
+    assert!(matches!(s.queue.job(bad), Some(JobState::Failed { .. })));
+}
+
+#[tokio::test]
+async fn work_survives_a_job_whose_step_panics() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(exploding_model(), tools);
+    let bad = s.start(LINEAR, "explode").await;
+    let good = s.start(LINEAR, "fine").await;
+    let runner = Arc::new(s.runner());
+    let (tx, rx) = watch::channel(false);
+    let worker = {
+        let runner = runner.clone();
+        let opts = WorkOptions {
+            idle_ms: 10,
+            ..WorkOptions::default()
+        };
+        tokio::spawn(async move { runner.work(opts, rx).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(good) != Some(JobState::Done) {
+            assert!(!worker.is_finished(), "the worker loop died");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the worker finishes the healthy job");
+    assert!(matches!(s.queue.job(bad), Some(JobState::Failed { .. })));
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), worker)
+        .await
+        .expect("the worker stops on shutdown")
+        .unwrap();
+}

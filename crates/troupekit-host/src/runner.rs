@@ -51,6 +51,23 @@ impl Drop for StepClaim {
 /// a cost is picked up again to record it, in milliseconds.
 const MAX_OWED_RETRY_MS: i64 = 300_000;
 
+/// The most characters of a panic message a failed job records.
+const PANIC_TEXT_MAX: usize = 500;
+
+/// Reads the message of a task's panic `payload`. Output: the `&str` or
+/// `String` it carries cut to `PANIC_TEXT_MAX` characters, else
+/// `"step panicked"`.
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    let text = match payload.downcast::<String>() {
+        Ok(s) => *s,
+        Err(p) => match p.downcast::<&'static str>() {
+            Ok(s) => (*s).to_string(),
+            Err(_) => return "step panicked".into(),
+        },
+    };
+    text.chars().take(PANIC_TEXT_MAX).collect()
+}
+
 /// The wait before the next try to record what a done, failed or waiting
 /// run owes, after `tries` owing steps in a row, the step that ended it
 /// included: `STORE_RETRY_MS` doubled per step, at most `MAX_OWED_RETRY_MS`.
@@ -271,20 +288,28 @@ impl Runner {
     /// the step ends. While that task runs, another `process` on the same
     /// run and lease through any runner in this process steps
     /// nothing and returns `Lost`; `tick` counts it as lost and the job
-    /// stays with the running step. A panic in the step panics here.
+    /// stays with the running step. A panic in the step does not panic
+    /// here: the job is failed with the panic message (at most
+    /// `PANIC_TEXT_MAX` characters) and the error is returned, so one
+    /// poisoned job never stops the worker or runs again. A spend hold the
+    /// ledger keeps in its store stays until the store expires it, so the
+    /// caps keep counting it; a hold kept only in process memory is freed
+    /// by the unwind.
     ///
     /// # Errors
     ///
     /// Returns [`HostError::Store`] when the step task is cancelled by a
     /// runtime shutdown; that error reschedules nothing, so the job is
-    /// claimed again once its lease expires. Otherwise the errors named
-    /// above.
+    /// claimed again once its lease expires. Returns [`HostError::Store`]
+    /// naming the panic when the step panicked, after the job is failed.
+    /// Otherwise the errors named above.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         self.check_lease()?;
         let Some(claim) = StepClaim::try_take(lease) else {
             return Ok(Processed::Lost);
         };
         let runner = self.clone();
+        let lease_for_fail = lease.clone();
         let lease = lease.clone();
         let scope = troupekit_trace::current();
         let task = async move {
@@ -297,7 +322,11 @@ impl Runner {
         };
         match handle.await {
             Ok(result) => result,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) if e.is_panic() => {
+                let text = format!("the step panicked: {}", panic_text(e.into_panic()));
+                let _ = self.queue.fail(&lease_for_fail, &text).await;
+                Err(CoreError::Store(text).into())
+            }
             Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
         }
     }
