@@ -20,9 +20,10 @@ const STORE_RETRY_MS: i64 = 1_000;
 static STEPPING: Mutex<BTreeSet<(RunId, u64)>> = Mutex::new(BTreeSet::new());
 
 /// The right to step one run under one lease in this process, through any
-/// runner. It is taken before a step task spawns and dropped when the task
-/// ends, also on a panic, so a dropped `process` future or a second
-/// runner given the same lease never makes the same paid calls twice. A
+/// runner. It is taken before a step task spawns and held by the supervisor
+/// task until the step's outcome is handled, a panicked job included, so a
+/// dropped `process` future or a second runner given the same lease never
+/// makes the same paid calls twice. A
 /// worker that takes the run over holds a new lease with a new token, so
 /// it is not blocked; other processes are covered by the lease.
 struct StepClaim {
@@ -50,6 +51,35 @@ impl Drop for StepClaim {
 /// The longest wait before a done, failed or waiting run that still owes
 /// a cost is picked up again to record it, in milliseconds.
 const MAX_OWED_RETRY_MS: i64 = 300_000;
+
+/// The most characters of a panic message a failed job records.
+const PANIC_TEXT_MAX: usize = 500;
+
+/// Reads the message of a task's panic `payload`. Output: the `&str` or
+/// `String` it carries without control characters, a NUL byte among them,
+/// which a text column refuses, cut to `PANIC_TEXT_MAX` characters, else
+/// `"step panicked"`.
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    let text = match payload.downcast::<String>() {
+        Ok(s) => *s,
+        Err(p) => match p.downcast::<&'static str>() {
+            Ok(s) => (*s).to_string(),
+            Err(_) => return "step panicked".into(),
+        },
+    };
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(PANIC_TEXT_MAX)
+        .collect();
+    if clean.is_empty() {
+        return "step panicked".into();
+    }
+    clean
+}
+
+/// The text a panicked job fails with when the store refuses its message.
+const PANIC_FIXED_TEXT: &str = "the step panicked";
 
 /// The wait before the next try to record what a done, failed or waiting
 /// run owes, after `tries` owing steps in a row, the step that ended it
@@ -79,11 +109,26 @@ fn owed_error(run: &GraphRun, tries: u32, base: Option<&str>) -> String {
     }
 }
 
-/// Paid tries in a row whose save failed before the job fails: each retry
-/// runs the unsaved branches again and pays again, while the run total
-/// never records it. Counted by the queue, so it holds across workers,
+/// Claims in a row that ended without the job ending, before a job that does
+/// not owe fails on its next claim instead of running again. The cap is
+/// deliberate: any claim that ends by lease expiry counts (a worker crash
+/// or shutdown mid-step, a `LeaseKeeper::start` error, a queue error after
+/// a good save, a lease lost to another worker), and each such claim may
+/// pay again while the run total never records it. After five in a row a run
+/// that does not owe fails on its sixth claim, never retried forever. A run
+/// that owes is bounded later, at `OWED_TRIES_MAX` more claims, so its debt
+/// can still be recorded. Counted by the queue, so it holds across workers,
 /// restarts and step mode.
 const PAID_STORE_FAILURES_MAX: u32 = 5;
+
+/// The text a job fails with when the store refuses its claim-cap message.
+const CLAIM_CAP_FIXED_TEXT: &str = "the job was claimed too many times without ending";
+
+/// The text a job fails with when the store refuses its saved-try message.
+const PAID_FIXED_TEXT: &str = "paid tries in a row could not be saved";
+
+/// The text a job fails with when the store refuses a step error message.
+const STEP_FIXED_TEXT: &str = "the step failed";
 
 /// What `process` did with one lease. `Stepped`: the run moved and was
 /// saved. `Unchanged`: it was waiting or final, nothing saved. `Lost`:
@@ -271,14 +316,22 @@ impl Runner {
     /// the step ends. While that task runs, another `process` on the same
     /// run and lease through any runner in this process steps
     /// nothing and returns `Lost`; `tick` counts it as lost and the job
-    /// stays with the running step. A panic in the step panics here.
+    /// stays with the running step. A panic in the step does not panic
+    /// here: the job is failed with the panic message (at most
+    /// `PANIC_TEXT_MAX` characters) and the error is returned, so one
+    /// poisoned job never stops the worker or runs again; the job is failed
+    /// even when the caller dropped this future. A spend hold the
+    /// ledger keeps in its store stays until the store expires it, so the
+    /// caps keep counting it; a hold kept only in process memory is kept
+    /// held, so caps on its keys count its bound until the process ends.
     ///
     /// # Errors
     ///
     /// Returns [`HostError::Store`] when the step task is cancelled by a
     /// runtime shutdown; that error reschedules nothing, so the job is
-    /// claimed again once its lease expires. Otherwise the errors named
-    /// above.
+    /// claimed again once its lease expires. Returns [`HostError::Store`]
+    /// naming the panic when the step panicked, after the job is failed.
+    /// Otherwise the errors named above.
     pub async fn process(&self, lease: &Lease) -> Result<Processed, HostError> {
         self.check_lease()?;
         let Some(claim) = StepClaim::try_take(lease) else {
@@ -287,19 +340,63 @@ impl Runner {
         let runner = self.clone();
         let lease = lease.clone();
         let scope = troupekit_trace::current();
-        let task = async move {
+        let step = {
+            let runner = runner.clone();
+            let lease = lease.clone();
+            let task = async move { runner.process_traced(&lease).await };
+            match scope {
+                Some(scope) => tokio::spawn(scope.in_scope(task)),
+                None => tokio::spawn(task),
+            }
+        };
+        let supervisor = tokio::spawn(async move {
             let _claim = claim;
-            runner.process_traced(&lease).await
-        };
-        let handle = match scope {
-            Some(scope) => tokio::spawn(scope.in_scope(task)),
-            None => tokio::spawn(task),
-        };
-        match handle.await {
+            runner.supervise(step, &lease).await
+        });
+        match supervisor.await {
             Ok(result) => result,
-            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
             Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
         }
+    }
+
+    /// Awaits the step task and, when it panicked, fails its job. It runs
+    /// on its own task, so a caller that drops `process` after the step
+    /// started still gets the panicked job failed.
+    async fn supervise(
+        &self,
+        step: tokio::task::JoinHandle<Result<Processed, HostError>>,
+        lease: &Lease,
+    ) -> Result<Processed, HostError> {
+        match step.await {
+            Ok(result) => result,
+            Err(e) if e.is_panic() => {
+                let mut text = format!("the step panicked: {}", panic_text(e.into_panic()));
+                if let Some(owed) = self.name_debt(lease.run_id, &text).await {
+                    text = owed;
+                }
+                match self.fail_job(lease, &text, PANIC_FIXED_TEXT).await {
+                    Ok(()) => Err(CoreError::Store(text).into()),
+                    Err(e) => Err(e.into()),
+                }
+            }
+            Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
+        }
+    }
+
+    /// Names the debt of a panicked job's run on its own task, so a panic
+    /// while reading the checkpoint is contained. Returns `None` when the
+    /// run owes nothing, cannot be restored or the task panicked.
+    async fn name_debt(&self, run_id: RunId, base: &str) -> Option<String> {
+        let checkpoints = self.checkpoints.clone();
+        let base = base.to_owned();
+        tokio::spawn(async move {
+            let run = GraphRun::restore(checkpoints.as_ref(), run_id).await.ok()?;
+            run.owes()
+                .then(|| owed_error(&run, run.owed_tries(), Some(&base)))
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     async fn process_traced(&self, lease: &Lease) -> Result<Processed, HostError> {
@@ -317,6 +414,10 @@ impl Runner {
         result
     }
 
+    /// One claim of a job. A claim past `PAID_STORE_FAILURES_MAX` fails the
+    /// job without stepping, because every claim that ended by lease expiry
+    /// counts and may have paid again; a run that owes gets
+    /// `OWED_TRIES_MAX` more claims, then fails naming its debt.
     async fn process_leased(&self, lease: &Lease) -> Result<Processed, HostError> {
         if !self.queue.renews() {
             let error = match self.queue.renew(lease, self.lease_ms).await {
@@ -351,6 +452,25 @@ impl Runner {
         };
         let before = run.steps();
         let owed = run.owes();
+        let claims_max = if owed {
+            PAID_STORE_FAILURES_MAX + OWED_TRIES_MAX
+        } else {
+            PAID_STORE_FAILURES_MAX
+        };
+        if lease.attempts > claims_max {
+            let base = format!(
+                "the job was claimed {} times without ending; it is not run again",
+                lease.attempts
+            );
+            let error = if owed {
+                let tries = lease.attempts - PAID_STORE_FAILURES_MAX + 1;
+                owed_error(&run, tries, Some(&base))
+            } else {
+                base
+            };
+            self.fail_job(lease, &error, CLAIM_CAP_FIXED_TEXT).await?;
+            return Err(CoreError::Store(error).into());
+        }
         let stepped = if run.over_time() {
             let limit_ms = run
                 .time_limit_ms()
@@ -478,12 +598,31 @@ impl Runner {
             }
             let base = format!("{e} ({tries} paid tries in a row could not be saved)");
             let error = owed_error(run, owed_tries, Some(&base));
-            let _ = self.queue.fail(lease, &error).await;
-            return e.into();
+            return match self.fail_job(lease, &error, PAID_FIXED_TEXT).await {
+                Ok(()) => e.into(),
+                Err(failed) => failed.into(),
+            };
         }
         let error = format!("{e} ({tries} paid tries in a row could not be saved)");
-        let _ = self.queue.fail(lease, &error).await;
-        e.into()
+        match self.fail_job(lease, &error, PAID_FIXED_TEXT).await {
+            Ok(()) => e.into(),
+            Err(failed) => failed.into(),
+        }
+    }
+
+    /// Fails the job on `lease` with `text`, else with `fixed` when the
+    /// store refuses `text`. Output: `Ok` once either is recorded, else the
+    /// store error naming `text`, both refusals.
+    async fn fail_job(&self, lease: &Lease, text: &str, fixed: &str) -> Result<(), CoreError> {
+        let Err(first) = self.queue.fail(lease, text).await else {
+            return Ok(());
+        };
+        match self.queue.fail(lease, fixed).await {
+            Ok(()) => Ok(()),
+            Err(second) => Err(CoreError::Store(format!(
+                "{text}; the job could not be failed: {first}; nor with the fixed text: {second}"
+            ))),
+        }
     }
 
     /// Queues the outcome of a failed step or store call `e` on `lease`: a
@@ -497,8 +636,8 @@ impl Runner {
                 .queue
                 .reschedule(lease, self.now() + STORE_RETRY_MS)
                 .await;
-        } else {
-            let _ = self.queue.fail(lease, &e.to_string()).await;
+        } else if let Err(failed) = self.fail_job(lease, &e.to_string(), STEP_FIXED_TEXT).await {
+            return failed.into();
         }
         e.into()
     }

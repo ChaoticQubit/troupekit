@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -135,7 +136,10 @@ pub struct InMemoryLedger {
     totals: Mutex<HashMap<String, Usage>>,
     ops: Mutex<Ops>,
     clock: Arc<dyn Clock>,
+    id: u64,
 }
+
+static NEXT_LEDGER_ID: AtomicU64 = AtomicU64::new(0);
 
 impl Default for InMemoryLedger {
     fn default() -> Self {
@@ -156,6 +160,7 @@ impl InMemoryLedger {
             totals: Mutex::default(),
             ops: Mutex::default(),
             clock,
+            id: NEXT_LEDGER_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -184,6 +189,10 @@ fn add_total(name: &str, total: u64, more: u64) -> Result<u64, CoreError> {
 
 #[async_trait]
 impl UsageLedger for InMemoryLedger {
+    fn instance_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         Ok(self.usage(key).cost_usd_micros)
     }
@@ -273,14 +282,14 @@ pub fn estimate_calls(req: &CompletionRequest, price: &Price, extra: u32) -> u64
     total
 }
 
-static TURNS: Mutex<BTreeMap<usize, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+static TURNS: Mutex<BTreeMap<LedgerKey, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
 /// One admission's turn on one ledger: it waits for and then holds that
 /// ledger's admission lock, so admissions on other ledgers never queue
 /// behind it. Dropping it, also while still waiting, removes the lock
 /// from the table once no other admission holds or waits for it.
 pub(crate) struct Turn {
-    id: usize,
+    id: LedgerKey,
     lock: Arc<tokio::sync::Mutex<()>>,
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
 }
@@ -288,7 +297,7 @@ pub(crate) struct Turn {
 impl Turn {
     /// Waits for the admission lock of the ledger `id` and returns the held
     /// turn.
-    async fn take(id: usize) -> Turn {
+    async fn take(id: LedgerKey) -> Turn {
         let lock = TURNS
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -320,7 +329,7 @@ impl Drop for Turn {
         }
     }
 }
-static RESERVED: Mutex<BTreeMap<(usize, String), u64>> = Mutex::new(BTreeMap::new());
+static RESERVED: Mutex<BTreeMap<(LedgerKey, String), u64>> = Mutex::new(BTreeMap::new());
 
 /// The cost estimate of one admitted call, held against the scope and
 /// user totals of its ledger from admission until the call's cost is
@@ -334,7 +343,7 @@ static RESERVED: Mutex<BTreeMap<(usize, String), u64>> = Mutex::new(BTreeMap::ne
 #[must_use = "dropping the reservation releases it before the call is recorded"]
 #[derive(Debug)]
 pub(crate) struct Reservation {
-    slots: Vec<(usize, String)>,
+    slots: Vec<(LedgerKey, String)>,
     amount: u64,
     stored: Option<u64>,
 }
@@ -407,7 +416,19 @@ impl HandedRoom {
 impl Drop for Reservation {
     /// Subtracts the amount from every key it holds and removes a key
     /// whose reservations reach zero.
+    ///
+    /// # Panics
+    ///
+    /// Never panics itself. While the thread unwinds from a panic, the
+    /// call this hold covered may have been paid and not yet recorded, and
+    /// the drop cannot record it, since a ledger records asynchronously. So
+    /// the drop keeps the hold, and every cap on its keys keeps counting the
+    /// full bound as spent, for the life of the process. A store hold is
+    /// unaffected: it lasts until the store expires it.
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
         let mut table = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
         for slot in &self.slots {
             let held = table.get_mut(slot).expect("a held slot is in the table");
@@ -423,15 +444,27 @@ impl Drop for Reservation {
     }
 }
 
-/// Returns the table identity of `ledger`: its address, stable while any
-/// run holds it.
-fn ledger_id(ledger: &dyn UsageLedger) -> usize {
-    std::ptr::from_ref(ledger).cast::<()>() as usize
+/// The table identity of a ledger: its own `instance_id`, or its address
+/// when it has none. The two never share a space, so no `u64` id can meet
+/// an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum LedgerKey {
+    Instance(u64),
+    Addr(usize),
+}
+
+/// Returns the table identity of `ledger`: its `instance_id` when it has
+/// one, else its address, stable while any run holds it.
+fn ledger_id(ledger: &dyn UsageLedger) -> LedgerKey {
+    match ledger.instance_id() {
+        Some(n) => LedgerKey::Instance(n),
+        None => LedgerKey::Addr(std::ptr::from_ref(ledger).cast::<()>() as usize),
+    }
 }
 
 /// Returns the sum of the in-flight reservations on `key` of the ledger
 /// `id`.
-fn reserved(id: usize, key: &str) -> u64 {
+fn reserved(id: LedgerKey, key: &str) -> u64 {
     RESERVED
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -544,7 +577,7 @@ pub(crate) async fn admit(
 async fn in_turn<T>(
     limits: &Limits,
     ledger: &dyn UsageLedger,
-    id: usize,
+    id: LedgerKey,
     work: impl Future<Output = Result<T, CoreError>>,
 ) -> Result<T, CoreError> {
     let periodic = limits.scope.is_some() || limits.user.is_some();
@@ -579,7 +612,7 @@ async fn admit_in_turn(
     run_spent: u64,
     estimate: u64,
     ledger: &dyn UsageLedger,
-    id: usize,
+    id: LedgerKey,
 ) -> Result<Result<Reservation, &'static str>, CoreError> {
     if let Some(layer) = flat_crossed(limits, price, run_spent, estimate) {
         return Ok(Err(layer));
@@ -640,7 +673,7 @@ async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> 
 /// ledger `id`. A zero estimate holds nothing and takes no slot, so its
 /// release never looks for a key another release already removed.
 /// Returns the reservation that gives it back.
-fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
+fn reserve(limits: &Limits, id: LedgerKey, estimate: u64) -> Reservation {
     if estimate == 0 {
         return Reservation {
             slots: Vec::new(),
@@ -648,7 +681,7 @@ fn reserve(limits: &Limits, id: usize, estimate: u64) -> Reservation {
             stored: None,
         };
     }
-    let mut slots: Vec<(usize, String)> = [&limits.scope, &limits.user]
+    let mut slots: Vec<(LedgerKey, String)> = [&limits.scope, &limits.user]
         .into_iter()
         .flatten()
         .map(|l| (id, l.key.clone()))
@@ -674,7 +707,7 @@ async fn crossed(
     run_spent: u64,
     estimate: u64,
     ledger: &dyn UsageLedger,
-    id: usize,
+    id: LedgerKey,
 ) -> Result<Option<&'static str>, CoreError> {
     if let Some(layer) = flat_crossed(limits, price, run_spent, estimate) {
         return Ok(Some(layer));
@@ -720,7 +753,7 @@ async fn period_crossed(
     limits: &Limits,
     estimate: u64,
     ledger: &dyn UsageLedger,
-    id: usize,
+    id: LedgerKey,
 ) -> Result<Option<&'static str>, CoreError> {
     let mut first_held = None;
     for (name, held_name, limit) in [
@@ -1119,6 +1152,112 @@ mod tests {
             &ledger,
         ));
         assert!(admitted.unwrap().is_ok());
+    }
+
+    struct FixedId {
+        inner: InMemoryLedger,
+        id: Option<u64>,
+    }
+
+    #[async_trait]
+    impl UsageLedger for FixedId {
+        fn instance_id(&self) -> Option<u64> {
+            self.id
+        }
+
+        async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+            self.inner.period_total(key).await
+        }
+
+        async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+            self.inner.record(key, usage).await
+        }
+    }
+
+    #[tokio::test]
+    async fn every_ledger_instance_id_admits_and_keeps_its_panic_holds() {
+        for (n, id) in [Some(u64::MAX), Some(u64::MAX / 2), Some(3), None]
+            .into_iter()
+            .enumerate()
+        {
+            let ledger = FixedId {
+                inner: InMemoryLedger::default(),
+                id,
+            };
+            let key = format!("goal:wide{n}");
+            let limits = capped(&key, 150);
+            let held = admit(&limits, &PRICE, 0, 100, &ledger)
+                .await
+                .unwrap()
+                .unwrap();
+            let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                let _held = held;
+                panic!("the step panicked after the paid call");
+            }));
+            assert!(unwound.is_err());
+            assert_eq!(reserved(ledger_id(&ledger), &key), 100);
+            assert_eq!(
+                check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
+                Some("scope_held")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reservation_dropped_in_a_panic_keeps_its_bound_counted() {
+        let ledger = InMemoryLedger::default();
+        let limits = capped("goal:panic", 150);
+        let held = admit(&limits, &PRICE, 0, 100, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = held;
+            panic!("the step panicked after the paid call");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(reserved(ledger_id(&ledger), "goal:panic"), 100);
+        assert_eq!(
+            check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope_held")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_panic_kept_hold_never_shows_on_a_later_ledger_at_its_address() {
+        let limits = capped("goal:reuse", 150);
+        let first = Box::new(InMemoryLedger::default());
+        let held = admit(&limits, &PRICE, 0, 100, &*first)
+            .await
+            .unwrap()
+            .unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = held;
+            panic!("the step panicked after the paid call");
+        }));
+        assert!(unwound.is_err());
+        let first_id = ledger_id(&*first);
+        drop(first);
+        let mut seen = std::collections::BTreeSet::from([first_id]);
+        for _ in 0..64 {
+            let next = Box::new(InMemoryLedger::default());
+            let id = ledger_id(&*next);
+            assert!(seen.insert(id), "a ledger id is never reused");
+            assert_eq!(reserved(id, "goal:reuse"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reservation_dropped_without_a_panic_still_releases() {
+        let ledger = InMemoryLedger::default();
+        let limits = capped("goal:calm", 150);
+        let held = admit(&limits, &PRICE, 0, 100, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reserved(ledger_id(&ledger), "goal:calm"), 100);
+        drop(held);
+        assert_eq!(reserved(ledger_id(&ledger), "goal:calm"), 0);
     }
 
     #[tokio::test]
@@ -1950,7 +2089,7 @@ mod tests {
             }),
             ..Limits::default()
         };
-        let id = 0x5911_7001;
+        let id = LedgerKey::Instance(0x5911_7001);
         let mut r = reserve(&limits, id, 7);
         assert_eq!(reserved(id, "split:scope"), 7);
         assert_eq!(reserved(id, "split:user"), 7);
