@@ -1141,12 +1141,12 @@ fn insert_hold(tx: &Transaction<'_>, amount: i64, expires_at_ms: i64) -> Result<
 }
 
 /// Returns the keys hold `id` still holds, empty when the hold is unknown,
-/// expired or released at `now_ms`. Output: the keys, or a store error.
+/// expired or released at `now_ms`, or is a debt hold (expiry `i64::MAX`). Output: the keys, or a store error.
 fn live_hold_keys(conn: &Connection, id: i64, now_ms: i64) -> Result<Vec<String>, CoreError> {
     let mut stmt = conn
         .prepare(
             "SELECT k.ledger_key FROM usage_hold_key k JOIN usage_hold h ON h.id = k.hold \
-             WHERE k.hold = ?1 AND h.expires_at_ms > ?2",
+             WHERE k.hold = ?1 AND h.expires_at_ms > ?2 AND h.expires_at_ms < 9223372036854775807",
         )
         .map_err(db)?;
     let rows = stmt

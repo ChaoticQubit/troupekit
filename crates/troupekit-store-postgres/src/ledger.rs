@@ -550,7 +550,8 @@ impl UsageLedger for PgStore {
         let live = tx
             .query_typed(
                 &format!(
-                    "SELECT 1 FROM {s}.usage_hold WHERE id = $1 AND expires_at_ms > $2 FOR UPDATE"
+                    "SELECT 1 FROM {s}.usage_hold WHERE id = $1 AND expires_at_ms > $2 \
+                     AND expires_at_ms < 9223372036854775807 FOR UPDATE"
                 ),
                 &[(&id, INT8), (&now, INT8)],
             )
