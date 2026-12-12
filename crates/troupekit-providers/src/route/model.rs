@@ -623,7 +623,8 @@ impl RoutedModel {
 
     /// Parks `usage` before any await, so a cancelled call never drops it:
     /// spend above zero with `held`'s ledger hold under the hold's day key,
-    /// else, or when that hold id is already parked, under today's key.
+    /// else under the day key `held` was admitted and reserved under, or
+    /// today's key when it holds none.
     /// Then writes it in its own task under the admission lock; a cost-0
     /// charge releases its hold, unless that id is parked, whose write ends it.
     async fn charge(&self, usage: Usage, mut held: Reservation<'_>) {
@@ -643,7 +644,13 @@ impl RoutedModel {
                 Some((id, key)) if cost > 0 && !parked => {
                     owed.held.push((*id, key.clone(), usage));
                 }
-                _ => *owed.loose.entry(self.day_key()).or_default() += usage,
+                _ => {
+                    let key = match held.slot.as_str() {
+                        "" => self.day_key(),
+                        admitted => admitted.to_string(),
+                    };
+                    *owed.loose.entry(key).or_default() += usage;
+                }
             }
             owed.check();
             cost == 0 && !parked

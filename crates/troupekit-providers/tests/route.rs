@@ -3677,3 +3677,61 @@ async fn two_routes_on_one_ledger_share_one_cloud_cap() {
     );
     assert_eq!(gate_b.calls.load(Ordering::SeqCst), 0);
 }
+
+#[derive(Default)]
+struct KeyedPlainLedger(Mutex<std::collections::HashMap<String, u64>>);
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for KeyedPlainLedger {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.0.lock().unwrap().get(key).copied().unwrap_or(0))
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        *self.0.lock().unwrap().entry(key.to_string()).or_default() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_call_across_midnight_is_recorded_under_the_day_it_was_admitted() {
+    const DAY: i64 = 86_400_000;
+    let day = 20_800_i64;
+    let ledger = Arc::new(KeyedPlainLedger::default());
+    let clock = Arc::new(FixedClock::new((day + 1) * DAY - 1_000));
+    let cloud = GatedCloud::costing(0);
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud.clone(), price(0, 100_000_000_000))
+        .ledger(ledger.clone())
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let r0 = req();
+    let first = model.complete(&r0);
+    let second = async {
+        cloud.entered.notified().await;
+        clock.advance(2_000);
+        let r = req();
+        let out = model.complete(&r).await.unwrap();
+        cloud.release.notify_one();
+        out
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    assert_eq!(text(&second), "cloud");
+    let key = |d: i64| format!("route/office/remote/{d}");
+    let total = |d: i64| ledger.0.lock().unwrap().get(&key(d)).copied().unwrap_or(0);
+    let today = total(day + 1);
+    let yesterday = total(day);
+    assert_eq!(today, 1_000_000, "today's spend counts only today's call");
+    assert_eq!(
+        yesterday, 1_000_000,
+        "the first call is under its admission day"
+    );
+}
