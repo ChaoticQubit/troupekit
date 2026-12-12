@@ -825,9 +825,15 @@ impl CheckpointStore for Sharded {
 
     /// Records `child` under the owner of `parent` in a directory, so the
     /// derived run's first write lands on the parent's shard. It refuses
-    /// a child that already names another owner, including the default
-    /// shard. Under `Router::Hash` it does nothing.
-    async fn adopt_child(&self, parent: RunId, child: RunId) -> Result<(), CoreError> {
+    /// a child that is not `RunId::derived(parent, key)`, and a child that
+    /// already names another owner, including the default shard. Under
+    /// `Router::Hash` it checks the derivation and does nothing more.
+    async fn adopt_child(&self, parent: RunId, key: &str, child: RunId) -> Result<(), CoreError> {
+        if child != RunId::derived(parent, key) {
+            return Err(CoreError::Store(format!(
+                "run {child} is not derived from run {parent} with key `{key}`"
+            )));
+        }
         if !matches!(self.inner.route, Route::Directory { .. }) {
             return Ok(());
         }

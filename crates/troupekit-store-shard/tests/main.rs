@@ -807,7 +807,7 @@ async fn a_tenant_view_places_every_run_it_writes_on_the_tenant_shard() {
     let member = RunId::derived(run, "call-1");
     assert!(view.latest(member).await.unwrap().is_none());
     assert!(view.save(cp(member, 0)).await.is_err());
-    view.adopt_child(run, member).await.unwrap();
+    view.adopt_child(run, "call-1", member).await.unwrap();
     view.save(cp(member, 0)).await.unwrap();
     assert!(
         acme.latest(member).await.unwrap().is_some(),
@@ -1085,8 +1085,14 @@ async fn adopting_a_derived_child_puts_it_on_the_parent_tenant_shard() {
         let parent = RunId::new();
         view.save(cp(parent, 0)).await.unwrap();
         let child = RunId::derived(parent, "f:child:0");
-        d.store.adopt_child(parent, child).await.unwrap();
-        d.store.adopt_child(parent, child).await.unwrap();
+        d.store
+            .adopt_child(parent, "f:child:0", child)
+            .await
+            .unwrap();
+        d.store
+            .adopt_child(parent, "f:child:0", child)
+            .await
+            .unwrap();
         d.store.save(cp(child, 0)).await.unwrap();
         assert!(holds(&d.a, child).await, "strict={strict}");
         assert!(!holds(&d.main, child).await, "strict={strict}");
@@ -1113,14 +1119,14 @@ async fn a_tenant_cannot_claim_a_derived_run_before_its_parent_adopts_it() {
             "strict={strict}"
         );
         assert!(
-            vb.adopt_child(parent, child).await.is_err(),
+            vb.adopt_child(parent, "f:child:0", child).await.is_err(),
             "strict={strict}"
         );
         assert!(
             va.save(cp(child, 0)).await.is_err(),
             "a view saves a derived run only once adopted"
         );
-        va.adopt_child(parent, child).await.unwrap();
+        va.adopt_child(parent, "f:child:0", child).await.unwrap();
         va.save(cp(child, 0)).await.unwrap();
         assert!(holds(&d.a, child).await, "strict={strict}");
         assert!(!holds(&d.b, child).await, "strict={strict}");
@@ -1141,10 +1147,49 @@ async fn adopting_refuses_a_child_that_belongs_to_another_owner() {
         .unwrap();
     let squatted = RunId::derived(parent, "f:child:0");
     d.store.assign(squatted, "b").await.unwrap();
-    assert!(d.store.adopt_child(parent, squatted).await.is_err());
+    assert!(
+        d.store
+            .adopt_child(parent, "f:child:0", squatted)
+            .await
+            .is_err()
+    );
     let on_default = RunId::derived(parent, "f:child:1");
     d.store.save(cp(on_default, 0)).await.unwrap();
     assert!(holds(&d.main, on_default).await);
-    assert!(d.store.adopt_child(parent, on_default).await.is_err());
+    assert!(
+        d.store
+            .adopt_child(parent, "f:child:1", on_default)
+            .await
+            .is_err()
+    );
     assert!(!holds(&d.a, on_default).await);
+}
+
+#[tokio::test]
+async fn a_tenant_cannot_adopt_another_tenants_child_under_its_own_parent() {
+    for strict in [false, true] {
+        let d = dir(strict).await;
+        let (va, vb) = (d.store.tenant("a").unwrap(), d.store.tenant("b").unwrap());
+        let (parent_a, parent_b) = (RunId::new(), RunId::new());
+        va.save(cp(parent_a, 0)).await.unwrap();
+        vb.save(cp(parent_b, 0)).await.unwrap();
+        let child = RunId::derived(parent_a, "f:child:0");
+        assert!(
+            vb.adopt_child(parent_b, "f:child:0", child).await.is_err(),
+            "strict={strict}"
+        );
+        assert!(
+            d.store
+                .adopt_child(parent_b, "f:child:0", child)
+                .await
+                .is_err(),
+            "strict={strict}"
+        );
+        va.adopt_child(parent_a, "f:child:0", child).await.unwrap();
+        va.save(cp(child, 0)).await.unwrap();
+        va.save(cp(child, 1)).await.unwrap();
+        assert!(holds(&d.a, child).await, "strict={strict}");
+        assert!(!holds(&d.b, child).await, "strict={strict}");
+        assert!(vb.latest(child).await.unwrap().is_none());
+    }
 }

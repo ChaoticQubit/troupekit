@@ -316,7 +316,35 @@ struct MadeChild {
 /// Returns the run id of the child that run `parent` makes at subflow
 /// node `node` with child count `nth`.
 fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
-    RunId::derived(parent, &format!("{node}:child:{nth}"))
+    RunId::derived(parent, &child_key(node, nth))
+}
+
+/// Returns the key `child` was derived from run `parent` with: the key it
+/// kept, else the one its node and a child count below `children` give.
+/// Returns `Checkpoint` for a child no key of `parent` derives.
+fn child_key_of(
+    parent: RunId,
+    children: u64,
+    node: &str,
+    child: &GraphRun,
+) -> Result<String, GraphError> {
+    if let Some(key) = &child.key {
+        return Ok(key.clone());
+    }
+    (0..children)
+        .map(|nth| child_key(node, nth))
+        .find(|key| RunId::derived(parent, key) == child.run_id)
+        .ok_or_else(|| {
+            GraphError::Checkpoint(format!(
+                "child run {} has no key derived from run {parent}",
+                child.run_id
+            ))
+        })
+}
+
+/// Returns the key `child_id` derives the child id with.
+fn child_key(node: &str, nth: u64) -> String {
+    format!("{node}:child:{nth}")
 }
 
 /// Returns the run id of the agent run that run `parent` makes at agent
@@ -558,6 +586,8 @@ pub struct GraphRun {
     children: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     agents: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
     #[serde(skip)]
     marks: Option<Marks>,
     #[serde(skip)]
@@ -822,6 +852,7 @@ impl GraphRun {
             recovered: Vec::new(),
             children: 0,
             agents: 0,
+            key: None,
         })
     }
 
@@ -1308,6 +1339,7 @@ impl GraphRun {
 
     fn rekey(&mut self, run_id: RunId) -> Result<(), GraphError> {
         self.run_id = run_id;
+        self.key = None;
         self.steps = 0;
         self.seq = 0;
         self.parent = None;
@@ -1326,7 +1358,10 @@ impl GraphRun {
             b.call = None;
             match &mut b.at {
                 At::Agent { run, .. } => **run = run.fork(),
-                At::Flow { run } => run.rekey(RunId::derived(run_id, &format!("fork:{i}")))?,
+                At::Flow { run } => {
+                    run.rekey(RunId::derived(run_id, &format!("fork:{i}")))?;
+                    run.key = Some(format!("fork:{i}"));
+                }
                 _ => {}
             }
         }
@@ -2092,8 +2127,9 @@ impl GraphRun {
         Box::pin(async move {
             for b in &self.branches {
                 if let At::Flow { run: child } = &b.at {
+                    let key = child_key_of(self.run_id, self.children, &b.node, child)?;
                     store
-                        .adopt_child(self.run_id, child.run_id)
+                        .adopt_child(self.run_id, &key, child.run_id)
                         .await
                         .map_err(GraphError::Store)?;
                     child.adopt_children(store).await?;
@@ -2117,8 +2153,9 @@ impl GraphRun {
                 let At::Flow { run: child } = &mut b.at else {
                     continue;
                 };
+                let key = child_key_of(self.run_id, self.children, &b.node, child)?;
                 store
-                    .adopt_child(self.run_id, child.run_id)
+                    .adopt_child(self.run_id, &key, child.run_id)
                     .await
                     .map_err(GraphError::Store)?;
                 mark_child(child, &b.node, store, false).await?;
@@ -4034,6 +4071,7 @@ impl GraphRun {
                         .await
                         .map_err(|e| fail(e.to_string()))?;
                     child.run_id = child_id(self.run_id, &node.id, self.children);
+                    child.key = Some(child_key(&node.id, self.children));
                     self.children = self
                         .children
                         .checked_add(1)

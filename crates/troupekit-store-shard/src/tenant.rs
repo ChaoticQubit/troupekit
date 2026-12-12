@@ -195,12 +195,17 @@ impl CheckpointStore for TenantView {
         self.store.drop_branch_writes(run_id, below).await
     }
 
-    async fn adopt_child(&self, parent: RunId, child: RunId) -> Result<(), CoreError> {
+    async fn adopt_child(&self, parent: RunId, key: &str, child: RunId) -> Result<(), CoreError> {
+        if child != RunId::derived(parent, key) {
+            return Err(CoreError::Store(format!(
+                "run {child} is not derived from run {parent} with key `{key}`"
+            )));
+        }
         self.own(parent).await?;
         match self.tenancy(child).await? {
             Some(true) => Ok(()),
             Some(false) => Err(self.foreign(child)),
-            None => self.store.adopt_child(parent, child).await,
+            None => self.store.adopt_child(parent, key, child).await,
         }
     }
 
