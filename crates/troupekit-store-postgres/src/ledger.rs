@@ -486,6 +486,56 @@ impl UsageLedger for PgStore {
         self.release_hold(id).await
     }
 
+    /// Locks the hold row, reads the keys it still holds and ends it, all
+    /// in one transaction, only when it is live and every key passes
+    /// `scope`. `record_held` takes the same row lock before it deletes a
+    /// key row, so the keys cannot change between the check and the end.
+    async fn release_within(
+        &self,
+        id: u64,
+        scope: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<bool, CoreError> {
+        let Ok(id) = i64::try_from(id) else {
+            return Ok(false);
+        };
+        let s = self.schema();
+        let mut client = self.client().await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
+        let now = self.now_in(&tx).await?;
+        let live = tx
+            .query_typed(
+                &format!(
+                    "SELECT 1 FROM {s}.usage_hold WHERE id = $1 AND expires_at_ms > $2 FOR UPDATE"
+                ),
+                &[(&id, INT8), (&now, INT8)],
+            )
+            .await
+            .map_err(pg)?;
+        assert!(live.len() <= 1, "a hold id names one hold");
+        if live.is_empty() {
+            return Ok(false);
+        }
+        let rows = tx
+            .query_typed(
+                &format!("SELECT ledger_key FROM {s}.usage_hold_key WHERE hold = $1"),
+                &[(&id, INT8)],
+            )
+            .await
+            .map_err(pg)?;
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in &rows {
+            keys.push(row.try_get::<_, String>(0).map_err(pg)?);
+        }
+        if keys.is_empty() || !keys.iter().all(|key| scope(key.as_str())) {
+            return Ok(false);
+        }
+        end_hold(&tx, s, id, now).await?;
+        tx.commit().await.map_err(pg)?;
+        Ok(true)
+    }
+
     /// Writes the debt as a hold row that expires at `i64::MAX`, so the
     /// expiry sweep never deletes it and every host counts it.
     async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
