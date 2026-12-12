@@ -611,7 +611,7 @@ impl Tool for AgentTool {
             (&self.settings.store, ctx.run_id, &ctx.idempotency_key)
         {
             store
-                .adopt_child(parent, key, member)
+                .adopt_child(parent, Some(key), member)
                 .await
                 .map_err(|e| ToolError::Failed(e.to_string()))?;
         }

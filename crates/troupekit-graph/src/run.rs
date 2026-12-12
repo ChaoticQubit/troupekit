@@ -2132,8 +2132,9 @@ impl GraphRun {
     /// their children, to the owner of its parent in `store` before its
     /// first read or write, so a derived id never lands on a shard its
     /// parent does not live on. Each is bound from the key its branch kept.
-    /// An agent branch without a key and with a random (version 7) run id
-    /// comes from a checkpoint written before 0.5 when its run id is random. Returns
+    /// An agent branch without a key comes from a checkpoint written before
+    /// 0.5; the store binds its run id with no key, since the id's bytes are
+    /// the tenant's data and only the store knows who owns a run. Returns
     /// the store error, or `GraphError::Checkpoint` for a flow child that
     /// kept no key and for an agent run with a derived id that kept none.
     fn adopt_children<'a>(
@@ -2146,7 +2147,7 @@ impl GraphRun {
                 match &b.at {
                     At::Flow { run: child } => {
                         store
-                            .adopt_child(self.run_id, child_key_of(child)?, child.run_id)
+                            .adopt_child(self.run_id, Some(child_key_of(child)?), child.run_id)
                             .await
                             .map_err(GraphError::Store)?;
                         child.adopt_children(store).await?;
@@ -2157,7 +2158,7 @@ impl GraphRun {
                         ..
                     } => {
                         store
-                            .adopt_child(self.run_id, key, run.run_id())
+                            .adopt_child(self.run_id, Some(key), run.run_id())
                             .await
                             .map_err(GraphError::Store)?;
                     }
@@ -2167,6 +2168,12 @@ impl GraphRun {
                             run.run_id(),
                             self.run_id
                         )));
+                    }
+                    At::Agent { run, key: None, .. } => {
+                        store
+                            .adopt_child(self.run_id, None, run.run_id())
+                            .await
+                            .map_err(GraphError::Store)?;
                     }
                     _ => {}
                 }
@@ -2190,7 +2197,7 @@ impl GraphRun {
                     continue;
                 };
                 store
-                    .adopt_child(self.run_id, child_key_of(child)?, child.run_id)
+                    .adopt_child(self.run_id, Some(child_key_of(child)?), child.run_id)
                     .await
                     .map_err(GraphError::Store)?;
                 mark_child(child, &b.node, store, false).await?;

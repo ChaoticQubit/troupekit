@@ -1,4 +1,4 @@
-use crate::{Sharded, TENANT_PREFIX, check_name};
+use crate::{Sharded, TENANT_PREFIX, check_name, is_derived};
 use async_trait::async_trait;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -7,8 +7,6 @@ use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, JobState, Lease,
     MemoryLog,
 };
-
-const DERIVED_VERSION: u8 = 8;
 
 /// One tenant's side of a `Router::Directory` store. Every run saved
 /// through it is assigned to the tenant at its first write, so runs the
@@ -93,7 +91,7 @@ impl TenantView {
         match self.tenancy(run_id).await? {
             Some(true) => {}
             Some(false) => return Err(self.foreign(run_id)),
-            None if run_id.to_bytes()[6] >> 4 == DERIVED_VERSION => {
+            None if is_derived(run_id) => {
                 return Err(CoreError::Store(format!(
                     "run {run_id} is derived from another run: only `adopt_child` binds it to tenant `{}`",
                     self.tenant
@@ -195,8 +193,13 @@ impl CheckpointStore for TenantView {
         self.store.drop_branch_writes(run_id, below).await
     }
 
-    async fn adopt_child(&self, parent: RunId, key: &str, child: RunId) -> Result<(), CoreError> {
-        if child != RunId::derived(parent, key) {
+    async fn adopt_child(
+        &self,
+        parent: RunId,
+        key: Option<&str>,
+        child: RunId,
+    ) -> Result<(), CoreError> {
+        if let Some(key) = key.filter(|key| child != RunId::derived(parent, key)) {
             return Err(CoreError::Store(format!(
                 "run {child} is not derived from run {parent} with key `{key}`"
             )));

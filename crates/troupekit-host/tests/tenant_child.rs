@@ -43,7 +43,7 @@ impl troupekit_graph::GraphIo for KidIo {
 
 type Writes = Arc<std::sync::Mutex<Vec<(usize, RunId)>>>;
 
-struct Rec(usize, Arc<InMemCheckpoints>, Writes);
+struct Rec(usize, Arc<InMemCheckpoints>, Writes, Writes);
 
 #[async_trait::async_trait]
 impl CheckpointStore for Rec {
@@ -52,12 +52,15 @@ impl CheckpointStore for Rec {
         self.1.save(cp).await
     }
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        self.3.lock().unwrap().push((self.0, run_id));
         self.1.latest(run_id).await
     }
     async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        self.3.lock().unwrap().push((self.0, run_id));
         self.1.history(run_id).await
     }
     async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        self.3.lock().unwrap().push((self.0, run_id));
         self.1.at(run_id, step).await
     }
     async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
@@ -73,6 +76,7 @@ impl CheckpointStore for Rec {
         self.1.save_branch(run_id, step, write).await
     }
     async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        self.3.lock().unwrap().push((self.0, run_id));
         self.1.branch_writes(run_id, step).await
     }
     async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
@@ -88,6 +92,7 @@ impl CheckpointStore for Rec {
 
 struct Env {
     writes: Writes,
+    reads: Writes,
     clock: Arc<troupekit_core::clock::FixedClock>,
     cps: Vec<Arc<InMemCheckpoints>>,
     sharded: Sharded,
@@ -113,11 +118,13 @@ async fn env(strict: bool) -> Env {
         .collect();
     let names = ["main", "a-db", "b-db"];
     let writes = Writes::default();
+    let reads = Writes::default();
     let shards = (0..3)
         .map(|i| {
             Shard::from_parts(
                 names[i],
-                Arc::new(Rec(i, cps[i].clone(), writes.clone())) as Arc<dyn CheckpointStore>,
+                Arc::new(Rec(i, cps[i].clone(), writes.clone(), reads.clone()))
+                    as Arc<dyn CheckpointStore>,
                 Arc::new(InMemMemory::default()),
                 Arc::new(InMemBlobs::default()),
                 Arc::new(InMemQueue::new(s.clock.clone())) as Arc<dyn JobQueue>,
@@ -133,6 +140,7 @@ async fn env(strict: bool) -> Env {
     let sharded = Sharded::open(shards, Router::Directory(dir)).await.unwrap();
     Env {
         writes,
+        reads,
         clock: s.clock.clone(),
         cps,
         sharded,
@@ -907,20 +915,303 @@ async fn a_keyless_agent_branch_through_a_tenant_view_is_refused_without_a_write
     let io = desk_io(&e, view.clone());
     let mut run = GraphRun::from_checkpoint(&bare).unwrap();
     let before = e.writes.lock().unwrap().len();
-    let mut refused = false;
-    for _ in 0..20 {
-        match run.step_durable(io.as_ref(), view.as_ref()).await.unwrap() {
-            troupekit_graph::GraphOutcome::Done(out) => {
-                let out = out["out"].to_string();
-                assert!(out.contains("not a run of tenant `a`"), "{out}");
-                refused = true;
-                break;
-            }
-            troupekit_graph::GraphOutcome::Continue => {}
-            other => panic!("{other:?}"),
-        }
-    }
-    assert!(refused, "an unadopted agent id must be refused");
+    let refused = run.step_durable(io.as_ref(), view.as_ref()).await;
+    assert!(
+        matches!(&refused, Err(troupekit_graph::GraphError::Store(m)) if m.to_string().contains("not a run of tenant `a`")),
+        "an unadopted agent id must be refused: {refused:?}"
+    );
     let writes = e.writes.lock().unwrap()[before..].to_vec();
     assert!(writes.iter().all(|(shard, _)| *shard == 1), "{writes:?}");
+}
+
+fn strip_keys(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(o) => {
+            if o.get("at").and_then(|x| x.as_str()) == Some("agent") {
+                o.remove("key");
+            }
+            o.values_mut().for_each(strip_keys);
+        }
+        serde_json::Value::Array(a) => a.iter_mut().for_each(strip_keys),
+        _ => {}
+    }
+}
+
+fn swap(v: &mut serde_json::Value, from: &str, to: &str) {
+    match v {
+        serde_json::Value::String(s) if s == from => *s = to.to_string(),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(|x| swap(x, from, to)),
+        serde_json::Value::Object(o) => o.values_mut().for_each(|x| swap(x, from, to)),
+        _ => {}
+    }
+}
+
+fn panic_text(p: Box<dyn std::any::Any + Send>) -> String {
+    p.downcast_ref::<String>()
+        .cloned()
+        .or_else(|| p.downcast_ref::<&str>().map(ToString::to_string))
+        .unwrap_or_else(|| "?".into())
+}
+
+async fn seed_b(e: &Env) -> RunId {
+    use troupekit_agent::{AgentTool, DelegateSettings, Persona, SimpleIo};
+    use troupekit_tools::{Tool, ToolContext};
+    let vb = e.view("b");
+    let xb = RunId::new();
+    vb.save(common_cp(xb)).await.unwrap();
+    let model = Arc::new(FnModel::new("fake/h", |_req| text_reply("B SECRET", 1)));
+    let io =
+        Arc::new(SimpleIo::new(ToolRegistry::new()).with_model("fake/h", model, common::PRICE));
+    let persona = Persona::parse("test/helper.toml", HELPER).unwrap();
+    let tool = AgentTool::new(
+        "helper",
+        "Asks.",
+        persona,
+        io,
+        DelegateSettings::default().with_store(vb.clone()),
+    )
+    .unwrap();
+    for s in 0..12u64 {
+        let ctx = ToolContext::for_call(xb, s, 0);
+        let out = tool.call(json!({"task": "b work"}), &ctx).await.unwrap();
+        assert!(out.content.contains("B SECRET"), "{}", out.content);
+    }
+    xb
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Field {
+    Top,
+    Agent,
+    FlowChild,
+    NestedAgent,
+    KeptAgent,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Value {
+    TenantBRun,
+    TenantBDerivedChild,
+    UntenantedOnDefault,
+    FreshRunId,
+}
+
+struct Outcome {
+    writes: Vec<(usize, RunId)>,
+    reads: Vec<(usize, RunId)>,
+    leaked: bool,
+    panic: Option<String>,
+}
+
+fn target_ready(field: Field, s: &serde_json::Value) -> bool {
+    let kind = |p: &str| s.pointer(p).and_then(|v| v.as_str()).map(str::to_string);
+    match field {
+        Field::Top | Field::Agent | Field::KeptAgent => {
+            kind("/branches/0/at/at").as_deref() == Some("agent")
+        }
+        Field::FlowChild => kind("/branches/0/at/at").as_deref() == Some("flow"),
+        Field::NestedAgent => {
+            kind("/branches/0/at/run/branches/0/at/at").as_deref() == Some("agent")
+        }
+    }
+}
+
+async fn crafted(strict: bool, members_view: bool, field: Field, value: Value) -> Outcome {
+    let e = env(strict).await;
+    let view = e.view("a");
+    let members: Arc<dyn CheckpointStore> = if members_view {
+        view.clone()
+    } else {
+        Arc::new(e.sharded.clone())
+    };
+    let io = desk_io(&e, members);
+    let seeded = match value {
+        Value::TenantBRun | Value::TenantBDerivedChild => Some(seed_b(&e).await),
+        _ => None,
+    };
+    let target = match value {
+        Value::TenantBRun => seeded.unwrap(),
+        Value::TenantBDerivedChild => {
+            let xb = seeded.unwrap();
+            let found = e
+                .writes
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|(shard, id)| *shard == 2 && *id != xb)
+                .map(|(_, id)| *id);
+            found.expect("tenant b made a member run")
+        }
+        Value::UntenantedOnDefault => {
+            let id = RunId::new();
+            if strict {
+                e.cps[0].save(common_cp(id)).await.unwrap();
+            } else {
+                e.sharded.save(common_cp(id)).await.unwrap();
+            }
+            id
+        }
+        Value::FreshRunId => RunId::new(),
+    };
+    let text = match field {
+        Field::FlowChild | Field::NestedAgent => OUTER,
+        _ => DESK,
+    };
+    let flow = Flow::parse("test/top.toml", text).unwrap();
+    let mut run = GraphRun::start(flow, Default::default(), Limits::default(), io.as_ref())
+        .await
+        .unwrap();
+    let a = run.run_id();
+    Runner::new(view.clone(), view.clone(), io.clone())
+        .enqueue(&run)
+        .await
+        .unwrap();
+    let mut tries = 0;
+    let held = loop {
+        let cp = run.checkpoint();
+        if target_ready(field, &cp.state) {
+            break cp;
+        }
+        tries += 1;
+        assert!(tries < 10, "{field:?}: the run never reached its target");
+        run.step_durable(io.as_ref(), view.as_ref()).await.unwrap();
+        view.save(run.checkpoint()).await.unwrap();
+    };
+    let path = match field {
+        Field::Top => "/run_id",
+        Field::Agent | Field::FlowChild | Field::KeptAgent => "/branches/0/at/run/run_id",
+        Field::NestedAgent => "/branches/0/at/run/branches/0/at/run/run_id",
+    };
+    let old = held
+        .state
+        .pointer(path)
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_string();
+    let new = target.to_string();
+    let mut st = held.state.clone();
+    if !matches!(field, Field::Top | Field::FlowChild) {
+        strip_keys(&mut st);
+    }
+    match field {
+        Field::Top => st["run_id"] = json!(new),
+        _ => swap(&mut st, &old, &new),
+    }
+    let step = held.step + 1;
+    st["steps"] = json!(step);
+    let mut kept = Vec::new();
+    if matches!(field, Field::KeptAgent) {
+        run.step_durable(io.as_ref(), view.as_ref()).await.unwrap();
+        kept = view.branch_writes(a, held.step + 1).await.unwrap();
+        assert!(!kept.is_empty(), "{field:?}: the step kept no writes");
+    }
+    drop(run);
+    let w0 = e.writes.lock().unwrap().len();
+    let r0 = e.reads.lock().unwrap().len();
+    let saved = view
+        .save(Checkpoint {
+            run_id: a,
+            step,
+            state: st,
+        })
+        .await;
+    if saved.is_ok() {
+        for w in kept {
+            let mut v = serde_json::to_value(&w).unwrap();
+            strip_keys(&mut v);
+            swap(&mut v, &old, &new);
+            let w: BranchWrite = serde_json::from_value(v).unwrap();
+            view.save_branch(a, step + 1, w).await.unwrap();
+        }
+    }
+    let mut panic = None;
+    if saved.is_ok() {
+        let worker = Runner::new(
+            Arc::new(e.sharded.clone()),
+            Arc::new(e.sharded.clone()),
+            io.clone(),
+        );
+        if matches!(field, Field::KeptAgent) {
+            let w = worker.clone();
+            if let Err(j) = tokio::spawn(async move { w.drop_kept(a).await }).await {
+                panic = Some(panic_text(j.into_panic()));
+            }
+        }
+        for _ in 0..8 {
+            let w = worker.clone();
+            if let Err(j) = tokio::spawn(async move { w.tick(TickOptions::default()).await }).await
+            {
+                panic = Some(panic_text(j.into_panic()));
+                break;
+            }
+            e.clock.advance(1_500);
+        }
+    }
+    let writes = e.writes.lock().unwrap()[w0..].to_vec();
+    let reads = e.reads.lock().unwrap()[r0..].to_vec();
+    let mut ids: Vec<RunId> = writes.iter().map(|(_, id)| *id).collect();
+    ids.push(a);
+    ids.sort_by_key(ToString::to_string);
+    ids.dedup();
+    let mut leaked = false;
+    for id in ids {
+        for cp in e.cps[1].history(id).await.unwrap() {
+            leaked |= cp.state.to_string().contains("B SECRET");
+        }
+    }
+    Outcome {
+        writes,
+        reads,
+        leaked,
+        panic,
+    }
+}
+
+#[tokio::test]
+async fn a_crafted_checkpoint_never_reads_or_writes_a_run_that_is_not_the_tenants() {
+    let fields = [
+        Field::Top,
+        Field::Agent,
+        Field::FlowChild,
+        Field::NestedAgent,
+        Field::KeptAgent,
+    ];
+    let values = [
+        Value::TenantBRun,
+        Value::TenantBDerivedChild,
+        Value::UntenantedOnDefault,
+        Value::FreshRunId,
+    ];
+    let mut bad = Vec::new();
+    for strict in [false, true] {
+        for members_view in [false, true] {
+            for field in fields {
+                for value in values {
+                    let o = crafted(strict, members_view, field, value).await;
+                    let label = format!(
+                        "strict={strict} members_view={members_view} {field:?} <- {value:?}"
+                    );
+                    if let Some(p) = &o.panic {
+                        bad.push(format!("{label}: panicked: {p}"));
+                    }
+                    if o.leaked {
+                        bad.push(format!("{label}: tenant b's output reached tenant a"));
+                    }
+                    if let Some(w) = o.writes.iter().find(|(shard, _)| *shard != 1) {
+                        bad.push(format!("{label}: wrote on shard {} run {}", w.0, w.1));
+                    }
+                    if let Some(r) = o.reads.iter().find(|(shard, _)| *shard == 2) {
+                        bad.push(format!("{label}: read tenant b's shard, run {}", r.1));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "{} rows failed:\n{}",
+        bad.len(),
+        bad.join("\n")
+    );
 }
