@@ -2593,6 +2593,7 @@ name = "troupekit-store-sqlite"
 version = "0.4.1"
 dependencies = [
  "async-trait",
+ "getrandom 0.4.3",
  "rusqlite",
  "serde_json",
  "tempfile",

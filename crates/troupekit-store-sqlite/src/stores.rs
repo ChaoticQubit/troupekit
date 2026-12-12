@@ -969,12 +969,7 @@ impl UsageLedger for SqliteStore {
         let clock = std::sync::Arc::clone(&self.inner.clock);
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            tx.execute(
-                "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
-                params![held_amount, i64::MAX],
-            )
-            .map_err(db)?;
-            let id = tx.last_insert_rowid();
+            let id = insert_hold(&tx, held_amount, i64::MAX)?;
             for key in &keys {
                 tx.execute(
                     "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
@@ -1083,12 +1078,7 @@ fn take_hold(
             return Ok(Hold::Crossed(at));
         }
     }
-    tx.execute(
-        "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
-        params![held_amount, expires_at_ms],
-    )
-    .map_err(db)?;
-    let id = tx.last_insert_rowid();
+    let id = insert_hold(&tx, held_amount, expires_at_ms)?;
     let mut keys: Vec<&str> = caps.iter().map(|(k, _)| k.as_str()).collect();
     keys.sort_unstable();
     keys.dedup();
@@ -1107,6 +1097,45 @@ fn take_hold(
     }
     tx.commit().map_err(db)?;
     Ok(Hold::Held(from_sql_int("hold id", id)?))
+}
+
+/// How many random ids `insert_hold` tries before it gives up.
+const HOLD_ID_TRIES: usize = 8;
+
+/// Returns a random hold id in `1..=i64::MAX`. Panics when the OS random
+/// source fails.
+fn random_hold_id() -> i64 {
+    loop {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).expect("the OS random source works");
+        let id = i64::try_from(u64::from_be_bytes(bytes) >> 1).expect("63 bits fit i64");
+        if id > 0 {
+            return id;
+        }
+    }
+}
+
+/// Inserts a hold row under a random id, so no caller can name the hold of
+/// another run by counting, and returns the id. An id already taken is
+/// drawn again. A row is deleted only `HOLD_RETENTION_MS` after its end, and
+/// a draw of 63 random bits lands on a deleted id with a chance of 2^-63
+/// per row, so an id is never reused in practice. Fails after
+/// `HOLD_ID_TRIES` taken ids.
+fn insert_hold(tx: &Transaction<'_>, amount: i64, expires_at_ms: i64) -> Result<i64, CoreError> {
+    for _ in 0..HOLD_ID_TRIES {
+        let id = random_hold_id();
+        let added = tx
+            .execute(
+                "INSERT INTO usage_hold (id, amount, expires_at_ms) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (id) DO NOTHING",
+                params![id, amount, expires_at_ms],
+            )
+            .map_err(db)?;
+        if added == 1 {
+            return Ok(id);
+        }
+    }
+    Err(CoreError::Store("no free hold id after repeated draws".into()))
 }
 
 /// Returns the keys hold `id` still holds, empty when the hold is unknown,
