@@ -475,6 +475,28 @@ async fn a_graph_agent_nodes_member_lands_on_the_tenant_shard() {
 }
 
 #[tokio::test]
+async fn a_graph_stepped_without_a_store_binds_its_agent_runs_through_the_io_store() {
+    let e = env(false).await;
+    let io = desk_io(&e, e.view("a"));
+    let flow = Flow::parse("test/top.toml", DESK).unwrap();
+    let mut run = GraphRun::start(flow, Default::default(), Limits::default(), io.as_ref())
+        .await
+        .unwrap();
+    e.view("a").save(run.checkpoint()).await.unwrap();
+    let out = loop {
+        match run.step(io.as_ref()).await {
+            troupekit_graph::GraphOutcome::Done(out) => break out,
+            troupekit_graph::GraphOutcome::Continue => {}
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(out["out"].to_string().contains("member says hi"), "{out:?}");
+    let writes = e.writes.lock().unwrap().clone();
+    assert!(!writes.is_empty(), "the member saved");
+    assert!(writes.iter().all(|(shard, _)| *shard == 1), "{writes:?}");
+}
+
+#[tokio::test]
 async fn a_flow_child_without_a_derivation_key_is_refused_at_load() {
     let e = env(false).await;
     let flow = Flow::parse("test/nest.toml", NEST).unwrap();
@@ -766,7 +788,7 @@ async fn a_dropped_kept_agent_runs_member_lands_on_the_tenant_shard() {
 }
 
 async fn keyless_agent_checkpoint(e: &Env, released_id: bool) -> Checkpoint {
-    let io = desk_io(e, e.view("a"));
+    let io = desk_io(e, Arc::new(InMemCheckpoints::with_history()));
     let flow = Flow::parse("test/top.toml", DESK).unwrap();
     let mut run = GraphRun::start(flow, Default::default(), Limits::default(), io.as_ref())
         .await
