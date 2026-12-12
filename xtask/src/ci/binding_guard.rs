@@ -27,6 +27,14 @@ const WORKFLOW_PIN: &str = "9ff609011947a6602c244cd9500b8899d3086c3cebec8687692c
 
 const WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
 
+const KOTLIN_BUILD_PATH: &str = "bindings/kotlin/troupekit/build.gradle.kts";
+const KOTLIN_BUILD: &str = include_str!("../../../bindings/kotlin/troupekit/build.gradle.kts");
+const KOTLIN_BUILD_PIN: &str = "88dd401b1b5a5df5237f5bb2d4b5130263e7f853e9d540f3fc2a835ab1f326f4";
+
+const SWIFT_PACKAGE_PATH: &str = "Package.swift";
+const SWIFT_PACKAGE: &str = include_str!("../../../Package.swift");
+const SWIFT_PACKAGE_PIN: &str = "1a3335462ffcb0805498fb3b3ac57ed475e2b174876f3a5766bd5ff246628419";
+
 const SWIFT_RESERVE_STEP: &str = r####"      - name: swift binding rows reserve
         id: swift_reserve
         if: always()
@@ -939,6 +947,27 @@ fn the_e2e_workflow_is_the_one_the_ledger_guard_was_written_for() {
         got, WORKFLOW_PIN,
         ".github/workflows/e2e.yml changed (digest {got}, pinned {WORKFLOW_PIN}): review the workflow change (paid runs, timeouts, holds, ledger steps), then update WORKFLOW_PIN"
     );
+}
+
+fn one_file_digest(path: &str, text: &str) -> String {
+    digest(&vec![(
+        path.to_string(),
+        text.replace("\r\n", "\n").into_bytes(),
+    )])
+}
+
+#[test]
+fn the_kotlin_and_swift_build_files_select_only_the_pinned_real_model_tests() {
+    for (path, text, pin) in [
+        (KOTLIN_BUILD_PATH, KOTLIN_BUILD, KOTLIN_BUILD_PIN),
+        (SWIFT_PACKAGE_PATH, SWIFT_PACKAGE, SWIFT_PACKAGE_PIN),
+    ] {
+        let got = one_file_digest(path, text);
+        assert_eq!(
+            got, pin,
+            "{path} changed (digest {got}, pinned {pin}): check that the real-model tests still compile only from the pinned folder (Kotlin src/realTest, Swift TestsReal/TroupekitRealTests) and that no other real-model test is selected, then update the pin"
+        );
+    }
 }
 
 #[test]
