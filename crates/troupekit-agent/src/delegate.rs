@@ -46,7 +46,8 @@ static ACTIVE: Mutex<BTreeMap<RunId, u32>> = Mutex::new(BTreeMap::new());
 /// limits and a spend cap per member run, a member checkpoint store and
 /// `ask_question`. Members also stay within the caller's remaining run
 /// budget and its scope and user period limits, and refuse to start when
-/// the caller has period limits on a ledger the member does not write.
+/// the member writes another ledger than the caller's and either the caller
+/// has period limits or the member has a checkpoint store.
 /// `Default` is safe: depth 3, no base limits, the member persona budget,
 /// no store, `ask_question` on.
 #[non_exhaustive]
@@ -415,6 +416,7 @@ impl AgentTool {
             self.settings.member_limits(ctx.max_run_usd_micros()),
             ctx,
             same_ledger,
+            self.settings.store.is_some() && ctx.ledger.is_some(),
         ) {
             Ok(limits) => limits,
             Err(e) => return self.reply(member, StepOutcome::Failed(e), none),
@@ -593,15 +595,20 @@ fn settled(run: &AgentRun, outcome: StepOutcome, owed: bool) -> StepOutcome {
 /// The limits of a member run under caller context `ctx`: `limits` with
 /// the caller's scope and user period caps added, so the member stays
 /// within the caller's remaining period budget. `same_ledger` says the
-/// member writes the caller's ledger. Fails when the caller has a period
-/// cap and the member writes another ledger, or when a slot holds two keys.
-fn member_caps(mut limits: Limits, ctx: &ToolContext, same_ledger: bool) -> Result<Limits, String> {
-    if (ctx.scope.is_some() || ctx.user.is_some()) && !same_ledger {
-        return Err(
-            "the caller has period limits on a ledger this member does not write; \
+/// member writes the caller's ledger and `stored` that it settles from a
+/// member checkpoint store under a caller that has a ledger. Fails when the member writes
+/// another ledger and either the caller has a period cap or the member is
+/// stored, or when a slot holds two keys.
+fn member_caps(
+    mut limits: Limits,
+    ctx: &ToolContext,
+    same_ledger: bool,
+    stored: bool,
+) -> Result<Limits, String> {
+    if (ctx.scope.is_some() || ctx.user.is_some() || stored) && !same_ledger {
+        return Err("the caller's ledger is one this member does not write; \
                     build the member on the caller's ledger"
-                .into(),
-        );
+            .into());
     }
     let inherit =
         |own: Option<PeriodLimit>, caller: &Option<PeriodLimit>, slot: &str| match (own, caller) {
