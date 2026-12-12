@@ -793,6 +793,7 @@ async fn drive_until(
     if store.latest(run.run_id()).await?.is_none() {
         store.save(run.checkpoint()).await?;
     }
+    run.set_stop(cancel.stop());
     loop {
         if cancel.is_set() {
             return Ok(None);

@@ -79,7 +79,7 @@ pub use text::{
 };
 #[doc(hidden)]
 pub use tool::HeldRoom;
-pub use tool::{OwedEntry, Tool, ToolContext, ToolError, ToolOutput, hosted};
+pub use tool::{OwedEntry, StopFlag, Tool, ToolContext, ToolError, ToolOutput, hosted};
 pub use troupekit_core::tool::HostedTool;
 pub use troupekit_core::tool::ToolSpec;
 pub use troupekit_macros::JsonSchema;
