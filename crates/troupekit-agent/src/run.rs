@@ -1974,7 +1974,17 @@ impl AgentRun {
         let foreign = self.handed.clone();
         self.prune_handed();
         let turn = budget::settling(&self.kept.0).await;
-        while let Some(o) = self.unrecorded.first().cloned() {
+        while !self.unrecorded.is_empty() {
+            let run_id = self.run_id;
+            if let Some(first) = self
+                .unrecorded
+                .first_mut()
+                .filter(|f| f.hold.is_none() && f.op.is_none() && f.slot.is_none())
+            {
+                first.op = Some(call_op(run_id));
+                first.at_ms.get_or_insert_with(|| io.clock().now_ms());
+            }
+            let o = self.unrecorded[0].clone();
             match (o.hold, &o.op, o.slot) {
                 (Some(id), _, _) => io.ledger().record_held(&o.key, o.usage, id).await?,
                 (None, Some(op), _) => io.ledger().record_once(&o.key, o.usage, op).await?,
@@ -1982,7 +1992,7 @@ impl AgentRun {
                     let op = op_at(self.run_id, at, index);
                     io.ledger().record_once(&o.key, o.usage, &op).await?
                 }
-                (None, None, None) => io.ledger().record(&o.key, o.usage).await?,
+                (None, None, None) => unreachable!("an entry with no hold, op or slot got an op"),
             }
             self.unrecorded.remove(0);
             if let Some((at, index)) = o.slot {

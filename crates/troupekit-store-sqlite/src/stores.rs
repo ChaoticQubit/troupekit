@@ -746,6 +746,21 @@ fn drop_expired(tx: &Transaction<'_>, now_ms: i64) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Ends hold `id` as `end_hold` does once no key row of it is left, so a
+/// debt hold, which expires at `i64::MAX`, is swept after the retention
+/// instead of staying for good. A hold with a key left is untouched.
+fn end_keyless_hold(tx: &Transaction<'_>, now_ms: i64, id: i64) -> Result<(), CoreError> {
+    assert!(now_ms > 0, "a release time is after the epoch");
+    tx.execute(
+        "UPDATE usage_hold SET expires_at_ms = -min(expires_at_ms, ?2) \
+         WHERE id = ?1 AND expires_at_ms > 0 \
+         AND NOT EXISTS (SELECT 1 FROM usage_hold_key WHERE hold = ?1)",
+        params![id, now_ms],
+    )
+    .map_err(db)?;
+    Ok(())
+}
+
 /// Deletes the record-once ops older than `horizon_ms` before `now_ms`, in
 /// the caller's transaction, so a repeated record within the horizon still
 /// finds its op.
@@ -818,6 +833,7 @@ impl UsageLedger for SqliteStore {
             return self.record(key, usage).await;
         };
         let key = key.to_string();
+        let clock = std::sync::Arc::clone(&self.inner.clock);
         self.call(move |conn| {
             let tx = immediate(conn)?;
             let live: bool = tx
@@ -838,6 +854,7 @@ impl UsageLedger for SqliteStore {
                 return Ok(());
             }
             add_usage(&tx, &key, usage)?;
+            end_keyless_hold(&tx, clock.now_ms(), id)?;
             tx.commit().map_err(db)
         })
         .await
