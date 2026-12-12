@@ -806,6 +806,8 @@ async fn a_tenant_view_places_every_run_it_writes_on_the_tenant_shard() {
     view.save(cp(run, 1)).await.unwrap();
     let member = RunId::derived(run, "call-1");
     assert!(view.latest(member).await.unwrap().is_none());
+    assert!(view.save(cp(member, 0)).await.is_err());
+    view.adopt_child(run, Some("call-1"), member).await.unwrap();
     view.save(cp(member, 0)).await.unwrap();
     assert!(
         acme.latest(member).await.unwrap().is_some(),
@@ -1033,4 +1035,326 @@ async fn a_lazy_shard_that_renews_unlike_the_first_is_refused() {
         refused.contains("s1") && refused.contains("renew"),
         "{refused}"
     );
+}
+
+struct Dir {
+    store: Sharded,
+    main: Arc<InMemCheckpoints>,
+    a: Arc<InMemCheckpoints>,
+    b: Arc<InMemCheckpoints>,
+}
+
+async fn dir(strict: bool) -> Dir {
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let (main, a, b) = (
+        Arc::new(InMemCheckpoints::with_history()),
+        Arc::new(InMemCheckpoints::with_history()),
+        Arc::new(InMemCheckpoints::with_history()),
+    );
+    let part = |name: &str, cps: &Arc<InMemCheckpoints>| {
+        Shard::from_parts(
+            name,
+            cps.clone() as Arc<dyn CheckpointStore>,
+            Arc::new(InMemMemory::default()),
+            Arc::new(InMemBlobs::default()),
+            Arc::new(InMemQueue::new(clock.clone())),
+        )
+    };
+    let parts = vec![part("main", &main), part("a-db", &a), part("b-db", &b)];
+    let mut directory = Directory::new("main")
+        .tenant("a", "a-db")
+        .tenant("b", "b-db");
+    if strict {
+        directory = directory.strict();
+    }
+    let store = Sharded::open(parts, Router::Directory(directory))
+        .await
+        .unwrap();
+    Dir { store, main, a, b }
+}
+
+async fn holds(cps: &InMemCheckpoints, run: RunId) -> bool {
+    cps.latest(run).await.unwrap().is_some()
+}
+
+#[tokio::test]
+async fn adopting_a_derived_child_puts_it_on_the_parent_tenant_shard() {
+    for strict in [false, true] {
+        let d = dir(strict).await;
+        let view = d.store.tenant("a").unwrap();
+        let parent = RunId::new();
+        view.save(cp(parent, 0)).await.unwrap();
+        let child = RunId::derived(parent, "f:child:0");
+        d.store
+            .adopt_child(parent, Some("f:child:0"), child)
+            .await
+            .unwrap();
+        d.store
+            .adopt_child(parent, Some("f:child:0"), child)
+            .await
+            .unwrap();
+        d.store.save(cp(child, 0)).await.unwrap();
+        assert!(holds(&d.a, child).await, "strict={strict}");
+        assert!(!holds(&d.main, child).await, "strict={strict}");
+        assert!(!holds(&d.b, child).await, "strict={strict}");
+        assert!(view.latest(child).await.unwrap().is_some());
+        let other = d.store.tenant("b").unwrap();
+        assert!(other.latest(child).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_cannot_claim_a_derived_run_before_its_parent_adopts_it() {
+    for strict in [false, true] {
+        let d = dir(strict).await;
+        let (va, vb) = (d.store.tenant("a").unwrap(), d.store.tenant("b").unwrap());
+        let parent = RunId::new();
+        va.save(cp(parent, 0)).await.unwrap();
+        let child = RunId::derived(parent, "f:child:0");
+        assert!(vb.save(cp(child, 0)).await.is_err(), "strict={strict}");
+        assert!(
+            vb.save_branch(child, 1, BranchWrite::new(0, "x", serde_json::json!({})))
+                .await
+                .is_err(),
+            "strict={strict}"
+        );
+        assert!(
+            vb.adopt_child(parent, Some("f:child:0"), child)
+                .await
+                .is_err(),
+            "strict={strict}"
+        );
+        assert!(
+            va.save(cp(child, 0)).await.is_err(),
+            "a view saves a derived run only once adopted"
+        );
+        va.adopt_child(parent, Some("f:child:0"), child)
+            .await
+            .unwrap();
+        va.save(cp(child, 0)).await.unwrap();
+        assert!(holds(&d.a, child).await, "strict={strict}");
+        assert!(!holds(&d.b, child).await, "strict={strict}");
+        assert!(vb.latest(child).await.unwrap().is_none());
+        assert!(vb.branch_writes(child, 1).await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn adopting_refuses_a_child_that_belongs_to_another_owner() {
+    let d = dir(false).await;
+    let parent = RunId::new();
+    d.store
+        .tenant("a")
+        .unwrap()
+        .save(cp(parent, 0))
+        .await
+        .unwrap();
+    let squatted = RunId::derived(parent, "f:child:0");
+    d.store.assign(squatted, "b").await.unwrap();
+    assert!(
+        d.store
+            .adopt_child(parent, Some("f:child:0"), squatted)
+            .await
+            .is_err()
+    );
+    let on_default = RunId::derived(parent, "f:child:1");
+    d.store.save(cp(on_default, 0)).await.unwrap();
+    assert!(holds(&d.main, on_default).await);
+    assert!(
+        d.store
+            .adopt_child(parent, Some("f:child:1"), on_default)
+            .await
+            .is_err()
+    );
+    assert!(!holds(&d.a, on_default).await);
+}
+
+#[tokio::test]
+async fn a_tenant_cannot_adopt_another_tenants_child_under_its_own_parent() {
+    for strict in [false, true] {
+        let d = dir(strict).await;
+        let (va, vb) = (d.store.tenant("a").unwrap(), d.store.tenant("b").unwrap());
+        let (parent_a, parent_b) = (RunId::new(), RunId::new());
+        va.save(cp(parent_a, 0)).await.unwrap();
+        vb.save(cp(parent_b, 0)).await.unwrap();
+        let child = RunId::derived(parent_a, "f:child:0");
+        assert!(
+            vb.adopt_child(parent_b, Some("f:child:0"), child)
+                .await
+                .is_err(),
+            "strict={strict}"
+        );
+        assert!(
+            d.store
+                .adopt_child(parent_b, Some("f:child:0"), child)
+                .await
+                .is_err(),
+            "strict={strict}"
+        );
+        va.adopt_child(parent_a, Some("f:child:0"), child)
+            .await
+            .unwrap();
+        va.save(cp(child, 0)).await.unwrap();
+        va.save(cp(child, 1)).await.unwrap();
+        assert!(holds(&d.a, child).await, "strict={strict}");
+        assert!(!holds(&d.b, child).await, "strict={strict}");
+        assert!(vb.latest(child).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn adopting_a_keyless_run_binds_it_to_the_parent_owner() {
+    for strict in [false, true] {
+        let d = dir(strict).await;
+        let (va, vb) = (d.store.tenant("a").unwrap(), d.store.tenant("b").unwrap());
+        let parent = RunId::new();
+        va.save(cp(parent, 0)).await.unwrap();
+        let legacy = RunId::new();
+        assert!(
+            vb.adopt_child(parent, None, legacy).await.is_err(),
+            "strict={strict}"
+        );
+        va.adopt_child(parent, None, legacy).await.unwrap();
+        d.store.adopt_child(parent, None, legacy).await.unwrap();
+        d.store.save(cp(legacy, 0)).await.unwrap();
+        assert!(holds(&d.a, legacy).await, "strict={strict}");
+        assert!(!holds(&d.main, legacy).await, "strict={strict}");
+        assert!(!holds(&d.b, legacy).await, "strict={strict}");
+        assert!(vb.latest(legacy).await.unwrap().is_none());
+        assert!(va.latest(legacy).await.unwrap().is_some());
+    }
+}
+
+#[tokio::test]
+async fn adopting_a_keyless_run_refuses_another_owners_run_and_an_untenanted_one() {
+    for strict in [false, true] {
+        let d = dir(strict).await;
+        let (va, vb) = (d.store.tenant("a").unwrap(), d.store.tenant("b").unwrap());
+        let (parent_a, theirs) = (RunId::new(), RunId::new());
+        va.save(cp(parent_a, 0)).await.unwrap();
+        vb.save(cp(theirs, 0)).await.unwrap();
+        for store in [&d.store as &dyn CheckpointStore, &va] {
+            assert!(
+                store.adopt_child(parent_a, None, theirs).await.is_err(),
+                "strict={strict}"
+            );
+        }
+        let untenanted = RunId::new();
+        d.main.save(cp(untenanted, 0)).await.unwrap();
+        for store in [&d.store as &dyn CheckpointStore, &va] {
+            assert!(
+                store.adopt_child(parent_a, None, untenanted).await.is_err(),
+                "strict={strict}"
+            );
+        }
+        assert!(vb.latest(theirs).await.unwrap().is_some());
+        assert!(!holds(&d.a, untenanted).await, "strict={strict}");
+        assert!(va.latest(untenanted).await.unwrap().is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_default_shard_run_taken_on_a_raw_save_is_not_adopted_without_a_key() {
+    let d = dir(false).await;
+    let va = d.store.tenant("a").unwrap();
+    let parent = RunId::new();
+    va.save(cp(parent, 0)).await.unwrap();
+    let plain = RunId::new();
+    d.store.save(cp(plain, 0)).await.unwrap();
+    assert!(d.store.adopt_child(parent, None, plain).await.is_err());
+    assert!(!holds(&d.a, plain).await);
+}
+
+#[tokio::test]
+async fn adopting_a_derived_run_without_its_key_is_refused_by_the_store() {
+    for strict in [false, true] {
+        let d = dir(strict).await;
+        let va = d.store.tenant("a").unwrap();
+        let parent = RunId::new();
+        va.save(cp(parent, 0)).await.unwrap();
+        let derived = RunId::derived(parent, "f:child:0");
+        for store in [&d.store as &dyn CheckpointStore, &va] {
+            assert!(
+                store.adopt_child(parent, None, derived).await.is_err(),
+                "strict={strict}"
+            );
+        }
+        assert!(!holds(&d.a, derived).await, "strict={strict}");
+        assert!(!holds(&d.main, derived).await, "strict={strict}");
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_view_adopts_a_keyless_run_only_under_its_own_parent() {
+    for strict in [false, true] {
+        let d = dir(strict).await;
+        let (va, vb) = (d.store.tenant("a").unwrap(), d.store.tenant("b").unwrap());
+        let (parent_a, parent_b) = (RunId::new(), RunId::new());
+        va.save(cp(parent_a, 0)).await.unwrap();
+        vb.save(cp(parent_b, 0)).await.unwrap();
+        let legacy = RunId::new();
+        assert!(
+            va.adopt_child(parent_b, None, legacy).await.is_err(),
+            "strict={strict}"
+        );
+        assert!(
+            va.adopt_child(RunId::new(), None, legacy).await.is_err(),
+            "strict={strict}"
+        );
+        va.adopt_child(parent_a, None, legacy).await.unwrap();
+        va.adopt_child(parent_a, None, legacy).await.unwrap();
+        assert!(
+            vb.adopt_child(parent_b, None, legacy).await.is_err(),
+            "strict={strict}"
+        );
+        va.save(cp(legacy, 0)).await.unwrap();
+        assert!(holds(&d.a, legacy).await, "strict={strict}");
+    }
+}
+
+#[tokio::test]
+async fn adopting_with_a_key_refuses_a_child_with_unowned_default_shard_data() {
+    for strict in [false, true] {
+        let d = dir(strict).await;
+        let va = d.store.tenant("a").unwrap();
+        let parent = RunId::new();
+        va.save(cp(parent, 0)).await.unwrap();
+        let child = RunId::derived(parent, "f:child:0");
+        d.main.save(cp(child, 0)).await.unwrap();
+        for store in [&d.store as &dyn CheckpointStore, &va] {
+            assert!(
+                store
+                    .adopt_child(parent, Some("f:child:0"), child)
+                    .await
+                    .is_err(),
+                "strict={strict}"
+            );
+        }
+        assert!(holds(&d.main, child).await, "strict={strict}");
+        if !strict {
+            assert!(d.store.latest(child).await.unwrap().is_some());
+        }
+        assert!(!holds(&d.a, child).await, "strict={strict}");
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_view_refuses_a_keyless_adoption_of_a_derived_child_it_owns() {
+    for strict in [false, true] {
+        let d = dir(strict).await;
+        let va = d.store.tenant("a").unwrap();
+        let parent = RunId::new();
+        va.save(cp(parent, 0)).await.unwrap();
+        let child = RunId::derived(parent, "f:child:0");
+        va.adopt_child(parent, Some("f:child:0"), child)
+            .await
+            .unwrap();
+        assert!(
+            va.adopt_child(parent, None, child).await.is_err(),
+            "strict={strict}"
+        );
+        va.adopt_child(parent, Some("f:child:0"), child)
+            .await
+            .unwrap();
+    }
 }

@@ -430,6 +430,15 @@ impl CheckpointStore for LeasedStore {
         self.inner.link_fork(link).await
     }
 
+    async fn adopt_child(
+        &self,
+        parent: RunId,
+        key: Option<&str>,
+        child: RunId,
+    ) -> Result<(), CoreError> {
+        self.inner.adopt_child(parent, key, child).await
+    }
+
     async fn forks(&self, parent: RunId) -> Result<Vec<ForkLink>, CoreError> {
         self.inner.forks(parent).await
     }

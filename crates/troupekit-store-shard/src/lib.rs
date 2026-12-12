@@ -297,9 +297,19 @@ async fn read_once(memory: &dyn MemoryLog, log: &str) -> Result<Option<String>, 
 /// step 0 has no checkpoint before it, and a run's first step is 1.
 const FIRST_STEPS: [u64; 2] = [0, 1];
 
+/// The version nibble of a run id the engine derived from a parent and a key.
+const DERIVED_VERSION: u8 = 8;
+
 /// Whether run `run_id` already holds data in `checkpoints`: a
 /// checkpoint, a fork link from it, or a branch write at one of
 /// `FIRST_STEPS`. Output: the answer, or the store's error.
+/// Whether `run_id` carries the version byte of a derived run id. Output: the
+/// answer, which names no owner: only a store that holds the owners trusts a
+/// run id.
+pub(crate) fn is_derived(run_id: RunId) -> bool {
+    run_id.to_bytes()[6] >> 4 == DERIVED_VERSION
+}
+
 async fn has_data(checkpoints: &dyn CheckpointStore, run_id: RunId) -> Result<bool, CoreError> {
     if checkpoints.latest(run_id).await?.is_some() {
         return Ok(true);
@@ -821,6 +831,70 @@ impl CheckpointStore for Sharded {
             .checkpoints
             .drop_branch_writes(run_id, below)
             .await
+    }
+
+    /// Records `child` under the owner of `parent` in a directory, so the
+    /// child run's first write lands on the parent's shard. With a key it
+    /// refuses a child that is not `RunId::derived(parent, key)`. Without
+    /// one, a run id from a checkpoint written before 0.5, it refuses a
+    /// derived child. Either way it refuses a child that already has data
+    /// on the default shard under no owner, and one that already names
+    /// another owner, including the default shard. Under
+    /// `Router::Hash` it checks the derivation and does nothing more.
+    async fn adopt_child(
+        &self,
+        parent: RunId,
+        key: Option<&str>,
+        child: RunId,
+    ) -> Result<(), CoreError> {
+        match key {
+            Some(key) if child != RunId::derived(parent, key) => {
+                return Err(CoreError::Store(format!(
+                    "run {child} is not derived from run {parent} with key `{key}`"
+                )));
+            }
+            None if is_derived(child) => {
+                return Err(CoreError::Store(format!(
+                    "run {child} is derived but names no key to derive it from run {parent}"
+                )));
+            }
+            _ => {}
+        }
+        if !matches!(self.inner.route, Route::Directory { .. }) {
+            return Ok(());
+        }
+        let owner = match self.owner_of(parent).await? {
+            Some(owner) => owner,
+            None => {
+                self.claim_run(parent).await?;
+                self.owner_of(parent).await?.ok_or_else(|| {
+                    CoreError::Store(format!("run {parent} has no owner after its claim"))
+                })?
+            }
+        };
+        let held = match self.owner_of(child).await? {
+            Some(held) => held,
+            None => {
+                if owner != DEFAULT_OWNER {
+                    let Route::Directory { default, .. } = &self.inner.route else {
+                        unreachable!("only a directory keeps owners");
+                    };
+                    let home = self.shard(*default).await?;
+                    if has_data(home.checkpoints.as_ref(), child).await? {
+                        return Err(CoreError::Store(format!(
+                            "run {child} already has data on the default shard under no owner"
+                        )));
+                    }
+                }
+                self.take_owner(child, &owner).await?
+            }
+        };
+        if held != owner {
+            return Err(CoreError::Store(format!(
+                "run {child} already belongs to another owner than its parent {parent}"
+            )));
+        }
+        Ok(())
     }
 
     async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {

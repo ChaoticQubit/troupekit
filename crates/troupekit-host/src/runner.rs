@@ -653,8 +653,9 @@ impl Runner {
         .await
     }
 
-    /// Forks run `run_id` at its kept step `step` into a new run: saves
-    /// the child as its step 0, links it to the parent and enqueues it now.
+    /// Forks run `run_id` at its kept step `step` into a new run: links the
+    /// child to the parent, so a tenant store places it with the parent,
+    /// saves it as its step 0 and enqueues it now.
     /// Returns the child id, or `NoCheckpoint` for a missing run or step.
     /// The parent run and its checkpoints never change.
     pub async fn fork(&self, run_id: RunId, step: u64) -> Result<RunId, HostError> {
@@ -671,11 +672,11 @@ impl Runner {
             "a fork links to its source"
         );
         assert_eq!(child.steps(), 0, "a fork starts at step 0");
-        self.checkpoints.save(child.checkpoint()).await?;
         let _kept = self
             .checkpoints
             .link_fork(ForkLink::new(child.run_id(), run_id, step))
             .await?;
+        self.checkpoints.save(child.checkpoint()).await?;
         self.queue.enqueue(child.run_id(), self.now()).await?;
         Ok(child.run_id())
     }
