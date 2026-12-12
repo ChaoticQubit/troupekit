@@ -4625,12 +4625,6 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
                 b.node
             ));
         }
-        if let At::Agent {
-            run: agent, key, ..
-        } = &b.at
-        {
-            agent_key_of(run.run_id, agent.run_id(), key.as_deref()).map_err(|e| e.to_string())?;
-        }
         if let At::Flow { run: child } = &b.at {
             if child.key.is_none() {
                 return Err(format!(

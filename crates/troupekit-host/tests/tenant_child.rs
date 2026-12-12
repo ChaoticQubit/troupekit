@@ -746,9 +746,10 @@ async fn a_dropped_kept_agent_runs_member_lands_on_the_tenant_shard() {
 }
 
 #[tokio::test]
-async fn an_agent_branch_without_a_derivation_key_is_refused_at_load() {
+async fn an_agent_branch_without_a_derivation_key_is_an_error_not_a_panic() {
     let e = env(false).await;
-    let io = desk_io(&e, e.view("a"));
+    let view = e.view("a");
+    let io = desk_io(&e, view.clone());
     let flow = Flow::parse("test/top.toml", DESK).unwrap();
     let mut run = GraphRun::start(flow, Default::default(), Limits::default(), io.as_ref())
         .await
@@ -760,12 +761,14 @@ async fn an_agent_branch_without_a_derivation_key_is_refused_at_load() {
         }
         run.step(io.as_ref()).await;
     };
-    assert!(GraphRun::from_checkpoint(&cp).is_ok());
     let mut bare = cp.clone();
     let at = bare.state["branches"][0]["at"].as_object_mut().unwrap();
     assert!(at.remove("key").is_some(), "the agent branch kept its key");
-    let Err(troupekit_graph::GraphError::Checkpoint(m)) = GraphRun::from_checkpoint(&bare) else {
-        panic!("an agent branch with no key must not load");
+    let mut run = GraphRun::from_checkpoint(&bare).unwrap();
+    let Err(troupekit_graph::GraphError::Checkpoint(m)) =
+        run.step_durable(io.as_ref(), view.as_ref()).await
+    else {
+        panic!("an agent branch with no key must not step");
     };
     assert!(m.contains("no derivation key"), "{m}");
 }
