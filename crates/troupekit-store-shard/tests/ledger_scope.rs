@@ -15,8 +15,8 @@ use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{CheckpointStore, Hold, JobQueue, JobState};
 use troupekit_graph::testing::{FnModel, FnTool, text_reply};
-use troupekit_graph::{GraphIo, GraphRun, SimpleGraphIo, Workflow};
-use troupekit_host::{InMemQueue, Runner, TickOptions};
+use troupekit_graph::{GraphIo, GraphRun, GraphStatus, SimpleGraphIo, Workflow};
+use troupekit_host::{InMemQueue, Runner, TickOptions, TickReport};
 use troupekit_providers::Price;
 use troupekit_store_conformance::{Cap, Cases, Opened, START_MS, StoreFactory, Stores, run};
 use troupekit_store_shard::{Directory, Router, Shard, Sharded, TenantLedger};
@@ -204,12 +204,24 @@ async fn submit(
     id
 }
 
-async fn tick(env: &Env, user_cap: u64) {
+async fn tick(env: &Env, user_cap: u64) -> TickReport {
     let report = runner(env, user_cap)
         .tick(TickOptions::default())
         .await
         .unwrap();
     eprintln!("report {report:?}");
+    report
+}
+
+async fn assert_budget_pause(env: &Env, id: RunId, report: &TickReport) {
+    assert_eq!(report.processed, 1, "{report:?}");
+    assert!(report.errors.is_empty(), "{report:?}");
+    let cp = env.sharded.latest(id).await.unwrap().unwrap();
+    let status = GraphRun::from_checkpoint(&cp).unwrap().status().clone();
+    assert!(
+        matches!(status, GraphStatus::WaitingBudget { .. }),
+        "{status:?}"
+    );
 }
 
 async fn saved_cost(env: &Env, id: RunId) -> u64 {
@@ -232,7 +244,8 @@ async fn s1_a_stored_limits_key_of_another_tenant_does_not_move_the_spend() {
         state["limits"]["user"] = json!({"key": "globex:user-9", "max_usd_micros": u64::MAX});
     })
     .await;
-    tick(&env, COST).await;
+    let report = tick(&env, COST).await;
+    assert_budget_pause(&env, id, &report).await;
     assert_eq!(env.ledger.period_total("globex:user-9").await.unwrap(), 0);
     assert_eq!(env.ledger.period_total("acme:user-1").await.unwrap(), COST);
     assert_eq!(
@@ -250,7 +263,8 @@ async fn s2_emptied_limits_do_not_lift_the_host_cap() {
         state["limits"] = json!({});
     })
     .await;
-    tick(&env, COST).await;
+    let report = tick(&env, COST).await;
+    assert_budget_pause(&env, id, &report).await;
     assert_eq!(env.ledger.period_total("acme:user-1").await.unwrap(), COST);
     assert_eq!(
         saved_cost(&env, id).await,
@@ -282,7 +296,8 @@ async fn s4_an_unchanged_checkpoint_at_a_full_cap_is_refused() {
     let env = env(0).await;
     full_user_cap(&env).await;
     let id = submit(&env, PLAN_ONLY, goal(), |_| {}).await;
-    tick(&env, COST).await;
+    let report = tick(&env, COST).await;
+    assert_budget_pause(&env, id, &report).await;
     assert_eq!(env.ledger.period_total("acme:user-1").await.unwrap(), COST);
     assert_eq!(saved_cost(&env, id).await, 0);
 }
