@@ -407,3 +407,48 @@ async fn a_reply_without_usage_is_charged_one_token_per_byte() {
     assert_eq!(out.usage.input_tokens, 6);
     assert_eq!(out.usage.cost_usd_micros, 6);
 }
+
+async fn billed_for_transport_failure(kind: troupekit_core::http::HttpErrorKind) -> (u64, u64) {
+    use troupekit_core::http::HttpError;
+    let e = priced_small(vec![Scripted::Fail(HttpError::new(kind, "stalled"))]);
+    let failure = e.embed_metered(&texts(2)).await.unwrap_err();
+    assert!(
+        matches!(failure.error, ContextError::Embed(_)),
+        "{:?}",
+        failure.error
+    );
+    (failure.usage.input_tokens, failure.usage.cost_usd_micros)
+}
+
+#[tokio::test]
+async fn a_timeout_after_send_bills_the_batch_bound() {
+    use troupekit_core::http::HttpErrorKind;
+    let bound = ("text 0".len() + "text 1".len()) as u64;
+    assert_eq!(
+        billed_for_transport_failure(HttpErrorKind::Timeout).await,
+        (bound, bound)
+    );
+}
+
+#[tokio::test]
+async fn a_network_failure_after_send_bills_the_batch_bound() {
+    use troupekit_core::http::HttpErrorKind;
+    let bound = ("text 0".len() + "text 1".len()) as u64;
+    assert_eq!(
+        billed_for_transport_failure(HttpErrorKind::Network).await,
+        (bound, bound)
+    );
+}
+
+#[tokio::test]
+async fn a_request_that_never_left_bills_nothing() {
+    use troupekit_core::http::HttpErrorKind;
+    for kind in [
+        HttpErrorKind::Connect,
+        HttpErrorKind::Invalid,
+        HttpErrorKind::Blocked,
+        HttpErrorKind::Rejected,
+    ] {
+        assert_eq!(billed_for_transport_failure(kind).await, (0, 0), "{kind:?}");
+    }
+}
