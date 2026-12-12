@@ -57,7 +57,7 @@ pub mod status;
 pub mod transport;
 pub mod wire;
 
-pub use catalog::{BUILTIN_CATALOG, Catalog, CatalogError, EmbeddingSpec, Price};
+pub use catalog::{BUILTIN_CATALOG, CacheWritePrice, Catalog, CatalogError, EmbeddingSpec, Price};
 #[cfg(feature = "embeddings")]
 pub use embed::HttpEmbedder;
 pub use middleware::{FallbackModel, MeteredModel, RetryModel, RetryPolicy};

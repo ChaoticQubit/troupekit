@@ -501,13 +501,47 @@ fn usage(u: &Value) -> Delta {
 /// Maps a Responses `usage` object of a failed reply to a usage delta, each
 /// count read on its own: a count that is missing or not a number is `None`
 /// and the rest are kept, so a failed reply is billed every reported count
-/// and the bound only for what it left out.
+/// and the bound only for what it left out. Only tokens reported as
+/// `ttl_30m_tokens` bill at the short write rate; every other written token
+/// bills at the long rate.
 fn reported_usage(u: &Value) -> Delta {
+    let write = u64_at(u, "/input_tokens_details/cache_write_tokens");
+    let breakdown = u
+        .pointer("/input_tokens_details/cache_write_tokens_details")
+        .and_then(Value::as_object);
+    let mut short_write = None::<u64>;
+    let mut long_write = None::<u64>;
+    for (key, value) in breakdown.into_iter().flatten() {
+        let Some(tokens) = value.as_u64() else {
+            continue;
+        };
+        if !(key.starts_with("ttl_") && key.ends_with("_tokens")) {
+            continue;
+        }
+        let slot = if key == "ttl_30m_tokens" {
+            &mut short_write
+        } else {
+            &mut long_write
+        };
+        *slot = Some(slot.unwrap_or(0).saturating_add(tokens));
+    }
+    let write = if long_write.is_some() || short_write.is_some() {
+        Some(
+            write.unwrap_or(0).max(
+                long_write
+                    .unwrap_or(0)
+                    .saturating_add(short_write.unwrap_or(0)),
+            ),
+        )
+    } else {
+        write
+    };
+    let long_write = write.map(|total| total.saturating_sub(short_write.unwrap_or(0)));
     Delta::Usage {
         input_tokens: u64_at(u, "/input_tokens"),
         output_tokens: u64_at(u, "/output_tokens"),
         cache_read_tokens: u64_at(u, "/input_tokens_details/cached_tokens"),
-        cache_write_tokens: u64_at(u, "/input_tokens_details/cache_write_tokens"),
-        cache_write_1h_tokens: None,
+        cache_write_tokens: write,
+        cache_write_1h_tokens: long_write,
     }
 }

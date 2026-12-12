@@ -564,7 +564,8 @@ fn usage_json() -> Value {
         "output_tokens": 500,
         "output_tokens_details": {"reasoning_tokens": 300},
         "total_tokens": 12500,
-        "input_tokens_details": {"cached_tokens": 4000, "cache_write_tokens": 7000},
+        "input_tokens_details": {"cached_tokens": 4000, "cache_write_tokens": 7000,
+            "cache_write_tokens_details": {"ttl_30m_tokens": 3000, "ttl_12h_tokens": 4000}},
     })
 }
 
@@ -667,6 +668,7 @@ fn sol_usage() -> Usage {
         output_tokens: 500,
         cache_read_tokens: 4000,
         cache_write_tokens: 7000,
+        cache_write_1h_tokens: 4000,
         ..Default::default()
     }
 }
@@ -858,16 +860,18 @@ fn completed_usage_costs_exactly_the_catalog_price_without_double_counting() {
         (
             price.input_usd_micros_per_mtok,
             price.cache_read_usd_micros_per_mtok,
-            price.cache_write_usd_micros_per_mtok,
+            price
+                .cache_write_usd_micros_per_mtok
+                .map(|w| w.usd_micros_per_mtok),
             price.output_usd_micros_per_mtok,
         ),
         (2_000_000, Some(100_000), Some(2_500_000), 10_000_000)
     );
     let reply = streamed(&text_events(&["ok"], completed()));
-    assert_eq!(price.cost_usd_micros(&reply.usage), 24_900);
+    assert_eq!(price.cost_usd_micros(&reply.usage), 34_900);
     assert_eq!(
         price.cost_usd_micros(&unary(&text_reply("ok")).usage),
-        24_900
+        34_900
     );
 }
 
@@ -1405,4 +1409,196 @@ async fn http_model_runs_one_unary_and_one_streamed_responses_call() {
         }
     }
     assert_eq!(sent[1].header("accept"), Some("text/event-stream"));
+}
+
+#[test]
+fn every_cache_write_breakdown_bills_at_least_the_documented_rate() {
+    type Row = (
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+        Option<u64>,
+        u64,
+        u64,
+        u64,
+    );
+    let rows: [Row; 19] = [
+        (Some(7000), None, None, None, None, None, 7000, 7000, 42_400),
+        (None, Some(5000), None, None, None, None, 5000, 0, 23_900),
+        (None, None, Some(4000), None, None, None, 4000, 4000, 33_400),
+        (
+            None,
+            Some(1000),
+            Some(4000),
+            None,
+            None,
+            None,
+            5000,
+            4000,
+            33_900,
+        ),
+        (
+            Some(7000),
+            Some(0),
+            Some(0),
+            None,
+            None,
+            None,
+            7000,
+            7000,
+            42_400,
+        ),
+        (
+            Some(7000),
+            Some(0),
+            None,
+            None,
+            None,
+            None,
+            7000,
+            7000,
+            42_400,
+        ),
+        (
+            Some(7000),
+            Some(3000),
+            None,
+            None,
+            None,
+            None,
+            7000,
+            4000,
+            34_900,
+        ),
+        (
+            Some(7000),
+            None,
+            None,
+            None,
+            None,
+            Some(5000),
+            7000,
+            7000,
+            42_400,
+        ),
+        (
+            Some(7000),
+            Some(3000),
+            Some(4000),
+            None,
+            None,
+            None,
+            7000,
+            4000,
+            34_900,
+        ),
+        (
+            Some(2000),
+            Some(1000),
+            Some(4000),
+            None,
+            None,
+            None,
+            5000,
+            4000,
+            33_900,
+        ),
+        (
+            Some(1000),
+            None,
+            Some(8000),
+            None,
+            None,
+            None,
+            8000,
+            8000,
+            45_400,
+        ),
+        (None, None, None, Some(3000), None, None, 3000, 3000, 30_400),
+        (
+            Some(7000),
+            Some(3000),
+            None,
+            Some(4000),
+            None,
+            None,
+            7000,
+            4000,
+            34_900,
+        ),
+        (
+            None,
+            Some(1000),
+            Some(2000),
+            Some(2000),
+            None,
+            None,
+            5000,
+            4000,
+            33_900,
+        ),
+        (
+            Some(1000),
+            None,
+            None,
+            Some(4000),
+            None,
+            None,
+            4000,
+            4000,
+            33_400,
+        ),
+        (None, Some(0), Some(0), None, None, None, 0, 0, 21_400),
+        (None, None, None, None, None, None, 0, 0, 21_400),
+        (
+            Some(7000),
+            Some(3000),
+            Some(4000),
+            None,
+            Some(7000),
+            None,
+            7000,
+            4000,
+            34_900,
+        ),
+        (None, None, None, None, None, Some(5000), 0, 0, 21_400),
+    ];
+    let sol = Catalog::load(troupekit_providers::BUILTIN_CATALOG)
+        .unwrap()
+        .price(SOL_PRICE)
+        .unwrap();
+    for (write, short, long, unknown, total, other, billed, billed_long, micros) in rows {
+        let mut body = text_reply("ok");
+        let details = &mut body["usage"]["input_tokens_details"];
+        let object = details.as_object_mut().unwrap();
+        object.remove("cache_write_tokens");
+        object.remove("cache_write_tokens_details");
+        if let Some(write) = write {
+            object.insert("cache_write_tokens".into(), json!(write));
+        }
+        let mut breakdown = serde_json::Map::new();
+        for (key, tokens) in [
+            ("ttl_30m_tokens", short),
+            ("ttl_12h_tokens", long),
+            ("ttl_24h_tokens", unknown),
+            ("total_tokens", total),
+            ("note_tokens", other),
+        ] {
+            if let Some(tokens) = tokens {
+                breakdown.insert(key.into(), json!(tokens));
+            }
+        }
+        if !breakdown.is_empty()
+            || (write, short, long, unknown, total, other) == (None, None, None, None, None, None)
+        {
+            details["cache_write_tokens_details"] = Value::Object(breakdown);
+        }
+        let usage = unary(&body).usage;
+        let row = format!("{write:?} {short:?} {long:?} {unknown:?} {total:?} {other:?}");
+        assert_eq!(usage.cache_write_tokens, billed, "{row}");
+        assert_eq!(usage.cache_write_1h_tokens, billed_long, "{row}");
+        assert_eq!(sol.cost_usd_micros(&usage), micros, "{row}");
+    }
 }

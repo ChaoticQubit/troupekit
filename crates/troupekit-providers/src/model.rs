@@ -895,7 +895,7 @@ mod worst_of_tests {
             }),
             search_usd_micros: 0,
             cache_read_usd_micros_per_mtok: Some(300_000),
-            cache_write_usd_micros_per_mtok: Some(3_750_000),
+            cache_write_usd_micros_per_mtok: Some(3_750_000.into()),
         };
         let mut grid = Vec::new();
         for input_tokens in [0, 300, 1000] {
@@ -928,5 +928,144 @@ mod worst_of_tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The merge costs at least the costlier report under every shipped
+    /// catalog price, on a grid that crosses each long-context threshold
+    /// and mixes reads, short and 1-hour writes. Input: none. Output: none.
+    #[test]
+    fn the_merge_costs_at_least_the_costlier_report_under_every_shipped_price() {
+        let catalog =
+            crate::Catalog::load(crate::BUILTIN_CATALOG).expect("the builtin catalog loads");
+        let mut prices: Vec<Price> = Vec::new();
+        for vendor in catalog.vendors() {
+            for model in &vendor.models {
+                let price = model.price();
+                if !prices.contains(&price) {
+                    prices.push(price);
+                }
+            }
+        }
+        assert!(!prices.is_empty());
+        let mut wrong = Vec::new();
+        for price in &prices {
+            let threshold = price.long_context.map_or(1000, |lc| lc.above_input_tokens);
+            let mut grid = Vec::new();
+            for input_tokens in [0, 300, threshold, threshold + 1, threshold * 2] {
+                for output_tokens in [0, 9] {
+                    for cache_read_tokens in [0, input_tokens / 3, input_tokens, input_tokens + 5] {
+                        for cache_write_tokens in
+                            [0, input_tokens / 3, input_tokens, input_tokens + 5]
+                        {
+                            for cache_write_1h_tokens in
+                                [0, cache_write_tokens / 2, cache_write_tokens + 1]
+                            {
+                                grid.push(Usage {
+                                    input_tokens,
+                                    output_tokens,
+                                    cost_usd_micros: 0,
+                                    cache_read_tokens,
+                                    cache_write_tokens,
+                                    local_cache_hits: 0,
+                                    cache_write_1h_tokens,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            for a in &grid {
+                for b in &grid {
+                    let merged = price.cost_usd_micros(&worst_of(*a, *b));
+                    let floor = price.cost_usd_micros(a).max(price.cost_usd_micros(b));
+                    if merged < floor {
+                        wrong.push(format!("{price:?} {a:?} + {b:?}: {merged} < {floor}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} violations, first: {}",
+            wrong.len(),
+            wrong[0]
+        );
+    }
+
+    /// The merge costs at least the costlier report under every price order
+    /// the catalog accepts: reads at most input, input at most a short write,
+    /// a short at most a long write, long-context rates at least the base
+    /// ones. Input: none. Output: none.
+    #[test]
+    fn the_merge_costs_at_least_the_costlier_report_under_every_accepted_price_order() {
+        use crate::catalog::{CacheWritePrice, LongContextPrice};
+        let mut prices = Vec::new();
+        for read in [None, Some(100), Some(1000)] {
+            for write in [None, Some(1000), Some(2000), Some(3250), Some(9000)] {
+                for permille in [None, Some(1000), Some(2500), Some(4000)] {
+                    for long in [false, true] {
+                        let cache_write = write
+                            .map(|w| CacheWritePrice::new(w, permille).expect("permille is valid"));
+                        let long_context = long.then_some(LongContextPrice {
+                            above_input_tokens: 800,
+                            input_usd_micros_per_mtok: 1500,
+                            output_usd_micros_per_mtok: 3000,
+                            cache_read_usd_micros_per_mtok: read.map(|r| r + 50),
+                            cache_write_usd_micros_per_mtok: write.map(|w| w + 3000),
+                        });
+                        prices.push(Price {
+                            input_usd_micros_per_mtok: 1000,
+                            output_usd_micros_per_mtok: 2000,
+                            verified: true,
+                            long_context,
+                            search_usd_micros: 0,
+                            cache_read_usd_micros_per_mtok: read,
+                            cache_write_usd_micros_per_mtok: cache_write,
+                        });
+                    }
+                }
+            }
+        }
+        let mut grid = Vec::new();
+        for input_tokens in [0, 300, 800, 801, 2000] {
+            for output_tokens in [0, 9] {
+                for cache_read_tokens in [0, input_tokens / 3, input_tokens, input_tokens + 5] {
+                    for cache_write_tokens in [0, input_tokens / 3, input_tokens, input_tokens + 5]
+                    {
+                        for cache_write_1h_tokens in
+                            [0, cache_write_tokens / 2, cache_write_tokens + 1]
+                        {
+                            grid.push(Usage {
+                                input_tokens,
+                                output_tokens,
+                                cost_usd_micros: 0,
+                                cache_read_tokens,
+                                cache_write_tokens,
+                                local_cache_hits: 0,
+                                cache_write_1h_tokens,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut wrong = Vec::new();
+        for price in &prices {
+            for a in &grid {
+                for b in &grid {
+                    let merged = price.cost_usd_micros(&worst_of(*a, *b));
+                    let floor = price.cost_usd_micros(a).max(price.cost_usd_micros(b));
+                    if merged < floor {
+                        wrong.push(format!("{price:?} {a:?} + {b:?}: {merged} < {floor}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} violations, first: {}",
+            wrong.len(),
+            wrong[0]
+        );
     }
 }

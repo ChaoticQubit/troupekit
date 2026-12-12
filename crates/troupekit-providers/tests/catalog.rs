@@ -1,5 +1,5 @@
 use troupekit_core::event::Usage;
-use troupekit_providers::catalog::{Catalog, CatalogError, Price};
+use troupekit_providers::catalog::{CacheWritePrice, Catalog, CatalogError, ModelSpec, Price};
 use troupekit_providers::wire::{AuthStyle, MaxTokensField, Protocol, SchemaMode};
 
 const CATALOG: &str = troupekit_providers::BUILTIN_CATALOG;
@@ -446,7 +446,7 @@ fn cache_tokens_are_charged_at_the_catalog_cache_prices() {
 fn cache_counts_above_the_input_never_charge_twice() {
     let p = Price {
         cache_read_usd_micros_per_mtok: Some(0),
-        cache_write_usd_micros_per_mtok: Some(0),
+        cache_write_usd_micros_per_mtok: Some(0.into()),
         ..Price {
             input_usd_micros_per_mtok: 1_000_000,
             ..Price::FREE
@@ -463,4 +463,247 @@ fn cache_counts_above_the_input_never_charge_twice() {
         0,
         "all 10 input tokens were cache reads"
     );
+}
+
+fn catalog_price(selector: &str) -> Price {
+    Catalog::load(CATALOG).unwrap().price(selector).unwrap()
+}
+
+fn docs_example_usage() -> Usage {
+    Usage {
+        input_tokens: 12_000,
+        cache_read_tokens: 4_000,
+        cache_write_tokens: 7_000,
+        cache_write_1h_tokens: 4_000,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn twelve_hour_writes_follow_the_documented_openai_example() {
+    let toml = vendor(
+        "price_source = \"https://v.test/prices\"\n[[vendor.model]]\nid = \"m\"\ncontext_window = 1000000\ninput_usd_micros_per_mtok = 1000000\noutput_usd_micros_per_mtok = 4000000\nprice_verified = true\ncache_read_usd_micros_per_mtok = 100000\ncache_write_usd_micros_per_mtok = 1250000\ncache_write_long_input_permille = 2500",
+    );
+    let price = Catalog::load(&toml).unwrap().price("v/m").unwrap();
+    assert_eq!(price.cost_usd_micros(&docs_example_usage()), 15_150);
+}
+
+#[test]
+fn sol_bills_twelve_hour_writes_at_five_dollars_per_million() {
+    let sol = catalog_price("openai/gpt-6.2-sol");
+    let usage = Usage {
+        output_tokens: 500,
+        ..docs_example_usage()
+    };
+    assert_eq!(sol.cost_usd_micros(&usage), 34_900);
+}
+
+#[test]
+fn terra_bills_twelve_hour_writes_at_two_fifty_per_million() {
+    let terra = catalog_price("openai/gpt-6.1-terra");
+    assert_eq!(terra.cost_usd_micros(&docs_example_usage()), 14_950);
+}
+
+#[test]
+fn twelve_hour_writes_double_with_the_long_context_input() {
+    let sol = catalog_price("openai/gpt-6.2-sol");
+    let call = Usage {
+        input_tokens: 300_000,
+        cache_read_tokens: 100_000,
+        cache_write_tokens: 100_000,
+        cache_write_1h_tokens: 40_000,
+        ..Default::default()
+    };
+    assert_eq!(sol.cost_usd_micros(&call), 1_120_000);
+}
+
+#[test]
+fn twelve_hour_writes_raise_the_pre_flight_bound_for_responses_models() {
+    let sol = catalog_price("openai/gpt-6.2-sol");
+    let usage = Usage {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    };
+    assert_eq!(sol.worst_case_cost_usd_micros(&usage), 10_000_000);
+}
+
+#[test]
+fn anthropic_one_hour_writes_stay_at_twice_the_input() {
+    let opus = catalog_price("anthropic/claude-opus-5-5");
+    let call = Usage {
+        input_tokens: 3_000_000,
+        cache_read_tokens: 1_000_000,
+        cache_write_tokens: 1_000_000,
+        cache_write_1h_tokens: 400_000,
+        ..Default::default()
+    };
+    assert_eq!(opus.cost_usd_micros(&call), 10_400_000);
+    let all = Usage {
+        input_tokens: 1_000_000,
+        ..Default::default()
+    };
+    assert_eq!(opus.worst_case_cost_usd_micros(&all), 8_000_000);
+}
+
+fn long_write_model(permille: u64) -> String {
+    vendor(&format!(
+        "price_source = \"https://v.test/prices\"\n[[vendor.model]]\nid = \"m\"\ncontext_window = 1000000\ninput_usd_micros_per_mtok = 1000000\noutput_usd_micros_per_mtok = 4000000\nprice_verified = true\ncache_write_usd_micros_per_mtok = 1250000\ncache_write_long_input_permille = {permille}"
+    ))
+}
+
+#[test]
+fn a_long_write_rate_below_the_input_rate_is_refused() {
+    for permille in [0, 1, 999] {
+        let err = Catalog::load(&long_write_model(permille)).unwrap_err();
+        assert!(
+            err.to_string().contains("cache_write_long_input_permille"),
+            "{permille}: {err}"
+        );
+    }
+    let price = Catalog::load(&long_write_model(1000))
+        .unwrap()
+        .price("v/m")
+        .unwrap();
+    let usage = Usage {
+        input_tokens: 1000,
+        cache_write_tokens: 1000,
+        cache_write_1h_tokens: 1000,
+        ..Default::default()
+    };
+    assert_eq!(price.cost_usd_micros(&usage), 1250);
+}
+
+#[test]
+fn the_cache_write_price_reads_a_bare_integer_and_a_tiered_table() {
+    let bare: CacheWritePrice = serde_json::from_str("1250000").unwrap();
+    assert_eq!(bare.usd_micros_per_mtok, 1_250_000);
+    assert_eq!(serde_json::to_string(&bare).unwrap(), "1250000");
+    let tiered: CacheWritePrice =
+        serde_json::from_str(r#"{"usd_micros_per_mtok":1250000,"long_input_permille":2500}"#)
+            .unwrap();
+    assert_eq!(tiered.usd_micros_per_mtok, 1_250_000);
+    let text = serde_json::to_string(&tiered).unwrap();
+    assert_eq!(
+        serde_json::from_str::<CacheWritePrice>(&text).unwrap(),
+        tiered
+    );
+    assert!(text.contains("2500"), "{text}");
+}
+
+#[test]
+fn the_cache_write_price_refuses_a_long_rate_below_the_input_rate() {
+    for permille in [0, 999] {
+        let text = format!(r#"{{"usd_micros_per_mtok":1250000,"long_input_permille":{permille}}}"#);
+        assert!(
+            serde_json::from_str::<CacheWritePrice>(&text).is_err(),
+            "{permille}"
+        );
+    }
+}
+
+#[test]
+fn a_model_row_with_a_long_write_rate_below_the_input_rate_does_not_deserialize() {
+    for permille in [0, 999] {
+        let text = format!(
+            "id = \"m\"\ncontext_window = 1000\ninput_usd_micros_per_mtok = 1\noutput_usd_micros_per_mtok = 1\nprice_verified = true\ncache_write_usd_micros_per_mtok = 1\ncache_write_long_input_permille = {permille}"
+        );
+        assert!(toml::from_str::<ModelSpec>(&text).is_err(), "{permille}");
+    }
+}
+
+#[test]
+fn a_long_cache_write_never_bills_below_the_short_write_rate() {
+    let price = Price {
+        input_usd_micros_per_mtok: 1_000_000,
+        output_usd_micros_per_mtok: 1_000_000,
+        verified: true,
+        long_context: None,
+        search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: Some(CacheWritePrice::from(3_000_000)),
+    };
+    let long = Usage {
+        input_tokens: 1_000_000,
+        cache_write_tokens: 1_000_000,
+        cache_write_1h_tokens: 1_000_000,
+        ..Default::default()
+    };
+    let short = Usage {
+        cache_write_1h_tokens: 0,
+        ..long
+    };
+    assert_eq!(price.cost_usd_micros(&short), 3_000_000);
+    assert_eq!(price.cost_usd_micros(&long), 3_000_000);
+    assert_eq!(price.rates(1_000_000).cache_write_long, 3_000_000);
+}
+
+fn priced(fields: &str, long_context: &str) -> String {
+    vendor(&format!(
+        "[[vendor.model]]\nid = \"m\"\ncontext_window = 1000000\ninput_usd_micros_per_mtok = 1000\noutput_usd_micros_per_mtok = 2000\nprice_verified = false\n{fields}\n{long_context}\n"
+    ))
+}
+
+fn long(fields: &str) -> String {
+    format!(
+        "long_context = {{ above_input_tokens = 800, input_usd_micros_per_mtok = 1500, output_usd_micros_per_mtok = 3000{fields} }}"
+    )
+}
+
+#[test]
+fn a_price_order_the_billing_code_cannot_bound_is_refused() {
+    let refused = [
+        priced("cache_read_usd_micros_per_mtok = 1001", ""),
+        priced("cache_write_usd_micros_per_mtok = 999", ""),
+        priced("", &long(", cache_read_usd_micros_per_mtok = 1501")),
+        priced("", &long(", cache_write_usd_micros_per_mtok = 1499")),
+        priced(
+            "",
+            &long("").replace(
+                "input_usd_micros_per_mtok = 1500",
+                "input_usd_micros_per_mtok = 999",
+            ),
+        ),
+        priced(
+            "",
+            &long("").replace(
+                "output_usd_micros_per_mtok = 3000",
+                "output_usd_micros_per_mtok = 1999",
+            ),
+        ),
+        priced(
+            "cache_read_usd_micros_per_mtok = 500",
+            &long(", cache_read_usd_micros_per_mtok = 499"),
+        ),
+        priced(
+            "cache_write_usd_micros_per_mtok = 4000",
+            &long(", cache_write_usd_micros_per_mtok = 3999"),
+        ),
+        priced("cache_write_usd_micros_per_mtok = 4000", &long("")),
+    ];
+    for text in refused {
+        assert!(
+            matches!(Catalog::load(&text), Err(CatalogError::Invalid(_))),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn an_ordered_price_is_accepted_at_every_boundary() {
+    let accepted = [
+        priced("", ""),
+        priced(
+            "cache_read_usd_micros_per_mtok = 1000\ncache_write_usd_micros_per_mtok = 1000",
+            &long(
+                ", cache_read_usd_micros_per_mtok = 1500, cache_write_usd_micros_per_mtok = 1500",
+            ),
+        ),
+        priced(
+            "cache_read_usd_micros_per_mtok = 100\ncache_write_usd_micros_per_mtok = 4000\ncache_write_long_input_permille = 2500",
+            &long(", cache_read_usd_micros_per_mtok = 100, cache_write_usd_micros_per_mtok = 4000"),
+        ),
+    ];
+    for text in accepted {
+        assert!(Catalog::load(&text).is_ok(), "{text}");
+    }
 }
