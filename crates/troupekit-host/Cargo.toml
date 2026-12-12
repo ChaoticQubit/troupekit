@@ -14,6 +14,7 @@ autotests = false
 
 [dependencies]
 troupekit-trace = { path = "../troupekit-trace", version = "0.4.1" }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.1", default-features = false }
 troupekit-core.workspace = true
 troupekit-agent = { path = "../troupekit-agent", version = "0.4.1", default-features = false }
 troupekit-graph = { path = "../troupekit-graph", version = "0.4.1", default-features = false }
@@ -24,11 +25,10 @@ tokio = { workspace = true, features = ["time", "sync", "macros"] }
 
 [features]
 default = ["reqwest"]
-reqwest = ["troupekit-agent/reqwest", "troupekit-graph/reqwest"]
+reqwest = ["troupekit-agent/reqwest", "troupekit-graph/reqwest", "troupekit-tools/reqwest"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
-troupekit-tools = { path = "../troupekit-tools", version = "0.4.1" }
 troupekit-providers = { path = "../troupekit-providers", default-features = false, version = "0.4.1" }
 
 [[test]]
