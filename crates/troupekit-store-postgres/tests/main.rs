@@ -853,7 +853,11 @@ async fn a_failed_settle_records_nothing_and_keeps_the_hold() {
         .record("full", cost(i64::MAX as u64 - 1))
         .await
         .unwrap();
-    let id = store.try_hold(&[("a", 100)], 10).await.unwrap().unwrap();
+    let id = store
+        .try_hold(&[("a", 100), ("full", u64::MAX)], 10)
+        .await
+        .unwrap()
+        .unwrap();
     assert!(
         store
             .settle_hold(id, &["a", "full"], cost(5))
@@ -862,6 +866,24 @@ async fn a_failed_settle_records_nothing_and_keeps_the_hold() {
     );
     assert_eq!(store.period_total("a").await.unwrap(), 0);
     assert_eq!(store.held_total("a").await.unwrap(), 10);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settling_a_hold_twice_counts_its_cost_once() {
+    let Some(url) = url("settling_a_hold_twice_counts_its_cost_once") else {
+        return;
+    };
+    let store = fresh(&url).await;
+    let id = store
+        .try_hold(&[("a", 100), ("b", 100)], 10)
+        .await
+        .unwrap()
+        .unwrap();
+    store.settle_hold(id, &["a", "b"], cost(4)).await.unwrap();
+    store.settle_hold(id, &["a", "b"], cost(4)).await.unwrap();
+    assert_eq!(store.period_total("a").await.unwrap(), 4);
+    assert_eq!(store.period_total("b").await.unwrap(), 4);
+    assert_eq!(store.held_total("a").await.unwrap(), 0);
 }
 
 fn record(id: &str, vector: [f32; 3], text: &str, tag: &str) -> VectorRecord {
