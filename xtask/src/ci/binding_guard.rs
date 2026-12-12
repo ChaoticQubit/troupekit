@@ -702,10 +702,12 @@ fn job_block<'a>(workflow: &'a str, name: &str) -> &'a str {
         let indent = body.len() - body.trim_start().len();
         match start {
             None if body == key => start = Some(at),
-            Some(from) if !body.trim().is_empty() && !body.trim_start().starts_with('#') => {
-                if indent <= 2 {
-                    return &workflow[from..at];
-                }
+            Some(from)
+                if indent <= 2
+                    && !body.trim().is_empty()
+                    && !body.trim_start().starts_with('#') =>
+            {
+                return &workflow[from..at];
             }
             _ => {}
         }
