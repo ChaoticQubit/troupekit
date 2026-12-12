@@ -267,6 +267,21 @@ fn common_cp(run_id: RunId) -> Checkpoint {
 }
 
 #[tokio::test]
+async fn a_fork_is_linked_to_its_parent_before_its_first_save() {
+    let e = env(false).await;
+    let a = e.start("a").await;
+    e.ticks(6).await;
+    let view = e.view("a");
+    let runner = e.worker();
+    let child = runner.fork(a, 1).await.unwrap();
+    assert_eq!(e.placed(child), vec![1]);
+    assert_eq!(
+        view.forks(a).await.unwrap(),
+        vec![ForkLink::new(child, a, 1)]
+    );
+}
+
+#[tokio::test]
 async fn a_member_run_lands_on_the_calling_tenant_shard() {
     use troupekit_agent::delegate::member_run_id;
     use troupekit_agent::{AgentTool, DelegateSettings, Persona, SimpleIo};
