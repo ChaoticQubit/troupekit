@@ -745,30 +745,67 @@ async fn a_dropped_kept_agent_runs_member_lands_on_the_tenant_shard() {
     }
 }
 
-#[tokio::test]
-async fn an_agent_branch_without_a_derivation_key_is_an_error_not_a_panic() {
-    let e = env(false).await;
-    let view = e.view("a");
-    let io = desk_io(&e, view.clone());
+async fn keyless_agent_checkpoint(e: &Env) -> Checkpoint {
+    let io = desk_io(e, e.view("a"));
     let flow = Flow::parse("test/top.toml", DESK).unwrap();
     let mut run = GraphRun::start(flow, Default::default(), Limits::default(), io.as_ref())
         .await
         .unwrap();
-    let cp = loop {
+    let mut bare = loop {
         let cp = run.checkpoint();
         if cp.state["branches"][0]["at"]["at"] == "agent" {
             break cp;
         }
         run.step(io.as_ref()).await;
     };
-    let mut bare = cp.clone();
     let at = bare.state["branches"][0]["at"].as_object_mut().unwrap();
     assert!(at.remove("key").is_some(), "the agent branch kept its key");
+    bare
+}
+
+#[tokio::test]
+async fn a_pre_0_5_agent_branch_without_a_key_steps_to_completion_on_a_plain_store() {
+    let e = env(false).await;
+    let bare = keyless_agent_checkpoint(&e).await;
+    let store: Arc<dyn CheckpointStore> = Arc::new(InMemCheckpoints::with_history());
+    let io = desk_io(&e, store.clone());
     let mut run = GraphRun::from_checkpoint(&bare).unwrap();
-    let Err(troupekit_graph::GraphError::Checkpoint(m)) =
-        run.step_durable(io.as_ref(), view.as_ref()).await
-    else {
-        panic!("an agent branch with no key must not step");
-    };
-    assert!(m.contains("no derivation key"), "{m}");
+    for _ in 0..20 {
+        match run.step_durable(io.as_ref(), store.as_ref()).await.unwrap() {
+            troupekit_graph::GraphOutcome::Done(out) => {
+                assert!(out["out"].to_string().contains("member says hi"), "{out:?}");
+                return;
+            }
+            troupekit_graph::GraphOutcome::Continue => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    panic!("the run did not finish");
+}
+
+#[tokio::test]
+async fn a_keyless_agent_branch_through_a_tenant_view_is_refused_without_a_write_outside_the_tenant()
+ {
+    let e = env(false).await;
+    let bare = keyless_agent_checkpoint(&e).await;
+    let view = e.view("a");
+    let io = desk_io(&e, view.clone());
+    let mut run = GraphRun::from_checkpoint(&bare).unwrap();
+    let before = e.writes.lock().unwrap().len();
+    let mut refused = false;
+    for _ in 0..20 {
+        match run.step_durable(io.as_ref(), view.as_ref()).await.unwrap() {
+            troupekit_graph::GraphOutcome::Done(out) => {
+                let out = out["out"].to_string();
+                assert!(out.contains("not a run of tenant `a`"), "{out}");
+                refused = true;
+                break;
+            }
+            troupekit_graph::GraphOutcome::Continue => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(refused, "an unadopted agent id must be refused");
+    let writes = e.writes.lock().unwrap()[before..].to_vec();
+    assert!(writes.iter().all(|(shard, _)| *shard == 1), "{writes:?}");
 }

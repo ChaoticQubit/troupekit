@@ -180,6 +180,8 @@ enum At {
         run_cap: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         share: Option<u64>,
+        /// The key the agent run id was derived with. A branch without one
+        /// comes from a checkpoint written before 0.5 and is not adopted.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key: Option<String>,
     },
@@ -331,19 +333,6 @@ fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
 fn child_key_of(child: &GraphRun) -> Result<&str, GraphError> {
     child.key.as_deref().ok_or_else(|| {
         GraphError::Checkpoint(format!("child run {} has no derivation key", child.run_id))
-    })
-}
-
-/// Returns the key the agent run `agent`, held by run `parent`, kept.
-///
-/// # Errors
-///
-/// Returns `GraphError::Checkpoint` naming both runs when it has none.
-fn agent_key_of(parent: RunId, agent: RunId, key: Option<&str>) -> Result<&str, GraphError> {
-    key.ok_or_else(|| {
-        GraphError::Checkpoint(format!(
-            "agent run {agent} of run {parent} has no derivation key"
-        ))
     })
 }
 
@@ -2137,8 +2126,9 @@ impl GraphRun {
     /// their children, to the owner of its parent in `store` before its
     /// first read or write, so a derived id never lands on a shard its
     /// parent does not live on. Each is bound from the key its branch kept.
-    /// Returns the store error, or `GraphError::Checkpoint` for a branch
-    /// that kept no key.
+    /// An agent branch without a key comes from a checkpoint written before
+    /// 0.5 and is not adopted. Returns the store error, or
+    /// `GraphError::Checkpoint` for a flow child that kept no key.
     fn adopt_children<'a>(
         &'a self,
         store: &'a dyn CheckpointStore,
@@ -2154,8 +2144,11 @@ impl GraphRun {
                             .map_err(GraphError::Store)?;
                         child.adopt_children(store).await?;
                     }
-                    At::Agent { run, key, .. } => {
-                        let key = agent_key_of(self.run_id, run.run_id(), key.as_deref())?;
+                    At::Agent {
+                        run,
+                        key: Some(key),
+                        ..
+                    } => {
                         store
                             .adopt_child(self.run_id, key, run.run_id())
                             .await
