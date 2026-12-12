@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use serde_json::Value;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::http::{HttpError, HttpErrorKind};
@@ -8,13 +9,33 @@ use troupekit_core::ids::RunId;
 use troupekit_core::store::{LedgerId, PeriodLimit, check_record_op};
 use troupekit_core::tool::{HostedTool, ToolSpec};
 
+/// A stop request shared by a run and the tools it calls. A tool that runs
+/// work of its own, such as a member agent, checks it between its steps and
+/// stops once it is set. A default flag is never set, and every clone shares
+/// the one flag.
+#[derive(Debug, Clone, Default)]
+pub struct StopFlag(Arc<AtomicBool>);
+
+impl StopFlag {
+    /// Asks every holder of this flag to stop. Setting it twice is a no-op.
+    pub fn set(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+
+    /// Reports whether a stop was asked for: true once `set` was called.
+    pub fn is_set(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
 /// Per-call context handed to every tool, cheap to clone across awaits.
 /// `run_id` names the calling run; `idempotency_key` is the same for a
 /// replayed call and new for every other; `max_usd_micros` caps the call's
 /// spend; `ledger` and `ledger_keys` name the caller's ledger and keys;
 /// `scope` and `user` are the caller's period caps, which a member run
 /// started by the tool keeps too; `max_run_usd_micros()` is the part of
-/// the cap that comes from the caller's run budget alone.
+/// the cap that comes from the caller's run budget alone; `stop` is the
+/// caller's stop request, never set unless the caller's host wires one.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct ToolContext {
@@ -25,6 +46,7 @@ pub struct ToolContext {
     pub ledger_keys: Vec<String>,
     pub scope: Option<PeriodLimit>,
     pub user: Option<PeriodLimit>,
+    pub stop: StopFlag,
     run_share: Option<Option<u64>>,
 }
 
@@ -42,6 +64,7 @@ impl ToolContext {
             ledger_keys: Vec::new(),
             scope: None,
             user: None,
+            stop: StopFlag::default(),
             run_share: None,
         }
     }
@@ -68,6 +91,13 @@ impl ToolContext {
     /// that sets only the overall cap still caps a member run by it.
     pub fn max_run_usd_micros(&self) -> Option<u64> {
         self.run_share.unwrap_or(self.max_usd_micros)
+    }
+
+    /// Sets the caller's stop flag, which a member run the tool starts
+    /// checks between its steps. Returns the context.
+    pub fn with_stop(mut self, stop: StopFlag) -> ToolContext {
+        self.stop = stop;
+        self
     }
 
     /// Names the caller's ledger and the period keys the caller records the

@@ -14,7 +14,8 @@ use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{CheckpointStore, LedgerId};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{
-    HeldRoom, OwedEntry, Tool, ToolContext, ToolError, ToolOutput, fence_capped, valid_tool_name,
+    HeldRoom, OwedEntry, StopFlag, Tool, ToolContext, ToolError, ToolOutput, fence_capped,
+    valid_tool_name,
 };
 
 /// Name of the tool a leader uses to hand a task to a coworker.
@@ -334,7 +335,7 @@ impl AgentTool {
         Ok(Some(run))
     }
 
-    async fn drive(&self, run: &mut AgentRun) -> Result<StepOutcome, String> {
+    async fn drive(&self, run: &mut AgentRun, stop: &StopFlag) -> Result<StepOutcome, String> {
         let local = InMemCheckpoints::default();
         let store: &dyn CheckpointStore = match &self.settings.store {
             Some(s) => s.as_ref(),
@@ -346,6 +347,9 @@ impl AgentTool {
         }
         let steps_max = STEPS_PER_TURN * u64::from(self.persona.max_turns) + STEPS_SLACK;
         for _ in 0..steps_max {
+            if stop.is_set() {
+                return Err("member run stopped: its caller was cancelled".into());
+            }
             let outcome = run.step(self.io.as_ref()).await;
             store.save(run.checkpoint()).await.map_err(err)?;
             if outcome != StepOutcome::Continue {
@@ -442,7 +446,7 @@ impl AgentTool {
             RunState::Failed { error } => StepOutcome::Failed(error.clone()),
             RunState::Paused { reason, .. } => StepOutcome::Paused(reason.clone()),
             _ => self
-                .drive(&mut run)
+                .drive(&mut run, &ctx.stop)
                 .await
                 .unwrap_or_else(StepOutcome::Failed),
         };

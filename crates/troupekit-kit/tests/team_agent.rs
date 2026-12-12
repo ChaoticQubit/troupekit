@@ -1257,3 +1257,66 @@ async fn member_builds_are_capped_across_the_tree() {
         .await
         .expect("a tree of 39 members builds");
 }
+
+#[tokio::test]
+async fn cancelling_the_leader_stops_its_member_run() {
+    use crate::common::AddArgs;
+    use troupekit_core::event::EventBody;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let model: Arc<dyn Model> = Arc::new(FnModel::new("fake/m", move |req| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let ran = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if ran {
+            return text_reply("late answer", 10);
+        }
+        Ok(CompletionResponse {
+            message: Message::new(
+                Role::Assistant,
+                vec![ContentPart::ToolCall {
+                    id: "n1".into(),
+                    name: "nap".into(),
+                    arguments: json!({"a": 1, "b": 2}),
+                }],
+            )
+            .unwrap(),
+            usage: Usage::default(),
+            stop: StopReason::ToolUse,
+        })
+    }));
+    let nap = troupekit::tool("nap", "Naps", |_x: AddArgs| async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        0
+    });
+    let helper = Agent::new("helper")
+        .instructions("Answer the task.")
+        .role("A researcher.")
+        .goal("Find facts.")
+        .model("fake/m")
+        .model_client(model)
+        .tool(nap);
+    let built = lead(call_then_answer("helper", json!({"task": "go"})))
+        .agent_tool(helper)
+        .build()
+        .await
+        .unwrap();
+    let stream = built.stream("Go").await.unwrap();
+    while let Some(event) = stream.next().await {
+        if matches!(event.body, EventBody::ToolCallStarted { .. }) {
+            break;
+        }
+    }
+    stream.cancel();
+    while stream.next().await.is_some() {}
+    let err = stream.finish().await.unwrap_err();
+    assert!(matches!(err, KitError::Cancelled { .. }), "{err:?}");
+    assert!(
+        calls.load(Ordering::SeqCst) <= 1,
+        "the member made {} model calls after the cancel",
+        calls.load(Ordering::SeqCst)
+    );
+}
