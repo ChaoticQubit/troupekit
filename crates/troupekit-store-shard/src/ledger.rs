@@ -1,8 +1,9 @@
 use crate::{Sharded, check_name};
 use async_trait::async_trait;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
@@ -81,26 +82,38 @@ impl TenantLedger {
 
 impl Sharded {
     /// Returns a function that maps a run id to the [`TenantLedger`] of the
-    /// run's tenant over `inner`, for `Runner::ledger_for`. The future
-    /// resolves to [`CoreError::NotFound`] for a run with no tenant, so a
-    /// job that belongs to nobody is failed instead of stepped on the
-    /// shared ledger, and to the store's error when the lookup fails.
+    /// run's tenant over `inner`, for `Runner::ledger_for`. Every job of one
+    /// tenant gets the same ledger object, so over a ledger with no store
+    /// holds the in-process reservations of concurrent jobs of a tenant
+    /// are counted together. The future resolves to [`CoreError::NotFound`]
+    /// for a run with no tenant, so a job that belongs to nobody is failed
+    /// instead of stepped on the shared ledger, and to the store's error
+    /// when the lookup fails.
     pub fn tenant_ledgers(
         &self,
         inner: Arc<dyn UsageLedger>,
     ) -> impl Fn(RunId) -> LedgerFuture + Send + Sync + 'static {
         let store = self.clone();
+        let wrappers: Arc<Mutex<HashMap<String, Arc<dyn UsageLedger>>>> = Arc::default();
         move |run_id| {
             let store = store.clone();
             let inner = inner.clone();
+            let wrappers = wrappers.clone();
             Box::pin(async move {
                 let Some(tenant) = store.tenant_of(run_id).await? else {
                     return Err(CoreError::NotFound(format!(
                         "run {run_id} belongs to no tenant"
                     )));
                 };
+                let mut wrappers = wrappers
+                    .lock()
+                    .map_err(|_| CoreError::Store("tenant ledger map poisoned".into()))?;
+                if let Some(ledger) = wrappers.get(&tenant) {
+                    return Ok(ledger.clone());
+                }
                 let ledger: Arc<dyn UsageLedger> =
                     Arc::new(TenantLedger::for_tenant(inner, &tenant)?);
+                wrappers.insert(tenant, ledger.clone());
                 Ok(ledger)
             })
         }

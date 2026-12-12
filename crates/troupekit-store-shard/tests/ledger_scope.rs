@@ -40,6 +40,7 @@ struct Env {
     sharded: Sharded,
     ledger: Arc<SqliteStore>,
     io: Arc<dyn GraphIo>,
+    clock: Arc<FixedClock>,
     _dir: tempfile::TempDir,
 }
 
@@ -99,6 +100,7 @@ async fn env(tool_cost: u64) -> Env {
         sharded: Sharded::open(parts, router).await.unwrap(),
         ledger,
         io,
+        clock,
         _dir: dir,
     }
 }
@@ -137,10 +139,19 @@ fn host_limits(
 
 fn runner(env: &Env, user_cap: u64) -> Runner {
     let inner: Arc<dyn UsageLedger> = env.ledger.clone();
+    runner_over(env, env.io.clone(), inner, user_cap)
+}
+
+fn runner_over(
+    env: &Env,
+    io: Arc<dyn GraphIo>,
+    inner: Arc<dyn UsageLedger>,
+    user_cap: u64,
+) -> Runner {
     Runner::new(
         Arc::new(env.sharded.clone()),
         Arc::new(env.sharded.clone()),
-        env.io.clone(),
+        io,
     )
     .ledger_for(env.sharded.tenant_ledgers(inner))
     .limits_for(host_limits(&env.sharded, user_cap))
@@ -510,4 +521,80 @@ async fn the_wrapper_over_sqlite_passes_the_ledger_suite() {
     ] {
         assert!(report.passed.contains(&name), "{name} did not run");
     }
+}
+
+#[derive(Default)]
+struct NoHold(std::sync::Mutex<u64>);
+
+#[async_trait]
+impl UsageLedger for NoHold {
+    async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+        Ok(*self.0.lock().unwrap())
+    }
+
+    async fn record(&self, _key: &str, usage: Usage) -> Result<(), CoreError> {
+        *self.0.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+fn meeting_io(env: &Env) -> Arc<dyn GraphIo> {
+    let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let model = Arc::new(FnModel::new("fake/m", move |_| {
+        arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        while arrived.load(std::sync::atomic::Ordering::SeqCst) < 2
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        text_reply(r#"{"steps": ["warm up", "run"]}"#, 10)
+    }));
+    let mut agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    agent.ledger = env.ledger.clone();
+    agent.clock = env.clock.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("planner.toml".to_string(), PERSONA.to_string())],
+    ))]);
+    Arc::new(SimpleGraphIo::new(Arc::new(agent), personas))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t1_two_jobs_of_one_tenant_share_one_wrapper_over_a_ledger_without_holds() {
+    let env = env(0).await;
+    let plain = Arc::new(NoHold::default());
+    let wide = |state: &mut serde_json::Value| {
+        state["limits"]["user"]["max_usd_micros"] = json!(1_000_000_000u64);
+    };
+    let ids = [
+        submit(&env, PLAN_ONLY, goal(), wide).await,
+        submit(&env, PLAN_ONLY, goal(), wide).await,
+    ];
+    let runner = Arc::new(runner_over(&env, meeting_io(&env), plain.clone(), 12_000));
+    let one_job = TickOptions {
+        max_jobs: 1,
+        ..TickOptions::default()
+    };
+    let ticks: Vec<_> = (0..2)
+        .map(|_| {
+            let runner = runner.clone();
+            std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(runner.tick(one_job))
+                    .unwrap()
+            })
+        })
+        .collect();
+    for tick in ticks {
+        tick.join().unwrap();
+    }
+    let mut costs = Vec::new();
+    for id in ids {
+        costs.push(saved_cost(&env, id).await);
+    }
+    assert_eq!(costs.iter().filter(|c| **c > 0).count(), 1, "{costs:?}");
 }
