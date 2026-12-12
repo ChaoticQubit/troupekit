@@ -47,26 +47,31 @@ quirks = { max_tokens_field = "max_completion_tokens", temperature = false, prom
 
 [[vendor.model]]
 id = "gpt-6.2-sol"
+api = "responses"
 context_window = 1050000
 input_usd_micros_per_mtok = 2000000
 output_usd_micros_per_mtok = 10000000
 price_verified = true
 cache_read_usd_micros_per_mtok = 100000
 cache_write_usd_micros_per_mtok = 2500000
+cache_write_long_input_permille = 2500
 long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 4000000, output_usd_micros_per_mtok = 15000000 , cache_read_usd_micros_per_mtok = 200000, cache_write_usd_micros_per_mtok = 5000000 }
 
 [[vendor.model]]
 id = "gpt-6.1-terra"
+api = "responses"
 context_window = 1050000
 input_usd_micros_per_mtok = 1000000
 output_usd_micros_per_mtok = 5000000
 price_verified = true
 cache_read_usd_micros_per_mtok = 50000
 cache_write_usd_micros_per_mtok = 1250000
+cache_write_long_input_permille = 2500
 long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 2000000, output_usd_micros_per_mtok = 7500000 , cache_read_usd_micros_per_mtok = 100000, cache_write_usd_micros_per_mtok = 2500000 }
 
 [[vendor.model]]
 id = "gpt-6-luna"
+tools_reasoning_effort = "none"
 context_window = 1050000
 input_usd_micros_per_mtok = 100000
 output_usd_micros_per_mtok = 500000

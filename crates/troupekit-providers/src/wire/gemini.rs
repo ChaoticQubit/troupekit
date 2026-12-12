@@ -129,9 +129,21 @@ const THOUGHT_INDEX: u32 = 0;
 pub struct StreamDecoder {
     next_call: u32,
     thinking: bool,
+    error_usage: Option<Delta>,
+    output_started: bool,
 }
 
 impl StreamDecoder {
+    /// Reports whether a chunk of this stream may have generated tokens.
+    pub(crate) fn output_started(&self) -> bool {
+        self.output_started
+    }
+
+    /// Takes the usage an error chunk reported, once.
+    pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
+        self.error_usage.take()
+    }
+
     /// Decodes one chunk's parsed `data`, reading the first candidate, and
     /// returns its deltas.
     ///
@@ -142,7 +154,12 @@ impl StreamDecoder {
     /// Returns the error an error chunk carries, or a [`ProviderError`] of
     /// kind `Decode` for a reply with too many function calls.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
+        self.output_started |= !tokenless(data);
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
+            let reported = usage(&data["usageMetadata"]);
+            self.output_started |=
+                !data["usageMetadata"].is_null() && !super::usage_complete(&reported);
+            self.error_usage = Some(reported);
             return Err(error_object(err));
         }
         let mut out = Vec::new();
@@ -205,6 +222,45 @@ impl StreamDecoder {
         }
         Ok(out)
     }
+}
+
+/// The few chunks that carry no generated tokens: every candidate holds
+/// only a finish reason, safety ratings and parts that are an empty text.
+/// Any other candidate field or part may carry output.
+fn tokenless(data: &Value) -> bool {
+    let Some(candidates) = data.get("candidates") else {
+        return true;
+    };
+    let Some(candidates) = candidates.as_array() else {
+        return false;
+    };
+    candidates.iter().all(|candidate| {
+        let Some(fields) = candidate.as_object() else {
+            return false;
+        };
+        let known = fields.keys().all(|k| {
+            matches!(
+                k.as_str(),
+                "content" | "finishReason" | "finishMessage" | "index" | "safetyRatings"
+            )
+        });
+        let parts = candidate.pointer("/content/parts");
+        let empty_parts = parts.is_none_or(|p| {
+            p.as_array().is_some_and(|parts| {
+                parts.iter().all(|part| {
+                    part.as_object().is_some_and(|o| {
+                        o.keys().all(|k| k == "text")
+                            && str_at(part, "/text").is_none_or(str::is_empty)
+                    })
+                })
+            })
+        });
+        let content_known = candidate.get("content").is_none_or(|c| {
+            c.as_object()
+                .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "role" | "parts")))
+        });
+        known && empty_parts && content_known
+    })
 }
 
 /// The usage a whole reply `body` reports, read even when the body is an

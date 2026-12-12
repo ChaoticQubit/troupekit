@@ -90,7 +90,7 @@ class RealModelTest {
         needKey(test, line, started)
         try {
             RealRuntime.ready()
-            val agent = AgentBuilder.fromToml(PERSONA).apiKeyEnv(KEY_ENV).build()
+            val agent = capped(AgentBuilder.fromToml(PERSONA).apiKeyEnv(KEY_ENV)).build()
             val answer = agent.run("Hi, I am Ada.")
             assertTrue(answer, answer.contains("Ada"))
         } catch (e: Throwable) {
@@ -109,7 +109,7 @@ class RealModelTest {
         try {
             RealRuntime.ready()
             val tool = HintTool("next_hint", "Not done yet, call next_hint again.")
-            val agent = AgentBuilder.fromToml(HUNTER).apiKeyEnv(KEY_ENV).tool(tool).build()
+            val agent = capped(AgentBuilder.fromToml(HUNTER).apiKeyEnv(KEY_ENV)).tool(tool).build()
             val failure = expectFailure { agent.run("Start the hunt.") }
             assertEquals(failure.message, PAUSED, failure.code)
             assertTrue("paused before any real call", tool.calls.isNotEmpty())

@@ -2,7 +2,7 @@ use crate::middleware::MeteredModel;
 use crate::model::{Endpoint, HttpModel, Model, valid_model_id};
 use crate::request::{CompletionRequest, CompletionResponse};
 use crate::transport::Transport;
-use crate::wire::{AuthStyle, Protocol, Quirks};
+use crate::wire::{AuthStyle, Protocol, Quirks, ReasoningEffort};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -49,6 +49,139 @@ pub struct LongContextPrice {
     pub cache_write_usd_micros_per_mtok: Option<u64>,
 }
 
+/// A model's cache write price: the short-lived rate in millionths of a
+/// dollar per million tokens, and optionally what its long-lived writes
+/// cost as a multiple of the input rate, in thousandths.
+///
+/// Anthropic bills 1-hour writes at 2000 permille and OpenAI Responses
+/// 12-hour writes at 2500; unset means 2000. A multiple below 1000 would
+/// bill a write below plain input, so [`CacheWritePrice::new`] and
+/// deserialization refuse it. Reads and writes in the TOML catalog as a bare
+/// integer while no long multiple is set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "CacheWriteRepr", into = "CacheWriteRepr")]
+pub struct CacheWritePrice {
+    pub usd_micros_per_mtok: u64,
+    long_input_permille: Option<u64>,
+}
+
+const MIN_LONG_WRITE_PERMILLE: u64 = 1000;
+
+/// A long cache write rate as a multiple of the input rate in thousandths,
+/// never below 1000.
+///
+/// The only way to build one is [`LongWritePermille::new`] or
+/// deserialization, both of which refuse a multiple that would bill a long
+/// write under plain input, so a [`ModelSpec`] cannot hold an invalid one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u64", into = "u64")]
+pub struct LongWritePermille(u64);
+
+impl LongWritePermille {
+    /// Checks a multiple in thousandths of the input rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message to show when the multiple is below 1000.
+    pub fn new(permille: u64) -> Result<Self, String> {
+        if permille < MIN_LONG_WRITE_PERMILLE {
+            return Err(format!(
+                "cache_write_long_input_permille {permille} is below {MIN_LONG_WRITE_PERMILLE}, \
+                 which would bill a long cache write under plain input"
+            ));
+        }
+        Ok(Self(permille))
+    }
+
+    /// The multiple in thousandths.
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl TryFrom<u64> for LongWritePermille {
+    type Error = String;
+
+    fn try_from(permille: u64) -> Result<Self, String> {
+        Self::new(permille)
+    }
+}
+
+impl From<LongWritePermille> for u64 {
+    fn from(permille: LongWritePermille) -> u64 {
+        permille.0
+    }
+}
+
+impl CacheWritePrice {
+    /// Builds a price from the short-lived rate and an optional long-lived
+    /// multiple of the input rate in thousandths.
+    ///
+    /// # Errors
+    ///
+    /// Returns the message to show when the multiple is below 1000.
+    pub fn new(usd_micros_per_mtok: u64, long_input_permille: Option<u64>) -> Result<Self, String> {
+        let long_input_permille = long_input_permille
+            .map(|permille| LongWritePermille::new(permille).map(LongWritePermille::get))
+            .transpose()?;
+        Ok(Self {
+            usd_micros_per_mtok,
+            long_input_permille,
+        })
+    }
+
+    /// The long-lived write rate as a multiple of the input rate in
+    /// thousandths, or `None` when the default applies.
+    pub fn long_input_permille(&self) -> Option<u64> {
+        self.long_input_permille
+    }
+}
+
+impl From<u64> for CacheWritePrice {
+    fn from(usd_micros_per_mtok: u64) -> Self {
+        Self {
+            usd_micros_per_mtok,
+            long_input_permille: None,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum CacheWriteRepr {
+    Bare(u64),
+    Tiered {
+        usd_micros_per_mtok: u64,
+        long_input_permille: u64,
+    },
+}
+
+impl TryFrom<CacheWriteRepr> for CacheWritePrice {
+    type Error = String;
+
+    fn try_from(repr: CacheWriteRepr) -> Result<Self, String> {
+        match repr {
+            CacheWriteRepr::Bare(rate) => Ok(rate.into()),
+            CacheWriteRepr::Tiered {
+                usd_micros_per_mtok,
+                long_input_permille,
+            } => Self::new(usd_micros_per_mtok, Some(long_input_permille)),
+        }
+    }
+}
+
+impl From<CacheWritePrice> for CacheWriteRepr {
+    fn from(price: CacheWritePrice) -> Self {
+        match price.long_input_permille {
+            None => CacheWriteRepr::Bare(price.usd_micros_per_mtok),
+            Some(long_input_permille) => CacheWriteRepr::Tiered {
+                usd_micros_per_mtok: price.usd_micros_per_mtok,
+                long_input_permille,
+            },
+        }
+    }
+}
+
 /// A model's prices in millionths of a US dollar per million tokens.
 ///
 /// `verified` is false when nobody checked them against the vendor's
@@ -57,6 +190,8 @@ pub struct LongContextPrice {
 /// Cache reads and writes have their own prices; an unset read price is
 /// the input price and an unset write price twice the input price, the
 /// highest write multiplier our wires can trigger, so neither under-counts.
+/// A [`CacheWritePrice`] sets the long-lived write rate for a model whose
+/// vendor bills it differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Price {
     pub input_usd_micros_per_mtok: u64,
@@ -68,7 +203,7 @@ pub struct Price {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_read_usd_micros_per_mtok: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache_write_usd_micros_per_mtok: Option<u64>,
+    pub cache_write_usd_micros_per_mtok: Option<CacheWritePrice>,
 }
 
 impl Price {
@@ -117,7 +252,8 @@ impl Price {
     /// Cost of `usage` in millionths of a dollar, rounded up so budgets
     /// never under-count. Uncached input, cache reads and cache writes are
     /// each charged at their own rate; the 1-hour part of the writes is
-    /// charged at twice the input rate. Long-context rates apply to the
+    /// charged at its own rate, twice the input rate unless the price sets
+    /// another. Long-context rates apply to the
     /// whole call once input passes their threshold; the result saturates
     /// at `u64::MAX`.
     pub fn cost_usd_micros(&self, usage: &Usage) -> u64 {
@@ -132,7 +268,7 @@ impl Price {
             (plain, rates.input),
             (read, rates.cache_read),
             (write - write_1h, rates.cache_write),
-            (write_1h, rates.input.saturating_mul(2)),
+            (write_1h, rates.cache_write_long),
             (usage.output_tokens, rates.output),
         ]
         .into_iter()
@@ -164,8 +300,83 @@ impl Price {
     /// The per-million-token rates that apply to a call with
     /// `input_tokens` of prompt: the long-context ones above their
     /// threshold, else the base ones, with unset cache rates filled in.
-    /// Output: the rates.
+    ///
+    /// The rates are always ordered, whatever the price holds: a cache read
+    /// is at most the input rate, a short write at least it, a long write at
+    /// least the short one, and above the threshold every rate is at least
+    /// its base rate. A hand-built price that breaks the order is repaired
+    /// only by raising rates, never lowering one below its stated value, so
+    /// the costlier of two usage reports always bills at least as much as
+    /// either. [`check_order`]
+    /// refuses such a price instead.
+    ///
+    /// [`check_order`]: Price::check_order
     pub fn rates(&self, input_tokens: u64) -> Rates {
+        let base = self.resolved(0).ordered();
+        match self.long_context {
+            Some(lc) if input_tokens > lc.above_input_tokens => {
+                self.resolved(input_tokens).ordered().at_least(&base)
+            }
+            _ => base,
+        }
+    }
+
+    /// Checks the order [`rates`](Price::rates) would otherwise have to
+    /// repair: cache read at most input, input at most a short write, a
+    /// short write at most a long one, and every long-context rate at least
+    /// its base rate.
+    ///
+    /// # Errors
+    ///
+    /// Returns the first break, worded for a catalog row or a log line.
+    pub fn check_order(&self) -> Result<(), PriceError> {
+        let base = self.resolved(0);
+        let ordered = |r: &Rates, tier: &str| {
+            if r.cache_read > r.input {
+                return Err(PriceError(format!(
+                    "{tier} cache read price is above its input price"
+                )));
+            }
+            if r.input > r.cache_write {
+                return Err(PriceError(format!(
+                    "{tier} cache write price is below its input price"
+                )));
+            }
+            if r.cache_write > r.cache_write_long {
+                return Err(PriceError(format!(
+                    "{tier} long cache write price is below its short one"
+                )));
+            }
+            Ok(())
+        };
+        ordered(&base, "base")?;
+        let Some(lc) = self.long_context else {
+            return Ok(());
+        };
+        let high = self.resolved(lc.above_input_tokens.saturating_add(1));
+        ordered(&high, "long-context")?;
+        let below = [
+            ("input", base.input, high.input),
+            ("output", base.output, high.output),
+            ("cache read", base.cache_read, high.cache_read),
+            ("cache write", base.cache_write, high.cache_write),
+            (
+                "long cache write",
+                base.cache_write_long,
+                high.cache_write_long,
+            ),
+        ]
+        .into_iter()
+        .find(|(_, b, h)| h < b);
+        match below {
+            Some((name, ..)) => Err(PriceError(format!(
+                "long-context {name} price is below its base price"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    fn resolved(&self, input_tokens: u64) -> Rates {
         let (input, output, read, write) = match self.long_context {
             Some(lc) if input_tokens > lc.above_input_tokens => (
                 lc.input_usd_micros_per_mtok,
@@ -177,17 +388,36 @@ impl Price {
                 self.input_usd_micros_per_mtok,
                 self.output_usd_micros_per_mtok,
                 self.cache_read_usd_micros_per_mtok,
-                self.cache_write_usd_micros_per_mtok,
+                self.cache_write_usd_micros_per_mtok
+                    .map(|w| w.usd_micros_per_mtok),
             ),
         };
+        let permille = self
+            .cache_write_usd_micros_per_mtok
+            .and_then(|w| w.long_input_permille())
+            .unwrap_or(DEFAULT_LONG_WRITE_PERMILLE);
+        let long = u128::from(input) * u128::from(permille);
+        let cache_write = write.unwrap_or(input.saturating_mul(2));
+        let cache_write_long = u64::try_from(long.div_ceil(1000)).unwrap_or(u64::MAX);
         Rates {
             input,
             output,
             cache_read: read.unwrap_or(input),
-            cache_write: write.unwrap_or(input.saturating_mul(2)),
+            cache_write,
+            cache_write_long: cache_write_long.max(cache_write),
         }
     }
 }
+
+/// Why a [`Price`] cannot be billed with a bounded cost.
+///
+/// The message names the first rate that breaks the order checked by
+/// [`Price::check_order`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{0}")]
+pub struct PriceError(String);
+
+const DEFAULT_LONG_WRITE_PERMILLE: u64 = 2000;
 
 /// Per-million-token rates in millionths of a dollar for one call, cache
 /// rates already resolved. Built by `Price::rates`.
@@ -197,6 +427,42 @@ pub struct Rates {
     pub output: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+    pub cache_write_long: u64,
+}
+
+impl Rates {
+    fn ordered(self) -> Rates {
+        let input = self.input.max(self.cache_read);
+        let cache_write = self.cache_write.max(input);
+        Rates {
+            input,
+            cache_write,
+            cache_write_long: self.cache_write_long.max(cache_write),
+            ..self
+        }
+    }
+
+    fn at_least(self, floor: &Rates) -> Rates {
+        Rates {
+            input: self.input.max(floor.input),
+            output: self.output.max(floor.output),
+            cache_read: self.cache_read.max(floor.cache_read),
+            cache_write: self.cache_write.max(floor.cache_write),
+            cache_write_long: self.cache_write_long.max(floor.cache_write_long),
+        }
+    }
+}
+
+/// Which OpenAI API a model row uses: `chat_completions` or `responses`.
+///
+/// Set with `api` on a `[[vendor.model]]` row of an `openai` or
+/// `openai_compatible` vendor; `responses` makes
+/// [`VendorSpec::endpoint_for`] speak [`Protocol::OpenAiResponses`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenAiApi {
+    ChatCompletions,
+    Responses,
 }
 
 /// One model a vendor serves: its wire id, its context window in tokens
@@ -218,6 +484,14 @@ pub struct ModelSpec {
     pub cache_read_usd_micros_per_mtok: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_usd_micros_per_mtok: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_long_input_permille: Option<LongWritePermille>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<OpenAiApi>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store: Option<bool>,
 }
 
 impl ModelSpec {
@@ -233,7 +507,12 @@ impl ModelSpec {
             long_context: self.long_context,
             search_usd_micros: 0,
             cache_read_usd_micros_per_mtok: self.cache_read_usd_micros_per_mtok,
-            cache_write_usd_micros_per_mtok: self.cache_write_usd_micros_per_mtok,
+            cache_write_usd_micros_per_mtok: self.cache_write_usd_micros_per_mtok.map(|rate| {
+                CacheWritePrice {
+                    usd_micros_per_mtok: rate,
+                    long_input_permille: self.cache_write_long_input_permille.map(|p| p.get()),
+                }
+            }),
         }
     }
 }
@@ -276,6 +555,36 @@ impl VendorSpec {
             auth: self.auth,
             quirks: self.quirks,
         }
+    }
+
+    /// Builds the [`Endpoint`] for `model`: [`endpoint`](VendorSpec::endpoint)
+    /// with the model row's own settings laid over the vendor quirks.
+    ///
+    /// `api = "responses"` turns an `openai` or `openai_compatible` vendor
+    /// into [`Protocol::OpenAiResponses`] for that model; `store` replaces
+    /// the vendor's [`Quirks::store`].
+    ///
+    /// A model the catalog does not list (an `open_models` vendor) gets the
+    /// vendor quirks unchanged.
+    pub fn endpoint_for(&self, model: &str) -> Endpoint {
+        let mut endpoint = self.endpoint();
+        let row = self.models.iter().find(|m| m.id == model);
+        if let Some(effort) = row.and_then(|m| m.tools_reasoning_effort) {
+            endpoint.quirks.tools_reasoning_effort = Some(effort);
+        }
+        if let Some(store) = row.and_then(|m| m.store) {
+            endpoint.quirks.store = store;
+        }
+        if row.and_then(|m| m.api) == Some(OpenAiApi::Responses)
+            && matches!(
+                endpoint.protocol,
+                Protocol::OpenAi | Protocol::OpenAiCompatible
+            )
+        {
+            endpoint.quirks.developer_role = endpoint.protocol == Protocol::OpenAi;
+            endpoint.protocol = Protocol::OpenAiResponses;
+        }
+        endpoint
     }
 }
 
@@ -340,12 +649,34 @@ pub const BUILTIN_CATALOG: &str = include_str!("../catalog/providers.toml");
 /// # }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(try_from = "CatalogRows")]
 pub struct Catalog {
     #[serde(default, rename = "vendor")]
     vendors: Vec<VendorSpec>,
     #[serde(default, rename = "embedding", skip_serializing_if = "Vec::is_empty")]
     embeddings: Vec<EmbeddingSpec>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CatalogRows {
+    #[serde(default, rename = "vendor")]
+    vendors: Vec<VendorSpec>,
+    #[serde(default, rename = "embedding")]
+    embeddings: Vec<EmbeddingSpec>,
+}
+
+impl TryFrom<CatalogRows> for Catalog {
+    type Error = String;
+
+    fn try_from(rows: CatalogRows) -> Result<Self, String> {
+        let catalog = Catalog {
+            vendors: rows.vendors,
+            embeddings: rows.embeddings,
+        };
+        catalog.validate().map_err(|e| e.to_string())?;
+        Ok(catalog)
+    }
 }
 
 impl Catalog {
@@ -358,8 +689,12 @@ impl Catalog {
     /// vendor, and [`CatalogError::Invalid`] for a bad id, URL, bound,
     /// repeated entry, or verified price without a price source.
     pub fn load(text: &str) -> Result<Self, CatalogError> {
-        let catalog: Catalog =
+        let rows: CatalogRows =
             toml::from_str(text).map_err(|e| CatalogError::Parse(e.to_string()))?;
+        let catalog = Catalog {
+            vendors: rows.vendors,
+            embeddings: rows.embeddings,
+        };
         catalog.validate()?;
         Ok(catalog)
     }
@@ -424,7 +759,8 @@ impl Catalog {
             AuthStyle::NoKey => None,
             _ => Some(key.ok_or_else(|| CatalogError::MissingKey(vendor.id.clone()))?),
         };
-        let http = HttpModel::new(selector, model, vendor.endpoint(), key, transport)
+        let endpoint = vendor.endpoint_for(&model);
+        let http = HttpModel::new(selector, model, endpoint, key, transport)
             .map_err(|e| CatalogError::BadSelector(e.message))?
             .with_price(price);
         Ok(Box::new(MeteredModel::new(Box::new(http), price)))
@@ -624,8 +960,58 @@ impl Catalog {
                     v.id
                 ));
             }
+            let chat = matches!(v.protocol, Protocol::OpenAi | Protocol::OpenAiCompatible);
+            if !chat && v.quirks.tools_reasoning_effort.is_some() {
+                return invalid(format!(
+                    "vendor {} sets tools_reasoning_effort, which only the openai and openai_compatible protocols take",
+                    v.id
+                ));
+            }
+            let responses = v.protocol == Protocol::OpenAiResponses
+                || v.models.iter().any(|m| m.api == Some(OpenAiApi::Responses));
+            if v.quirks.store && !responses {
+                return invalid(format!(
+                    "vendor {} sets store, which only the Responses API takes",
+                    v.id
+                ));
+            }
             let mut model_ids = HashSet::new();
             for m in &v.models {
+                if m.cache_write_long_input_permille.is_some()
+                    && m.cache_write_usd_micros_per_mtok.is_none()
+                {
+                    return invalid(format!(
+                        "vendor {} model {} sets cache_write_long_input_permille without a cache write price",
+                        v.id, m.id
+                    ));
+                }
+                if !chat && m.api.is_some() {
+                    return invalid(format!(
+                        "vendor {} model {} sets api, which only the openai and openai_compatible protocols take",
+                        v.id, m.id
+                    ));
+                }
+                if !chat && m.tools_reasoning_effort.is_some() {
+                    return invalid(format!(
+                        "vendor {} model {} sets tools_reasoning_effort, which only the openai and openai_compatible protocols take",
+                        v.id, m.id
+                    ));
+                }
+                if m.api == Some(OpenAiApi::Responses) && m.tools_reasoning_effort.is_some() {
+                    return invalid(format!(
+                        "vendor {} model {} sets tools_reasoning_effort with api = \"responses\", which that wire ignores",
+                        v.id, m.id
+                    ));
+                }
+                if m.store.is_some()
+                    && !(m.api == Some(OpenAiApi::Responses)
+                        || v.protocol == Protocol::OpenAiResponses)
+                {
+                    return invalid(format!(
+                        "vendor {} model {} sets store without api = \"responses\"",
+                        v.id, m.id
+                    ));
+                }
                 if !valid_model_id(&m.id) {
                     return invalid(format!(
                         "vendor {} model id {:?} is not allowed",
@@ -640,6 +1026,9 @@ impl Catalog {
                         "vendor {} model {} has a zero long-context threshold",
                         v.id, m.id
                     ));
+                }
+                if let Err(problem) = m.price().check_order() {
+                    return invalid(format!("vendor {} model {} {problem}", v.id, m.id));
                 }
             }
         }

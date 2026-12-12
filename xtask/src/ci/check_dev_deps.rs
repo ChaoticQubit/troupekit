@@ -188,6 +188,37 @@ mod tests {
         assert_eq!(check(&bare), Ok(vec!["b -> a (dev)".to_string()]));
     }
 
+    #[test]
+    fn a_versionless_self_dev_dependency_is_accepted() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = ws(
+            work.path(),
+            "selfdev",
+            "[features]\nextra = []",
+            r#"b = { path = ".", features = ["extra"] }"#,
+        );
+        assert_eq!(check(&dir), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_real_cycle_is_reported_beside_a_self_dev_dependency() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = ws(
+            work.path(),
+            "cycle",
+            "[features]\nextra = []",
+            "a = { path = \"../a\", version = \"0.1.0\" }\nb = { path = \".\", features = [\"extra\"] }",
+        );
+        std::fs::write(
+            dir.join("a/Cargo.toml"),
+            "[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\nb = { path = \"../b\", version = \"0.1.0\" }\n",
+        )
+        .unwrap();
+        let bad = check(&dir).unwrap();
+        assert_eq!(bad.len(), 1, "{bad:?}");
+        assert!(bad[0].contains("cycle"), "{bad:?}");
+    }
+
     fn meta(packages: &[(&str, &[(&str, &str)])]) -> Value {
         let packages: Vec<Value> =
             packages

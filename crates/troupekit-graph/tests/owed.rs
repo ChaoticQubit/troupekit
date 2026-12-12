@@ -1131,16 +1131,18 @@ async fn an_any_join_losers_tool_step_replays_under_its_key_after_a_lost_whole_s
         paid + 777,
         "the replayed tool step records its own 777 in its step"
     );
-    for _ in 0..20 {
-        store.save(run.checkpoint()).await.unwrap();
-        if let GraphOutcome::Done(_) = run.step_durable(&io, &store).await.unwrap() {
-            break;
-        }
-    }
+    store.save(run.checkpoint()).await.unwrap();
+    assert!(
+        matches!(
+            run.step_durable(&io, &store).await.unwrap(),
+            GraphOutcome::Done(_)
+        ),
+        "the step after the replayed tool step finishes the run"
+    );
     assert_eq!(
         ledger.period_total("user:1").await.unwrap(),
         paid + 777,
-        "the 777 is recorded exactly once"
+        "the 777 is recorded exactly once after the run finished"
     );
     let keys = keys.lock().unwrap().clone();
     assert_eq!(

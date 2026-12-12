@@ -136,9 +136,21 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     started: BTreeSet<u32>,
+    error_usage: Option<Delta>,
+    output_started: bool,
 }
 
 impl StreamDecoder {
+    /// Reports whether a chunk of this stream may have generated tokens.
+    pub(crate) fn output_started(&self) -> bool {
+        self.output_started
+    }
+
+    /// Takes the usage an error chunk reported, once.
+    pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
+        self.error_usage.take()
+    }
+
     /// Decodes one chunk's parsed `data`, reading the first choice only,
     /// and returns its deltas.
     ///
@@ -149,7 +161,11 @@ impl StreamDecoder {
     /// Returns the error an error chunk carries, or a [`ProviderError`] of
     /// kind `Decode` for a malformed chunk.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
+        self.output_started |= !tokenless(data);
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
+            let reported = usage(&data["usage"]);
+            self.output_started |= !data["usage"].is_null() && !super::usage_complete(&reported);
+            self.error_usage = Some(reported);
             return Err(error_object(err));
         }
         let mut out = Vec::new();
@@ -189,6 +205,45 @@ impl StreamDecoder {
         }
         Ok(out)
     }
+}
+
+/// The few chunks that carry no generated tokens: no choices (a usage-only
+/// chunk), or choices whose delta holds only a role, an empty content or a
+/// null refusal, and whose `logprobs` and `content_filter_results` hold no
+/// value. Any other choice or delta field, such as `reasoning_content`, may
+/// carry output.
+fn tokenless(data: &Value) -> bool {
+    let Some(choices) = data.get("choices") else {
+        return true;
+    };
+    let Some(choices) = choices.as_array() else {
+        return false;
+    };
+    choices.iter().all(|choice| {
+        let known = choice.as_object().is_some_and(|o| {
+            o.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "index" | "delta" | "finish_reason" | "logprobs" | "content_filter_results"
+                )
+            })
+        });
+        let metadata = ["logprobs", "content_filter_results"]
+            .iter()
+            .all(|k| choice.get(k).is_none_or(super::blank));
+        let delta = match choice.get("delta") {
+            None => true,
+            Some(d) => d.as_object().is_some_and(|o| {
+                o.iter().all(|(k, v)| match k.as_str() {
+                    "role" => true,
+                    "content" => v.is_null() || v.as_str() == Some(""),
+                    "refusal" => v.is_null(),
+                    _ => false,
+                })
+            }),
+        };
+        known && metadata && delta
+    })
 }
 
 fn user_content(m: &Message) -> Result<Value, ProviderError> {
@@ -248,7 +303,7 @@ fn assistant(m: &Message) -> Result<Value, ProviderError> {
     Ok(message)
 }
 
-fn arguments(raw: &Value) -> String {
+pub(crate) fn arguments(raw: &Value) -> String {
     match raw {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),

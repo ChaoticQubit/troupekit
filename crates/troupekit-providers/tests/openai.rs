@@ -6,8 +6,9 @@ use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
 use troupekit_providers::wire::{
-    Decoder, MaxTokensField, Protocol, Quirks, SchemaMode, decode_body, encode,
+    Decoder, MaxTokensField, Protocol, Quirks, ReasoningEffort, SchemaMode, decode_body, encode,
 };
+use troupekit_providers::{BUILTIN_CATALOG, Catalog, CatalogError};
 
 fn openai_quirks() -> Quirks {
     Quirks {
@@ -30,49 +31,141 @@ fn encodes_the_golden_request() {
     assert_eq!(body, golden("openai_request.json"));
 }
 
-#[test]
-fn luna_and_terra_tool_requests_turn_reasoning_off() {
-    let quirks = openai_quirks();
-    let with_tools = encode(
-        Protocol::OpenAi,
-        &quirks,
-        "gpt-6-luna",
-        &rich_request(),
-        false,
-    )
-    .unwrap();
-    assert_eq!(with_tools["reasoning_effort"], json!("none"));
+const CUSTOM_CATALOG: &str = r#"
+[[vendor]]
+id = "acme"
+name = "Acme"
+protocol = "openai"
+base_url = "https://api.acme.test/v1"
+auth = "bearer"
+price_source = "https://acme.test/pricing"
+
+[[vendor.model]]
+id = "thinker"
+context_window = 1000
+input_usd_micros_per_mtok = 1
+output_usd_micros_per_mtok = 1
+price_verified = true
+tools_reasoning_effort = "low"
+
+[[vendor.model]]
+id = "plain"
+context_window = 1000
+input_usd_micros_per_mtok = 1
+output_usd_micros_per_mtok = 1
+price_verified = true
+"#;
+
+fn tool_free() -> CompletionRequest {
     let mut plain = rich_request();
     plain.tools.clear();
-    let without = encode(Protocol::OpenAi, &quirks, "gpt-6-luna", &plain, false).unwrap();
+    plain
+}
+
+fn body_for(
+    catalog: &Catalog,
+    vendor: &str,
+    model: &str,
+    req: &CompletionRequest,
+) -> serde_json::Value {
+    let endpoint = catalog.vendor(vendor).unwrap().endpoint_for(model);
+    encode(endpoint.protocol, &endpoint.quirks, model, req, false).unwrap()
+}
+
+#[test]
+fn builtin_luna_tool_requests_turn_reasoning_off() {
+    let catalog = Catalog::load(BUILTIN_CATALOG).unwrap();
+    let with_tools = body_for(&catalog, "openai", "gpt-6-luna", &rich_request());
+    assert_eq!(with_tools["reasoning_effort"], json!("none"));
+    let without = body_for(&catalog, "openai", "gpt-6-luna", &tool_free());
     assert!(without.get("reasoning_effort").is_none());
-    let compatible = encode(
+    for model in ["gpt-6.1-terra", "gpt-6.2-sol"] {
+        let body = body_for(&catalog, "openai", model, &rich_request());
+        assert!(body.get("reasoning_effort").is_none(), "{model}");
+    }
+}
+
+#[test]
+fn a_catalog_row_sets_the_tools_reasoning_effort() {
+    let catalog = Catalog::load(CUSTOM_CATALOG).unwrap();
+    let thinker = body_for(&catalog, "acme", "thinker", &rich_request());
+    assert_eq!(thinker["reasoning_effort"], json!("low"));
+    let plain = body_for(&catalog, "acme", "plain", &rich_request());
+    assert!(plain.get("reasoning_effort").is_none());
+    let unlisted = catalog.vendor("acme").unwrap().endpoint_for("unlisted");
+    assert_eq!(
+        unlisted.quirks,
+        catalog.vendor("acme").unwrap().endpoint().quirks
+    );
+}
+
+#[test]
+fn an_unknown_reasoning_effort_is_refused_at_load() {
+    let bad = CUSTOM_CATALOG.replace("\"low\"", "\"extreme\"");
+    assert!(matches!(Catalog::load(&bad), Err(CatalogError::Parse(_))));
+}
+
+#[test]
+fn compatible_vendors_honour_the_tools_reasoning_effort() {
+    let quirks = Quirks {
+        tools_reasoning_effort: Some(ReasoningEffort::Minimal),
+        ..Quirks::default()
+    };
+    let body = encode(
+        Protocol::OpenAiCompatible,
+        &quirks,
+        "m",
+        &rich_request(),
+        false,
+    )
+    .unwrap();
+    assert_eq!(body["reasoning_effort"], json!("minimal"));
+    let none = encode(
         Protocol::OpenAiCompatible,
         &Quirks::default(),
+        "m",
+        &rich_request(),
+        false,
+    )
+    .unwrap();
+    assert!(none.get("reasoning_effort").is_none());
+}
+
+#[test]
+fn encode_does_not_depend_on_the_model_name() {
+    let quirks = Quirks {
+        tools_reasoning_effort: Some(ReasoningEffort::None),
+        ..openai_quirks()
+    };
+    let mut a = encode(
+        Protocol::OpenAi,
+        &quirks,
         "gpt-6-luna",
         &rich_request(),
         false,
     )
     .unwrap();
-    assert!(compatible.get("reasoning_effort").is_none());
-    let terra = encode(
+    let mut b = encode(
         Protocol::OpenAi,
         &quirks,
-        "gpt-6.1-terra",
+        "other-model",
         &rich_request(),
         false,
     )
     .unwrap();
-    assert_eq!(terra["reasoning_effort"], json!("none"));
-    let sol = encode(
+    assert_eq!(a["model"], json!("gpt-6-luna"));
+    a["model"] = json!("m");
+    b["model"] = json!("m");
+    assert_eq!(a, b);
+    let sans = encode(
         Protocol::OpenAi,
-        &quirks,
-        "gpt-6.2-sol",
+        &openai_quirks(),
+        "gpt-6-luna",
         &rich_request(),
         false,
     )
     .unwrap();
-    assert!(sol.get("reasoning_effort").is_none());
+    assert!(sans.get("reasoning_effort").is_none());
 }
 
 #[test]
@@ -198,7 +291,7 @@ fn sol() -> troupekit_providers::catalog::Price {
         long_context: None,
         search_usd_micros: 0,
         cache_read_usd_micros_per_mtok: Some(100_000),
-        cache_write_usd_micros_per_mtok: Some(2_500_000),
+        cache_write_usd_micros_per_mtok: Some(2_500_000.into()),
     }
 }
 

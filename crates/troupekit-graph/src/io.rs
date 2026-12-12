@@ -85,6 +85,10 @@ pub struct SimpleGraphIo {
     pub personas: PersonaLoader,
     /// The router conditions.
     pub conditions: Conditions,
+    /// The store member runs of delegating agent nodes checkpoint to. Set
+    /// it with [`SimpleGraphIo::with_checkpoints`]; `None` runs members
+    /// without checkpoints.
+    pub store: Option<Arc<dyn CheckpointStore>>,
 }
 
 impl SimpleGraphIo {
@@ -95,7 +99,17 @@ impl SimpleGraphIo {
             agent,
             personas,
             conditions: Conditions::new(),
+            store: None,
         }
+    }
+
+    /// Sets the store member runs of delegating agent nodes checkpoint
+    /// to, so a delegated call resumes after a crash instead of running
+    /// its member and the member's side effects again.
+    #[must_use]
+    pub fn with_checkpoints(mut self, store: Arc<dyn CheckpointStore>) -> Self {
+        self.store = Some(store);
+        self
     }
 }
 
@@ -119,6 +133,10 @@ impl GraphIo for SimpleGraphIo {
 
     fn agent_arc(&self) -> Option<Arc<dyn AgentIo>> {
         Some(self.agent.clone())
+    }
+
+    fn checkpoints(&self) -> Option<Arc<dyn CheckpointStore>> {
+        self.store.clone()
     }
 }
 

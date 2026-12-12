@@ -262,6 +262,7 @@ impl Endpoint {
             (Protocol::OpenAi | Protocol::OpenAiCompatible, _) => {
                 format!("{base}/chat/completions")
             }
+            (Protocol::OpenAiResponses, _) => format!("{base}/responses"),
             (Protocol::Gemini, false) => format!("{base}/models/{model}:generateContent"),
             (Protocol::Gemini, true) => {
                 format!("{base}/models/{model}:streamGenerateContent?alt=sse")
@@ -529,7 +530,9 @@ impl HttpModel {
             .map_err(|e| cut(decode_error(format!("reply is not JSON: {e}"))))?;
         let deltas = wire::decode_body(self.endpoint.protocol, &value).map_err(|error| {
             let usage = reported(&[wire::body_usage(self.endpoint.protocol, &value)]);
-            if declared(&error) {
+            let complete = wire::usage_complete(&wire::body_usage(self.endpoint.protocol, &value));
+            let unbilled = !complete && wire::body_may_be_billed(self.endpoint.protocol, &value);
+            if declared(&error) && !unbilled {
                 FailedCall { error, usage }
             } else {
                 FailedCall {
@@ -588,15 +591,26 @@ impl HttpModel {
                     )));
                 }
                 let events = parser.push(&chunk).map_err(StreamError::local)?;
-                apply(events, &mut decoder, &mut fold, on_delta)?;
+                apply(events, &mut decoder, &mut fold, self.price, on_delta)?;
             }
             let events = parser.finish().map_err(StreamError::local)?;
-            apply(events, &mut decoder, &mut fold, on_delta)
+            apply(events, &mut decoder, &mut fold, self.price, on_delta)
         }
         .await;
         let usage = match &read {
             Ok(()) if fold.stopped() => self.whole(req, fold.usage()),
-            Err(StreamError { declared: true, .. }) => fold.usage(),
+            Err(StreamError {
+                declared: true,
+                carried: Some(carried),
+                ..
+            }) => *carried,
+            Err(StreamError { declared: true, .. }) if !decoder.output_started() => {
+                if fold.usage_complete() || !fold.usage_reported() {
+                    fold.usage()
+                } else {
+                    self.cut_off(req, fold.usage())
+                }
+            }
             _ => self.cut_off(req, fold.usage()),
         };
         read.map_err(|e| e.error)
@@ -609,10 +623,12 @@ impl HttpModel {
 /// An error that ended an accepted stream. `declared` is true only for an
 /// error the provider declared in the reply, decoded by `Decoder::sse`;
 /// a transport, chunk, SSE parser or fold error is local and bills the
-/// cut-off bound.
+/// cut-off bound. `carried` is the complete usage the declared error itself
+/// carried, which is billed exactly.
 struct StreamError {
     error: ProviderError,
     declared: bool,
+    carried: Option<Usage>,
 }
 
 impl StreamError {
@@ -622,6 +638,7 @@ impl StreamError {
         StreamError {
             error: error.into(),
             declared: false,
+            carried: None,
         }
     }
 }
@@ -747,21 +764,308 @@ fn reported(deltas: &[Delta]) -> Usage {
     fold.usage()
 }
 
+/// A candidate merge of two reports of one call, per count, cost zero; a
+/// caller keeps the costliest of it and both reports. A count
+/// that raises the bill (input, output, cache writes, 1-hour writes) takes
+/// the larger report; cache reads are billed below plain input, so they take
+/// the smaller. `local_cache_hits` is not billed and takes the larger.
+/// Input: both usages. Output: the merged usage.
+fn worst_of(a: Usage, b: Usage) -> Usage {
+    Usage {
+        input_tokens: a.input_tokens.max(b.input_tokens),
+        output_tokens: a.output_tokens.max(b.output_tokens),
+        cost_usd_micros: 0,
+        cache_read_tokens: a.cache_read_tokens.min(b.cache_read_tokens),
+        cache_write_tokens: a.cache_write_tokens.max(b.cache_write_tokens),
+        local_cache_hits: a.local_cache_hits.max(b.local_cache_hits),
+        cache_write_1h_tokens: a.cache_write_1h_tokens.max(b.cache_write_1h_tokens),
+    }
+}
+
+/// The usage to bill for an error's own report `own` after the `folded`
+/// usage of earlier reports. With no earlier report (`had_folded` false) it
+/// is `own` unchanged, so cached input stays a reported subset priced at the
+/// cache-read rate. With two reports it is the costliest of `folded`, `own`
+/// and their `worst_of` merge under `price`, so the bill never falls below
+/// either report; with no price it is the merge.
+/// Input: the price, both usages, whether any earlier usage was folded.
+/// Output: the usage to bill.
+fn merge_reports(price: Option<Price>, folded: Usage, own: Usage, had_folded: bool) -> Usage {
+    if !had_folded {
+        return own;
+    }
+    let merged = worst_of(folded, own);
+    match price {
+        Some(price) => [folded, own, merged]
+            .into_iter()
+            .max_by_key(|u| price.cost_usd_micros(u))
+            .expect("three candidates"),
+        None => merged,
+    }
+}
+
+/// A usage delta that moves the folded usage `now` to `chosen`, setting only
+/// the counts that differ. Input: the usage to keep and the folded usage.
+fn restore_usage(chosen: Usage, now: Usage) -> Delta {
+    let restore = |w: u64, n: u64| (w != n).then_some(w);
+    Delta::Usage {
+        input_tokens: restore(chosen.input_tokens, now.input_tokens),
+        output_tokens: restore(chosen.output_tokens, now.output_tokens),
+        cache_read_tokens: restore(chosen.cache_read_tokens, now.cache_read_tokens),
+        cache_write_tokens: restore(chosen.cache_write_tokens, now.cache_write_tokens),
+        cache_write_1h_tokens: restore(chosen.cache_write_1h_tokens, now.cache_write_1h_tokens),
+    }
+}
+
+/// Whether a usage delta carries at least one count. Input: the delta.
+/// Output: false for a delta whose every field is absent.
+fn reports_counts(delta: &Delta) -> bool {
+    !matches!(
+        delta,
+        Delta::Usage {
+            input_tokens: None,
+            output_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
+        }
+    )
+}
+
 fn apply(
     events: Vec<SseEvent>,
     decoder: &mut Decoder,
     fold: &mut Fold,
+    price: Option<Price>,
     on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
 ) -> Result<(), StreamError> {
     for event in &events {
-        let deltas = decoder.sse(event).map_err(|error| StreamError {
-            declared: declared(&error),
-            error,
-        })?;
+        let deltas = match decoder.sse(event) {
+            Ok(deltas) => deltas,
+            Err(error) => {
+                let mut carried = None;
+                if let Some(delta) = decoder.take_error_usage().filter(reports_counts) {
+                    let folded = fold.usage();
+                    let had_folded = fold.usage_reported();
+                    let mut own = Fold::new();
+                    let _ = own.push(&delta);
+                    let chosen = merge_reports(price, folded, own.usage(), had_folded);
+                    if wire::usage_complete(&delta) {
+                        carried = Some(chosen);
+                    }
+                    let _ = fold.push(&delta);
+                    let _ = fold.push(&restore_usage(chosen, fold.usage()));
+                    on_delta(&delta);
+                }
+                let declared = declared(&error);
+                return Err(StreamError {
+                    declared,
+                    carried: carried.filter(|_| declared),
+                    error,
+                });
+            }
+        };
         for delta in deltas {
             fold.push(&delta).map_err(StreamError::local)?;
             on_delta(&delta);
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod worst_of_tests {
+    use super::*;
+
+    /// The merge of two usages never costs less than either, for every
+    /// pairing on a grid that crosses the cache reads, writes and the
+    /// long-context threshold. Input: none. Output: none.
+    #[test]
+    fn the_merge_costs_at_least_the_costlier_report() {
+        let price = Price {
+            input_usd_micros_per_mtok: 3_000_000,
+            output_usd_micros_per_mtok: 15_000_000,
+            verified: true,
+            long_context: Some(crate::catalog::LongContextPrice {
+                above_input_tokens: 800,
+                input_usd_micros_per_mtok: 6_000_000,
+                output_usd_micros_per_mtok: 22_500_000,
+                cache_read_usd_micros_per_mtok: Some(600_000),
+                cache_write_usd_micros_per_mtok: Some(7_500_000),
+            }),
+            search_usd_micros: 0,
+            cache_read_usd_micros_per_mtok: Some(300_000),
+            cache_write_usd_micros_per_mtok: Some(3_750_000.into()),
+        };
+        let mut grid = Vec::new();
+        for input_tokens in [0, 300, 1000] {
+            for output_tokens in [0, 9] {
+                for cache_read_tokens in [0, 300, 1000] {
+                    for cache_write_tokens in [0, 300] {
+                        for cache_write_1h_tokens in [0, 300] {
+                            grid.push(Usage {
+                                input_tokens,
+                                output_tokens,
+                                cost_usd_micros: 0,
+                                cache_read_tokens,
+                                cache_write_tokens,
+                                local_cache_hits: 0,
+                                cache_write_1h_tokens,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut wrong = Vec::new();
+        for a in &grid {
+            for b in &grid {
+                let merged = price.cost_usd_micros(&worst_of(*a, *b));
+                let floor = price.cost_usd_micros(a).max(price.cost_usd_micros(b));
+                if merged < floor {
+                    wrong.push(format!("{a:?} + {b:?}: {merged} < {floor}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// The merge costs at least the costlier report under every shipped
+    /// catalog price, on a grid that crosses each long-context threshold
+    /// and mixes reads, short and 1-hour writes. Input: none. Output: none.
+    #[test]
+    fn the_merge_costs_at_least_the_costlier_report_under_every_shipped_price() {
+        let catalog =
+            crate::Catalog::load(crate::BUILTIN_CATALOG).expect("the builtin catalog loads");
+        let mut prices: Vec<Price> = Vec::new();
+        for vendor in catalog.vendors() {
+            for model in &vendor.models {
+                let price = model.price();
+                if !prices.contains(&price) {
+                    prices.push(price);
+                }
+            }
+        }
+        assert!(!prices.is_empty());
+        let mut wrong = Vec::new();
+        for price in &prices {
+            let threshold = price.long_context.map_or(1000, |lc| lc.above_input_tokens);
+            let mut grid = Vec::new();
+            for input_tokens in [0, 300, threshold, threshold + 1, threshold * 2] {
+                for output_tokens in [0, 9] {
+                    for cache_read_tokens in [0, input_tokens / 3, input_tokens, input_tokens + 5] {
+                        for cache_write_tokens in
+                            [0, input_tokens / 3, input_tokens, input_tokens + 5]
+                        {
+                            for cache_write_1h_tokens in
+                                [0, cache_write_tokens / 2, cache_write_tokens + 1]
+                            {
+                                grid.push(Usage {
+                                    input_tokens,
+                                    output_tokens,
+                                    cost_usd_micros: 0,
+                                    cache_read_tokens,
+                                    cache_write_tokens,
+                                    local_cache_hits: 0,
+                                    cache_write_1h_tokens,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            for a in &grid {
+                for b in &grid {
+                    let merged = price.cost_usd_micros(&worst_of(*a, *b));
+                    let floor = price.cost_usd_micros(a).max(price.cost_usd_micros(b));
+                    if merged < floor {
+                        wrong.push(format!("{price:?} {a:?} + {b:?}: {merged} < {floor}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} violations, first: {}",
+            wrong.len(),
+            wrong[0]
+        );
+    }
+
+    /// The merge costs at least the costlier report under every price order
+    /// the catalog accepts: reads at most input, input at most a short write,
+    /// a short at most a long write, long-context rates at least the base
+    /// ones. Input: none. Output: none.
+    #[test]
+    fn the_merge_costs_at_least_the_costlier_report_under_every_accepted_price_order() {
+        use crate::catalog::{CacheWritePrice, LongContextPrice};
+        let mut prices = Vec::new();
+        for read in [None, Some(100), Some(1000)] {
+            for write in [None, Some(1000), Some(2000), Some(3250), Some(9000)] {
+                for permille in [None, Some(1000), Some(2500), Some(4000)] {
+                    for long in [false, true] {
+                        let cache_write = write
+                            .map(|w| CacheWritePrice::new(w, permille).expect("permille is valid"));
+                        let long_context = long.then_some(LongContextPrice {
+                            above_input_tokens: 800,
+                            input_usd_micros_per_mtok: 1500,
+                            output_usd_micros_per_mtok: 3000,
+                            cache_read_usd_micros_per_mtok: read.map(|r| r + 50),
+                            cache_write_usd_micros_per_mtok: write.map(|w| w + 3000),
+                        });
+                        prices.push(Price {
+                            input_usd_micros_per_mtok: 1000,
+                            output_usd_micros_per_mtok: 2000,
+                            verified: true,
+                            long_context,
+                            search_usd_micros: 0,
+                            cache_read_usd_micros_per_mtok: read,
+                            cache_write_usd_micros_per_mtok: cache_write,
+                        });
+                    }
+                }
+            }
+        }
+        let mut grid = Vec::new();
+        for input_tokens in [0, 300, 800, 801, 2000] {
+            for output_tokens in [0, 9] {
+                for cache_read_tokens in [0, input_tokens / 3, input_tokens, input_tokens + 5] {
+                    for cache_write_tokens in [0, input_tokens / 3, input_tokens, input_tokens + 5]
+                    {
+                        for cache_write_1h_tokens in
+                            [0, cache_write_tokens / 2, cache_write_tokens + 1]
+                        {
+                            grid.push(Usage {
+                                input_tokens,
+                                output_tokens,
+                                cost_usd_micros: 0,
+                                cache_read_tokens,
+                                cache_write_tokens,
+                                local_cache_hits: 0,
+                                cache_write_1h_tokens,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let mut wrong = Vec::new();
+        for price in &prices {
+            for a in &grid {
+                for b in &grid {
+                    let merged = price.cost_usd_micros(&worst_of(*a, *b));
+                    let floor = price.cost_usd_micros(a).max(price.cost_usd_micros(b));
+                    if merged < floor {
+                        wrong.push(format!("{price:?} {a:?} + {b:?}: {merged} < {floor}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} violations, first: {}",
+            wrong.len(),
+            wrong[0]
+        );
+    }
 }

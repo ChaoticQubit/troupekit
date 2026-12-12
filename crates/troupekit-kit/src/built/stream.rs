@@ -185,7 +185,6 @@ pub(crate) struct Held {
     queue: Arc<dyn JobQueue>,
     keeper: LeaseKeeper,
     prior: Option<JobState>,
-    io: Arc<dyn AgentIo>,
 }
 
 impl Held {
@@ -197,7 +196,7 @@ impl Held {
         queue: Arc<dyn JobQueue>,
         run_id: RunId,
         lease_ms: i64,
-        io: Arc<dyn AgentIo>,
+        _io: Arc<dyn AgentIo>,
     ) -> Result<Option<Held>, CoreError> {
         let Some((lease, prior)) = queue.claim(run_id, lease_ms).await? else {
             return Ok(None);
@@ -215,11 +214,9 @@ impl Held {
                 queue,
                 keeper,
                 prior,
-                io,
             })),
             Err(e) => {
-                let now_ms = io.clock().now_ms();
-                let _ended = end_lease(queue.as_ref(), &lease, prior, now_ms).await;
+                let _ended = end_lease(queue.as_ref(), &lease, prior).await;
                 Err(e)
             }
         }
@@ -235,16 +232,15 @@ impl Held {
     pub(crate) async fn release(self) -> Result<(), CoreError> {
         self.keeper.stop();
         let lease = self.keeper.lease();
-        let now_ms = self.io.clock().now_ms();
-        match end_lease(self.queue.as_ref(), lease, self.prior, now_ms).await {
+        match end_lease(self.queue.as_ref(), lease, self.prior).await {
             Err(CoreError::Conflict { .. } | CoreError::NotFound(_)) => Ok(()),
             ended => ended,
         }
     }
 }
 
-/// Leases run `run_id`'s job on `queue`, if any, for `lease_ms`, with
-/// `io`'s clock ending it as `Held` does. Output: `Some` lease, `Some(None)`
+/// Leases run `run_id`'s job on `queue`, if any, for `lease_ms`,
+/// ending it as `Held` does. Output: `Some` lease, `Some(None)`
 /// without a queue, `None` while another holder's lease is live, or
 /// `Config` naming `owner` for a queue that cannot lease it.
 pub(crate) async fn try_lease(
@@ -455,19 +451,18 @@ pub(crate) async fn held_elsewhere(owner: &str, queue: &dyn JobQueue, run_id: Ru
 }
 
 /// Ends `lease` with its job as `prior` left it: ended or failed as it
-/// was, due when it was, due at `now_ms` for an expired lease it took
-/// over. Output: the queue error.
+/// was, due when it was, due at the end of an expired lease it took over,
+/// a time on the queue's own clock. Output: the queue error.
 async fn end_lease(
     queue: &dyn JobQueue,
     lease: &troupekit_core::store::Lease,
     prior: Option<JobState>,
-    now_ms: i64,
 ) -> Result<(), CoreError> {
     match prior {
         None | Some(JobState::Done) => queue.complete(lease).await,
         Some(JobState::Failed { error }) => queue.fail(lease, &error).await,
         Some(JobState::Pending { due_ms }) => queue.reschedule(lease, due_ms).await,
-        Some(JobState::Leased { .. }) => queue.reschedule(lease, now_ms).await,
+        Some(JobState::Leased { until_ms, .. }) => queue.reschedule(lease, until_ms).await,
     }
 }
 
@@ -920,6 +915,8 @@ impl<B: BaseIo> AgentIo for StreamIo<B> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+    use troupekit_agent::SimpleIo;
+    use troupekit_core::store::Lease;
     use troupekit_store_sqlite::SqliteStore;
 
     /// A store that counts the prunes and branch-write drops it was asked
@@ -975,5 +972,94 @@ mod tests {
             2,
             "a lost holder deleted data"
         );
+    }
+
+    struct FixedClock(i64);
+
+    impl Clock for FixedClock {
+        fn now_ms(&self) -> i64 {
+            self.0
+        }
+    }
+
+    /// A queue whose claim reports an expired lease it took over, and
+    /// that records the due time of the reschedule ending it.
+    struct TakenOver {
+        until_ms: i64,
+        rescheduled: Mutex<Option<i64>>,
+    }
+
+    #[async_trait]
+    impl JobQueue for TakenOver {
+        async fn enqueue(&self, _run_id: RunId, _due_ms: i64) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn claim_due(&self, _limit: usize, _lease_ms: i64) -> Result<Vec<Lease>, CoreError> {
+            Ok(Vec::new())
+        }
+
+        async fn complete(&self, _lease: &Lease) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn fail(&self, _lease: &Lease, _error: &str) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn reschedule(&self, _lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+            *self.rescheduled.lock().unwrap() = Some(due_ms);
+            Ok(())
+        }
+
+        async fn retry(&self, _lease: &Lease, _due_ms: i64) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn claim(
+            &self,
+            run_id: RunId,
+            _lease_ms: i64,
+        ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+            let lease = Lease {
+                run_id,
+                token: 2,
+                attempts: 1,
+            };
+            let prior = JobState::Leased {
+                token: 1,
+                until_ms: self.until_ms,
+                next_due_ms: None,
+            };
+            Ok(Some((lease, Some(prior))))
+        }
+
+        fn renews(&self) -> bool {
+            true
+        }
+
+        async fn renew(&self, _lease: &Lease, _lease_ms: i64) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    /// Releasing a lease taken over from an expired holder reschedules the
+    /// job at that lease's end on the queue's clock, never at the kit's
+    /// clock, which may differ from it.
+    #[tokio::test]
+    async fn a_taken_over_lease_is_rescheduled_on_the_queue_clock() {
+        let queue = Arc::new(TakenOver {
+            until_ms: 1_000,
+            rescheduled: Mutex::new(None),
+        });
+        let mut simple = SimpleIo::new(ToolRegistry::new());
+        simple.clock = Arc::new(FixedClock(9_000_000_000));
+        let io: Arc<dyn AgentIo> = Arc::new(simple);
+        let held = Held::take(queue.clone(), RunId::new(), 60_000, io)
+            .await
+            .unwrap()
+            .unwrap();
+        held.release().await.unwrap();
+        assert_eq!(*queue.rescheduled.lock().unwrap(), Some(1_000));
     }
 }

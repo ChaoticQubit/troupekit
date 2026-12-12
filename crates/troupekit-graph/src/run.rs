@@ -1663,31 +1663,47 @@ impl GraphRun {
     }
 
     /// Lists every human node waiting for an answer, first branch first,
-    /// with its ask, prompt and the state keys it reads.
+    /// with its ask, prompt and the state keys it reads. A human node in a
+    /// subflow's child flow, at any depth, is listed at its branch's place.
     /// Empty when no branch waits for a human.
     pub fn pending_human(&self) -> Vec<HumanAsk> {
-        self.branches
-            .iter()
-            .filter_map(|b| {
-                let At::Human { data } = &b.at else {
-                    return None;
-                };
-                let NodeKind::Human { ask, prompt } = &self.node(&b.node).kind else {
-                    unreachable!("human branches sit at human nodes");
-                };
-                Some(HumanAsk {
-                    node: b.node.clone(),
-                    ask: *ask,
-                    prompt: prompt.clone(),
-                    data: data.clone(),
-                })
-            })
-            .collect()
+        let mut out = Vec::new();
+        self.collect_human(&mut out);
+        out
+    }
+
+    fn collect_human(&self, out: &mut Vec<HumanAsk>) {
+        for b in &self.branches {
+            match &b.at {
+                At::Human { data } => {
+                    let NodeKind::Human { ask, prompt } = &self.node(&b.node).kind else {
+                        unreachable!("human branches sit at human nodes");
+                    };
+                    out.push(HumanAsk {
+                        node: b.node.clone(),
+                        ask: *ask,
+                        prompt: prompt.clone(),
+                        data: data.clone(),
+                    });
+                }
+                At::Flow { run } => run.collect_human(out),
+                _ => {}
+            }
+        }
+    }
+
+    fn holds_human(&self, b: &Branch, node: &str) -> bool {
+        match &b.at {
+            At::Human { .. } => b.node == node,
+            At::Flow { run } => run.branches.iter().any(|c| run.holds_human(c, node)),
+            _ => false,
+        }
     }
 
     /// Answers human node `node` with `answer`, checked against the node's
     /// `writes` type, and queues the run; the branch moves on at the next
-    /// step.
+    /// step. The first waiting node of that id in `pending_human` order
+    /// takes the answer, in a subflow's child flow too.
     ///
     /// # Errors
     ///
@@ -1701,8 +1717,13 @@ impl GraphRun {
         let i = self
             .branches
             .iter()
-            .position(|b| b.node == node && matches!(b.at, At::Human { .. }))
+            .position(|b| self.holds_human(b, node))
             .ok_or_else(|| bad(format!("no branch waits at human node `{node}`")))?;
+        if let At::Flow { run } = &mut self.branches[i].at {
+            run.resume(node, answer)?;
+            self.queue();
+            return Ok(());
+        }
         let key = self
             .node(node)
             .writes
@@ -3073,13 +3094,12 @@ impl GraphRun {
             Some(Value::String(v)) => v.clone(),
             Some(Value::Bool(v)) => v.to_string(),
             Some(Value::Null) | None => return Err(format!("reads `{on}`, which is not set")),
-            Some(other) if self.untracked(on) => {
+            Some(other) => {
                 return Err(format!(
                     "`{on}` is not a string, enum or bool: {}",
                     crate::flow::shape(other)
                 ));
             }
-            Some(other) => return Err(format!("`{on}` is not a string, enum or bool: {other}")),
         };
         self.workflow
             .next(id)
@@ -3962,6 +3982,16 @@ impl GraphRun {
                             .map_err(fail)?;
                     input.retain(|_, v| !v.is_null());
                     let child = io.flow(&name).await.map_err(|e| fail(e.to_string()))?;
+                    let FlowKind::Flow { returns, .. } = self
+                        .flow_kind(&node.id)
+                        .expect("a flow node has its flow kind")
+                    else {
+                        unreachable!("a flow node has its flow kind");
+                    };
+                    let mut path = vec![self.workflow.name.clone()];
+                    check_child(&child, &name, returns, io, &mut path)
+                        .await
+                        .map_err(fail)?;
                     let limits = match self.share(&mut entering) {
                         Some(s) => Limits {
                             run: Some(s),
@@ -4375,9 +4405,8 @@ async fn check_nodes(
 
 /// Loads and checks every child flow `flow` runs through its flow nodes, at
 /// any depth below `path`: no cycle, at most `MAX_SUBFLOW_DEPTH` levels, a
-/// kind this engine runs, the return key, runnable nodes and no human node,
-/// since a run cannot yet answer one inside a child. Output: the first
-/// problem as a Setup error naming the flow node.
+/// kind this engine runs, the return key and runnable nodes. Output: the
+/// first problem as a Setup error naming the flow node.
 fn check_children<'a>(
     flow: &'a Flow,
     io: &'a dyn GraphIo,
@@ -4398,51 +4427,61 @@ fn check_children<'a>(
                 continue;
             };
             let setup = |m: String| GraphError::Setup(format!("node `{}`: {m}", n.id));
-            if path.contains(name) {
-                return Err(setup(format!(
-                    "flow `{name}` reaches itself: {} > {name}",
-                    path.join(" > ")
-                )));
-            }
-            if path.len() > MAX_SUBFLOW_DEPTH {
-                return Err(setup(format!(
-                    "subflows nest deeper than {MAX_SUBFLOW_DEPTH}: {} > {name}",
-                    path.join(" > ")
-                )));
-            }
             let child = io.flow(name).await.map_err(|e| setup(e.to_string()))?;
-            if let Some(feature) = unsupported(&child) {
-                return Err(setup(format!(
-                    "flow `{name}`: {feature} is not run by this engine yet"
-                )));
-            }
-            if let Some(m) = untracked_misuse(&child) {
-                return Err(setup(format!("flow `{name}`: {m}")));
-            }
-            if let Some(h) = child
-                .workflow()
-                .nodes
-                .iter()
-                .find(|c| matches!(child.kind(&c.id), Some(FlowKind::Human { .. })))
-            {
-                return Err(setup(format!(
-                    "flow `{name}`: node `{}` is a human node; human nodes in child flows are not supported yet",
-                    h.id
-                )));
-            }
-            if !child.workflow().state.contains_key(returns) {
-                return Err(setup(format!(
-                    "flow `{name}` has no state key `{returns}` to return"
-                )));
-            }
-            check_nodes(child.workflow(), Some(&child), io)
+            check_child(&child, name, returns, io, path)
                 .await
-                .map_err(|(id, m)| setup(format!("flow `{name}`, node `{id}`: {m}")))?;
-            path.push(name.clone());
-            check_children(&child, io, path).await?;
-            path.pop();
+                .map_err(setup)?;
         }
         Ok(())
+    })
+}
+
+/// Checks one child flow `name`, already loaded, that a flow node returning
+/// `returns` runs from the flow at the end of `path`: no cycle through
+/// `path`, at most `MAX_SUBFLOW_DEPTH` levels, a kind this engine runs, the
+/// return key, runnable nodes, then every flow below it. Output: the first
+/// problem.
+async fn check_child(
+    child: &Flow,
+    name: &str,
+    returns: &str,
+    io: &dyn GraphIo,
+    path: &mut Vec<String>,
+) -> Result<(), String> {
+    if path.iter().any(|p| p == name) {
+        return Err(format!(
+            "flow `{name}` reaches itself: {} > {name}",
+            path.join(" > ")
+        ));
+    }
+    if path.len() > MAX_SUBFLOW_DEPTH {
+        return Err(format!(
+            "subflows nest deeper than {MAX_SUBFLOW_DEPTH}: {} > {name}",
+            path.join(" > ")
+        ));
+    }
+    if let Some(feature) = unsupported(child) {
+        return Err(format!(
+            "flow `{name}`: {feature} is not run by this engine yet"
+        ));
+    }
+    if let Some(m) = untracked_misuse(child) {
+        return Err(format!("flow `{name}`: {m}"));
+    }
+    if !child.workflow().state.contains_key(returns) {
+        return Err(format!(
+            "flow `{name}` has no state key `{returns}` to return"
+        ));
+    }
+    check_nodes(child.workflow(), Some(child), io)
+        .await
+        .map_err(|(id, m)| format!("flow `{name}`, node `{id}`: {m}"))?;
+    path.push(name.to_string());
+    let below = check_children(child, io, path).await;
+    path.pop();
+    below.map_err(|e| match e {
+        GraphError::Setup(m) => m,
+        other => other.to_string(),
     })
 }
 
@@ -4471,8 +4510,14 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
         None => Flow::check_stored_workflow(&run.workflow)?,
     }
     for b in &run.branches {
-        if run.workflow.node(&b.node).is_none() {
+        let Some(node) = run.workflow.node(&b.node) else {
             return Err(format!("a branch sits at unknown node `{}`", b.node));
+        };
+        if matches!(b.at, At::Human { .. }) && !matches!(node.kind, NodeKind::Human { .. }) {
+            return Err(format!(
+                "a branch waits for a human at `{}`, which is not a human node",
+                b.node
+            ));
         }
         if let At::Flow { run: child } = &b.at {
             loaded_shape(child, depth + 1).map_err(|m| format!("node `{}`: {m}", b.node))?;
