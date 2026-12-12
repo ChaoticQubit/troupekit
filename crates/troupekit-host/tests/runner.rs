@@ -1159,3 +1159,165 @@ async fn a_panicking_step_leaves_its_held_bound_counted_against_the_cap() {
         "the panicked step's bound stays counted"
     );
 }
+
+fn panicking_model(
+    message: &'static str,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+) -> troupekit_graph::testing::FnModel {
+    troupekit_graph::testing::FnModel::new("fake/m", move |_req| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("{message}");
+    })
+}
+
+struct FailsRefused {
+    inner: Arc<troupekit_host::InMemQueue>,
+    refuse_first: usize,
+    refuse_all: bool,
+    texts: std::sync::Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl JobQueue for FailsRefused {
+    async fn enqueue(
+        &self,
+        run_id: RunId,
+        due_ms: i64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.enqueue(run_id, due_ms).await
+    }
+    async fn claim_due(
+        &self,
+        limit: usize,
+        lease_ms: i64,
+    ) -> Result<Vec<troupekit_host::Lease>, troupekit_core::error::CoreError> {
+        self.inner.claim_due(limit, lease_ms).await
+    }
+    async fn complete(
+        &self,
+        lease: &troupekit_host::Lease,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.complete(lease).await
+    }
+    async fn fail(
+        &self,
+        lease: &troupekit_host::Lease,
+        error: &str,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        let seen = {
+            let mut texts = self.texts.lock().unwrap();
+            texts.push(error.to_string());
+            texts.len()
+        };
+        if self.refuse_all || seen <= self.refuse_first {
+            return Err(troupekit_core::error::CoreError::Store(
+                "fail refused".into(),
+            ));
+        }
+        self.inner.fail(lease, error).await
+    }
+    async fn reschedule(
+        &self,
+        lease: &troupekit_host::Lease,
+        due_ms: i64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.reschedule(lease, due_ms).await
+    }
+    async fn retry(
+        &self,
+        lease: &troupekit_host::Lease,
+        due_ms: i64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.retry(lease, due_ms).await
+    }
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(troupekit_host::Lease, Option<JobState>)>, troupekit_core::error::CoreError>
+    {
+        self.inner.claim(run_id, lease_ms).await
+    }
+    fn renews(&self) -> bool {
+        self.inner.renews()
+    }
+    async fn renew(
+        &self,
+        lease: &troupekit_host::Lease,
+        lease_ms: i64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.renew(lease, lease_ms).await
+    }
+}
+
+fn refusing(s: &common::Stack, refuse_first: usize, refuse_all: bool) -> Arc<FailsRefused> {
+    Arc::new(FailsRefused {
+        inner: s.queue.clone(),
+        refuse_first,
+        refuse_all,
+        texts: std::sync::Mutex::new(Vec::new()),
+    })
+}
+
+fn runner_on(s: &common::Stack, queue: Arc<FailsRefused>) -> troupekit_host::Runner {
+    troupekit_host::Runner::new(queue, s.checkpoints.clone(), s.io.clone())
+}
+
+#[tokio::test]
+async fn a_panic_message_with_control_characters_fails_the_job_clean() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _) = saving_tools(false);
+    let s = stack(panicking_model("bad\0byte\x07 and\nline", calls), tools);
+    let id = s.start(LINEAR, "go").await;
+    s.runner().tick(TickOptions::default()).await.unwrap();
+    match s.queue.job(id) {
+        Some(JobState::Failed { error }) => {
+            assert!(error.contains("badbyte and"), "{error}");
+            assert!(!error.chars().any(char::is_control), "{error:?}");
+        }
+        other => panic!("the job should be failed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_panic_fail_falls_back_to_a_fixed_text() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _) = saving_tools(false);
+    let s = stack(panicking_model("boom", calls), tools);
+    let id = s.start(LINEAR, "go").await;
+    let queue = refusing(&s, 1, false);
+    let report = runner_on(&s, queue.clone())
+        .tick(TickOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.errors.len(), 1);
+    let texts = queue.texts.lock().unwrap().clone();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].contains("boom"), "{texts:?}");
+    assert_eq!(texts[1], "the step panicked");
+    assert_eq!(
+        s.queue.job(id),
+        Some(JobState::Failed {
+            error: "the step panicked".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_job_whose_fail_is_always_refused_is_not_run_unboundedly() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _) = saving_tools(false);
+    let s = stack(panicking_model("boom", calls.clone()), tools);
+    s.start(LINEAR, "go").await;
+    let queue = refusing(&s, 0, true);
+    let runner = runner_on(&s, queue);
+    let mut errors = 0;
+    for _ in 0..20 {
+        let report = runner.tick(TickOptions::default()).await.unwrap();
+        errors += report.errors.len();
+        s.clock.advance(600_000);
+    }
+    let ran = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(errors >= 1);
+    assert!((1..=5).contains(&ran), "the step ran {ran} times");
+}

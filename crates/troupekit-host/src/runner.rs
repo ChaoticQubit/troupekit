@@ -55,7 +55,8 @@ const MAX_OWED_RETRY_MS: i64 = 300_000;
 const PANIC_TEXT_MAX: usize = 500;
 
 /// Reads the message of a task's panic `payload`. Output: the `&str` or
-/// `String` it carries cut to `PANIC_TEXT_MAX` characters, else
+/// `String` it carries without control characters, a NUL byte among them,
+/// which a text column refuses, cut to `PANIC_TEXT_MAX` characters, else
 /// `"step panicked"`.
 fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
     let text = match payload.downcast::<String>() {
@@ -65,8 +66,19 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
             Err(_) => return "step panicked".into(),
         },
     };
-    text.chars().take(PANIC_TEXT_MAX).collect()
+    let clean: String = text
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(PANIC_TEXT_MAX)
+        .collect();
+    if clean.is_empty() {
+        return "step panicked".into();
+    }
+    clean
 }
+
+/// The text a panicked job fails with when the store refuses its message.
+const PANIC_FIXED_TEXT: &str = "the step panicked";
 
 /// The wait before the next try to record what a done, failed or waiting
 /// run owes, after `tries` owing steps in a row, the step that ended it
@@ -324,8 +336,17 @@ impl Runner {
             Ok(result) => result,
             Err(e) if e.is_panic() => {
                 let text = format!("the step panicked: {}", panic_text(e.into_panic()));
-                let _ = self.queue.fail(&lease_for_fail, &text).await;
-                Err(CoreError::Store(text).into())
+                let failed = match self.queue.fail(&lease_for_fail, &text).await {
+                    Ok(()) => Ok(()),
+                    Err(_) => self.queue.fail(&lease_for_fail, PANIC_FIXED_TEXT).await,
+                };
+                match failed {
+                    Ok(()) => Err(CoreError::Store(text).into()),
+                    Err(e) => Err(CoreError::Store(format!(
+                        "{text}; the job could not be failed: {e}"
+                    ))
+                    .into()),
+                }
             }
             Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
         }
@@ -380,6 +401,14 @@ impl Runner {
         };
         let before = run.steps();
         let owed = run.owes();
+        if !owed && lease.attempts > PAID_STORE_FAILURES_MAX {
+            let error = format!(
+                "the job was claimed {} times without ending; it is not run again",
+                lease.attempts
+            );
+            self.queue.fail(lease, &error).await?;
+            return Err(CoreError::Store(error).into());
+        }
         let stepped = if run.over_time() {
             let limit_ms = run
                 .time_limit_ms()
