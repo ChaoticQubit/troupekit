@@ -320,13 +320,16 @@ fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
 }
 
 /// Returns the key `child`, a flow child of a run, was derived with: the
-/// key it kept. Every flow child is made, forked or loaded with one, so a
-/// missing key is a broken invariant.
-fn child_key_of(child: &GraphRun) -> &str {
-    child
-        .key
-        .as_deref()
-        .expect("a flow child keeps its derivation key")
+/// key it kept. A child made or forked here has one; a checkpoint a store
+/// returns may not.
+///
+/// # Errors
+///
+/// Returns `GraphError::Checkpoint` naming the child run when it has none.
+fn child_key_of(child: &GraphRun) -> Result<&str, GraphError> {
+    child.key.as_deref().ok_or_else(|| {
+        GraphError::Checkpoint(format!("child run {} has no derivation key", child.run_id))
+    })
 }
 
 /// Returns the key `child_id` derives the child id with.
@@ -2147,7 +2150,7 @@ impl GraphRun {
                 match &b.at {
                     At::Flow { run: child } => {
                         store
-                            .adopt_child(self.run_id, child_key_of(child), child.run_id)
+                            .adopt_child(self.run_id, child_key_of(child)?, child.run_id)
                             .await
                             .map_err(GraphError::Store)?;
                         child.adopt_children(store).await?;
@@ -2183,7 +2186,7 @@ impl GraphRun {
                     continue;
                 };
                 store
-                    .adopt_child(self.run_id, child_key_of(child), child.run_id)
+                    .adopt_child(self.run_id, child_key_of(child)?, child.run_id)
                     .await
                     .map_err(GraphError::Store)?;
                 mark_child(child, &b.node, store, false).await?;
@@ -2933,12 +2936,8 @@ impl GraphRun {
                     );
                 }
                 (Finished::Flow { run: kept, .. }, At::Flow { run: current }) => {
-                    if kept.key.is_none() {
-                        return Err(bad(format!(
-                            "child run {} has no derivation key",
-                            kept.run_id
-                        )));
-                    }
+                    child_key_of(kept).map_err(|e| bad(e.to_string()))?;
+                    loaded_shape(kept, 0).map_err(bad)?;
                     if kept.run_id == current.run_id
                         && (kept.workflow != current.workflow || kept.flow != current.flow)
                     {

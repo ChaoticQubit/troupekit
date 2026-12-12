@@ -380,11 +380,28 @@ fn leader_model() -> Arc<FnModel> {
     }))
 }
 
+fn desk_io(e: &Env, members: Arc<dyn CheckpointStore>) -> Arc<dyn troupekit_graph::GraphIo> {
+    use troupekit_agent::{MemorySource, PersonaLoader, SimpleIo};
+    use troupekit_graph::SimpleGraphIo;
+    let helper = Arc::new(FnModel::new("fake/h", |_| text_reply("member says hi", 10)));
+    let mut agent = SimpleIo::new(ToolRegistry::new())
+        .with_model("fake/m", leader_model(), common::PRICE)
+        .with_model("fake/h", helper, common::PRICE);
+    agent.clock = e.clock.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [
+            ("writer.toml".to_string(), LEADER.to_string()),
+            ("helper.toml".to_string(), HELPER.to_string()),
+        ],
+    ))]);
+    Arc::new(DeskIo(Arc::new(
+        SimpleGraphIo::new(Arc::new(agent), personas).with_checkpoints(members),
+    )))
+}
+
 #[tokio::test]
 async fn a_graph_agent_nodes_member_lands_on_the_tenant_shard() {
-    use troupekit_agent::{MemorySource, PersonaLoader, SimpleIo};
-    use troupekit_graph::GraphIo;
-    use troupekit_graph::SimpleGraphIo;
     for (via_view, strict, nested) in [
         (true, false, false),
         (true, true, false),
@@ -399,21 +416,7 @@ async fn a_graph_agent_nodes_member_lands_on_the_tenant_shard() {
         } else {
             Arc::new(e.sharded.clone())
         };
-        let helper = Arc::new(FnModel::new("fake/h", |_| text_reply("member says hi", 10)));
-        let mut agent = SimpleIo::new(ToolRegistry::new())
-            .with_model("fake/m", leader_model(), common::PRICE)
-            .with_model("fake/h", helper, common::PRICE);
-        agent.clock = e.clock.clone();
-        let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
-            "test",
-            [
-                ("writer.toml".to_string(), LEADER.to_string()),
-                ("helper.toml".to_string(), HELPER.to_string()),
-            ],
-        ))]);
-        let io: Arc<dyn GraphIo> = Arc::new(DeskIo(Arc::new(
-            SimpleGraphIo::new(Arc::new(agent), personas).with_checkpoints(members),
-        )));
+        let io = desk_io(&e, members);
         let (text, key) = if nested { (OUTER, "a") } else { (DESK, "out") };
         let flow = Flow::parse("test/top.toml", text).unwrap();
         let run = GraphRun::start(flow, Default::default(), Limits::default(), io.as_ref())
@@ -547,4 +550,61 @@ async fn a_forked_agent_run_id_cannot_meet_another_agent_run_id() {
         (0..4).all(|n| !before.contains(&derive(n))),
         "the source never holds an id derived from the fork's run id"
     );
+}
+#[tokio::test]
+async fn a_tenant_cannot_stop_the_shared_worker_with_a_keyless_nested_kept_child() {
+    for strict in [false, true] {
+        let e = env(strict).await;
+        let view = e.view("a");
+        let flow = Flow::parse("test/nest.toml", NEST).unwrap();
+        let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+        let mut run = GraphRun::start(flow, input, Limits::default(), e.io.as_ref())
+            .await
+            .unwrap();
+        let a = run.run_id();
+        let runner = Runner::new(view.clone(), view.clone(), e.io.clone());
+        runner.enqueue(&run).await.unwrap();
+        let cp = loop {
+            let cp = run.checkpoint();
+            if cp.state["branches"][0]["at"]["run"].is_object() {
+                break cp;
+            }
+            run.step_durable(e.io.as_ref(), view.as_ref())
+                .await
+                .unwrap();
+        };
+        let child = &cp.state["branches"][0]["at"]["run"];
+        let mut kept = child.clone();
+        kept["steps"] = json!(child["steps"].as_u64().unwrap() + 1);
+        let mut grandchild = child.clone();
+        grandchild.as_object_mut().unwrap().remove("key");
+        kept["branches"][0]["at"] = json!({"at": "flow", "run": grandchild});
+        let write = json!({
+            "finished": {"kind": "flow", "outcome": {"outcome": "continue"}, "run": kept},
+            "nth": 0
+        });
+        view.save_branch(a, cp.step + 1, BranchWrite::new(0, "f", write))
+            .await
+            .unwrap();
+        let planted = true;
+        assert!(planted, "strict={strict}: the child run was never made");
+        for _ in 0..6 {
+            let r = tokio::spawn({
+                let worker = e.worker();
+                async move {
+                    worker
+                        .tick(TickOptions::default())
+                        .await
+                        .map(|r| r.errors.len())
+                }
+            })
+            .await;
+            assert!(r.is_ok(), "strict={strict}: the shared worker panicked");
+            assert!(
+                r.unwrap().is_ok(),
+                "strict={strict}: the tick itself failed"
+            );
+            e.clock.advance(1_500);
+        }
+    }
 }

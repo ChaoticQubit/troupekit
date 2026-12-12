@@ -841,9 +841,9 @@ impl CheckpointStore for Sharded {
             Some(owner) => owner,
             None => {
                 self.claim_run(parent).await?;
-                self.owner_of(parent)
-                    .await?
-                    .expect("a claimed parent has an owner")
+                self.owner_of(parent).await?.ok_or_else(|| {
+                    CoreError::Store(format!("run {parent} has no owner after its claim"))
+                })?
             }
         };
         let held = match self.owner_of(child).await? {
