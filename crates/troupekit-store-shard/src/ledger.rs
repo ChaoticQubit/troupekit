@@ -30,7 +30,13 @@ type Scope = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// ledger, which must implement it (in-memory, SQLite and Postgres do).
 /// `instance_id` forwards to the inner ledger, so in-process holds key by
 /// the real ledger; an inner ledger that returns `None` leaves callers on
-/// their address fallback, which is this wrapper's.
+/// their address fallback, which is this wrapper's, so give every job of a
+/// tenant the same wrapper, as `Sharded::tenant_ledgers` does.
+///
+/// This keeps a tenant's ledger keys and holds out of other tenants' reach.
+/// It does not bind a tenant that writes its own checkpoints to its own
+/// period cap: a run's owed spend and hold ids live in its checkpoint, so a
+/// tenant can zero or drop its own owed entries.
 #[derive(Clone)]
 pub struct TenantLedger {
     inner: Arc<dyn UsageLedger>,

@@ -10,11 +10,14 @@
 //!
 //! A tenant writes its own checkpoints through [`TenantView`], and their
 //! money fields (stored limits, owed entries, hold ids) name any ledger key
-//! and hold. A shared worker over tenant stores must give each job a
-//! [`TenantLedger`] (`Runner::ledger_for(sharded.tenant_ledgers(ledger))`)
+//! and hold. A shared worker over tenant stores must give each job its
+//! tenant's [`TenantLedger`] (`Runner::ledger_for(sharded.tenant_ledgers(ledger))`)
 //! and set host limits with `Runner::limits_for`; without them a tenant
 //! can charge, read or free another tenant's keys and holds on the one
-//! shared ledger.
+//! shared ledger. With them, every tenant's ledger keys and holds stay out
+//! of other tenants' reach. They do not bind a tenant that writes its own
+//! checkpoints to its own period cap: a run's owed spend and hold ids live
+//! in its checkpoint, so a tenant can zero or drop its own owed entries.
 
 mod ledger;
 #[cfg(feature = "sqlite")]
