@@ -914,6 +914,48 @@ impl UsageLedger for SqliteStore {
             .await
     }
 
+    /// Reads the keys the hold still holds, checks each against `scope`,
+    /// then ends the hold in a transaction that re-reads them. The keys
+    /// of a hold only ever shrink, so a hold ends only when the keys left
+    /// at the end are among the keys that passed.
+    async fn release_within(
+        &self,
+        id: u64,
+        scope: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<bool, CoreError> {
+        let Ok(id) = i64::try_from(id) else {
+            return Ok(false);
+        };
+        let clock = std::sync::Arc::clone(&self.inner.clock);
+        let seen = self
+            .call(move |conn| live_hold_keys(conn, id, clock.now_ms()))
+            .await?;
+        let passes = !seen.is_empty() && seen.iter().map(String::as_str).all(scope);
+        if !passes {
+            return Ok(false);
+        }
+        let clock = std::sync::Arc::clone(&self.inner.clock);
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let now_ms = clock.now_ms();
+            let left = live_hold_keys(&tx, id, now_ms)?;
+            if left.is_empty() || !left.iter().all(|key| seen.contains(key)) {
+                return Ok(false);
+            }
+            let ended = tx
+                .execute(
+                    "UPDATE usage_hold SET expires_at_ms = -min(expires_at_ms, ?2) \
+                     WHERE id = ?1 AND expires_at_ms > ?2",
+                    params![id, now_ms],
+                )
+                .map_err(db)?;
+            assert_eq!(ended, 1, "a live hold with keys left ends once");
+            tx.commit().map_err(db)?;
+            Ok(true)
+        })
+        .await
+    }
+
     /// Writes the debt as a hold row that expires at `i64::MAX`, so the
     /// expiry sweep never drops it and every process counts it.
     async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
@@ -927,12 +969,7 @@ impl UsageLedger for SqliteStore {
         let clock = std::sync::Arc::clone(&self.inner.clock);
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            tx.execute(
-                "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
-                params![held_amount, i64::MAX],
-            )
-            .map_err(db)?;
-            let id = tx.last_insert_rowid();
+            let id = insert_hold(&tx, held_amount, i64::MAX)?;
             for key in &keys {
                 tx.execute(
                     "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
@@ -1041,12 +1078,7 @@ fn take_hold(
             return Ok(Hold::Crossed(at));
         }
     }
-    tx.execute(
-        "INSERT INTO usage_hold (amount, expires_at_ms) VALUES (?1, ?2)",
-        params![held_amount, expires_at_ms],
-    )
-    .map_err(db)?;
-    let id = tx.last_insert_rowid();
+    let id = insert_hold(&tx, held_amount, expires_at_ms)?;
     let mut keys: Vec<&str> = caps.iter().map(|(k, _)| k.as_str()).collect();
     keys.sort_unstable();
     keys.dedup();
@@ -1065,6 +1097,62 @@ fn take_hold(
     }
     tx.commit().map_err(db)?;
     Ok(Hold::Held(from_sql_int("hold id", id)?))
+}
+
+/// How many random ids `insert_hold` tries before it gives up.
+const HOLD_ID_TRIES: usize = 8;
+
+/// Returns a random hold id in `1..=i64::MAX`. Panics when the OS random
+/// source fails.
+fn random_hold_id() -> i64 {
+    loop {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).expect("the OS random source works");
+        let id = i64::try_from(u64::from_be_bytes(bytes) >> 1).expect("63 bits fit i64");
+        if id > 0 {
+            return id;
+        }
+    }
+}
+
+/// Inserts a hold row under a random id, so no caller can name the hold of
+/// another run by counting, and returns the id. An id already taken is
+/// drawn again. A row is deleted only `HOLD_RETENTION_MS` after its end, and
+/// a draw of 63 random bits lands on a deleted id with a chance of 2^-63
+/// per row, so an id is never reused in practice. Fails after
+/// `HOLD_ID_TRIES` taken ids.
+fn insert_hold(tx: &Transaction<'_>, amount: i64, expires_at_ms: i64) -> Result<i64, CoreError> {
+    for _ in 0..HOLD_ID_TRIES {
+        let id = random_hold_id();
+        let added = tx
+            .execute(
+                "INSERT INTO usage_hold (id, amount, expires_at_ms) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT (id) DO NOTHING",
+                params![id, amount, expires_at_ms],
+            )
+            .map_err(db)?;
+        if added == 1 {
+            return Ok(id);
+        }
+    }
+    Err(CoreError::Store(
+        "no free hold id after repeated draws".into(),
+    ))
+}
+
+/// Returns the keys hold `id` still holds, empty when the hold is unknown,
+/// expired or released at `now_ms`, or is a debt hold (expiry `i64::MAX`). Output: the keys, or a store error.
+fn live_hold_keys(conn: &Connection, id: i64, now_ms: i64) -> Result<Vec<String>, CoreError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT k.ledger_key FROM usage_hold_key k JOIN usage_hold h ON h.id = k.hold \
+             WHERE k.hold = ?1 AND h.expires_at_ms > ?2 AND h.expires_at_ms < 9223372036854775807",
+        )
+        .map_err(db)?;
+    let rows = stmt
+        .query_map(params![id, now_ms], |row| row.get::<_, String>(0))
+        .map_err(db)?;
+    rows.collect::<Result<_, _>>().map_err(db)
 }
 
 /// Ends hold `id` at `now_ms`: stores the negated time in `expires_at_ms`,

@@ -753,6 +753,33 @@ pub trait UsageLedger: Send + Sync {
         Ok(())
     }
 
+    /// Ends the hold `id` as `release` does, only when it is live and every
+    /// key it still holds passes `scope`, in one step with the key check.
+    ///
+    /// The keys checked are the keys left on the hold: a key a
+    /// `record_held` already took off it is not checked. Returns whether
+    /// the hold ended. An unknown, expired or released id, a hold with no
+    /// key left, a debt hold taken by `hold_debt`, or a hold with any key
+    /// outside `scope`, is a no-op that returns `Ok(false)`: a debt ends
+    /// only by `record_held` or `record_once`. `scope` must depend on the
+    /// key alone.
+    ///
+    /// # Errors
+    ///
+    /// The default always returns an error, because a ledger that keeps no
+    /// record of a hold's keys cannot check them, and it never falls back
+    /// to `release`. An override returns an error when its backend fails.
+    async fn release_within(
+        &self,
+        id: u64,
+        scope: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<bool, CoreError> {
+        let _ = (id, scope);
+        Err(CoreError::Store(
+            "this ledger cannot check the keys of a hold".into(),
+        ))
+    }
+
     /// Records `usage` under `key` for the call hold `hold` covers, at
     /// most once.
     ///
