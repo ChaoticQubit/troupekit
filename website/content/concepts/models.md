@@ -42,7 +42,9 @@ long_context = { above_input_tokens = 272000, input_usd_micros_per_mtok = 200000
 
 `tools_reasoning_effort` is the `reasoning_effort` a request that carries tools sends to this model; GPT-6 Luna accepts tools on Chat Completions only with `none`. Rows without it send no `reasoning_effort`.
 
-The `cache_read_usd_micros_per_mtok` and `cache_write_usd_micros_per_mtok` fields price the input tokens a call reads from and writes to the vendor's prompt cache. The write price is for a standard cache write; a 1-hour cache write is billed at twice the input price instead. Inside `long_context` they replace the model's cache prices above its threshold.
+The `cache_read_usd_micros_per_mtok` and `cache_write_usd_micros_per_mtok` fields price the input tokens a call reads from and writes to the vendor's prompt cache. Inside `long_context` these two fields replace the model's cache prices above its threshold.
+
+The write price is for a standard, short-lived cache write. A long-lived write, such as Anthropic's 1-hour cache or OpenAI's 12-hour Responses cache, is billed at a multiple of the input price instead. `cache_write_long_input_permille` sets that multiple in thousandths: 2000, twice the input price, when it is unset, and 2500 on the built-in OpenAI Responses models. A value below 1000 is refused, since it would bill a write below plain input.
 
 The catalog also has `[[embedding]]` rows for the embedding models used by [Knowledge](knowledge.md): `openai/text-embedding-3-small`, `openai/text-embedding-3-large` and `google/gemini-embedding-001`.
 
