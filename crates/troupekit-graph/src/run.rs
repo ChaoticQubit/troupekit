@@ -2805,12 +2805,10 @@ impl GraphRun {
         let base = self.children;
         let settled = self.settle(io).await;
         self.child_ids(true, seen);
-        if let (Ok(false), None) = (&settled, store) {
-            if let Some(shared) = io.checkpoints() {
-                if let Err(e) = self.adopt_children(shared.as_ref()).await {
-                    return Ok(GraphOutcome::Failed(e.to_string()));
-                }
-            }
+        if let (Ok(false), None, Some(shared)) = (&settled, store, io.checkpoints())
+            && let Err(e) = self.adopt_children(shared.as_ref()).await
+        {
+            return Ok(GraphOutcome::Failed(e.to_string()));
         }
         if let (Ok(false), Some(store)) = (&settled, store) {
             let (run_id, step, made) = (self.run_id, self.steps, base..self.children);
