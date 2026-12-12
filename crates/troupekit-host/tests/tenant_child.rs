@@ -608,3 +608,164 @@ async fn a_tenant_cannot_stop_the_shared_worker_with_a_keyless_nested_kept_child
         }
     }
 }
+
+fn runner_for(e: &Env, io: &Arc<dyn troupekit_graph::GraphIo>, via_view: bool) -> Runner {
+    if via_view {
+        let view = e.view("a");
+        Runner::new(view.clone(), view, io.clone())
+    } else {
+        let all = Arc::new(e.sharded.clone());
+        Runner::new(all.clone(), all, io.clone())
+    }
+}
+
+async fn desk_run(
+    e: &Env,
+    io: &Arc<dyn troupekit_graph::GraphIo>,
+    via_view: bool,
+) -> (GraphRun, Arc<dyn CheckpointStore>) {
+    let store: Arc<dyn CheckpointStore> = if via_view {
+        e.view("a")
+    } else {
+        Arc::new(e.sharded.clone())
+    };
+    let flow = Flow::parse("test/top.toml", DESK).unwrap();
+    let run = GraphRun::start(flow, Default::default(), Limits::default(), io.as_ref())
+        .await
+        .unwrap();
+    let view = e.view("a");
+    Runner::new(view.clone(), view, io.clone())
+        .enqueue(&run)
+        .await
+        .unwrap();
+    (run, store)
+}
+
+#[tokio::test]
+async fn a_forked_agent_runs_member_lands_on_the_tenant_shard() {
+    for (via_view, strict) in [(true, false), (true, true), (false, false), (false, true)] {
+        let e = env(strict).await;
+        let members: Arc<dyn CheckpointStore> = if via_view {
+            e.view("a")
+        } else {
+            Arc::new(e.sharded.clone())
+        };
+        let io = desk_io(&e, members);
+        let (run, _store) = desk_run(&e, &io, via_view).await;
+        let a = run.run_id();
+        let worker = Runner::new(
+            Arc::new(e.sharded.clone()),
+            Arc::new(e.sharded.clone()),
+            io.clone(),
+        );
+        for _ in 0..8 {
+            let r = worker.tick(TickOptions::default()).await.unwrap();
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            e.clock.advance(1_500);
+        }
+        let label = format!("via_view={via_view} strict={strict}");
+        let last = e.cps[1].latest(a).await.unwrap().unwrap().step;
+        let mut at = None;
+        for step in 1..=last {
+            let cp = e.cps[1].at(a, step).await.unwrap().unwrap();
+            if cp.state["branches"][0]["at"]["at"] == "agent" {
+                at = Some(step);
+                break;
+            }
+        }
+        let at = at.unwrap_or_else(|| panic!("{label}: no step holds the agent run"));
+        let before = e.writes.lock().unwrap().len();
+        let fork = runner_for(&e, &io, via_view).fork(a, at).await.unwrap();
+        for _ in 0..8 {
+            let r = worker.tick(TickOptions::default()).await.unwrap();
+            assert!(r.errors.is_empty(), "{label}: {:?}", r.errors);
+            e.clock.advance(1_500);
+        }
+        let cp = e.cps[1].latest(fork).await.unwrap().unwrap();
+        let out = GraphRun::from_checkpoint(&cp).unwrap().state()["out"].to_string();
+        assert!(out.contains("member says hi"), "{label}: {out}");
+        let writes = e.writes.lock().unwrap()[before..].to_vec();
+        assert!(writes.len() >= 3, "{label}: {writes:?}");
+        assert!(
+            writes.iter().all(|(shard, _)| *shard == 1),
+            "{label}: {writes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_kept_agent_runs_member_lands_on_the_tenant_shard() {
+    for (via_view, strict) in [(true, false), (true, true), (false, false), (false, true)] {
+        let e = env(strict).await;
+        let members: Arc<dyn CheckpointStore> = if via_view {
+            e.view("a")
+        } else {
+            Arc::new(e.sharded.clone())
+        };
+        let io = desk_io(&e, members);
+        let (mut run, store) = desk_run(&e, &io, via_view).await;
+        let a = run.run_id();
+        let label = format!("via_view={via_view} strict={strict}");
+        run.step_durable(io.as_ref(), store.as_ref()).await.unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        let held = store.latest(a).await.unwrap().unwrap();
+        assert_eq!(held.state["branches"][0]["at"]["at"], "agent", "{label}");
+        run.step_durable(io.as_ref(), store.as_ref()).await.unwrap();
+        assert!(
+            !store
+                .branch_writes(a, held.step + 1)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{label}"
+        );
+        drop(run);
+        let before = e.writes.lock().unwrap().len();
+        let dropped = runner_for(&e, &io, via_view).drop_kept(a).await.unwrap();
+        assert!(!dropped.is_empty(), "{label}: nothing was kept");
+        let worker = Runner::new(
+            Arc::new(e.sharded.clone()),
+            Arc::new(e.sharded.clone()),
+            io.clone(),
+        );
+        for _ in 0..8 {
+            let r = worker.tick(TickOptions::default()).await.unwrap();
+            assert!(r.errors.is_empty(), "{label}: {:?}", r.errors);
+            e.clock.advance(1_500);
+        }
+        let cp = e.cps[1].latest(a).await.unwrap().unwrap();
+        let out = GraphRun::from_checkpoint(&cp).unwrap().state()["out"].to_string();
+        assert!(out.contains("member says hi"), "{label}: {out}");
+        let writes = e.writes.lock().unwrap()[before..].to_vec();
+        assert!(writes.len() >= 3, "{label}: {writes:?}");
+        assert!(
+            writes.iter().all(|(shard, _)| *shard == 1),
+            "{label}: {writes:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_agent_branch_without_a_derivation_key_is_refused_at_load() {
+    let e = env(false).await;
+    let io = desk_io(&e, e.view("a"));
+    let flow = Flow::parse("test/top.toml", DESK).unwrap();
+    let mut run = GraphRun::start(flow, Default::default(), Limits::default(), io.as_ref())
+        .await
+        .unwrap();
+    let cp = loop {
+        let cp = run.checkpoint();
+        if cp.state["branches"][0]["at"]["at"] == "agent" {
+            break cp;
+        }
+        run.step(io.as_ref()).await;
+    };
+    assert!(GraphRun::from_checkpoint(&cp).is_ok());
+    let mut bare = cp.clone();
+    let at = bare.state["branches"][0]["at"].as_object_mut().unwrap();
+    assert!(at.remove("key").is_some(), "the agent branch kept its key");
+    let Err(troupekit_graph::GraphError::Checkpoint(m)) = GraphRun::from_checkpoint(&bare) else {
+        panic!("an agent branch with no key must not load");
+    };
+    assert!(m.contains("no derivation key"), "{m}");
+}

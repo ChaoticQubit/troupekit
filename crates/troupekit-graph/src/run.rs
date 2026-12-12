@@ -180,6 +180,8 @@ enum At {
         run_cap: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         share: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     Human {
         data: Map<String, Value>,
@@ -329,6 +331,23 @@ fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
 fn child_key_of(child: &GraphRun) -> Result<&str, GraphError> {
     child.key.as_deref().ok_or_else(|| {
         GraphError::Checkpoint(format!("child run {} has no derivation key", child.run_id))
+    })
+}
+
+/// Returns the key the agent run `agent`, held by run `parent`, kept.
+///
+/// # Errors
+///
+/// Returns `GraphError::Checkpoint` naming both runs when it has none.
+fn agent_key_of<'a>(
+    parent: RunId,
+    agent: RunId,
+    key: Option<&'a str>,
+) -> Result<&'a str, GraphError> {
+    key.ok_or_else(|| {
+        GraphError::Checkpoint(format!(
+            "agent run {agent} of run {parent} has no derivation key"
+        ))
     })
 }
 
@@ -584,8 +603,6 @@ pub struct GraphRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<String>,
     #[serde(skip)]
-    agent_keys: AgentKeys,
-    #[serde(skip)]
     marks: Option<Marks>,
     #[serde(skip)]
     merged: BTreeMap<String, BTreeMap<String, String>>,
@@ -627,18 +644,6 @@ pub struct GraphRun {
 struct Rooms(Vec<HeldRoom>);
 
 impl PartialEq for Rooms {
-    fn eq(&self, _: &Self) -> bool {
-        true
-    }
-}
-
-/// The key each agent run this process made was derived with, from its
-/// parent run's id. Process memory only: a checkpoint leaves it out, and
-/// runs compare equal whatever they hold.
-#[derive(Debug, Clone, Default)]
-struct AgentKeys(BTreeMap<RunId, String>);
-
-impl PartialEq for AgentKeys {
     fn eq(&self, _: &Self) -> bool {
         true
     }
@@ -862,7 +867,6 @@ impl GraphRun {
             children: 0,
             agents: 0,
             key: None,
-            agent_keys: AgentKeys::default(),
         })
     }
 
@@ -1367,11 +1371,9 @@ impl GraphRun {
         for (i, b) in self.branches.iter_mut().enumerate() {
             b.call = None;
             match &mut b.at {
-                At::Agent { run, .. } => {
+                At::Agent { run, key, .. } => {
                     let id = agent_id(run_id, &b.node, self.agents);
-                    self.agent_keys
-                        .0
-                        .insert(id, agent_key(&b.node, self.agents));
+                    *key = Some(agent_key(&b.node, self.agents));
                     self.agents = self.agents.checked_add(1).ok_or_else(|| {
                         GraphError::Checkpoint(format!("run {run_id} made too many agent runs"))
                     })?;
@@ -1987,6 +1989,7 @@ impl GraphRun {
                 call_cap,
                 run_cap,
                 share,
+                ..
             } = &mut self.branches[i].at
             else {
                 unreachable!("budget pauses happen in agent and subflow branches");
@@ -2137,9 +2140,9 @@ impl GraphRun {
     /// Binds each child run and agent run this run holds, and the same of
     /// their children, to the owner of its parent in `store` before its
     /// first read or write, so a derived id never lands on a shard its
-    /// parent does not live on. An agent run a restored run holds is left as
-    /// it is: it was bound in the process that made it. Returns the store
-    /// error.
+    /// parent does not live on. Each is bound from the key its branch kept.
+    /// Returns the store error, or `GraphError::Checkpoint` for a branch
+    /// that kept no key.
     fn adopt_children<'a>(
         &'a self,
         store: &'a dyn CheckpointStore,
@@ -2155,14 +2158,12 @@ impl GraphRun {
                             .map_err(GraphError::Store)?;
                         child.adopt_children(store).await?;
                     }
-                    At::Agent { run, .. } => {
-                        let id = run.run_id();
-                        if let Some(key) = self.agent_keys.0.get(&id) {
-                            store
-                                .adopt_child(self.run_id, key, id)
-                                .await
-                                .map_err(GraphError::Store)?;
-                        }
+                    At::Agent { run, key, .. } => {
+                        let key = agent_key_of(self.run_id, run.run_id(), key.as_deref())?;
+                        store
+                            .adopt_child(self.run_id, key, run.run_id())
+                            .await
+                            .map_err(GraphError::Store)?;
                     }
                     _ => {}
                 }
@@ -2291,13 +2292,13 @@ impl GraphRun {
                             .extend(kept.owed_entries().into_iter().map(Owed::from));
                     }
                     match i.map(|i| &mut self.branches[i].at) {
-                        Some(At::Agent { run: current, .. })
-                            if kept.run_id() == current.run_id() =>
-                        {
+                        Some(At::Agent {
+                            run: current, key, ..
+                        }) if kept.run_id() == current.run_id() => {
                             let _settled = current.take_owed();
                             let past = usage_past(kept.usage(), current.usage());
                             let id = agent_id(run_id, &slot.node, agents);
-                            self.agent_keys.0.insert(id, agent_key(&slot.node, agents));
+                            *key = Some(agent_key(&slot.node, agents));
                             agents = agents.checked_add(1).ok_or_else(|| {
                                 GraphError::Checkpoint(format!(
                                     "run {run_id} made too many agent runs"
@@ -4203,9 +4204,7 @@ impl GraphRun {
                             &node.id,
                             self.agents,
                         ));
-                        self.agent_keys
-                            .0
-                            .insert(run.run_id(), agent_key(&node.id, self.agents));
+                        let key = agent_key(&node.id, self.agents);
                         self.agents = self
                             .agents
                             .checked_add(1)
@@ -4218,6 +4217,7 @@ impl GraphRun {
                             call_cap,
                             run_cap,
                             share,
+                            key: Some(key),
                         };
                     }
                 }
@@ -4624,6 +4624,12 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
                 "a branch waits for a human at `{}`, which is not a human node",
                 b.node
             ));
+        }
+        if let At::Agent {
+            run: agent, key, ..
+        } = &b.at
+        {
+            agent_key_of(run.run_id, agent.run_id(), key.as_deref()).map_err(|e| e.to_string())?;
         }
         if let At::Flow { run: child } = &b.at {
             if child.key.is_none() {
@@ -5362,6 +5368,7 @@ mod tests {
                     call_cap: None,
                     run_cap: None,
                     share: None,
+                    key: Some("a:agent:0".into()),
                 },
                 None,
             )
