@@ -9,10 +9,10 @@ const PYTHON_DIR: &str = "crates/troupekit-py/tests/real";
 const KOTLIN_DIR: &str = "bindings/kotlin/troupekit/src/realTest";
 const SWIFT_DIR: &str = "bindings/swift/TestsReal/TroupekitRealTests";
 
-const PYTHON_PIN: u64 = 0x63dd8f847463dfdf;
-const KOTLIN_PIN: u64 = 0x675ca3918216a045;
+const PYTHON_PIN: u64 = 0xba27b72ffd6426f8;
+const KOTLIN_PIN: u64 = 0x75e01f1086d971d9;
 
-const SWIFT_PIN: u64 = 0xc929374766213f66;
+const SWIFT_PIN: u64 = 0x1a509a9ff8ae5bc;
 
 const WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
 
@@ -197,8 +197,61 @@ fn every_builder_is_wrapped(
     Ok(())
 }
 
-fn python_helper(files: &Files) -> Result<(), String> {
+/// The job's `timeout-minutes`, read from its header. Input: the workflow, the
+/// job and the job after it. Output: the minutes, or why the job has none.
+fn job_timeout(workflow: &str, name: &str, next: &str) -> Result<u32, String> {
+    header(job_block(workflow, name, next))
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("timeout-minutes: "))
+        .and_then(|m| m.trim().parse::<u32>().ok())
+        .ok_or_else(|| format!("the {name} job must set timeout-minutes"))
+}
+
+/// Pins a helper's spend hold to its job. Input: the helper text, the line that
+/// declares its minutes (up to the `=`), the line that turns them into the
+/// hold, and the job's timeout. Output: an error when the declared minutes are
+/// below the timeout or the hold is not those minutes in milliseconds.
+fn hold_pinned(
+    name: &str,
+    text: &str,
+    minutes_decl: &str,
+    hold_decl: &str,
+    job_minutes: u32,
+) -> Result<(), String> {
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with(minutes_decl))
+        .ok_or_else(|| format!("{name} declares no job timeout for its spend hold"))?;
+    let minutes: u32 = line
+        .rsplit('=')
+        .next()
+        .expect("a value")
+        .trim()
+        .trim_end_matches("uL")
+        .parse()
+        .map_err(|_| format!("the {name} hold minutes are not a number"))?;
+    if minutes < job_minutes {
+        return Err(format!(
+            "the {name} spend hold is {minutes} minutes but its e2e job runs up to {job_minutes}"
+        ));
+    }
+    if !text.lines().any(|l| l.trim() == hold_decl) {
+        return Err(format!(
+            "the {name} hold must be `{hold_decl}`: its minutes in milliseconds"
+        ));
+    }
+    Ok(())
+}
+
+fn python_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
     let text = file(files, "test_real_model.py");
+    hold_pinned(
+        "python",
+        text,
+        "E2E_JOB_TIMEOUT_MINUTES =",
+        "LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000",
+        job_minutes,
+    )?;
     let cap = harness_cap();
     if !text.contains(&format!("LEDGER_CAP_USD_MICROS = {}", group(cap, '_'))) {
         return Err(format!("the python ledger cap is not the e2e cap of {cap}"));
@@ -214,7 +267,7 @@ fn python_helper(files: &Files) -> Result<(), String> {
             "pytest.fail(\"E2E_SPEND_DB",
             "github_identity_error(path, run_key)",
             "pytest.fail(why)",
-            "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS)",
+            "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS, hold_ms=LEDGER_HOLD_MS)",
         ],
     )?;
     let identity = &text[text
@@ -244,8 +297,15 @@ fn python_helper(files: &Files) -> Result<(), String> {
     )
 }
 
-fn kotlin_helper(files: &Files) -> Result<(), String> {
+fn kotlin_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
     let text = file(files, "kotlin/dev/troupekit/real/RealSupport.kt");
+    hold_pinned(
+        "kotlin",
+        text,
+        "private const val E2E_JOB_TIMEOUT_MINUTES =",
+        "internal const val LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000uL",
+        job_minutes,
+    )?;
     let cap = harness_cap();
     if !text.contains(&format!("LEDGER_CAP_USD_MICROS = {}uL", group(cap, '_'))) {
         return Err(format!("the kotlin ledger cap is not the e2e cap of {cap}"));
@@ -261,7 +321,7 @@ fn kotlin_helper(files: &Files) -> Result<(), String> {
             "check(path.isNotEmpty()",
             "githubIdentityError(System.getenv(), path, runKey)",
             "check(why == null)",
-            "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS)",
+            "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)",
         ],
     )?;
     let identity = &text[text
@@ -316,8 +376,15 @@ fn with_replaced(files: &Files, path: &str, from: &str, to: &str) -> Files {
         .collect()
 }
 
-fn swift_helper(files: &Files) -> Result<(), String> {
+fn swift_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
     let text = file(files, "RealSupport.swift");
+    hold_pinned(
+        "swift",
+        text,
+        "let swiftJobTimeoutMinutes: UInt64 =",
+        "let swiftSpendHoldMs: UInt64 = swiftJobTimeoutMinutes * 60_000",
+        job_minutes,
+    )?;
     let line = text
         .lines()
         .find(|l| l.starts_with("let swiftSpendCapMicros: UInt64 = "))
@@ -344,7 +411,7 @@ fn swift_helper(files: &Files) -> Result<(), String> {
             "try swiftRunIdentity(env)",
             "guard env[\"E2E_SWIFT_RESERVED\"] == want else",
             "throw SpendLedgerRefused(",
-            "builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros)",
+            "builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros, holdMs: swiftSpendHoldMs)",
         ],
     )?;
     let identity = &text[text
@@ -576,11 +643,27 @@ fn a_new_or_edited_file_changes_a_tree_digest() {
 #[test]
 fn the_python_helper_records_every_agent_in_the_ledger_and_fails_closed() {
     let tree = read_tree(PYTHON_DIR);
-    python_helper(&tree).unwrap();
+    let minutes = job_timeout(WORKFLOW, "e2e", "swift").unwrap();
+    python_helper(&tree, minutes).unwrap();
     for (what, from, to) in [
         (
+            "no hold",
+            ", LEDGER_CAP_USD_MICROS, hold_ms=LEDGER_HOLD_MS)",
+            ", LEDGER_CAP_USD_MICROS)",
+        ),
+        (
+            "a hold below the job timeout",
+            "E2E_JOB_TIMEOUT_MINUTES = 120",
+            "E2E_JOB_TIMEOUT_MINUTES = 119",
+        ),
+        (
+            "a hold that is not the minutes",
+            "LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000",
+            "LEDGER_HOLD_MS = 1",
+        ),
+        (
             "no ledger call",
-            "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS)",
+            "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS, hold_ms=LEDGER_HOLD_MS)",
             "return builder",
         ),
         (
@@ -640,23 +723,46 @@ fn the_python_helper_records_every_agent_in_the_ledger_and_fails_closed() {
         ),
     ] {
         assert!(
-            python_helper(&with_replaced(&tree, PY_FILE, from, to)).is_err(),
+            python_helper(&with_replaced(&tree, PY_FILE, from, to), minutes).is_err(),
             "{what}"
         );
     }
+    assert!(
+        python_helper(&tree, minutes + 1).is_err(),
+        "a job timeout raised past the hold"
+    );
 }
 
 #[test]
 fn the_kotlin_helper_records_every_agent_in_the_ledger_and_fails_closed() {
     let tree = read_tree(KOTLIN_DIR);
-    kotlin_helper(&tree).unwrap();
+    let minutes = job_timeout(WORKFLOW, "e2e", "swift").unwrap();
+    kotlin_helper(&tree, minutes).unwrap();
     let model = "kotlin/dev/troupekit/real/RealModelTest.kt";
     let worker = "kotlin/dev/troupekit/real/KillWorker.kt";
     for (what, path, from, to) in [
         (
+            "no hold",
+            KT_FILE,
+            ", LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)",
+            ", LEDGER_CAP_USD_MICROS)",
+        ),
+        (
+            "a hold below the job timeout",
+            KT_FILE,
+            "E2E_JOB_TIMEOUT_MINUTES = 120uL",
+            "E2E_JOB_TIMEOUT_MINUTES = 119uL",
+        ),
+        (
+            "a hold that is not the minutes",
+            KT_FILE,
+            "LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000uL",
+            "LEDGER_HOLD_MS = 1uL",
+        ),
+        (
             "no ledger call",
             KT_FILE,
-            "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS)",
+            "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)",
             "return builder",
         ),
         (
@@ -709,10 +815,14 @@ fn the_kotlin_helper_records_every_agent_in_the_ledger_and_fails_closed() {
         ),
     ] {
         assert!(
-            kotlin_helper(&with_replaced(&tree, path, from, to)).is_err(),
+            kotlin_helper(&with_replaced(&tree, path, from, to), minutes).is_err(),
             "{what}"
         );
     }
+    assert!(
+        kotlin_helper(&tree, minutes + 1).is_err(),
+        "a job timeout raised past the hold"
+    );
 }
 
 #[test]
@@ -729,7 +839,8 @@ fn the_swift_tree_is_the_one_the_ledger_guard_was_written_for() {
 #[test]
 fn the_swift_helper_caps_its_ledger_at_the_bound_the_e2e_job_reserves() {
     let tree = read_tree(SWIFT_DIR);
-    swift_helper(&tree).unwrap();
+    let minutes = job_timeout(WORKFLOW, "swift", "mobile").unwrap();
+    swift_helper(&tree, minutes).unwrap();
     let model = "RealModelTests.swift";
     for (what, path, from, to) in [
         (
@@ -739,9 +850,27 @@ fn the_swift_helper_caps_its_ledger_at_the_bound_the_e2e_job_reserves() {
             "= 405_201",
         ),
         (
+            "no hold",
+            "RealSupport.swift",
+            ", maxUsdMicros: swiftSpendCapMicros, holdMs: swiftSpendHoldMs)",
+            ", maxUsdMicros: swiftSpendCapMicros)",
+        ),
+        (
+            "a hold below the job timeout",
+            "RealSupport.swift",
+            "let swiftJobTimeoutMinutes: UInt64 = 60",
+            "let swiftJobTimeoutMinutes: UInt64 = 59",
+        ),
+        (
+            "a hold that is not the minutes",
+            "RealSupport.swift",
+            "let swiftSpendHoldMs: UInt64 = swiftJobTimeoutMinutes * 60_000",
+            "let swiftSpendHoldMs: UInt64 = 1",
+        ),
+        (
             "no ledger call",
             "RealSupport.swift",
-            "builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros)",
+            "builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros, holdMs: swiftSpendHoldMs)",
             "builder",
         ),
         (
@@ -788,8 +917,12 @@ fn the_swift_helper_caps_its_ledger_at_the_bound_the_e2e_job_reserves() {
         } else {
             with_replaced(&tree, path, from, to)
         };
-        assert!(swift_helper(&edited).is_err(), "{what}");
+        assert!(swift_helper(&edited, minutes).is_err(), "{what}");
     }
+    assert!(
+        swift_helper(&tree, minutes + 1).is_err(),
+        "a job timeout raised past the hold"
+    );
 }
 
 #[test]
