@@ -12,16 +12,18 @@
 
 use std::path::{Path, PathBuf};
 
+use sha2::{Digest, Sha256};
+
 const PYTHON_DIR: &str = "crates/troupekit-py/tests/real";
 const KOTLIN_DIR: &str = "bindings/kotlin/troupekit/src/realTest";
 const SWIFT_DIR: &str = "bindings/swift/TestsReal/TroupekitRealTests";
 
-const PYTHON_PIN: u64 = 0xba27b72ffd6426f8;
-const KOTLIN_PIN: u64 = 0x75e01f1086d971d9;
+const PYTHON_PIN: &str = "8d62a182bf5f35a5a88630e4cb6f21cab5254f70388419234bcb435a148227a4";
+const KOTLIN_PIN: &str = "ff4c9aeee564461561a05eff4a62038faf7b6ee729a7719b2fc57bcbd8bb20e8";
 
-const SWIFT_PIN: u64 = 0x1a509a9ff8ae5bc;
+const SWIFT_PIN: &str = "d1ce9a7982c27aa292d2e8026ec8d32b95b578470d39eea6122af84c932e4046";
 
-const WORKFLOW_PIN: u64 = 0x2bce9923c5af26cc;
+const WORKFLOW_PIN: &str = "9ff609011947a6602c244cd9500b8899d3086c3cebec8687692cdeab420f7927";
 
 const WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
 
@@ -104,39 +106,43 @@ fn read_tree_at(root: &Path) -> Result<Files, String> {
     Ok(files)
 }
 
-fn feed(hash: &mut u64, bytes: &[u8]) {
-    for (i, &byte) in bytes.iter().enumerate() {
-        if byte == b'\r' && bytes.get(i + 1) == Some(&b'\n') {
-            continue;
-        }
-        *hash ^= u64::from(byte);
-        *hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
+fn feed(hash: &mut Sha256, bytes: &[u8]) {
+    let kept: Vec<u8> = bytes
+        .iter()
+        .enumerate()
+        .filter(|&(i, &byte)| !(byte == b'\r' && bytes.get(i + 1) == Some(&b'\n')))
+        .map(|(_, &byte)| byte)
+        .collect();
+    hash.update(&kept);
 }
 
-/// FNV-1a 64 over the sorted relative paths and contents of `files`, CRLF
-/// read as LF, so an added, removed, renamed or edited file changes it.
-fn digest(files: &Files) -> u64 {
+/// SHA-256 over the sorted relative paths and contents of `files`, CRLF read
+/// as LF, so an added, removed, renamed or edited file changes it. Output: 64
+/// lowercase hex digits.
+fn digest(files: &Files) -> String {
     let mut sorted: Vec<&(String, Vec<u8>)> = files.iter().collect();
     sorted.sort();
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut hash = Sha256::new();
     for (path, bytes) in sorted {
         feed(&mut hash, path.as_bytes());
         feed(&mut hash, &[0]);
         feed(&mut hash, bytes);
         feed(&mut hash, &[0xff]);
     }
-    hash
+    hash.finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
-fn tree_check(name: &str, files: &Files, pin: u64) -> Result<(), String> {
+fn tree_check(name: &str, files: &Files, pin: &str) -> Result<(), String> {
     let got = digest(files);
     if got == pin {
         return Ok(());
     }
     let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
     Err(format!(
-        "{name} real-model tests changed (digest {got:#x}, pinned {pin:#x}, files {paths:?}): recount the paid runs and check every agent still goes through the ledger helper, then update this pin"
+        "{name} real-model tests changed (digest {got}, pinned {pin}, files {paths:?}): recount the paid runs and check every agent still goes through the ledger helper, then update this pin"
     ))
 }
 
@@ -931,19 +937,28 @@ fn the_e2e_workflow_is_the_one_the_ledger_guard_was_written_for() {
     let got = digest(&files);
     assert_eq!(
         got, WORKFLOW_PIN,
-        ".github/workflows/e2e.yml changed (digest {got:#x}, pinned {WORKFLOW_PIN:#x}): review the workflow change (paid runs, timeouts, holds, ledger steps), then update WORKFLOW_PIN"
+        ".github/workflows/e2e.yml changed (digest {got}, pinned {WORKFLOW_PIN}): review the workflow change (paid runs, timeouts, holds, ledger steps), then update WORKFLOW_PIN"
+    );
+}
+
+#[test]
+fn the_digest_of_a_known_tree_is_its_known_sha_256() {
+    let files: Files = vec![("a.txt".to_string(), b"x\r\ny".to_vec())];
+    assert_eq!(
+        digest(&files),
+        "ac73e1dfe486062fbc64a5c4d1c393dda1dd559afd34f36f5fba918e04e6a34b"
     );
 }
 
 #[test]
 fn a_new_or_edited_file_changes_a_tree_digest() {
     let tree = read_tree(PYTHON_DIR);
-    assert!(tree_check("python", &tree, digest(&tree)).is_ok());
+    assert!(tree_check("python", &tree, &digest(&tree)).is_ok());
     let mut added = tree.clone();
     added.push(("extra_loader.py".into(), b"x".to_vec()));
-    assert!(tree_check("python", &added, digest(&tree)).is_err());
+    assert!(tree_check("python", &added, &digest(&tree)).is_err());
     let edited = with_replaced(&tree, PY_FILE, "KEY_ENV =", "KEY_ENV  =");
-    assert!(tree_check("python", &edited, digest(&tree)).is_err());
+    assert!(tree_check("python", &edited, &digest(&tree)).is_err());
     let crlf: Files = tree
         .iter()
         .map(|(p, b)| {
