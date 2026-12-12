@@ -2581,7 +2581,8 @@ impl AgentRun {
             .min()
             .map(|room| room / count);
         let starved = period.is_some_and(|room| room / count == 0);
-        let holds = match self.hold_tools(io, calls, each, starved).await {
+        let run_spent = run == Some(0);
+        let holds = match self.hold_tools(io, calls, each, starved, run_spent).await {
             Ok(holds) => holds,
             Err(outcome) => return outcome,
         };
@@ -2696,6 +2697,8 @@ impl AgentRun {
     /// allowed tool `needs_held_room`, so another run of the same user
     /// cannot spend that room while the tools run. Each call gets its own
     /// hold, since `record_held` ends a hold on a key at its first record.
+    /// A call whose tool `needs_held_room` is refused at once when the run
+    /// cap is `run_spent`, with the `run` pause of a model call.
     /// Output: the holds by call index, or `Retry` when the ledger fails and
     /// `Paused` when another run took the room, with every hold released.
     async fn hold_tools(
@@ -2704,6 +2707,7 @@ impl AgentRun {
         calls: &[PendingCall],
         each: Option<u64>,
         starved: bool,
+        run_spent: bool,
     ) -> Result<Vec<Option<budget::Reservation>>, StepOutcome> {
         let periods = Limits {
             scope: self.limits.scope.clone(),
@@ -2715,6 +2719,7 @@ impl AgentRun {
             Some(each) if each > 0 && (periods.scope.is_some() || periods.user.is_some()) => {
                 each.min(i64::MAX as u64)
             }
+            _ if run_spent => 0,
             _ => return Ok(calls.iter().map(|_| None).collect()),
         };
         let mut holds = Vec::with_capacity(calls.len());
@@ -2726,6 +2731,7 @@ impl AgentRun {
                 continue;
             }
             let admitted = match amount {
+                0 if run_spent => Ok(Err("run")),
                 0 => match budget::spent_layer(&periods, io.ledger()).await {
                     Ok(Some(layer)) => Ok(Err(layer)),
                     Ok(None) => {

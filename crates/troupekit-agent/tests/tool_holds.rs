@@ -431,3 +431,38 @@ async fn a_failed_tool_record_keeps_refused_spend_owed_under_its_hold() {
         "the recorded spend is still held"
     );
 }
+
+#[tokio::test]
+async fn a_paid_tool_is_refused_when_the_run_cap_is_spent() {
+    let mut s = setup(vec![calls(&[("c1", "pay")]), text("done")], PRICE);
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = ran.clone();
+    let pay = typed_tool("pay", "pays 700", move |_: Q, _ctx: ToolContext| {
+        let seen = seen.clone();
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::text("paid").with_usage(Usage {
+                cost_usd_micros: 700,
+                ..Default::default()
+            }))
+        }
+    });
+    s.io.tools.register(Arc::new(pay)).unwrap();
+    let mut run = AgentRun::new(&persona("tools = ['pay']"), ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let tight = Limits {
+        run: Some(run.usage().cost_usd_micros),
+        ..Limits::default()
+    };
+    let mut cp = run.checkpoint();
+    cp.state["limits"] = serde_json::to_value(&tight).unwrap();
+    let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+    let out = step_to_end(&mut run, &s.io).await;
+    assert!(
+        matches!(out, StepOutcome::Paused(PauseReason::Budget { ref limit }) if limit == "run"),
+        "a spent run cap admitted the paid tool: {out:?}"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "a paid tool ran at cap 0");
+}
