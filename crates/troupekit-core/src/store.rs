@@ -125,6 +125,16 @@ pub trait CheckpointStore: Send + Sync {
         Ok(false)
     }
 
+    /// Binds run `child`, whose id the engine derived from run `parent`,
+    /// to the owner of `parent` before `child`'s first write, so a derived
+    /// run never lands where its parent does not live. Idempotent. Returns
+    /// `CoreError::Store` when `child` already belongs to another owner.
+    /// The default has no owners and does nothing.
+    async fn adopt_child(&self, parent: RunId, child: RunId) -> Result<(), CoreError> {
+        let _ = (parent, child);
+        Ok(())
+    }
+
     /// Returns the kept fork links whose parent is `parent`.
     /// Children of children are not listed; walk them one level at a time.
     /// The default keeps none and returns an empty list.

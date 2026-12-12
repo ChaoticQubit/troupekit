@@ -2080,6 +2080,29 @@ impl GraphRun {
         Ok(run)
     }
 
+    /// Binds each child run this run holds, and their children, to the
+    /// owner of its parent in `store` before the child's first read or
+    /// write, so a derived child id never lands on a shard its parent does
+    /// not live on. Returns the store error.
+    fn adopt_children<'a>(
+        &'a self,
+        store: &'a dyn CheckpointStore,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GraphError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            for b in &self.branches {
+                if let At::Flow { run: child } = &b.at {
+                    store
+                        .adopt_child(self.run_id, child.run_id)
+                        .await
+                        .map_err(GraphError::Store)?;
+                    child.adopt_children(store).await?;
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Loads the kept branch writes of each child run this run holds, for
     /// the child step it runs next, and the same for their children, so a
     /// crash inside a durable child step never runs that child's finished
@@ -2094,6 +2117,10 @@ impl GraphRun {
                 let At::Flow { run: child } = &mut b.at else {
                     continue;
                 };
+                store
+                    .adopt_child(self.run_id, child.run_id)
+                    .await
+                    .map_err(GraphError::Store)?;
                 mark_child(child, &b.node, store, false).await?;
                 child.mark_children(store).await?;
             }
@@ -2414,6 +2441,9 @@ impl GraphRun {
         let mut outcome = self
             .work(io, &em, store, marks, &mut seen, &mut carried)
             .await?;
+        if let Some(store) = store {
+            self.adopt_children(store).await?;
+        }
         if carried {
             assert!(
                 self.marks
@@ -2694,6 +2724,7 @@ impl GraphRun {
         self.child_ids(true, seen);
         if let (Ok(false), Some(store)) = (&settled, store) {
             let (run_id, step, made) = (self.run_id, self.steps, base..self.children);
+            self.adopt_children(store).await?;
             for b in &mut self.branches {
                 if let At::Flow { run: child } = &mut b.at {
                     if had.contains(&child.run_id) {

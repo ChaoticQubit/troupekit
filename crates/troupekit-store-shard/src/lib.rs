@@ -823,6 +823,35 @@ impl CheckpointStore for Sharded {
             .await
     }
 
+    /// Records `child` under the owner of `parent` in a directory, so the
+    /// derived run's first write lands on the parent's shard. It refuses
+    /// a child that already names another owner, including the default
+    /// shard. Under `Router::Hash` it does nothing.
+    async fn adopt_child(&self, parent: RunId, child: RunId) -> Result<(), CoreError> {
+        if !matches!(self.inner.route, Route::Directory { .. }) {
+            return Ok(());
+        }
+        let owner = match self.owner_of(parent).await? {
+            Some(owner) => owner,
+            None => {
+                self.claim_run(parent).await?;
+                self.owner_of(parent)
+                    .await?
+                    .expect("a claimed parent has an owner")
+            }
+        };
+        let held = match self.owner_of(child).await? {
+            Some(held) => held,
+            None => self.take_owner(child, &owner).await?,
+        };
+        if held != owner {
+            return Err(CoreError::Store(format!(
+                "run {child} already belongs to another owner than its parent {parent}"
+            )));
+        }
+        Ok(())
+    }
+
     async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
         let index = self.claim_run(link.parent()).await?;
         if matches!(self.inner.route, Route::Directory { .. }) {

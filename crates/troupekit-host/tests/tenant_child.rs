@@ -1,0 +1,297 @@
+#[path = "common/mod.rs"]
+mod common;
+
+use common::stack_on;
+use serde_json::json;
+use std::sync::Arc;
+use troupekit_agent::Limits;
+use troupekit_core::error::CoreError;
+use troupekit_core::ids::RunId;
+use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
+use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue};
+use troupekit_graph::testing::{FnModel, FnTool, text_reply};
+use troupekit_graph::{Flow, GraphRun};
+use troupekit_host::{InMemQueue, Runner, TickOptions};
+use troupekit_store_shard::{Directory, Router, Shard, Sharded, TenantView};
+use troupekit_tools::{ToolOutput, ToolRegistry};
+
+const NEST: &str = "name = 'nest'\nstart = 'seed'\n[state]\ngoal = 'string'\na = 'string?'\n[[nodes]]\nid = 'seed'\nkind = 'tool'\ntool = 'seed'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'a'\n[[nodes]]\nid = 'done'\nkind = 'end'\n[[edges]]\nfrom = 'seed'\nto = 'f'\n[[edges]]\nfrom = 'f'\nto = 'done'\n";
+
+const KID: &str = "name = 'kid'\nstart = 'k1'\n[state]\nout = 'string?'\nother = 'string?'\n[[nodes]]\nid = 'k1'\nkind = 'tool'\ntool = 'fast'\nwrites = 'other'\n[[nodes]]\nid = 'k2'\nkind = 'tool'\ntool = 'fast'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k1'\nto = 'k2'\n[[edges]]\nfrom = 'k2'\nto = 'e'\n";
+
+struct KidIo(Arc<troupekit_graph::SimpleGraphIo>);
+
+#[async_trait::async_trait]
+impl troupekit_graph::GraphIo for KidIo {
+    fn agent(&self) -> &dyn troupekit_agent::AgentIo {
+        self.0.agent()
+    }
+    async fn persona(
+        &self,
+        name: &str,
+    ) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
+        self.0.persona(name).await
+    }
+    fn conditions(&self) -> &troupekit_graph::Conditions {
+        self.0.conditions()
+    }
+    async fn flow(&self, _name: &str) -> Result<Flow, troupekit_graph::GraphError> {
+        Flow::parse("test/kid.toml", KID)
+            .map_err(|e| troupekit_graph::GraphError::Setup(e.to_string()))
+    }
+}
+
+type Writes = Arc<std::sync::Mutex<Vec<(usize, RunId)>>>;
+
+struct Rec(usize, Arc<InMemCheckpoints>, Writes);
+
+#[async_trait::async_trait]
+impl CheckpointStore for Rec {
+    async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+        self.2.lock().unwrap().push((self.0, cp.run_id));
+        self.1.save(cp).await
+    }
+    async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+        self.1.latest(run_id).await
+    }
+    async fn history(&self, run_id: RunId) -> Result<Vec<Checkpoint>, CoreError> {
+        self.1.history(run_id).await
+    }
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        self.1.at(run_id, step).await
+    }
+    async fn prune(&self, run_id: RunId, keep_last: u64) -> Result<u64, CoreError> {
+        self.1.prune(run_id, keep_last).await
+    }
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        self.2.lock().unwrap().push((self.0, run_id));
+        self.1.save_branch(run_id, step, write).await
+    }
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        self.1.branch_writes(run_id, step).await
+    }
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        self.1.drop_branch_writes(run_id, below).await
+    }
+    async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
+        self.1.link_fork(link).await
+    }
+    async fn forks(&self, parent: RunId) -> Result<Vec<ForkLink>, CoreError> {
+        self.1.forks(parent).await
+    }
+}
+
+struct Env {
+    writes: Writes,
+    clock: Arc<troupekit_core::clock::FixedClock>,
+    cps: Vec<Arc<InMemCheckpoints>>,
+    sharded: Sharded,
+    io: Arc<KidIo>,
+}
+
+async fn env(strict: bool) -> Env {
+    let model = FnModel::new("fake/m", |_req| text_reply("{}", 1));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("seed", |_, _| async {
+            Ok(ToolOutput::text("go"))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("fast", |_, _| async {
+            Ok(ToolOutput::text("A"))
+        }))
+        .unwrap();
+    let s = stack_on(model, tools, InMemCheckpoints::with_history());
+    let cps: Vec<Arc<InMemCheckpoints>> = (0..3)
+        .map(|_| Arc::new(InMemCheckpoints::with_history()))
+        .collect();
+    let names = ["main", "a-db", "b-db"];
+    let writes = Writes::default();
+    let shards = (0..3)
+        .map(|i| {
+            Shard::from_parts(
+                names[i],
+                Arc::new(Rec(i, cps[i].clone(), writes.clone())) as Arc<dyn CheckpointStore>,
+                Arc::new(InMemMemory::default()),
+                Arc::new(InMemBlobs::default()),
+                Arc::new(InMemQueue::new(s.clock.clone())) as Arc<dyn JobQueue>,
+            )
+        })
+        .collect();
+    let mut dir = Directory::new("main")
+        .tenant("a", "a-db")
+        .tenant("b", "b-db");
+    if strict {
+        dir = dir.strict();
+    }
+    let sharded = Sharded::open(shards, Router::Directory(dir)).await.unwrap();
+    Env {
+        writes,
+        clock: s.clock.clone(),
+        cps,
+        sharded,
+        io: Arc::new(KidIo(s.io.clone())),
+    }
+}
+
+impl Env {
+    fn view(&self, tenant: &str) -> Arc<TenantView> {
+        Arc::new(self.sharded.tenant(tenant).unwrap())
+    }
+
+    fn worker(&self) -> Runner {
+        let all = Arc::new(self.sharded.clone());
+        Runner::new(all.clone(), all, self.io.clone())
+    }
+
+    async fn start(&self, tenant: &str) -> RunId {
+        let view = self.view(tenant);
+        let flow = Flow::parse("test/nest.toml", NEST).unwrap();
+        let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+        let run = GraphRun::start(flow, input, Limits::default(), self.io.as_ref())
+            .await
+            .unwrap();
+        Runner::new(view.clone(), view, self.io.clone())
+            .enqueue(&run)
+            .await
+            .unwrap();
+        run.run_id()
+    }
+
+    async fn ticks(&self, n: usize) {
+        let worker = self.worker();
+        for _ in 0..n {
+            let r = worker.tick(TickOptions::default()).await.unwrap();
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            self.clock.advance(1_500);
+        }
+    }
+
+    fn placed(&self, id: RunId) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .writes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, run)| *run == id)
+            .map(|(shard, _)| *shard)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+fn child_ids(parent: RunId) -> Vec<RunId> {
+    (0..4)
+        .map(|n| RunId::derived(parent, &format!("f:child:{n}")))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_child_run_lands_on_its_parent_tenant_shard() {
+    for strict in [false, true] {
+        let e = env(strict).await;
+        let a = e.start("a").await;
+        e.ticks(6).await;
+        let cp = e.cps[1].latest(a).await.unwrap().unwrap();
+        assert_eq!(
+            GraphRun::from_checkpoint(&cp).unwrap().state()["a"],
+            "A",
+            "strict={strict}"
+        );
+        let placed: Vec<_> = futures_placed(&e, &child_ids(a)).await;
+        assert!(!placed.is_empty(), "strict={strict}: the child saved");
+        assert!(
+            placed.iter().all(|at| at == &vec![1]),
+            "strict={strict}: {placed:?}"
+        );
+    }
+}
+
+async fn futures_placed(e: &Env, ids: &[RunId]) -> Vec<Vec<usize>> {
+    let mut out = Vec::new();
+    for id in ids {
+        let at = e.placed(*id);
+        if !at.is_empty() {
+            out.push(at);
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn another_tenant_cannot_squat_a_child_run_before_its_parent_makes_it() {
+    for strict in [false, true] {
+        let e = env(strict).await;
+        let a = e.start("a").await;
+        let vb = e.view("b");
+        for c in child_ids(a) {
+            assert!(
+                vb.save_branch(c, 999, BranchWrite::new(0, "x", json!({})))
+                    .await
+                    .is_err(),
+                "strict={strict}"
+            );
+        }
+        e.ticks(6).await;
+        let cp = e.cps[1].latest(a).await.unwrap().unwrap();
+        assert_eq!(
+            GraphRun::from_checkpoint(&cp).unwrap().state()["a"],
+            "A",
+            "strict={strict}"
+        );
+        for c in child_ids(a) {
+            assert!(vb.latest(c).await.unwrap().is_none(), "strict={strict}");
+            for step in 0..4 {
+                assert!(vb.branch_writes(c, step).await.unwrap().is_empty());
+            }
+            assert!(!e.placed(c).contains(&2), "strict={strict}");
+            assert!(vb.save(common_cp(c)).await.is_err(), "strict={strict}");
+        }
+    }
+}
+
+fn common_cp(run_id: RunId) -> Checkpoint {
+    Checkpoint {
+        run_id,
+        step: 0,
+        state: json!({}),
+    }
+}
+
+#[tokio::test]
+async fn a_member_run_lands_on_the_calling_tenant_shard() {
+    use troupekit_agent::delegate::member_run_id;
+    use troupekit_agent::{AgentTool, DelegateSettings, Persona, SimpleIo};
+    use troupekit_tools::{Tool, ToolContext};
+    for strict in [false, true] {
+        let e = env(strict).await;
+        let (va, vb) = (e.view("a"), e.view("b"));
+        let parent = RunId::new();
+        va.save(common_cp(parent)).await.unwrap();
+        let model = Arc::new(FnModel::new("fake/m", |_req| text_reply("done", 1)));
+        let io =
+            Arc::new(SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, common::PRICE));
+        let persona = Persona::parse(
+            "test/helper.toml",
+            "name = 'helper'\ndisplay_name = 'helper'\nrole = 'Helps.'\ngoal = 'An answer.'\ninstructions = 'Answer it.'\nmodel = 'fake/m'\n",
+        )
+        .unwrap();
+        let settings = DelegateSettings::default().with_store(va.clone());
+        let tool = AgentTool::new("helper", "Asks.", persona, io, settings).unwrap();
+        let ctx = ToolContext::for_call(parent, 3, 0);
+        let member = member_run_id(&ctx);
+        assert!(vb.save(common_cp(member)).await.is_err(), "strict={strict}");
+        let out = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+        assert!(!out.is_error, "strict={strict}: {}", out.content);
+        assert_eq!(e.placed(member), vec![1], "strict={strict}");
+        assert!(vb.latest(member).await.unwrap().is_none());
+    }
+}

@@ -607,6 +607,14 @@ impl Tool for AgentTool {
             Some(_) => member_run_id(ctx),
             None => RunId::new(),
         };
+        if let (Some(store), Some(parent), Some(_)) =
+            (&self.settings.store, ctx.run_id, &ctx.idempotency_key)
+        {
+            store
+                .adopt_child(parent, member)
+                .await
+                .map_err(|e| ToolError::Failed(e.to_string()))?;
+        }
         let (active, depth) = Active::enter(ctx.run_id, member, self.settings.max_depth)
             .map_err(ToolError::Failed)?;
         assert!(
