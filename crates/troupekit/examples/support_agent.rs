@@ -2,9 +2,12 @@
 //! root with `TROUPEKIT_MODEL=vendor/model TROUPEKIT_API_KEY=...
 //! cargo run -p troupekit --features knowledge --example support_agent --
 //! "How long do I have to return an item?"`. The store file is
-//! `TROUPEKIT_DB`, by default `troupekit-support.db` in the temp folder.
+//! `TROUPEKIT_DB`, by default `~/.troupekit/troupekit-support.db`.
 //! `TROUPEKIT_EMBEDDER` is `hashing:<dims>` or a catalog `vendor/model`
 //! embedding row, keyed by `TROUPEKIT_EMBEDDER_KEY` or `TROUPEKIT_API_KEY`.
+
+#[path = "common/db.rs"]
+mod store;
 
 #[path = "support/agent.rs"]
 mod agent;
@@ -69,10 +72,11 @@ async fn run() -> agent::Outcome<()> {
     let price = catalog.price(&selector)?;
     let model = Arc::from(catalog.connect(&selector, key)?);
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/support");
-    let db = std::env::var_os("TROUPEKIT_DB").map_or_else(
-        || std::env::temp_dir().join("troupekit-support.db"),
-        PathBuf::from,
-    );
+    let db = store::store_path(
+        std::env::var_os("TROUPEKIT_DB"),
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+        "troupekit-support.db",
+    )?;
     let (store, vectors, report) = agent::open(&db, &root.join("docs"), embedder.as_ref()).await?;
     eprintln!(
         "ingested: {} added, {} replaced, {} unchanged",

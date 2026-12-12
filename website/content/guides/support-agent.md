@@ -23,7 +23,7 @@ cargo run -p troupekit --features knowledge --example support_agent -- \
 | `TROUPEKIT_API_KEY` | its key | none |
 | `TROUPEKIT_EMBEDDER` | `hashing:<dims>` or a catalog `vendor/model` embedding row | `hashing:256` |
 | `TROUPEKIT_EMBEDDER_KEY` | the embedder's key | `TROUPEKIT_API_KEY` |
-| `TROUPEKIT_DB` | the store file | `troupekit-support.db` in the temp folder |
+| `TROUPEKIT_DB` | the store file | `~/.troupekit/troupekit-support.db` |
 
 The default `hashing:256` embedder runs offline and needs no key, so only the chat model needs the network. The example prints how many articles it added, replaced or left unchanged, then the answer. Run it twice on the same database file and the second run leaves every article unchanged.
 

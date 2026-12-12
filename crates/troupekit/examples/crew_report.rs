@@ -3,14 +3,16 @@
 //! Run from the repo root with `TROUPEKIT_MODEL=vendor/model
 //! TROUPEKIT_API_KEY=... cargo run -p troupekit --example crew_report --
 //! "the history of the bicycle"`. The store file is `TROUPEKIT_DB`, by
-//! default `troupekit-crew.db` in the temp folder. The whole run is capped
+//! default `~/.troupekit/troupekit-crew.db`. The whole run is capped
 //! at 0.03 USD, sized for a small model such as claude-haiku-5-5; a model
 //! whose next call could pass that cap pauses the run before the call.
+
+#[path = "common/db.rs"]
+mod store;
 
 #[path = "teams/flows.rs"]
 mod flows;
 
-use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use troupekit::Troupe;
@@ -36,10 +38,11 @@ async fn run() -> flows::Outcome<()> {
     let catalog = Catalog::load(CATALOG)?;
     let price = catalog.price(&selector)?;
     let model = Arc::from(catalog.connect(&selector, key)?);
-    let db = std::env::var_os("TROUPEKIT_DB").map_or_else(
-        || std::env::temp_dir().join("troupekit-crew.db"),
-        PathBuf::from,
-    );
+    let db = store::store_path(
+        std::env::var_os("TROUPEKIT_DB"),
+        std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")),
+        "troupekit-crew.db",
+    )?;
     let troupe = Troupe::builder().sqlite(&db).build().await?;
     let io = flows::io(&troupe, model, price);
     let id = flows::start(&troupe, io.clone(), "report.toml", flows::REPORT, &topic).await?;
