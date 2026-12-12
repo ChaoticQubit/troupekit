@@ -361,6 +361,29 @@ fn group(n: u64, sep: char) -> String {
     out
 }
 
+fn declared_minutes(files: &Files, path: &str, decl: &str) -> u32 {
+    let text = file(files, path);
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with(decl))
+        .expect("the helper declares its minutes");
+    line.trim_start()[decl.len()..]
+        .trim()
+        .trim_end_matches("uL")
+        .parse()
+        .expect("a number")
+}
+
+fn with_minutes(files: &Files, path: &str, decl: &str, suffix: &str, minutes: u32) -> Files {
+    let held = declared_minutes(files, path, decl);
+    with_replaced(
+        files,
+        path,
+        &format!("{decl}{held}{suffix}"),
+        &format!("{decl}{minutes}{suffix}"),
+    )
+}
+
 fn with_replaced(files: &Files, path: &str, from: &str, to: &str) -> Files {
     files
         .iter()
@@ -652,11 +675,6 @@ fn the_python_helper_records_every_agent_in_the_ledger_and_fails_closed() {
             ", LEDGER_CAP_USD_MICROS)",
         ),
         (
-            "a hold below the job timeout",
-            "E2E_JOB_TIMEOUT_MINUTES = 120",
-            "E2E_JOB_TIMEOUT_MINUTES = 119",
-        ),
-        (
             "a hold that is not the minutes",
             "LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000",
             "LEDGER_HOLD_MS = 1",
@@ -727,9 +745,23 @@ fn the_python_helper_records_every_agent_in_the_ledger_and_fails_closed() {
             "{what}"
         );
     }
+    let decl = "E2E_JOB_TIMEOUT_MINUTES = ";
+    let held = declared_minutes(&tree, PY_FILE, decl);
     assert!(
-        python_helper(&tree, minutes + 1).is_err(),
+        python_helper(&tree, held + 1).is_err(),
         "a job timeout raised past the hold"
+    );
+    assert!(
+        python_helper(&tree, held - 1).is_ok(),
+        "a hold longer than the job timeout"
+    );
+    assert!(
+        python_helper(
+            &with_minutes(&tree, PY_FILE, decl, "", minutes - 1),
+            minutes
+        )
+        .is_err(),
+        "a hold below the job timeout"
     );
 }
 
@@ -746,12 +778,6 @@ fn the_kotlin_helper_records_every_agent_in_the_ledger_and_fails_closed() {
             KT_FILE,
             ", LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)",
             ", LEDGER_CAP_USD_MICROS)",
-        ),
-        (
-            "a hold below the job timeout",
-            KT_FILE,
-            "E2E_JOB_TIMEOUT_MINUTES = 120uL",
-            "E2E_JOB_TIMEOUT_MINUTES = 119uL",
         ),
         (
             "a hold that is not the minutes",
@@ -819,9 +845,23 @@ fn the_kotlin_helper_records_every_agent_in_the_ledger_and_fails_closed() {
             "{what}"
         );
     }
+    let decl = "private const val E2E_JOB_TIMEOUT_MINUTES = ";
+    let held = declared_minutes(&tree, KT_FILE, decl);
     assert!(
-        kotlin_helper(&tree, minutes + 1).is_err(),
+        kotlin_helper(&tree, held + 1).is_err(),
         "a job timeout raised past the hold"
+    );
+    assert!(
+        kotlin_helper(&tree, held - 1).is_ok(),
+        "a hold longer than the job timeout"
+    );
+    assert!(
+        kotlin_helper(
+            &with_minutes(&tree, KT_FILE, decl, "uL", minutes - 1),
+            minutes
+        )
+        .is_err(),
+        "a hold below the job timeout"
     );
 }
 
@@ -854,12 +894,6 @@ fn the_swift_helper_caps_its_ledger_at_the_bound_the_e2e_job_reserves() {
             "RealSupport.swift",
             ", maxUsdMicros: swiftSpendCapMicros, holdMs: swiftSpendHoldMs)",
             ", maxUsdMicros: swiftSpendCapMicros)",
-        ),
-        (
-            "a hold below the job timeout",
-            "RealSupport.swift",
-            "let swiftJobTimeoutMinutes: UInt64 = 60",
-            "let swiftJobTimeoutMinutes: UInt64 = 59",
         ),
         (
             "a hold that is not the minutes",
@@ -919,9 +953,23 @@ fn the_swift_helper_caps_its_ledger_at_the_bound_the_e2e_job_reserves() {
         };
         assert!(swift_helper(&edited, minutes).is_err(), "{what}");
     }
+    let decl = "let swiftJobTimeoutMinutes: UInt64 = ";
+    let held = declared_minutes(&tree, "RealSupport.swift", decl);
     assert!(
-        swift_helper(&tree, minutes + 1).is_err(),
+        swift_helper(&tree, held + 1).is_err(),
         "a job timeout raised past the hold"
+    );
+    assert!(
+        swift_helper(&tree, held - 1).is_ok(),
+        "a hold longer than the job timeout"
+    );
+    assert!(
+        swift_helper(
+            &with_minutes(&tree, "RealSupport.swift", decl, "", minutes - 1),
+            minutes
+        )
+        .is_err(),
+        "a hold below the job timeout"
     );
 }
 
