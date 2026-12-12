@@ -31,6 +31,30 @@ const KOTLIN_BUILD_PATH: &str = "bindings/kotlin/troupekit/build.gradle.kts";
 const KOTLIN_BUILD: &str = include_str!("../../../bindings/kotlin/troupekit/build.gradle.kts");
 const KOTLIN_BUILD_PIN: &str = "88dd401b1b5a5df5237f5bb2d4b5130263e7f853e9d540f3fc2a835ab1f326f4";
 
+const GRADLE_BUILD_FILES: [(&str, &str); 5] = [
+    (
+        "bindings/kotlin/settings.gradle.kts",
+        include_str!("../../../bindings/kotlin/settings.gradle.kts"),
+    ),
+    (
+        "bindings/kotlin/build.gradle.kts",
+        include_str!("../../../bindings/kotlin/build.gradle.kts"),
+    ),
+    (
+        "bindings/kotlin/gradle.properties",
+        include_str!("../../../bindings/kotlin/gradle.properties"),
+    ),
+    (
+        "bindings/kotlin/gradle/verification-metadata.xml",
+        include_str!("../../../bindings/kotlin/gradle/verification-metadata.xml"),
+    ),
+    (
+        "bindings/kotlin/gradle/wrapper/gradle-wrapper.properties",
+        include_str!("../../../bindings/kotlin/gradle/wrapper/gradle-wrapper.properties"),
+    ),
+];
+const GRADLE_BUILD_PIN: &str = "b15c3315ba7d546c6daf896713d2ca920c31e3fd8f41c96d043de280837d059c";
+
 const SWIFT_PACKAGE_PATH: &str = "Package.swift";
 const SWIFT_PACKAGE: &str = include_str!("../../../Package.swift");
 const SWIFT_PACKAGE_PIN: &str = "1a3335462ffcb0805498fb3b3ac57ed475e2b174876f3a5766bd5ff246628419";
@@ -968,6 +992,64 @@ fn the_kotlin_and_swift_build_files_select_only_the_pinned_real_model_tests() {
             "{path} changed (digest {got}, pinned {pin}): check that the real-model tests still compile only from the pinned folder (Kotlin src/realTest, Swift TestsReal/TroupekitRealTests) and that no other real-model test is selected, then update the pin"
         );
     }
+}
+
+fn swift_manifest_variants(names: &[String]) -> Vec<String> {
+    let mut found: Vec<String> = names
+        .iter()
+        .filter(|name| name.starts_with("Package@swift") && name.ends_with(".swift"))
+        .cloned()
+        .collect();
+    found.sort();
+    found
+}
+
+#[test]
+fn the_gradle_build_that_runs_the_paid_kotlin_tests_is_the_pinned_one() {
+    let files: Files = GRADLE_BUILD_FILES
+        .iter()
+        .map(|(path, text)| (path.to_string(), text.replace("\r\n", "\n").into_bytes()))
+        .collect();
+    let got = digest(&files);
+    assert_eq!(
+        got, GRADLE_BUILD_PIN,
+        "the Kotlin Gradle build files changed (digest {got}, pinned {GRADLE_BUILD_PIN}): review the change so that only dev.troupekit.real.RealModelTest is selected by the paid step and no other test or subproject picks up a paid run, then bump the pin"
+    );
+}
+
+#[test]
+fn a_swift_manifest_variant_is_found_by_name() {
+    let names = vec![
+        "Package.swift".to_string(),
+        "Package@swift-5.9.swift".to_string(),
+        "Package@swift-6.swift".to_string(),
+        "README.md".to_string(),
+    ];
+    assert_eq!(
+        swift_manifest_variants(&names),
+        vec!["Package@swift-5.9.swift", "Package@swift-6.swift"]
+    );
+    assert!(swift_manifest_variants(&["Package.swift".to_string()]).is_empty());
+}
+
+#[test]
+fn the_repo_root_has_no_swift_manifest_variant() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let names: Vec<String> = std::fs::read_dir(&root)
+        .expect("read the repo root")
+        .map(|entry| {
+            entry
+                .expect("read a root entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    let found = swift_manifest_variants(&names);
+    assert!(
+        found.is_empty(),
+        "SwiftPM prefers a Package@swift-<version>.swift over Package.swift, so {found:?} would replace the pinned manifest for the paid Swift tests: review the change, remove the variant or pin it like Package.swift, then bump the pin"
+    );
 }
 
 #[test]
