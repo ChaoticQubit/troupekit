@@ -990,3 +990,102 @@ async fn a_typed_tool_running_a_member_without_held_room_completes_and_counts_on
         "the member's spend is counted once under the user key"
     );
 }
+
+#[tokio::test]
+async fn a_cancelled_caller_stops_the_member_between_steps() {
+    use troupekit_tools::{StopFlag, typed_tool};
+    let stop = StopFlag::default();
+    let halt = stop.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(Arc::new(typed_tool(
+            "halt",
+            "test tool",
+            move |_args: crate::run::Q, _ctx: ToolContext| {
+                let halt = halt.clone();
+                async move {
+                    halt.set();
+                    Ok(ToolOutput::text("stopped"))
+                }
+            },
+        )))
+        .unwrap();
+    let model = FakeModel::new(vec![calls(&[("c1", "halt")]), text("done")]);
+    let io = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+    let store = Arc::new(InMemCheckpoints::default());
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        member("helper", "fake/m", "tools = ['halt']"),
+        Arc::new(io),
+        DelegateSettings::default().with_store(store.clone()),
+    )
+    .unwrap();
+    let (_, ctx) = ctx();
+    let cancelled = ctx.clone().with_stop(stop.clone());
+    let out = tool.call(json!({"task": "Go"}), &cancelled).await.unwrap();
+    assert!(out.is_error, "{}", out.content);
+    assert!(body(&out)["error"].as_str().unwrap().contains("cancelled"));
+    assert_eq!(model.seen().len(), 1, "no model call after the cancel");
+    let saved = store.latest(member_run_id(&ctx)).await.unwrap().unwrap();
+    assert!(saved.step >= 1, "the member is checkpointed at the stop");
+    let again = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    assert!(!again.is_error, "{}", again.content);
+    assert!(body(&again)["answer"].as_str().unwrap().contains("done"));
+    assert_eq!(model.seen().len(), 2, "the member resumes where it stopped");
+}
+
+#[tokio::test]
+async fn a_cancel_reaches_a_member_two_levels_down() {
+    use troupekit_tools::{StopFlag, typed_tool};
+    let stop = StopFlag::default();
+    let halt = stop.clone();
+    let mut inner_tools = ToolRegistry::new();
+    inner_tools
+        .register(Arc::new(typed_tool(
+            "halt",
+            "test tool",
+            move |_args: crate::run::Q, _ctx: ToolContext| {
+                let halt = halt.clone();
+                async move {
+                    halt.set();
+                    Ok(ToolOutput::text("stopped"))
+                }
+            },
+        )))
+        .unwrap();
+    let inner_model = FakeModel::new(vec![calls(&[("c1", "halt")]), text("deep done")]);
+    let inner_io = SimpleIo::new(inner_tools).with_model("fake/m", inner_model.clone(), PRICE);
+    let deep = AgentTool::new(
+        "deep",
+        "Asks the deep member.",
+        member("deep", "fake/m", "tools = ['halt']"),
+        Arc::new(inner_io),
+        DelegateSettings::default(),
+    )
+    .unwrap();
+    let mut mid_tools = ToolRegistry::new();
+    mid_tools.register(Arc::new(deep)).unwrap();
+    let mid_model = FakeModel::new(vec![
+        tool_call("m1", "deep", json!({"task": "Go"})),
+        text("mid done"),
+    ]);
+    let mid_io = SimpleIo::new(mid_tools).with_model("fake/m", mid_model, PRICE);
+    let mid = AgentTool::new(
+        "mid",
+        "Asks the mid member.",
+        member("mid", "fake/m", "tools = ['deep']"),
+        Arc::new(mid_io),
+        DelegateSettings::default(),
+    )
+    .unwrap();
+    let (_, ctx) = ctx();
+    let cancelled = ctx.with_stop(stop.clone());
+    let out = mid.call(json!({"task": "Go"}), &cancelled).await.unwrap();
+    assert!(out.is_error, "{}", out.content);
+    assert_eq!(
+        inner_model.seen().len(),
+        1,
+        "the member two levels down makes no call after the cancel"
+    );
+}

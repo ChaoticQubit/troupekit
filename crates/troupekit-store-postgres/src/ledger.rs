@@ -38,6 +38,44 @@ async fn end_hold(tx: &Transaction<'_>, s: &str, id: i64, now_ms: i64) -> Result
     Ok(())
 }
 
+/// Locks hold row `id` inside `tx` and says whether the row exists. Input:
+/// the transaction, schema and id. Output: whether the row is kept, or the
+/// store error.
+async fn lock_hold(tx: &Transaction<'_>, s: &str, id: i64) -> Result<bool, CoreError> {
+    let rows = tx
+        .query_typed(
+            &format!("SELECT 1 FROM {s}.usage_hold WHERE id = $1 FOR UPDATE"),
+            &[(&id, INT8)],
+        )
+        .await
+        .map_err(pg)?;
+    assert!(rows.len() <= 1, "a hold id names one hold");
+    Ok(!rows.is_empty())
+}
+
+/// Takes `key` off hold `id` inside `tx` and says whether its cost is still
+/// to be added. A kept hold row without the key row was recorded before, so
+/// the answer is no; an unknown or swept hold, or a key still held, is yes.
+/// Input: the transaction, schema, id, key and `kept`, the result of
+/// `lock_hold`. Output: whether to add, or the store error.
+async fn take_hold_key(
+    tx: &Transaction<'_>,
+    s: &str,
+    id: i64,
+    key: &str,
+    kept: bool,
+) -> Result<bool, CoreError> {
+    let taken = tx
+        .execute_typed(
+            &format!("DELETE FROM {s}.usage_hold_key WHERE hold = $1 AND ledger_key = $2"),
+            &[(&id, INT8), (&key, TEXT)],
+        )
+        .await
+        .map_err(pg)?;
+    assert!(taken <= 1, "a hold holds a key once");
+    Ok(taken == 1 || !kept)
+}
+
 /// Ends hold `id` as `end_hold` does once no key row of it is left, so a
 /// debt hold, which expires at `i64::MAX`, is swept after the retention
 /// instead of staying for good. A hold with a key left is untouched.
@@ -59,6 +97,57 @@ async fn end_keyless_hold(
     .await
     .map_err(pg)?;
     Ok(())
+}
+
+/// How many random ids `insert_hold` tries before it gives up.
+const HOLD_ID_TRIES: usize = 8;
+
+/// Returns a random hold id in `1..=i64::MAX`. Panics when the OS random
+/// source fails.
+fn random_hold_id() -> i64 {
+    loop {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).expect("the OS random source works");
+        let id = i64::try_from(u64::from_be_bytes(bytes) >> 1).expect("63 bits fit i64");
+        if id > 0 {
+            return id;
+        }
+    }
+}
+
+/// Inserts a hold row under a random id, so no caller can name the hold of
+/// another run by counting, and returns the id. The identity column is
+/// `GENERATED ALWAYS`, so the insert says `OVERRIDING SYSTEM VALUE`. An id
+/// already taken inserts nothing and is drawn again. A row is deleted only
+/// 30 days after its end, and a draw of 63 random bits lands on a deleted id
+/// with a chance of 2^-63 per row, so an id is never reused in practice.
+/// Fails after `HOLD_ID_TRIES` taken ids.
+async fn insert_hold(
+    tx: &Transaction<'_>,
+    s: &str,
+    amount: i64,
+    expires_at_ms: i64,
+) -> Result<i64, CoreError> {
+    let sql = format!(
+        "INSERT INTO {s}.usage_hold (id, amount, expires_at_ms) OVERRIDING SYSTEM VALUE \
+         VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING RETURNING id"
+    );
+    for _ in 0..HOLD_ID_TRIES {
+        let id = random_hold_id();
+        let rows = tx
+            .query_typed(
+                &sql,
+                &[(&id, INT8), (&amount, INT8), (&expires_at_ms, INT8)],
+            )
+            .await
+            .map_err(pg)?;
+        if !rows.is_empty() {
+            return Ok(id);
+        }
+    }
+    Err(CoreError::Store(
+        "no free hold id after repeated draws".into(),
+    ))
 }
 
 /// Returns `keys` sorted by byte and without repeats: the one order every
@@ -216,15 +305,7 @@ impl PgStore {
                 return Ok(Err(at));
             }
         }
-        let id: i64 = tx
-            .query_typed_one(
-                &format!("INSERT INTO {s}.usage_hold (amount, expires_at_ms) VALUES ($1, $2) RETURNING id"),
-                &[(&amount_sql, INT8), (&expires_at_ms, INT8)],
-            )
-            .await
-            .map_err(pg)?
-            .try_get(0)
-            .map_err(pg)?;
+        let id = insert_hold(&tx, s, amount_sql, expires_at_ms).await?;
         for key in &keys {
             tx.execute_typed(
                 &format!("INSERT INTO {s}.usage_hold_key (hold, ledger_key) VALUES ($1, $2)"),
@@ -273,14 +354,28 @@ impl PgStore {
         tx.commit().await.map_err(pg)
     }
 
-    /// Adds `usage` under each of the distinct `keys` and ends the hold
-    /// `id` in one transaction, so no reader sees the cost both recorded
-    /// and held. The hold's row is kept, ended, as `release_hold` keeps
-    /// it; its rows for `keys` go, so a later `record_held` of the same id
-    /// and key adds nothing. An unknown or expired id still records. An error records
-    /// nothing and keeps the hold until it expires. It locks the key totals,
-    /// then the hold row, then deletes the key rows, the order of `record_held`
-    /// and of the expired-hold sweep, so none of them waits in a cycle.
+    /// Adds `usage` under each of `keys` the hold `id` still holds and ends
+    /// the hold in one transaction, so no reader sees the cost both recorded
+    /// and held. The hold's row is kept, ended, as `release_hold` keeps it.
+    ///
+    /// Each key the hold held is recorded once, however often the call is
+    /// retried: settling takes the key's row off the hold, so a retry, or a
+    /// later `record_held` of the same id and key, finds the row gone and adds
+    /// nothing. `keys` must be among the hold's keys. A key a kept hold never
+    /// had looks the same as one already taken, since taken rows are deleted,
+    /// so it records nothing. An unknown, expired-and-swept or out-of-range id
+    /// has no row to compare with and records under every key in `keys`.
+    ///
+    /// It locks the key totals, then the hold row, then deletes the key rows,
+    /// the order of `record_held` and of the expired-hold sweep, so none of
+    /// them waits in a cycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the pool, a connection or a statement
+    /// fails, when a token or cost count does not fit an `i64`, or when a total
+    /// would pass `i64::MAX`. Nothing is recorded and the hold stays until it
+    /// expires.
     pub async fn settle_hold(&self, id: u64, keys: &[&str], usage: Usage) -> Result<(), CoreError> {
         let s = self.schema();
         let keys = lock_order(keys.iter().copied());
@@ -290,24 +385,18 @@ impl PgStore {
             .await?;
         lock_keys(&tx, s, &keys).await?;
         let id = i64::try_from(id).ok();
-        if let Some(id) = id {
-            tx.query_typed(
-                &format!("SELECT 1 FROM {s}.usage_hold WHERE id = $1 FOR UPDATE"),
-                &[(&id, INT8)],
-            )
-            .await
-            .map_err(pg)?;
-        }
+        let kept = match id {
+            Some(id) => lock_hold(&tx, s, id).await?,
+            None => false,
+        };
         for key in &keys {
-            if let Some(id) = id {
-                tx.execute_typed(
-                    &format!("DELETE FROM {s}.usage_hold_key WHERE hold = $1 AND ledger_key = $2"),
-                    &[(&id, INT8), (key, TEXT)],
-                )
-                .await
-                .map_err(pg)?;
+            let add = match id {
+                Some(id) => take_hold_key(&tx, s, id, key, kept).await?,
+                None => true,
+            };
+            if add {
+                add_usage(&tx, s, key, usage).await?;
             }
-            add_usage(&tx, s, key, usage).await?;
         }
         if let Some(id) = id {
             let now = self.now_in(&tx).await?;
@@ -409,23 +498,8 @@ impl UsageLedger for PgStore {
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
         lock_keys(&tx, s, &[key]).await?;
-        let live = tx
-            .query_typed(
-                &format!("SELECT 1 FROM {s}.usage_hold WHERE id = $1 FOR UPDATE"),
-                &[(&id, INT8)],
-            )
-            .await
-            .map_err(pg)?;
-        assert!(live.len() <= 1);
-        let ended = tx
-            .execute_typed(
-                &format!("DELETE FROM {s}.usage_hold_key WHERE hold = $1 AND ledger_key = $2"),
-                &[(&id, INT8), (&key, TEXT)],
-            )
-            .await
-            .map_err(pg)?;
-        assert!(ended <= 1, "a hold holds a key once");
-        if ended == 0 && !live.is_empty() {
+        let kept = lock_hold(&tx, s, id).await?;
+        if !take_hold_key(&tx, s, id, key, kept).await? {
             return tx.commit().await.map_err(pg);
         }
         add_usage(&tx, s, key, usage).await?;
@@ -455,6 +529,57 @@ impl UsageLedger for PgStore {
         self.release_hold(id).await
     }
 
+    /// Locks the hold row, reads the keys it still holds and ends it, all
+    /// in one transaction, only when it is live and every key passes
+    /// `scope`. `record_held` takes the same row lock before it deletes a
+    /// key row, so the keys cannot change between the check and the end.
+    async fn release_within(
+        &self,
+        id: u64,
+        scope: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<bool, CoreError> {
+        let Ok(id) = i64::try_from(id) else {
+            return Ok(false);
+        };
+        let s = self.schema();
+        let mut client = self.client().await?;
+        let tx = self
+            .begin(&mut client, IsolationLevel::ReadCommitted, false)
+            .await?;
+        let now = self.now_in(&tx).await?;
+        let live = tx
+            .query_typed(
+                &format!(
+                    "SELECT 1 FROM {s}.usage_hold WHERE id = $1 AND expires_at_ms > $2 \
+                     AND expires_at_ms < 9223372036854775807 FOR UPDATE"
+                ),
+                &[(&id, INT8), (&now, INT8)],
+            )
+            .await
+            .map_err(pg)?;
+        assert!(live.len() <= 1, "a hold id names one hold");
+        if live.is_empty() {
+            return Ok(false);
+        }
+        let rows = tx
+            .query_typed(
+                &format!("SELECT ledger_key FROM {s}.usage_hold_key WHERE hold = $1"),
+                &[(&id, INT8)],
+            )
+            .await
+            .map_err(pg)?;
+        let mut keys = Vec::with_capacity(rows.len());
+        for row in &rows {
+            keys.push(row.try_get::<_, String>(0).map_err(pg)?);
+        }
+        if keys.is_empty() || !keys.iter().map(String::as_str).all(scope) {
+            return Ok(false);
+        }
+        end_hold(&tx, s, id, now).await?;
+        tx.commit().await.map_err(pg)?;
+        Ok(true)
+    }
+
     /// Writes the debt as a hold row that expires at `i64::MAX`, so the
     /// expiry sweep never deletes it and every host counts it.
     async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
@@ -469,15 +594,7 @@ impl UsageLedger for PgStore {
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
         lock_keys(&tx, s, &keys).await?;
-        let id: i64 = tx
-            .query_typed_one(
-                &format!("INSERT INTO {s}.usage_hold (amount, expires_at_ms) VALUES ($1, $2) RETURNING id"),
-                &[(&amount_sql, INT8), (&i64::MAX, INT8)],
-            )
-            .await
-            .map_err(pg)?
-            .try_get(0)
-            .map_err(pg)?;
+        let id = insert_hold(&tx, s, amount_sql, i64::MAX).await?;
         for key in &keys {
             tx.execute_typed(
                 &format!("INSERT INTO {s}.usage_hold_key (hold, ledger_key) VALUES ($1, $2)"),

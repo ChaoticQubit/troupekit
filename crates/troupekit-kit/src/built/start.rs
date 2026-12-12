@@ -171,6 +171,7 @@ impl BuiltAgent {
                 return Err(KitError::Cancelled { run_id });
             }
         }
+        run.set_stop(cancel.stop());
         let mut steps = 0u32;
         while steps < MAX_STEPS_PER_WINDOW && !spent(Duration::ZERO) {
             if cancel.is_set() {

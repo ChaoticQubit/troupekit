@@ -5,10 +5,25 @@
 //! belongs to (`Router::Directory`). The usage ledger is not sharded: give
 //! the ledger slot one backend. Only the shard name ever reaches errors and
 //! traces.
+//!
+//! # Shared workers
+//!
+//! A tenant writes its own checkpoints through [`TenantView`], and their
+//! money fields (stored limits, owed entries, hold ids) name any ledger key
+//! and hold. A shared worker over tenant stores must give each job its
+//! tenant's [`TenantLedger`] (`Runner::ledger_for(sharded.tenant_ledgers(ledger))`)
+//! and set host limits with `Runner::limits_for`; without them a tenant
+//! can charge, read or free another tenant's keys and holds on the one
+//! shared ledger. With them, every tenant's ledger keys and holds stay out
+//! of other tenants' reach. They do not bind a tenant that writes its own
+//! checkpoints to its own period cap: a run's owed spend and hold ids live
+//! in its checkpoint, so a tenant can zero or drop its own owed entries.
 
+mod ledger;
 #[cfg(feature = "sqlite")]
 mod sqlite;
 mod tenant;
+pub use ledger::{LedgerFuture, TenantLedger};
 #[cfg(feature = "sqlite")]
 pub use sqlite::{DEFAULT_MAX_OPEN, SqliteShards};
 pub use tenant::TenantView;
@@ -570,7 +585,7 @@ impl Sharded {
     /// The tenant run `run_id` was assigned to, or `None` when it has
     /// none, its first write claimed the default shard, or the router is
     /// `Hash`. Output: that, or the store's error.
-    pub(crate) async fn tenant_of(&self, run_id: RunId) -> Result<Option<String>, CoreError> {
+    pub async fn tenant_of(&self, run_id: RunId) -> Result<Option<String>, CoreError> {
         Ok(self
             .owner_of(run_id)
             .await?

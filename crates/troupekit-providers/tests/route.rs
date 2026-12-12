@@ -3507,3 +3507,231 @@ fn a_remote_price_billing_cannot_bound_is_refused_at_build() {
         .unwrap_err();
     assert!(matches!(err, RouteError::Bind { .. }), "{err}");
 }
+
+fn cache_priced(price: Price, write: u64, permille: Option<u64>) -> Price {
+    Price {
+        cache_write_usd_micros_per_mtok: Some(
+            troupekit_providers::CacheWritePrice::new(write, permille).unwrap(),
+        ),
+        ..price
+    }
+}
+
+#[test]
+fn a_route_view_prices_every_usage_at_least_as_high_as_each_target() {
+    use troupekit_providers::catalog::LongContextPrice;
+    let sol = cache_priced(price(5_000_000, 30_000_000), 6_250_000, Some(2500));
+    let tiered = Price {
+        long_context: Some(LongContextPrice {
+            above_input_tokens: 200_000,
+            input_usd_micros_per_mtok: 4_000_000,
+            output_usd_micros_per_mtok: 45_000_000,
+            cache_read_usd_micros_per_mtok: Some(1_000_000),
+            cache_write_usd_micros_per_mtok: Some(5_000_000),
+        }),
+        cache_read_usd_micros_per_mtok: Some(500_000),
+        ..cache_priced(price(3_000_000, 15_000_000), 3_750_000, Some(1000))
+    };
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, sol)
+        .remote("cloud", cloud, tiered)
+        .build()
+        .unwrap();
+    let view = model.price();
+    let shapes = |input: u64| {
+        [
+            Usage {
+                input_tokens: input,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+            Usage {
+                input_tokens: input,
+                cache_write_tokens: input,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+            Usage {
+                input_tokens: input,
+                cache_write_tokens: input,
+                cache_write_1h_tokens: input,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+            Usage {
+                input_tokens: input,
+                cache_read_tokens: input / 2,
+                cache_write_tokens: input / 2,
+                cache_write_1h_tokens: input / 4,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+        ]
+    };
+    for input in [0, 1_000, 200_000, 200_001, 300_000, 1_000_000] {
+        for usage in shapes(input) {
+            for target in [sol, tiered] {
+                assert!(
+                    view.cost_usd_micros(&usage) >= target.cost_usd_micros(&usage),
+                    "{usage:?}"
+                );
+                assert!(
+                    view.worst_case_cost_usd_micros(&usage)
+                        >= target.worst_case_cost_usd_micros(&usage),
+                    "{usage:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_metered_route_reserves_the_free_local_target_after_a_counted_failure() {
+    let policy = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\ndefault = \"cloud\"\norder = [\"cloud\", \"local\"]\n[[target]]\nid = \"cloud\"\n[[target]]\nid = \"local\"\n[fallback]\non_error = true\n",
+    )
+    .unwrap();
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let route = RoutedModel::builder(policy)
+        .on_device("local", Arc::new(ZeroFailures(local)), Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .build()
+        .unwrap();
+    let metered = MeteredModel::new(Box::new(route), price(1, 2));
+    let request = req();
+    let extra = metered.extra_calls(&request);
+    assert_eq!(
+        extra, 1,
+        "the cloud try and the free local reply are both reserved through the meter"
+    );
+    let reply = metered.complete_billed(&request).await.unwrap();
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    let bound = u64::from(request.max_tokens);
+    assert!(
+        reply.usage.output_tokens > 10,
+        "the reply carries the cloud failure's tokens as well as the local reply's"
+    );
+    assert!(
+        reply.usage.output_tokens <= u64::from(extra + 1) * bound,
+        "the reply bills more tries than the meter reserved"
+    );
+}
+
+#[derive(Default)]
+struct SharedPlainLedger(Mutex<u64>);
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SharedPlainLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.0.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        *self.0.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn two_routes_on_one_ledger_share_one_cloud_cap() {
+    let ledger: Arc<dyn troupekit_core::store::UsageLedger> =
+        Arc::new(SharedPlainLedger::default());
+    let gate_a = Arc::new(Gated::default());
+    let gate_b = Arc::new(Gated::default());
+    let costly = price(0, 100_000_000_000);
+    let build = |cloud: Arc<Gated>| {
+        let (local, _) = scripted("local", vec![Step::Reply(0)]);
+        RoutedModel::builder(pair_policy(""))
+            .on_device("local", local, Price::FREE)
+            .remote("cloud", cloud, costly)
+            .ledger(ledger.clone())
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .build()
+            .unwrap()
+    };
+    let leader = build(gate_a.clone());
+    let member = build(gate_b.clone());
+    let r0 = req();
+    let first = leader.complete(&r0);
+    let second = async {
+        gate_a.entered.notified().await;
+        let r = req();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), member.complete(&r))
+            .await
+            .expect("second call finished")
+            .unwrap();
+        gate_a.release.notify_one();
+        out
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    assert_eq!(
+        text(&second),
+        "local",
+        "a route sharing the ledger reserved the cap the first route holds"
+    );
+    assert_eq!(gate_b.calls.load(Ordering::SeqCst), 0);
+}
+
+#[derive(Default)]
+struct KeyedPlainLedger(Mutex<std::collections::HashMap<String, u64>>);
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for KeyedPlainLedger {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.0.lock().unwrap().get(key).copied().unwrap_or(0))
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        *self.0.lock().unwrap().entry(key.to_string()).or_default() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_call_across_midnight_is_recorded_under_the_day_it_was_admitted() {
+    const DAY: i64 = 86_400_000;
+    let day = 20_800_i64;
+    let ledger = Arc::new(KeyedPlainLedger::default());
+    let clock = Arc::new(FixedClock::new((day + 1) * DAY - 1_000));
+    let cloud = GatedCloud::costing(0);
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud.clone(), price(0, 100_000_000_000))
+        .ledger(ledger.clone())
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let r0 = req();
+    let first = model.complete(&r0);
+    let second = async {
+        cloud.entered.notified().await;
+        clock.advance(2_000);
+        let r = req();
+        let out = model.complete(&r).await.unwrap();
+        cloud.release.notify_one();
+        out
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    assert_eq!(text(&second), "cloud");
+    let key = |d: i64| format!("route/office/remote/{d}");
+    let total = |d: i64| ledger.0.lock().unwrap().get(&key(d)).copied().unwrap_or(0);
+    let today = total(day + 1);
+    let yesterday = total(day);
+    assert_eq!(today, 1_000_000, "today's spend counts only today's call");
+    assert_eq!(
+        yesterday, 1_000_000,
+        "the first call is under its admission day"
+    );
+}

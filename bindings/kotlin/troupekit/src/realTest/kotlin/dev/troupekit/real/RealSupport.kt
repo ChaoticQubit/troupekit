@@ -17,6 +17,10 @@ private const val MODEL_KEY_ENV = "ANTHROPIC_API_KEY"
 
 internal const val LEDGER_CAP_USD_MICROS = 5_000_000uL
 
+private const val E2E_JOB_TIMEOUT_MINUTES = 120uL
+
+internal const val LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000uL
+
 /**
  * Says why the ledger identity is not the GitHub run's own.
  * Input: the environment, `E2E_SPEND_DB` and `E2E_RUN_KEY`. Output: null
@@ -55,7 +59,7 @@ internal fun capped(builder: AgentBuilder): AgentBuilder {
     }
     val why = githubIdentityError(System.getenv(), path, runKey)
     check(why == null) { why.orEmpty() }
-    return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS)
+    return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)
 }
 
 /**

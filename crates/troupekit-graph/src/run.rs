@@ -22,7 +22,9 @@ use troupekit_core::ids::RunId;
 use troupekit_core::join::join_all;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId, check_record_op};
-use troupekit_tools::{HeldRoom, OwedEntry, ToolContext, ToolError, ToolRegistry, fence_untrusted};
+use troupekit_tools::{
+    HeldRoom, OwedEntry, StopFlag, ToolContext, ToolError, ToolRegistry, fence_untrusted,
+};
 use troupekit_trace::{Span, Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized graph run of a 0.1 workflow.
@@ -155,13 +157,27 @@ pub enum GraphOutcome {
     Failed(String),
 }
 
-/// A human node waiting for its answer: the node, what it asks, its
-/// prompt and the state keys it reads, as the host shows them.
-/// Answer it with [`GraphRun::resume`].
+/// One hop from a run into a child run: the subflow node that runs the
+/// child and, when that node is a map body, the item index of the branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildStep {
+    /// The subflow node id in the run that holds the child.
+    pub node: String,
+    /// The map item index when the child runs as a map body.
+    pub item: Option<usize>,
+}
+
+/// A human node waiting for its answer: the node, the child-run path to
+/// it, what it asks, its prompt and the state keys it reads, as the host
+/// shows them. Answer it with [`GraphRun::resume_at`], passing `path` and
+/// `node` as listed.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HumanAsk {
     /// The human node id.
     pub node: String,
+    /// The hops from the top-level run to the child run holding the node,
+    /// outermost first. Empty for a node of the top-level run.
+    pub path: Vec<ChildStep>,
     /// What the node asks for.
     pub ask: Ask,
     /// The node's prompt, if any.
@@ -227,6 +243,13 @@ impl Branch {
             at: At::Enter,
             call: None,
             item: None,
+        }
+    }
+
+    fn step(&self) -> ChildStep {
+        ChildStep {
+            node: self.node.clone(),
+            item: self.item.as_ref().map(|it| it.index),
         }
     }
 
@@ -625,6 +648,20 @@ pub struct GraphRun {
     rooms: Rooms,
     #[serde(skip)]
     owed_guards: OwedGuards,
+    #[serde(skip)]
+    stop: GraphStop,
+}
+
+/// The stop flag a host gives a graph run, handed to its agent nodes, tool
+/// nodes and subflows. Kept in this process only, never saved; two runs
+/// compare equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+struct GraphStop(StopFlag);
+
+impl PartialEq for GraphStop {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// In-process budget room a tool handed over with debt this run's ledger
@@ -834,6 +871,7 @@ impl GraphRun {
             owed_taken: Vec::new(),
             rooms: Rooms::default(),
             owed_guards: OwedGuards::default(),
+            stop: GraphStop::default(),
             caps_read: false,
             seq: 0,
             steps: 0,
@@ -1711,15 +1749,15 @@ impl GraphRun {
 
     /// Lists every human node waiting for an answer, first branch first,
     /// with its ask, prompt and the state keys it reads. A human node in a
-    /// subflow's child flow, at any depth, is listed at its branch's place.
-    /// Empty when no branch waits for a human.
+    /// subflow's child flow, at any depth, is listed at its branch's place
+    /// with the child-run `path` to it. Empty when no branch waits for a human.
     pub fn pending_human(&self) -> Vec<HumanAsk> {
         let mut out = Vec::new();
-        self.collect_human(&mut out);
+        self.collect_human(&mut Vec::new(), &mut out);
         out
     }
 
-    fn collect_human(&self, out: &mut Vec<HumanAsk>) {
+    fn collect_human(&self, path: &mut Vec<ChildStep>, out: &mut Vec<HumanAsk>) {
         for b in &self.branches {
             match &b.at {
                 At::Human { data } => {
@@ -1728,49 +1766,87 @@ impl GraphRun {
                     };
                     out.push(HumanAsk {
                         node: b.node.clone(),
+                        path: path.clone(),
                         ask: *ask,
                         prompt: prompt.clone(),
                         data: data.clone(),
                     });
                 }
-                At::Flow { run } => run.collect_human(out),
+                At::Flow { run } => {
+                    path.push(b.step());
+                    run.collect_human(path, out);
+                    path.pop();
+                }
                 _ => {}
             }
         }
     }
 
-    fn holds_human(&self, b: &Branch, node: &str) -> bool {
-        match &b.at {
-            At::Human { .. } => b.node == node,
-            At::Flow { run } => run.branches.iter().any(|c| run.holds_human(c, node)),
-            _ => false,
-        }
-    }
-
-    /// Answers human node `node` with `answer`, checked against the node's
-    /// `writes` type, and queues the run; the branch moves on at the next
-    /// step. The first waiting node of that id in `pending_human` order
-    /// takes the answer, in a subflow's child flow too.
+    /// Answers human node `node` with `answer` when exactly one waiting
+    /// node has that id, in a subflow's child flow too. Use
+    /// [`GraphRun::resume_at`] when two children wait at the same id.
     ///
     /// # Errors
     ///
     /// Returns [`GraphError::Resume`] when the run is done or failed, no
-    /// branch waits at `node`, or `answer` does not match the node's type.
+    /// branch waits at `node`, more than one branch waits at `node`, or
+    /// `answer` does not match the node's type.
     pub fn resume(&mut self, node: &str, answer: Value) -> Result<(), GraphError> {
+        let mut asks = self.pending_human();
+        asks.retain(|a| a.node == node);
+        match asks.len() {
+            0 => self.resume_at(&[], node, answer),
+            1 => self.resume_at(&asks[0].path, node, answer),
+            n => Err(GraphError::Resume(format!(
+                "{n} branches wait at human node `{node}`, more than one; answer with its path"
+            ))),
+        }
+    }
+
+    /// Answers human node `node` of the child run reached by `path` from
+    /// this run with `answer`, checked against the node's `writes` type,
+    /// and queues the run; the branch moves on at the next step. An empty
+    /// `path` addresses this run's own human nodes. Take `path` and `node`
+    /// from [`HumanAsk`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GraphError::Resume`] when the run is done or failed, no
+    /// branch waits at `node` under `path`, or `answer` does not match the
+    /// node's type. An answer is never routed to another path.
+    pub fn resume_at(
+        &mut self,
+        path: &[ChildStep],
+        node: &str,
+        answer: Value,
+    ) -> Result<(), GraphError> {
         let bad = |m: String| GraphError::Resume(m);
         if matches!(self.status, GraphStatus::Done | GraphStatus::Failed { .. }) {
             return Err(bad("the run is finished".into()));
         }
-        let i = self
-            .branches
-            .iter()
-            .position(|b| self.holds_human(b, node))
-            .ok_or_else(|| bad(format!("no branch waits at human node `{node}`")))?;
-        if let At::Flow { run } = &mut self.branches[i].at {
-            run.resume(node, answer)?;
+        let missing = || {
+            bad(format!(
+                "no branch waits at human node `{node}` on that path"
+            ))
+        };
+        if let Some((first, rest)) = path.split_first() {
+            let i = self
+                .branches
+                .iter()
+                .position(|b| matches!(b.at, At::Flow { .. }) && b.step() == *first)
+                .ok_or_else(missing)?;
+            let At::Flow { run } = &mut self.branches[i].at else {
+                unreachable!("position matched a flow branch");
+            };
+            run.resume_at(rest, node, answer)?;
             self.queue();
             return Ok(());
         }
+        let i = self
+            .branches
+            .iter()
+            .position(|b| matches!(b.at, At::Human { .. }) && b.node == node)
+            .ok_or_else(missing)?;
         let key = self
             .node(node)
             .writes
@@ -1787,6 +1863,14 @@ impl GraphRun {
         self.branches[i].at = At::Left;
         self.queue();
         Ok(())
+    }
+
+    /// Gives the run the host's stop flag. Each agent node, tool node and
+    /// subflow carries it, so a member run an agent node delegates to stops
+    /// between its steps once the host sets it. The run never reads the flag
+    /// itself and never saves it.
+    pub fn set_stop(&mut self, stop: StopFlag) {
+        self.stop = GraphStop(stop);
     }
 
     /// Tightens the graph limits with `limits`, each layer the stricter of
@@ -3722,6 +3806,7 @@ impl GraphRun {
         let (wf, run_id, step) = (&self.workflow, self.run_id, self.steps);
         let state = merged.as_ref().unwrap_or(&self.state);
         let regs = &self.registries.0;
+        let stop = &self.stop.0;
         let untracked: &[String] = self.flow.as_ref().map_or(&[], |f| f.untracked());
         let print = (store.is_some() && self.steps == 1).then(|| self.flow_print());
         let print = print.as_ref();
@@ -3750,6 +3835,7 @@ impl GraphRun {
                     let node = wf.node(&b.node).expect("branches sit at workflow nodes");
                     let (work, finished) = match (&mut b.at, &node.kind) {
                         (At::Flow { run }, _) => {
+                            run.set_stop(stop.clone());
                             let out = match store {
                                 Some(store) => match Box::pin(run.step_with(io, Some(store))).await
                                 {
@@ -3768,6 +3854,7 @@ impl GraphRun {
                             (Work::Flow(out), finished)
                         }
                         (At::Agent { run, .. }, NodeKind::Agent { persona, .. }) => {
+                            run.set_stop(stop.clone());
                             let nio = NodeIo::new(em, &node.id, persona)
                                 .with_tools(regs.get(&node.id).map(|r| r.as_ref()));
                             let span = graph_step_span(&node.id, "agent", step);
@@ -3787,7 +3874,8 @@ impl GraphRun {
                                 .with_max_usd_micros(tool_cap)
                                 .with_max_run_usd_micros(run_cap)
                                 .with_ledger(ledger, ledger_keys.clone())
-                                .with_periods(periods.0.clone(), periods.1.clone());
+                                .with_periods(periods.0.clone(), periods.1.clone())
+                                .with_stop(stop.clone());
                             let span = graph_step_span(&node.id, "tool", step);
                             let target = ToolNode {
                                 node,

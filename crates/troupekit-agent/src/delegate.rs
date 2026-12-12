@@ -14,7 +14,8 @@ use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{CheckpointStore, LedgerId};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{
-    HeldRoom, OwedEntry, Tool, ToolContext, ToolError, ToolOutput, fence_capped, valid_tool_name,
+    HeldRoom, OwedEntry, StopFlag, Tool, ToolContext, ToolError, ToolOutput, fence_capped,
+    valid_tool_name,
 };
 
 /// Name of the tool a leader uses to hand a task to a coworker.
@@ -34,6 +35,10 @@ const ACTIVE_MEMBERS_MAX: usize = 4096;
 const ANSWER_CHARS_MAX: usize = 64 * 1024;
 const STEPS_PER_TURN: u64 = 4;
 const STEPS_SLACK: u64 = 8;
+
+/// How many times a member retries recording the debt it keeps under its
+/// own ledger keys, which its caller never records, before it refuses.
+const OWN_SETTLE_TRIES: u32 = 3;
 
 static ACTIVE: Mutex<BTreeMap<RunId, u32>> = Mutex::new(BTreeMap::new());
 
@@ -334,7 +339,7 @@ impl AgentTool {
         Ok(Some(run))
     }
 
-    async fn drive(&self, run: &mut AgentRun) -> Result<StepOutcome, String> {
+    async fn drive(&self, run: &mut AgentRun, stop: &StopFlag) -> Result<StepOutcome, String> {
         let local = InMemCheckpoints::default();
         let store: &dyn CheckpointStore = match &self.settings.store {
             Some(s) => s.as_ref(),
@@ -346,6 +351,9 @@ impl AgentTool {
         }
         let steps_max = STEPS_PER_TURN * u64::from(self.persona.max_turns) + STEPS_SLACK;
         for _ in 0..steps_max {
+            if stop.is_set() {
+                return Err("member run stopped: its caller was cancelled".into());
+            }
             let outcome = run.step(self.io.as_ref()).await;
             store.save(run.checkpoint()).await.map_err(err)?;
             if outcome != StepOutcome::Continue {
@@ -432,6 +440,7 @@ impl AgentTool {
                 Err(e) => return self.reply(member, StepOutcome::Failed(e), none),
             },
         };
+        run.set_stop(ctx.stop.clone());
         assert!(
             ctx.max_run_usd_micros()
                 .is_none_or(|max| run.limits().run.is_some_and(|r| r <= max)),
@@ -442,7 +451,7 @@ impl AgentTool {
             RunState::Failed { error } => StepOutcome::Failed(error.clone()),
             RunState::Paused { reason, .. } => StepOutcome::Paused(reason.clone()),
             _ => self
-                .drive(&mut run)
+                .drive(&mut run, &ctx.stop)
                 .await
                 .unwrap_or_else(StepOutcome::Failed),
         };
@@ -461,6 +470,7 @@ impl AgentTool {
                 && owed.iter().all(|e| recorded.contains(&e.key)),
             "only caller keys are reported as recorded or owed"
         );
+        let outcome = self.settle_own(&mut run, outcome).await;
         let outcome = settled(&run, outcome, owed_before);
         let out = self
             .reply(member, outcome, run.usage())
@@ -470,6 +480,38 @@ impl AgentTool {
             return out;
         }
         out.with_room(HeldRoom(Arc::new(HandedRoom::new(room))))
+    }
+
+    /// Records what member `run` still owes after the hand-over: debt under
+    /// its own ledger keys, which its caller never records. Tries
+    /// `OWN_SETTLE_TRIES` times and saves the run after each try, so every
+    /// save is the next step and a stored member keeps what is left; a save
+    /// that fails ends the settle as `Failed` naming the reason. Returns
+    /// `outcome`, or `Failed` naming the unrecorded amount when the debt
+    /// remains, so it is never dropped silently.
+    async fn settle_own(&self, run: &mut AgentRun, outcome: StepOutcome) -> StepOutcome {
+        let mut tries = 0;
+        while run.owes() && tries < OWN_SETTLE_TRIES {
+            tries += 1;
+            let settled = run.settle_owed(self.io.as_ref()).await;
+            if let Some(store) = &self.settings.store
+                && let Err(e) = store.save(run.checkpoint()).await
+            {
+                return StepOutcome::Failed(format!(
+                    "member checkpoint after a debt settle try: {e}"
+                ));
+            }
+            if settled.is_ok() {
+                break;
+            }
+        }
+        if !run.owes() {
+            return outcome;
+        }
+        let amount: u64 = run.owed().iter().map(|(_, u, _)| u.cost_usd_micros).sum();
+        StepOutcome::Failed(format!(
+            "member debt of {amount} micro-USD under its own ledger key was not recorded"
+        ))
     }
 
     /// Hands the caller what member `run` owes under the `shared` caller

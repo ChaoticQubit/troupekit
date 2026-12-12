@@ -42,5 +42,9 @@ path = "tests/main.rs"
 name = "tenant_child"
 path = "tests/tenant_child.rs"
 
+[[test]]
+name = "ledger_scope"
+path = "tests/ledger_scope.rs"
+
 [lints]
 workspace = true

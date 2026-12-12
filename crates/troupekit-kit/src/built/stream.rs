@@ -22,7 +22,7 @@ use troupekit_core::store::{
 };
 use troupekit_graph::GraphError;
 use troupekit_graph::settle::settle_lost;
-use troupekit_tools::{OwedEntry, ToolRegistry};
+use troupekit_tools::{OwedEntry, StopFlag, ToolRegistry};
 use troupekit_trace::Trace;
 
 /// Buffer settings of one streamed run. `capacity` (default 4096, from
@@ -80,6 +80,7 @@ pub(crate) struct Cancel(Arc<CancelState>);
 #[derive(Default)]
 struct CancelState {
     set: AtomicBool,
+    stop: StopFlag,
     changed: Notify,
 }
 
@@ -88,12 +89,19 @@ impl Cancel {
     /// wait. Never blocks.
     pub(crate) fn set(&self) {
         self.0.set.store(true, Ordering::SeqCst);
+        self.0.stop.set();
         self.0.changed.notify_waiters();
     }
 
     /// Reports whether a stop was asked for: true once `set` was called.
     pub(crate) fn is_set(&self) -> bool {
         self.0.set.load(Ordering::SeqCst)
+    }
+
+    /// Returns the flag that `set` also sets, which the run hands to the
+    /// tools it calls so a member run stops with its leader.
+    pub(crate) fn stop(&self) -> StopFlag {
+        self.0.stop.clone()
     }
 
     async fn wait(&self) {

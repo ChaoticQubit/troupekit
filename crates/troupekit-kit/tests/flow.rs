@@ -1036,3 +1036,35 @@ async fn subgraph_refuses_what_it_would_drop() {
         .unwrap_err();
     assert!(err.to_string().contains("subgraph `cap`"), "{err}");
 }
+
+fn twin_step(node: &str) -> troupekit_graph::ChildStep {
+    troupekit_graph::ChildStep {
+        node: node.into(),
+        item: None,
+    }
+}
+
+#[tokio::test]
+async fn answer_at_takes_the_path_and_never_reroutes() {
+    let built = Graph::new("gate")
+        .step("clean", trim_input)
+        .approval("ok", "Ship it?")
+        .step("upper", upper_clean)
+        .edge("clean", "ok")
+        .edge("ok", "upper")
+        .checkpoints(kept())
+        .build()
+        .await
+        .unwrap();
+    let run = paused(built.run_with("  hi  ").await.unwrap_err());
+    let yes = serde_json::json!(true);
+    let wrong = built
+        .answer_at(run, &[twin_step("sub")], "ok", yes.clone())
+        .await
+        .unwrap_err();
+    assert!(wrong.to_string().contains("no branch waits"), "{wrong}");
+    assert_eq!(
+        built.answer_at(run, &[], "ok", yes).await.unwrap(),
+        serde_json::json!("HI")
+    );
+}

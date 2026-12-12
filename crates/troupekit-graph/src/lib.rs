@@ -90,5 +90,5 @@ pub use condition::{ConditionFn, Conditions};
 pub use error::{GraphError, WorkflowError};
 pub use flow::{BudgetSplit, Flow, FlowKind, GRAPH_FORMAT_FLOW, JoinMode, Reducer};
 pub use io::{GraphIo, SimpleGraphIo};
-pub use run::{GRAPH_FORMAT, GraphOutcome, GraphRun, GraphStatus, HumanAsk, Stop};
+pub use run::{ChildStep, GRAPH_FORMAT, GraphOutcome, GraphRun, GraphStatus, HumanAsk, Stop};
 pub use workflow::{Ask, Edge, Node, NodeKind, Workflow};

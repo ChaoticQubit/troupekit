@@ -710,6 +710,16 @@ pub trait UsageLedger: Send + Sync {
     /// Returns an error when the backend fails.
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
 
+    /// Returns an id no other ledger value of this process ever had, or
+    /// `None`.
+    ///
+    /// A host that keeps in-process holds past a ledger's life, as a panic
+    /// does, keys them by this id; with `None` it falls back to the ledger's
+    /// address, which a later ledger can reuse. Defaults to `None`.
+    fn instance_id(&self) -> Option<u64> {
+        None
+    }
+
     /// Returns how long one capped admission may wait on this ledger.
     ///
     /// The wait covers its turn behind other admissions on the ledger plus
@@ -762,6 +772,33 @@ pub trait UsageLedger: Send + Sync {
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         let _ = id;
         Ok(())
+    }
+
+    /// Ends the hold `id` as `release` does, only when it is live and every
+    /// key it still holds passes `scope`, in one step with the key check.
+    ///
+    /// The keys checked are the keys left on the hold: a key a
+    /// `record_held` already took off it is not checked. Returns whether
+    /// the hold ended. An unknown, expired or released id, a hold with no
+    /// key left, a debt hold taken by `hold_debt`, or a hold with any key
+    /// outside `scope`, is a no-op that returns `Ok(false)`: a debt ends
+    /// only by `record_held` or `record_once`. `scope` must depend on the
+    /// key alone.
+    ///
+    /// # Errors
+    ///
+    /// The default always returns an error, because a ledger that keeps no
+    /// record of a hold's keys cannot check them, and it never falls back
+    /// to `release`. An override returns an error when its backend fails.
+    async fn release_within(
+        &self,
+        id: u64,
+        scope: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<bool, CoreError> {
+        let _ = (id, scope);
+        Err(CoreError::Store(
+            "this ledger cannot check the keys of a hold".into(),
+        ))
     }
 
     /// Records `usage` under `key` for the call hold `hold` covers, at

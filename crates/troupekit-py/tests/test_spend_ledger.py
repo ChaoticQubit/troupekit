@@ -1,4 +1,5 @@
 import pathlib
+import re
 import sys
 
 import pytest
@@ -120,3 +121,38 @@ def test_hold_ms_keyword_is_accepted_and_zero_is_refused(stub, tmp_path):
     with pytest.raises(troupekit.TroupekitError) as excinfo:
         capped(base_url, db, "period-hold", hold_ms=0)
     assert excinfo.value.code == INVALID_ARGUMENT
+
+
+class RecordingBuilder:
+    """Stands in for an agent builder and keeps the ledger call it receives."""
+
+    def __init__(self):
+        self.call = None
+
+    def spend_ledger(self, *args, **kwargs):
+        self.call = (args, kwargs)
+        return self
+
+
+def test_real_suite_ledger_holds_spend_for_the_whole_e2e_job(monkeypatch):
+    """The paid Python rows hold their spend as long as the e2e job may run.
+
+    Input: the real-suite `capped` helper with a model key and a ledger path.
+    Output: `hold_ms` equals the e2e job's `timeout-minutes` in milliseconds.
+    """
+    real_dir = pathlib.Path(__file__).parent / "real"
+    monkeypatch.syspath_prepend(str(real_dir))
+    for name in ("GITHUB_ACTIONS", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_TEMP"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("E2E_SPEND_DB", "/tmp/e2e-spend.db")
+    monkeypatch.setenv("E2E_RUN_KEY", "1-1")
+    import test_real_model
+
+    workflow = (pathlib.Path(__file__).parents[3] / ".github/workflows/e2e.yml").read_text()
+    minutes = int(re.search(r"environment: e2e\n\s+timeout-minutes: (\d+)\n\s+outputs:", workflow).group(1))
+    builder = RecordingBuilder()
+    test_real_model.capped(builder)
+    args, kwargs = builder.call
+    held = kwargs.get("hold_ms", args[3] if len(args) > 3 else None)
+    assert held == minutes * 60_000

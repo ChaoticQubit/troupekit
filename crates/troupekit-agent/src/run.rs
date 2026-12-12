@@ -26,7 +26,7 @@ use troupekit_core::store::{
 use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason,
 };
-use troupekit_tools::{OwedEntry, ToolContext, ToolOutput};
+use troupekit_tools::{OwedEntry, StopFlag, ToolContext, ToolOutput};
 use troupekit_trace::{Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized run.
@@ -494,6 +494,19 @@ pub struct AgentRun {
     in_flight: Option<InFlight>,
     #[serde(skip)]
     parked: ParkedHold,
+    #[serde(skip)]
+    stop: RunStop,
+}
+
+/// The stop flag a host gives a run, passed to the tools it calls. Kept in
+/// this process only, never saved; two runs compare equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+struct RunStop(StopFlag);
+
+impl PartialEq for RunStop {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The last text this run embedded for a lookup by meaning, keyed by the
@@ -766,7 +779,16 @@ impl AgentRun {
             last_embed: EmbedMemo::default(),
             in_flight: None,
             parked: ParkedHold::default(),
+            stop: RunStop::default(),
         })
+    }
+
+    /// Gives the run the host's stop flag, which every tool call of the run
+    /// carries on its [`ToolContext`], so a tool that runs work of its own
+    /// stops between its steps once the host sets it. The run never reads
+    /// the flag itself and never saves it.
+    pub fn set_stop(&mut self, stop: StopFlag) {
+        self.stop = RunStop(stop);
     }
 
     /// Replaces the id of a run that has not stepped yet, such as a member
@@ -1214,10 +1236,14 @@ impl AgentRun {
     /// included, when the caller could not take them over, such as when
     /// the member checkpoint failed to save, and lists again the handed ids
     /// it passed on. A hold it marked handed stays marked: never released
-    /// here, it ends per key on record or expires. `kept` says
+    /// here, it ends per key on record or expires. Undoes the step
+    /// `hand_over_owed` took, so the run is the step the store holds and the
+    /// next save is the next step. `kept` says
     /// `hand_over_owed` kept the entries with a hold id in `handed_out`.
     /// Output: none.
     pub(crate) fn take_back_owed(&mut self, owed: Vec<OwedEntry>, kept: bool) {
+        assert!(!owed.is_empty(), "hand_over_owed steps only when it takes");
+        self.steps -= 1;
         for e in &owed {
             let Some(id) = e.hold else { continue };
             let at = self
@@ -2575,12 +2601,14 @@ impl AgentRun {
         let (run_id, step) = (self.run_id, self.steps);
         let started_ms = io.clock().now_ms();
         let allowed = &self.spec.tools;
+        let stop = &self.stop.0;
         let outputs = join_all(calls.iter().enumerate().map(|(i, c)| {
             let ctx = ToolContext::for_call(run_id, step, i)
                 .with_max_usd_micros(each)
                 .with_max_run_usd_micros(run.map(|room| room / count))
                 .with_ledger(ledger, keys.clone())
-                .with_periods(scope.clone(), user.clone());
+                .with_periods(scope.clone(), user.clone())
+                .with_stop(stop.clone());
             async move {
                 let mut span = trace_span!(
                     Trace::Tools,

@@ -683,6 +683,7 @@ impl TeamFlow {
         let workflow = self.flow.workflow();
         let cap = 2 * u64::from(workflow.max_steps) + u64::from(workflow.max_retries) + 8;
         let cancelled = || Err(KitError::Cancelled { run_id });
+        run.set_stop(cancel.stop());
         for _ in 0..cap {
             if cancel.is_set() {
                 return cancelled();

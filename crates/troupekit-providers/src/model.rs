@@ -658,6 +658,20 @@ fn declared(error: &ProviderError) -> bool {
     )
 }
 
+/// Reports whether a request whose transport `send` failed with `kind` may
+/// have reached the vendor and so may be billed: false for Invalid, Blocked,
+/// Rejected and Connect, true for Network, Timeout and any kind added later.
+/// Chat and embedding failures share it so the two paths cannot drift.
+pub(crate) fn request_may_have_left(kind: HttpErrorKind) -> bool {
+    !matches!(
+        kind,
+        HttpErrorKind::Invalid
+            | HttpErrorKind::Blocked
+            | HttpErrorKind::Rejected
+            | HttpErrorKind::Connect
+    )
+}
+
 impl HttpModel {
     /// The failed call of a request whose transport `send` failed with
     /// `error`: zero usage when it never left (Invalid, Blocked, Connect) or
@@ -666,13 +680,10 @@ impl HttpModel {
     /// request that left from one that did not, and an unknown kind is billed
     /// the bound, never zero.
     fn unsent(&self, req: &CompletionRequest, error: HttpError) -> FailedCall {
-        let usage = match error.kind {
-            HttpErrorKind::Invalid
-            | HttpErrorKind::Blocked
-            | HttpErrorKind::Rejected
-            | HttpErrorKind::Connect => Usage::default(),
-            HttpErrorKind::Network | HttpErrorKind::Timeout => self.cut_off(req, Usage::default()),
-            _ => self.cut_off(req, Usage::default()),
+        let usage = if request_may_have_left(error.kind) {
+            self.cut_off(req, Usage::default())
+        } else {
+            Usage::default()
         };
         FailedCall {
             error: error.into(),

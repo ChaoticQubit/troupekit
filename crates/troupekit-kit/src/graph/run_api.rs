@@ -140,6 +140,7 @@ impl BuiltGraph {
             run.status(),
             GraphStatus::Queued | GraphStatus::Checkpointed
         );
+        run.set_stop(cancel.stop());
         let mut steps = 0u32;
         while steps < MAX_STEPS_PER_WINDOW && (settled || clock.now_ms() < deadline_ms) {
             if cancel.is_set() {

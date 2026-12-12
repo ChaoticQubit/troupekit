@@ -1257,3 +1257,169 @@ async fn member_builds_are_capped_across_the_tree() {
         .await
         .expect("a tree of 39 members builds");
 }
+
+#[tokio::test]
+async fn cancelling_the_leader_stops_its_member_run() {
+    use crate::common::AddArgs;
+    use troupekit_core::event::EventBody;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let model: Arc<dyn Model> = Arc::new(FnModel::new("fake/m", move |req| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let ran = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if ran {
+            return text_reply("late answer", 10);
+        }
+        Ok(CompletionResponse {
+            message: Message::new(
+                Role::Assistant,
+                vec![ContentPart::ToolCall {
+                    id: "n1".into(),
+                    name: "nap".into(),
+                    arguments: json!({"a": 1, "b": 2}),
+                }],
+            )
+            .unwrap(),
+            usage: Usage::default(),
+            stop: StopReason::ToolUse,
+        })
+    }));
+    let nap = troupekit::tool("nap", "Naps", |_x: AddArgs| async move {
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        0
+    });
+    let helper = Agent::new("helper")
+        .instructions("Answer the task.")
+        .role("A researcher.")
+        .goal("Find facts.")
+        .model("fake/m")
+        .model_client(model)
+        .tool(nap);
+    let built = lead(call_then_answer("helper", json!({"task": "go"})))
+        .agent_tool(helper)
+        .build()
+        .await
+        .unwrap();
+    let stream = built.stream("Go").await.unwrap();
+    while let Some(event) = stream.next().await {
+        if matches!(event.body, EventBody::ToolCallStarted { .. }) {
+            break;
+        }
+    }
+    stream.cancel();
+    while stream.next().await.is_some() {}
+    let err = stream.finish().await.unwrap_err();
+    assert!(matches!(err, KitError::Cancelled { .. }), "{err:?}");
+    assert!(
+        calls.load(Ordering::SeqCst) <= 1,
+        "the member made {} model calls after the cancel",
+        calls.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn dropping_a_team_run_stops_the_member_it_delegated_to() {
+    use crate::common::AddArgs;
+    let member_calls = Arc::new(AtomicUsize::new(0));
+    let seen = member_calls.clone();
+    let napper: Arc<dyn Model> = Arc::new(FnModel::new("fake/m", move |req| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let ran = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if ran {
+            return text_reply("late answer", 10);
+        }
+        Ok(CompletionResponse {
+            message: Message::new(
+                Role::Assistant,
+                vec![ContentPart::ToolCall {
+                    id: "n1".into(),
+                    name: "nap".into(),
+                    arguments: json!({"a": 1, "b": 2}),
+                }],
+            )
+            .unwrap(),
+            usage: Usage::default(),
+            stop: StopReason::ToolUse,
+        })
+    }));
+    let nap = troupekit::tool("nap", "Naps", |_x: AddArgs| async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        0
+    });
+    let built = team_agent("manager", delegate_then_answer())
+        .members([team_agent("tech", napper).tool(nap)], TeamMode::Coordinate)
+        .build()
+        .await
+        .unwrap();
+    let ran = tokio::time::timeout(Duration::from_millis(100), built.run("Fix my network")).await;
+    assert!(ran.is_err(), "the run is still in the member's nap");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        member_calls.load(Ordering::SeqCst),
+        1,
+        "the member made a model call after the run was dropped"
+    );
+}
+
+struct SlowReply {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Model for SlowReply {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(
+        &self,
+        _req: &troupekit_providers::CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        text_reply("slow answer", 10)
+    }
+
+    async fn stream(
+        &self,
+        req: &troupekit_providers::CompletionRequest,
+        _on_delta: &mut (dyn for<'d> FnMut(&'d troupekit_providers::Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_team_run_mid_member_call_records_its_spend_once() {
+    use troupekit_core::store::UsageLedger;
+    let member_calls = Arc::new(AtomicUsize::new(0));
+    let slow: Arc<dyn Model> = Arc::new(SlowReply {
+        calls: member_calls.clone(),
+    });
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let built = team_agent("manager", delegate_then_answer())
+        .price(PAID)
+        .limits(user_cap(100_000))
+        .ledger(ledger.clone())
+        .members([team_agent("tech", slow).price(PAID)], TeamMode::Coordinate)
+        .build()
+        .await
+        .unwrap();
+    let ran = tokio::time::timeout(Duration::from_millis(100), built.run("Fix my network")).await;
+    assert!(ran.is_err(), "the run is still in the member's model call");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(member_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        40,
+        "one manager call and the member call, 20 micros each, each recorded once"
+    );
+}

@@ -7,6 +7,9 @@ rust-version.workspace = true
 publish = false
 description = "Site, docs, CI and release tooling for the troupekit repository, run as cargo xtask <command>."
 
+[dev-dependencies]
+sha2 = "0.11"
+
 [dependencies]
 flate2 = "1"
 icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
