@@ -1435,14 +1435,10 @@ async fn panic_while_naming_the_debt_fails_the_job_and_spares_the_loop() {
     );
     let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'save_plan'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
     let wf = troupekit_graph::Workflow::parse("test/wf.toml", text).unwrap();
-    let run = troupekit_graph::GraphRun::new(
-        wf,
-        Default::default(),
-        Default::default(),
-        s.io.as_ref(),
-    )
-    .await
-    .unwrap();
+    let run =
+        troupekit_graph::GraphRun::new(wf, Default::default(), Default::default(), s.io.as_ref())
+            .await
+            .unwrap();
     let id = run.run_id();
     s.runner().enqueue(&run).await.unwrap();
     let cp = s.checkpoints.latest(id).await.unwrap().unwrap();
@@ -1455,7 +1451,8 @@ async fn panic_while_naming_the_debt_fails_the_job_and_spares_the_loop() {
         "model_calls": 1, "repaired": false, "usage": usage, "seq": 6, "steps": 1,
         "unrecorded": [["user:1", usage, null, 1, "x".repeat(513)]]
     });
-    let write = json!({"kind": "agent", "run": state, "outcome": {"outcome": "done", "output": "x"}});
+    let write =
+        json!({"kind": "agent", "run": state, "outcome": {"outcome": "done", "output": "x"}});
     s.checkpoints
         .save_branch(id, cp.step + 1, BranchWrite::new(0, "a", write))
         .await
