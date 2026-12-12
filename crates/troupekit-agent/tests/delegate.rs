@@ -1034,3 +1034,58 @@ async fn a_cancelled_caller_stops_the_member_between_steps() {
     assert!(body(&again)["answer"].as_str().unwrap().contains("done"));
     assert_eq!(model.seen().len(), 2, "the member resumes where it stopped");
 }
+
+#[tokio::test]
+async fn a_cancel_reaches_a_member_two_levels_down() {
+    use troupekit_tools::{StopFlag, typed_tool};
+    let stop = StopFlag::default();
+    let halt = stop.clone();
+    let mut inner_tools = ToolRegistry::new();
+    inner_tools
+        .register(Arc::new(typed_tool(
+            "halt",
+            "test tool",
+            move |_args: crate::run::Q, _ctx: ToolContext| {
+                let halt = halt.clone();
+                async move {
+                    halt.set();
+                    Ok(ToolOutput::text("stopped"))
+                }
+            },
+        )))
+        .unwrap();
+    let inner_model = FakeModel::new(vec![calls(&[("c1", "halt")]), text("deep done")]);
+    let inner_io = SimpleIo::new(inner_tools).with_model("fake/m", inner_model.clone(), PRICE);
+    let deep = AgentTool::new(
+        "deep",
+        "Asks the deep member.",
+        member("deep", "fake/m", "tools = ['halt']"),
+        Arc::new(inner_io),
+        DelegateSettings::default(),
+    )
+    .unwrap();
+    let mut mid_tools = ToolRegistry::new();
+    mid_tools.register(Arc::new(deep)).unwrap();
+    let mid_model = FakeModel::new(vec![
+        tool_call("m1", "deep", json!({"task": "Go"})),
+        text("mid done"),
+    ]);
+    let mid_io = SimpleIo::new(mid_tools).with_model("fake/m", mid_model, PRICE);
+    let mid = AgentTool::new(
+        "mid",
+        "Asks the mid member.",
+        member("mid", "fake/m", "tools = ['deep']"),
+        Arc::new(mid_io),
+        DelegateSettings::default(),
+    )
+    .unwrap();
+    let (_, ctx) = ctx();
+    let cancelled = ctx.with_stop(stop.clone());
+    let out = mid.call(json!({"task": "Go"}), &cancelled).await.unwrap();
+    assert!(out.is_error, "{}", out.content);
+    assert_eq!(
+        inner_model.seen().len(),
+        1,
+        "the member two levels down makes no call after the cancel"
+    );
+}

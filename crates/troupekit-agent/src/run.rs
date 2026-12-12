@@ -1236,10 +1236,14 @@ impl AgentRun {
     /// included, when the caller could not take them over, such as when
     /// the member checkpoint failed to save, and lists again the handed ids
     /// it passed on. A hold it marked handed stays marked: never released
-    /// here, it ends per key on record or expires. `kept` says
+    /// here, it ends per key on record or expires. Undoes the step
+    /// `hand_over_owed` took, so the run is the step the store holds and the
+    /// next save is the next step. `kept` says
     /// `hand_over_owed` kept the entries with a hold id in `handed_out`.
     /// Output: none.
     pub(crate) fn take_back_owed(&mut self, owed: Vec<OwedEntry>, kept: bool) {
+        assert!(!owed.is_empty(), "hand_over_owed steps only when it takes");
+        self.steps -= 1;
         for e in &owed {
             let Some(id) = e.hold else { continue };
             let at = self

@@ -435,9 +435,14 @@ impl UsageLedger for Holding {
 }
 
 /// A checkpoint store that keeps the last checkpoint per run, lets a test
-/// replace it, and refuses every save while `down` is set.
+/// replace it, refuses every save while `down` is set and the next
+/// `refuse` saves, and with `strict` answers a save that is not the next
+/// step of the stored run with a conflict, as the real stores do.
 #[derive(Default)]
 struct Saves {
+    refuse: std::sync::atomic::AtomicUsize,
+    heal: std::sync::Mutex<Option<Arc<Holding>>>,
+    strict: std::sync::atomic::AtomicBool,
     latest: std::sync::Mutex<
         std::collections::HashMap<troupekit_core::ids::RunId, troupekit_core::store::Checkpoint>,
     >,
@@ -450,7 +455,29 @@ impl troupekit_core::store::CheckpointStore for Saves {
         if self.down.load(Ordering::SeqCst) {
             return Err(CoreError::Store("disk full".into()));
         }
-        self.latest.lock().unwrap().insert(cp.run_id, cp);
+        let handing_over = cp.state["unrecorded"]
+            .as_array()
+            .is_some_and(|o| o.len() == 1);
+        if let Some(ledger) = self.heal.lock().unwrap().as_ref()
+            && (handing_over || !ledger.down.load(Ordering::SeqCst))
+        {
+            ledger.down.store(false, Ordering::SeqCst);
+            if self.refuse.load(Ordering::SeqCst) > 0 {
+                self.refuse.fetch_sub(1, Ordering::SeqCst);
+                return Err(CoreError::Store("disk full".into()));
+            }
+        }
+        let mut latest = self.latest.lock().unwrap();
+        if self.strict.load(Ordering::SeqCst)
+            && let Some(last) = latest.get(&cp.run_id)
+            && cp.step != last.step + 1
+        {
+            return Err(CoreError::Conflict {
+                expected: last.step + 1,
+                actual: cp.step,
+            });
+        }
+        latest.insert(cp.run_id, cp);
         Ok(())
     }
 
@@ -532,6 +559,12 @@ impl Restored {
         troupekit_tools::Tool::call(&self.tool, json!({"task": "Go"}), &ctx)
             .await
             .unwrap()
+    }
+
+    /// Brings the ledger back at the save that hands `goal:1` over, which
+    /// saves the member owing only `user:1`.
+    fn heal_at_hand_over(&self) {
+        *self.store.heal.lock().unwrap() = Some(self.ledger.clone());
     }
 
     fn unrecorded(&self) -> serde_json::Value {
@@ -2468,4 +2501,97 @@ async fn a_member_that_cannot_record_its_own_key_debt_fails_naming_it() {
         "{}",
         out.content
     );
+}
+
+/// A member whose ledger refuses its step record and its first settle try
+/// settles on the second try. Each save of the member is the next step, so
+/// the stored member carries no debt and a later restore records nothing.
+#[tokio::test]
+async fn a_member_saved_after_a_retried_settle_carries_no_debt() {
+    let ledger = Arc::new(FailsFirst {
+        inner: InMemoryLedger::default(),
+        fail: 3,
+        seen: AtomicUsize::new(0),
+    });
+    let model = FakeModel::new(vec![text("member answer")]);
+    let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    member_io.ledger = ledger.clone();
+    let store = Arc::new(troupekit_core::inmem::InMemCheckpoints::default());
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        helper(),
+        Arc::new(member_io),
+        DelegateSettings::default()
+            .with_limits(goal())
+            .with_store(store.clone()),
+    )
+    .unwrap();
+    let ctx = ToolContext::for_call(troupekit_core::ids::RunId::new(), 3, 0);
+    let out = Tool::call(&tool, json!({"task": "Go"}), &ctx)
+        .await
+        .unwrap();
+    let spent = out.usage.cost_usd_micros;
+    assert!(spent > 0);
+    assert_eq!(ledger.inner.usage("goal:1").cost_usd_micros, spent);
+    let body: serde_json::Value = serde_json::from_str(&out.content).unwrap();
+    let id = body["member_run_id"].as_str().unwrap().parse().unwrap();
+    let cp = troupekit_core::store::CheckpointStore::latest(store.as_ref(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !AgentRun::from_checkpoint(&cp).unwrap().owes(),
+        "the stored member keeps debt the ledger already took"
+    );
+    Tool::call(&tool, json!({"task": "Go"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger.inner.usage("goal:1").cost_usd_micros,
+        spent,
+        "a restore recorded the debt again"
+    );
+}
+
+/// A restored member hands over `goal:1` and owes `user:1`, and the store
+/// refuses the hand-over save once. The member settles from the step it
+/// was stored at, so each save is the next step: the debt is recorded once
+/// per key and the member is saved with nothing owed.
+#[tokio::test]
+async fn a_member_settles_its_debt_after_one_refused_hand_over_save() {
+    let r = Restored::new().await;
+    let usage = r.unrecorded()[0][1].clone();
+    let stored = r.store.latest.lock().unwrap()[&r.member].step;
+    r.store.strict.store(true, Ordering::SeqCst);
+    r.store.refuse.store(1, Ordering::SeqCst);
+    r.heal_at_hand_over();
+    let out = r.call(&["goal:1"]).await;
+    assert!(
+        !out.content.contains("checkpoint") && !out.content.contains("onflict"),
+        "{}",
+        out.content
+    );
+    assert!(out.owed.is_empty() && out.recorded_keys.is_empty());
+    assert!(r.unrecorded().is_null(), "{}", r.unrecorded());
+    assert!(r.store.latest.lock().unwrap()[&r.member].step > stored);
+    let one = serde_json::from_value::<Usage>(usage)
+        .unwrap()
+        .cost_usd_micros;
+    assert_eq!(r.ledger.cost("goal:1"), one);
+    assert_eq!(r.ledger.cost("user:1"), one);
+}
+
+/// A store that keeps refusing the hand-over save ends the member as
+/// failed naming the store error, not a step conflict.
+#[tokio::test]
+async fn a_member_whose_store_keeps_refusing_names_the_store_error() {
+    let r = Restored::new().await;
+    r.store.strict.store(true, Ordering::SeqCst);
+    r.store.refuse.store(usize::MAX, Ordering::SeqCst);
+    r.heal_at_hand_over();
+    let out = r.call(&["goal:1"]).await;
+    assert!(out.is_error, "{}", out.content);
+    assert!(out.content.contains("disk full"), "{}", out.content);
+    assert!(!out.content.contains("onflict"), "{}", out.content);
 }
