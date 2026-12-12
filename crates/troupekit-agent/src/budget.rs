@@ -860,18 +860,34 @@ pub async fn hold_period_room(
 
 /// The first period cap of `limits` whose recorded total has reached its
 /// maximum, scope before user, `None` when each has room or is only held.
+/// Both reads share one deadline, the ledger's `admission_timeout`.
+///
+/// # Errors
+///
+/// Returns a [`CoreError`] when a read fails, or when the reads take longer
+/// than the ledger's `admission_timeout`.
 pub(crate) async fn spent_layer(
     limits: &Limits,
     ledger: &dyn UsageLedger,
 ) -> Result<Option<&'static str>, CoreError> {
-    for (name, limit) in [("scope", &limits.scope), ("user", &limits.user)] {
-        if let Some(l) = limit
-            && ledger.period_total(&l.key).await? >= l.max_usd_micros
-        {
-            return Ok(Some(name));
+    let limit = ledger.admission_timeout();
+    let done = within(limit, async {
+        for (name, cap) in [("scope", &limits.scope), ("user", &limits.user)] {
+            if let Some(l) = cap
+                && ledger.period_total(&l.key).await? >= l.max_usd_micros
+            {
+                return Ok(Some(name));
+            }
         }
-    }
-    Ok(None)
+        Ok(None)
+    })
+    .await;
+    done.unwrap_or_else(|| {
+        let waited = limit.as_millis();
+        Err(CoreError::Store(format!(
+            "usage ledger did not answer within {waited} ms"
+        )))
+    })
 }
 
 /// Holds `amount` under the scope and user caps of `limits` on `ledger`,
@@ -1157,6 +1173,21 @@ mod tests {
             !TURNS.lock().unwrap().contains_key(&id),
             "a timed-out admission kept the ledger's lock"
         );
+    }
+
+    #[tokio::test]
+    async fn a_zero_amount_hold_on_a_hung_ledger_times_out() {
+        let ledger = HungLedger;
+        let held = tokio::time::timeout(
+            Duration::from_secs(5),
+            hold_room(&capped("goal:hung0", 150), 0, &ledger),
+        )
+        .await
+        .expect("a zero-amount hold waited on a hung ledger without end");
+        match held {
+            Err(CoreError::Store(m)) => assert!(m.contains("within 50 ms"), "{m}"),
+            other => panic!("a hung ledger read admitted a tool: {:?}", other.is_ok()),
+        }
     }
 
     #[test]
