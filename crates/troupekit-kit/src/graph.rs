@@ -28,7 +28,8 @@ use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::secret::Secret;
 use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper, check_lease_ms};
 use troupekit_graph::{
-    Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo, Workflow,
+    ChildStep, Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
+    Workflow,
 };
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 use troupekit_trace::{Trace, TraceSpec};
@@ -1215,7 +1216,34 @@ impl BuiltGraph {
     pub async fn answer(&self, run_id: RunId, node: &str, value: Value) -> Result<Value, KitError> {
         self.traced(
             Some(run_id),
-            self.answer_untraced(run_id, node, value),
+            self.answer_untraced(run_id, None, node, value),
+            |_| run_id,
+        )
+        .await
+    }
+
+    /// Answers human node `node` of the child run reached by `path` in
+    /// paused run `run_id`, as [`answer`](Self::answer) does, for the case
+    /// where two child runs wait at the same node id. Take `path` and
+    /// `node` from the [`HumanAsk`](troupekit_graph::HumanAsk) of the
+    /// run's `pending_human`; an empty `path` is the run's own node.
+    ///
+    /// # Errors
+    ///
+    /// Returns the graph error when no branch waits at `node` on `path`
+    /// (an answer is never routed to another path), the answer does not
+    /// fit the node, or the run is finished; and `Config` for a run
+    /// `resume` cannot load.
+    pub async fn answer_at(
+        &self,
+        run_id: RunId,
+        path: &[ChildStep],
+        node: &str,
+        value: Value,
+    ) -> Result<Value, KitError> {
+        self.traced(
+            Some(run_id),
+            self.answer_untraced(run_id, Some(path.to_vec()), node, value),
             |_| run_id,
         )
         .await
@@ -1224,6 +1252,7 @@ impl BuiltGraph {
     async fn answer_untraced(
         &self,
         run_id: RunId,
+        path: Option<Vec<ChildStep>>,
         node: &str,
         value: Value,
     ) -> Result<Value, KitError> {
@@ -1236,7 +1265,10 @@ impl BuiltGraph {
             lessor
                 .with_lease(run_id, move |keeper| async move {
                     let mut run = graph.load(run_id).await?;
-                    run.resume(&node, value)?;
+                    match &path {
+                        Some(path) => run.resume_at(path, &node, value)?,
+                        None => run.resume(&node, value)?,
+                    }
                     graph.keep_held(&run, keeper.as_ref()).await?;
                     let io = graph.inner.io.kept(keeper.clone());
                     graph.finish(&io, &mut run, &stop, busy, keeper).await

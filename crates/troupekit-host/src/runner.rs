@@ -11,7 +11,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::join::join_all;
 use troupekit_core::store::{CheckpointStore, ForkLink, LeaseKeeper, check_lease_ms};
 use troupekit_graph::settle::{lost_text, settle_lost};
-use troupekit_graph::{GraphError, GraphIo, GraphOutcome, GraphRun, Stop};
+use troupekit_graph::{ChildStep, GraphError, GraphIo, GraphOutcome, GraphRun, Stop};
 use troupekit_trace::{Trace, TraceSink, Tracer, trace_span};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
@@ -566,6 +566,33 @@ impl Runner {
         self.held(run_id, async {
             let mut run = self.load(run_id).await?;
             run.resume(node, answer)?;
+            Ok((Some(run), ()))
+        })
+        .await
+    }
+
+    /// Answers human node `node` of the child run reached by `path` in
+    /// `run_id`, as [`resume`](Self::resume) does, for the case where two
+    /// child runs wait at the same node id. Take `path` and `node` from the
+    /// [`HumanAsk`](troupekit_graph::HumanAsk) of the loaded run's
+    /// `pending_human`; an empty `path` is the run's own node.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Resume` when no branch waits at `node` on `path` (an answer
+    /// is never routed to another path), the answer does not fit, or the
+    /// run is finished; `Conflict` when the run moved meanwhile; `Busy`
+    /// while a worker steps it; or `NoCheckpoint` for an unknown run.
+    pub async fn resume_at(
+        &self,
+        run_id: RunId,
+        path: &[ChildStep],
+        node: &str,
+        answer: Value,
+    ) -> Result<(), HostError> {
+        self.held(run_id, async {
+            let mut run = self.load(run_id).await?;
+            run.resume_at(path, node, answer)?;
             Ok((Some(run), ()))
         })
         .await
