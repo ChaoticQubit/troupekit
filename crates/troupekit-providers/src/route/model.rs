@@ -363,30 +363,6 @@ pub struct RoutedModel {
     id: String,
 }
 
-fn max_price(prices: impl Iterator<Item = Price>) -> Price {
-    let mut out = Price::FREE;
-    for p in prices {
-        let lc = p.long_context;
-        let input = lc.map_or(0, |l| l.input_usd_micros_per_mtok);
-        let output = lc.map_or(0, |l| l.output_usd_micros_per_mtok);
-        out.input_usd_micros_per_mtok = out
-            .input_usd_micros_per_mtok
-            .max(p.input_usd_micros_per_mtok)
-            .max(input);
-        out.output_usd_micros_per_mtok = out
-            .output_usd_micros_per_mtok
-            .max(p.output_usd_micros_per_mtok)
-            .max(output);
-        out.search_usd_micros = out.search_usd_micros.max(p.search_usd_micros);
-        out.verified = out.verified && p.verified;
-    }
-    assert!(
-        out.long_context.is_none(),
-        "a view price folds long-context rates in"
-    );
-    out
-}
-
 fn estimate_prompt_tokens(req: &CompletionRequest) -> u64 {
     let bytes = req.system.as_ref().map_or(0, String::len)
         + serde_json::to_string(&req.messages).map_or(0, |s| s.len())
@@ -506,13 +482,14 @@ impl RoutedModel {
         out
     }
 
-    /// Returns the highest price among the targets this view can reach:
+    /// Returns the highest price among the targets this view can reach, per
+    /// rate, cache writes and long-context tiers included:
     /// on-device only when private, only targets serving the tier when one
     /// is set.
     ///
     /// Budgets charge it, so they never under-count.
     pub fn price(&self) -> Price {
-        max_price(self.reachable().map(|b| b.price))
+        Price::ceiling(self.reachable().map(|b| b.price))
     }
 
     /// The bound targets this view can plan: on-device only when private,

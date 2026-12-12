@@ -3507,3 +3507,82 @@ fn a_remote_price_billing_cannot_bound_is_refused_at_build() {
         .unwrap_err();
     assert!(matches!(err, RouteError::Bind { .. }), "{err}");
 }
+
+fn cache_priced(price: Price, write: u64, permille: Option<u64>) -> Price {
+    Price {
+        cache_write_usd_micros_per_mtok: Some(
+            troupekit_providers::CacheWritePrice::new(write, permille).unwrap(),
+        ),
+        ..price
+    }
+}
+
+#[test]
+fn a_route_view_prices_every_usage_at_least_as_high_as_each_target() {
+    use troupekit_providers::catalog::LongContextPrice;
+    let sol = cache_priced(price(5_000_000, 30_000_000), 6_250_000, Some(2500));
+    let tiered = Price {
+        long_context: Some(LongContextPrice {
+            above_input_tokens: 200_000,
+            input_usd_micros_per_mtok: 4_000_000,
+            output_usd_micros_per_mtok: 45_000_000,
+            cache_read_usd_micros_per_mtok: Some(1_000_000),
+            cache_write_usd_micros_per_mtok: Some(5_000_000),
+        }),
+        cache_read_usd_micros_per_mtok: Some(500_000),
+        ..cache_priced(price(3_000_000, 15_000_000), 3_750_000, Some(1000))
+    };
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, sol)
+        .remote("cloud", cloud, tiered)
+        .build()
+        .unwrap();
+    let view = model.price();
+    let shapes = |input: u64| {
+        [
+            Usage {
+                input_tokens: input,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+            Usage {
+                input_tokens: input,
+                cache_write_tokens: input,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+            Usage {
+                input_tokens: input,
+                cache_write_tokens: input,
+                cache_write_1h_tokens: input,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+            Usage {
+                input_tokens: input,
+                cache_read_tokens: input / 2,
+                cache_write_tokens: input / 2,
+                cache_write_1h_tokens: input / 4,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+        ]
+    };
+    for input in [0, 1_000, 200_000, 200_001, 300_000, 1_000_000] {
+        for usage in shapes(input) {
+            for target in [sol, tiered] {
+                assert!(
+                    view.cost_usd_micros(&usage) >= target.cost_usd_micros(&usage),
+                    "{usage:?}"
+                );
+                assert!(
+                    view.worst_case_cost_usd_micros(&usage)
+                        >= target.worst_case_cost_usd_micros(&usage),
+                    "{usage:?}"
+                );
+            }
+        }
+    }
+}
