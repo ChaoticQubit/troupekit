@@ -2297,6 +2297,44 @@ async fn a_ledger_without_record_once_counts_a_landed_bill_twice() {
     assert_eq!(ledger, 2 * run);
 }
 
+/// The in-memory ledger keeps a record-once op for 30 days, so a repeat
+/// within them counts once, and forgets it after, so a long-lived ledger
+/// does not grow without bound; ops taken later outlive earlier ones.
+#[tokio::test]
+async fn the_in_memory_ledger_forgets_a_record_once_op_after_30_days() {
+    const DAY_MS: i64 = 24 * 3_600_000;
+    let clock = Arc::new(troupekit_core::clock::FixedClock::new(1_700_000_000_000));
+    let ledger = InMemoryLedger::with_clock(clock.clone());
+    let spend = Usage {
+        cost_usd_micros: 10,
+        ..Default::default()
+    };
+    ledger.record_once("user:1", spend, "old").await.unwrap();
+    clock.advance(10 * DAY_MS);
+    ledger.record_once("user:1", spend, "young").await.unwrap();
+    clock.advance(20 * DAY_MS - 1);
+    ledger.record_once("user:1", spend, "old").await.unwrap();
+    ledger.record_once("user:1", spend, "young").await.unwrap();
+    assert_eq!(
+        ledger.usage("user:1").cost_usd_micros,
+        20,
+        "an op younger than 30 days counted again"
+    );
+    clock.advance(2);
+    ledger.record_once("user:1", spend, "young").await.unwrap();
+    assert_eq!(
+        ledger.usage("user:1").cost_usd_micros,
+        20,
+        "an op 20 days old was forgotten"
+    );
+    ledger.record_once("user:1", spend, "old").await.unwrap();
+    assert_eq!(
+        ledger.usage("user:1").cost_usd_micros,
+        30,
+        "an op older than 30 days was kept for ever"
+    );
+}
+
 /// A tool hands back debt with no hold and no op, and the only record lands
 /// and then errs, so the run retries it. The entry takes an op of its own,
 /// so a ledger that dedupes by op counts it once.

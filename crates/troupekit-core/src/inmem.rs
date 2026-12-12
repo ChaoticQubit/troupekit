@@ -343,22 +343,51 @@ impl VectorStore for InMemVectors {
     }
 }
 
+/// Default blob size cap in bytes, the same as the durable stores' default.
+pub const BLOB_BYTES_MAX_DEFAULT: u64 = 64 * 1024 * 1024;
+
 /// In-memory [`BlobStore`] for tests and examples.
 ///
 /// Holds every blob's bytes in a map keyed by path; `get` of an unknown
-/// path returns [`CoreError::NotFound`].
-#[derive(Default)]
-pub struct InMemBlobs(Mutex<HashMap<String, Vec<u8>>>);
+/// path returns [`CoreError::NotFound`]. `put` of a blob above the cap
+/// returns [`CoreError::TooLarge`], like the SQLite and Postgres stores.
+pub struct InMemBlobs {
+    blobs: Mutex<HashMap<String, Vec<u8>>>,
+    max: u64,
+}
+
+impl Default for InMemBlobs {
+    fn default() -> Self {
+        Self::with_max(BLOB_BYTES_MAX_DEFAULT)
+    }
+}
+
+impl InMemBlobs {
+    /// Store that refuses blobs above `max` bytes. Input: the cap in bytes.
+    pub fn with_max(max: u64) -> Self {
+        Self {
+            blobs: Mutex::default(),
+            max,
+        }
+    }
+}
 
 #[async_trait]
 impl BlobStore for InMemBlobs {
     async fn put(&self, path: &str, bytes: Vec<u8>) -> Result<(), CoreError> {
-        self.0.lock().await.insert(path.to_string(), bytes);
+        let max = self.max;
+        if bytes.len() as u64 > max {
+            return Err(CoreError::TooLarge(format!(
+                "blob is {} bytes, above max_blob_bytes {max}",
+                bytes.len()
+            )));
+        }
+        self.blobs.lock().await.insert(path.to_string(), bytes);
         Ok(())
     }
 
     async fn get(&self, path: &str) -> Result<Vec<u8>, CoreError> {
-        self.0
+        self.blobs
             .lock()
             .await
             .get(path)
