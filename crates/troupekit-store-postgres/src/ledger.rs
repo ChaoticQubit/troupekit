@@ -313,13 +313,26 @@ impl PgStore {
 
     /// Adds `usage` under each of the distinct `keys` and ends the hold
     /// `id` in one transaction, so no reader sees the cost both recorded
-    /// and held. The hold's row is kept, ended, as `release_hold` keeps
-    /// it; its rows for `keys` go, so a later `record_held` of the same id
-    /// and key adds nothing, and a retried settle of a kept hold adds nothing
-    /// for a key already taken off it. An unknown or expired id still records. An error records
-    /// nothing and keeps the hold until it expires. It locks the key totals,
-    /// then the hold row, then deletes the key rows, the order of `record_held`
-    /// and of the expired-hold sweep, so none of them waits in a cycle.
+    /// and held. The hold's row is kept, ended, as `release_hold` keeps it.
+    ///
+    /// Each key the hold held is recorded once, however often the call is
+    /// retried: settling takes the key's row off the hold, so a retry, or a
+    /// later `record_held` of the same id and key, finds the row gone and adds
+    /// nothing. `keys` must be among the hold's keys. A key a kept hold never
+    /// had looks the same as one already taken, since taken rows are deleted,
+    /// so it records nothing. An unknown, expired-and-swept or out-of-range id
+    /// has no row to compare with and records under every key in `keys`.
+    ///
+    /// It locks the key totals, then the hold row, then deletes the key rows,
+    /// the order of `record_held` and of the expired-hold sweep, so none of
+    /// them waits in a cycle.
+    ///
+    /// # Errors
+    ///
+    /// Returns a store error when the pool, a connection or a statement
+    /// fails, when a token or cost count does not fit an `i64`, or when a total
+    /// would pass `i64::MAX`. Nothing is recorded and the hold stays until it
+    /// expires.
     pub async fn settle_hold(&self, id: u64, keys: &[&str], usage: Usage) -> Result<(), CoreError> {
         let s = self.schema();
         let keys = lock_order(keys.iter().copied());
