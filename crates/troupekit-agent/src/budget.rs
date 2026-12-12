@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
@@ -135,7 +136,10 @@ pub struct InMemoryLedger {
     totals: Mutex<HashMap<String, Usage>>,
     ops: Mutex<Ops>,
     clock: Arc<dyn Clock>,
+    id: u64,
 }
+
+static NEXT_LEDGER_ID: AtomicU64 = AtomicU64::new(0);
 
 impl Default for InMemoryLedger {
     fn default() -> Self {
@@ -156,6 +160,7 @@ impl InMemoryLedger {
             totals: Mutex::default(),
             ops: Mutex::default(),
             clock,
+            id: NEXT_LEDGER_ID.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -184,6 +189,10 @@ fn add_total(name: &str, total: u64, more: u64) -> Result<u64, CoreError> {
 
 #[async_trait]
 impl UsageLedger for InMemoryLedger {
+    fn instance_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         Ok(self.usage(key).cost_usd_micros)
     }
@@ -435,10 +444,18 @@ impl Drop for Reservation {
     }
 }
 
-/// Returns the table identity of `ledger`: its address, stable while any
-/// run holds it.
+/// Returns the table identity of `ledger`: its `instance_id` counted down
+/// from `usize::MAX`, which no address reaches, else its address, stable
+/// while any run holds it.
 fn ledger_id(ledger: &dyn UsageLedger) -> usize {
-    std::ptr::from_ref(ledger).cast::<()>() as usize
+    match ledger.instance_id() {
+        Some(n) => {
+            let n = usize::try_from(n).expect("a ledger id fits a usize");
+            assert!(n < usize::MAX / 2, "a ledger id stays clear of addresses");
+            usize::MAX - n
+        }
+        None => std::ptr::from_ref(ledger).cast::<()>() as usize,
+    }
 }
 
 /// Returns the sum of the in-flight reservations on `key` of the ledger
@@ -1151,6 +1168,30 @@ mod tests {
             check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
             Some("scope_held")
         );
+    }
+
+    #[tokio::test]
+    async fn a_panic_kept_hold_never_shows_on_a_later_ledger_at_its_address() {
+        let limits = capped("goal:reuse", 150);
+        let first = Box::new(InMemoryLedger::default());
+        let held = admit(&limits, &PRICE, 0, 100, &*first)
+            .await
+            .unwrap()
+            .unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = held;
+            panic!("the step panicked after the paid call");
+        }));
+        assert!(unwound.is_err());
+        let first_id = ledger_id(&*first);
+        drop(first);
+        let mut seen = std::collections::BTreeSet::from([first_id]);
+        for _ in 0..64 {
+            let next = Box::new(InMemoryLedger::default());
+            let id = ledger_id(&*next);
+            assert!(seen.insert(id), "a ledger id is never reused");
+            assert_eq!(reserved(id, "goal:reuse"), 0);
+        }
     }
 
     #[tokio::test]

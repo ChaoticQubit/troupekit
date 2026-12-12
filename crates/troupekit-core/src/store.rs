@@ -689,6 +689,16 @@ pub trait UsageLedger: Send + Sync {
     /// Returns an error when the backend fails.
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
 
+    /// Returns an id no other ledger value of this process ever had, or
+    /// `None`.
+    ///
+    /// A host that keeps in-process holds past a ledger's life, as a panic
+    /// does, keys them by this id; with `None` it falls back to the ledger's
+    /// address, which a later ledger can reuse. Defaults to `None`.
+    fn instance_id(&self) -> Option<u64> {
+        None
+    }
+
     /// Returns how long one capped admission may wait on this ledger.
     ///
     /// The wait covers its turn behind other admissions on the ledger plus
