@@ -55,12 +55,50 @@ struct Shared {
     passive: PassiveProbe,
     device: Option<DeviceState>,
     ledger: Arc<dyn UsageLedger>,
+    pool: Arc<Pool>,
+    clock: Arc<dyn Clock>,
+}
+
+/// What every route on one ledger shares in this process: spend parked and
+/// not yet written, the in-flight reservations of a ledger without holds
+/// per day key, and the locks that order admissions and writes. One ledger
+/// is one pool, so routes with one policy name admit against one cap.
+#[derive(Default)]
+struct Pool {
     unrecorded: Mutex<Parked>,
-    reserved: Mutex<u64>,
+    reserved: Mutex<HashMap<String, u64>>,
     admit: tokio::sync::Mutex<()>,
     ledger_io: Arc<tokio::sync::Mutex<()>>,
     drain_waiting: AtomicBool,
-    clock: Arc<dyn Clock>,
+}
+
+/// The table identity of a ledger: its own `instance_id`, or its address
+/// when it has none. The two never share a space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LedgerKey {
+    Instance(u64),
+    Addr(usize),
+}
+
+static POOLS: Mutex<Option<HashMap<LedgerKey, std::sync::Weak<Pool>>>> = Mutex::new(None);
+
+/// Returns the pool of `ledger`, shared by every route built on it. A pool
+/// lives while a route holds it, and so does the ledger it is keyed by, so
+/// an address is never reused under a live pool; dead entries are dropped.
+fn pool_of(ledger: &Arc<dyn UsageLedger>) -> Arc<Pool> {
+    let key = match ledger.instance_id() {
+        Some(n) => LedgerKey::Instance(n),
+        None => LedgerKey::Addr(Arc::as_ptr(ledger).cast::<()>() as usize),
+    };
+    let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
+    let pools = pools.get_or_insert_with(HashMap::new);
+    pools.retain(|_, pool| pool.strong_count() > 0);
+    if let Some(pool) = pools.get(&key).and_then(std::sync::Weak::upgrade) {
+        return pool;
+    }
+    let pool = Arc::new(Pool::default());
+    pools.insert(key, Arc::downgrade(&pool));
+    pool
 }
 
 /// Spend parked and not yet written. `loose` sums per day key the spend
@@ -113,6 +151,7 @@ impl Parked {
 struct Reservation<'a> {
     shared: &'a Shared,
     amount: u64,
+    slot: String,
     ledger_hold: Option<(u64, String)>,
 }
 
@@ -164,16 +203,26 @@ impl Drop for Reservation<'_> {
                 }
             });
         }
+        if self.amount == 0 {
+            return;
+        }
         let mut reserved = self
             .shared
+            .pool
             .reserved
             .lock()
             .unwrap_or_else(|p| p.into_inner());
+        let held = reserved.get_mut(&self.slot);
         assert!(
-            *reserved >= self.amount,
+            held.as_ref().is_some_and(|held| **held >= self.amount),
             "a release never exceeds the reservations"
         );
-        *reserved -= self.amount;
+        if let Some(held) = held {
+            *held -= self.amount;
+            if *held == 0 {
+                reserved.remove(&self.slot);
+            }
+        }
     }
 }
 
@@ -243,8 +292,9 @@ impl RoutedModelBuilder {
     ///
     /// Default: in memory, lost on restart. A failed read counts as the cap
     /// reached; a failed write is kept in memory, counted and retried. Calls
-    /// in flight and unwritten spend are seen only by this model and its
-    /// views, so the cap is soft across models or processes sharing a ledger.
+    /// in flight and unwritten spend are shared by every model in this
+    /// process built on the same ledger; across processes only a ledger that
+    /// keeps holds sees them, so the cap is soft there.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -296,6 +346,9 @@ impl RoutedModelBuilder {
         );
         let passive = PassiveProbe::new(self.policy.network()).with_clock(self.clock.clone());
         let id = format!("route/{}", self.policy.name());
+        let ledger = self
+            .ledger
+            .unwrap_or_else(|| Arc::new(DayLedger::default()));
         let shared = Shared {
             targets: self.bound.iter().map(|b| b.target.clone()).collect(),
             policy: self.policy,
@@ -303,14 +356,8 @@ impl RoutedModelBuilder {
             app_probe: self.app_probe,
             passive,
             device: self.device,
-            ledger: self
-                .ledger
-                .unwrap_or_else(|| Arc::new(DayLedger::default())),
-            unrecorded: Mutex::new(Parked::default()),
-            reserved: Mutex::new(0),
-            admit: tokio::sync::Mutex::new(()),
-            ledger_io: Arc::new(tokio::sync::Mutex::new(())),
-            drain_waiting: AtomicBool::new(false),
+            pool: pool_of(&ledger),
+            ledger,
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -531,6 +578,7 @@ impl RoutedModel {
     async fn ledger_today(&self) -> (Option<u64>, String, tokio::sync::OwnedMutexGuard<()>) {
         let parked = !self
             .shared
+            .pool
             .unrecorded
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -538,7 +586,7 @@ impl RoutedModel {
         if parked {
             self.flush().await;
         }
-        let io = Arc::clone(&self.shared.ledger_io).lock_owned().await;
+        let io = Arc::clone(&self.shared.pool.ledger_io).lock_owned().await;
         let ledger = &self.shared.ledger;
         let key = self.day_key();
         let spent = ledger.period_total(&key).await.ok();
@@ -553,6 +601,7 @@ impl RoutedModel {
     fn unrecorded(&self, key: &str) -> Usage {
         let owed = self
             .shared
+            .pool
             .unrecorded
             .lock()
             .unwrap_or_else(|p| p.into_inner());
@@ -570,6 +619,7 @@ impl RoutedModel {
         let free = {
             let mut owed = self
                 .shared
+                .pool
                 .unrecorded
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
@@ -585,7 +635,7 @@ impl RoutedModel {
             owed.check();
             cost == 0 && !parked
         };
-        let _admit = self.shared.admit.lock().await;
+        let _admit = self.shared.pool.admit.lock().await;
         let Some((id, _)) = hold else {
             self.flush().await;
             drop(held);
@@ -594,7 +644,7 @@ impl RoutedModel {
         let shared = Arc::clone(&self.shared);
         let scope = troupekit_trace::current();
         let write = tokio::spawn(async move {
-            let io = Arc::clone(&shared.ledger_io).lock_owned().await;
+            let io = Arc::clone(&shared.pool.ledger_io).lock_owned().await;
             let parked = write_parked(&shared);
             match scope {
                 Some(scope) => scope.in_scope(parked).await,
@@ -619,10 +669,10 @@ impl RoutedModel {
     /// holds the lock it returns at once and leaves one task waiting for
     /// the lock to write, so parked spend never waits for another request.
     async fn flush(&self) {
-        let lock = Arc::clone(&self.shared.ledger_io);
+        let lock = Arc::clone(&self.shared.pool.ledger_io);
         let held = lock.clone().try_lock_owned().ok();
         let waits = held.is_none();
-        if waits && self.shared.drain_waiting.swap(true, Ordering::SeqCst) {
+        if waits && self.shared.pool.drain_waiting.swap(true, Ordering::SeqCst) {
             return;
         }
         let shared = Arc::clone(&self.shared);
@@ -632,7 +682,7 @@ impl RoutedModel {
                 Some(busy) => busy,
                 None => {
                     let busy = lock.lock_owned().await;
-                    shared.drain_waiting.store(false, Ordering::SeqCst);
+                    shared.pool.drain_waiting.store(false, Ordering::SeqCst);
                     busy
                 }
             };
@@ -678,7 +728,11 @@ fn trace_unwritten(usage: Usage) {
 /// hold is released; loose spend with `record` per key. Output: none.
 async fn write_parked(shared: &Shared) {
     let (loose, held): ParkedSnapshot = {
-        let owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+        let owed = shared
+            .pool
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let loose = owed.loose.iter().map(|(k, u)| (k.clone(), *u)).collect();
         (loose, owed.held.clone())
     };
@@ -688,7 +742,11 @@ async fn write_parked(shared: &Shared) {
             continue;
         }
         {
-            let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+            let mut owed = shared
+                .pool
+                .unrecorded
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
             let before = owed.held.len();
             owed.held.retain(|(at, _, _)| *at != id);
             assert_eq!(
@@ -705,7 +763,11 @@ async fn write_parked(shared: &Shared) {
             trace_unwritten(usage);
             continue;
         }
-        let mut owed = shared.unrecorded.lock().unwrap_or_else(|p| p.into_inner());
+        let mut owed = shared
+            .pool
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
         let entry = owed
             .loose
             .get_mut(&key)
@@ -760,12 +822,13 @@ impl RoutedModel {
         );
         let shared = &self.shared;
         let mut amount = 0;
+        let mut slot = String::new();
         let mut ledger_hold = None;
         if let (false, Some(cap)) = (
             b.target.is_on_device(),
             shared.policy.budget().cloud_usd_micros_per_day(),
         ) {
-            let _admit = shared.admit.lock().await;
+            let _admit = shared.pool.admit.lock().await;
             let (spent, key, _io) = self.ledger_today().await;
             let extra = b.model.extra_calls(req);
             let worst = worst_usage(req, extra);
@@ -786,7 +849,14 @@ impl RoutedModel {
                 .worst_case_cost_usd_micros(&worst)
                 .saturating_add(fees)
                 .min(cap);
-            let local = *shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
+            let local = shared
+                .pool
+                .reserved
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&key)
+                .copied()
+                .unwrap_or(0);
             if spent.saturating_add(local) >= cap {
                 return Err(held_cap());
             }
@@ -810,16 +880,22 @@ impl RoutedModel {
                     let Ok(stored) = shared.ledger.held(&key).await else {
                         return Err(unread_cap());
                     };
-                    let mut reserved = shared.reserved.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut table = shared
+                        .pool
+                        .reserved
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner());
+                    let reserved = table.get(&key).copied().unwrap_or(0);
                     let spent = written.saturating_add(self.unrecorded(&key).cost_usd_micros);
                     if spent >= cap {
                         return Err(over_cap());
                     }
-                    if spent.saturating_add(stored).saturating_add(*reserved) >= cap {
+                    if spent.saturating_add(stored).saturating_add(reserved) >= cap {
                         return Err(held_cap());
                     }
                     amount = worst;
-                    *reserved = reserved.saturating_add(amount);
+                    table.insert(key.clone(), reserved.saturating_add(amount));
+                    slot = key;
                 }
             }
         }
@@ -829,6 +905,7 @@ impl RoutedModel {
         Ok(Reservation {
             shared,
             amount,
+            slot,
             ledger_hold,
         })
     }

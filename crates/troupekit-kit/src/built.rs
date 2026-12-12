@@ -559,7 +559,8 @@ impl BuiltAgent {
 
     /// Returns the ledger the agent's route records cloud spend in: its own
     /// ledger, else the durable one its storage opened, else its run ledger.
-    /// A team's members share it, so its reservations are one table.
+    /// A team's members share it, and routes built on one ledger share one
+    /// table of reservations and unwritten spend in this process.
     pub(crate) fn route_ledger(&self) -> &Arc<dyn UsageLedger> {
         &self.inner.route_ledger
     }

@@ -3621,3 +3621,59 @@ async fn a_metered_route_reserves_the_free_local_target_after_a_counted_failure(
         "the reply bills more tries than the meter reserved"
     );
 }
+
+#[derive(Default)]
+struct SharedPlainLedger(Mutex<u64>);
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SharedPlainLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.0.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        *self.0.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn two_routes_on_one_ledger_share_one_cloud_cap() {
+    let ledger: Arc<dyn troupekit_core::store::UsageLedger> =
+        Arc::new(SharedPlainLedger::default());
+    let gate_a = Arc::new(Gated::default());
+    let gate_b = Arc::new(Gated::default());
+    let costly = price(0, 100_000_000_000);
+    let build = |cloud: Arc<Gated>| {
+        let (local, _) = scripted("local", vec![Step::Reply(0)]);
+        RoutedModel::builder(pair_policy(""))
+            .on_device("local", local, Price::FREE)
+            .remote("cloud", cloud, costly)
+            .ledger(ledger.clone())
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .build()
+            .unwrap()
+    };
+    let leader = build(gate_a.clone());
+    let member = build(gate_b.clone());
+    let r0 = req();
+    let first = leader.complete(&r0);
+    let second = async {
+        gate_a.entered.notified().await;
+        let r = req();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), member.complete(&r))
+            .await
+            .expect("second call finished")
+            .unwrap();
+        gate_a.release.notify_one();
+        out
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    assert_eq!(
+        text(&second),
+        "local",
+        "a route sharing the ledger reserved the cap the first route holds"
+    );
+    assert_eq!(gate_b.calls.load(Ordering::SeqCst), 0);
+}
