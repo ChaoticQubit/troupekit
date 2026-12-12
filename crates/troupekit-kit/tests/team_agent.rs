@@ -1320,3 +1320,51 @@ async fn cancelling_the_leader_stops_its_member_run() {
         calls.load(Ordering::SeqCst)
     );
 }
+
+#[tokio::test]
+async fn dropping_a_team_run_stops_the_member_it_delegated_to() {
+    use crate::common::AddArgs;
+    let member_calls = Arc::new(AtomicUsize::new(0));
+    let seen = member_calls.clone();
+    let napper: Arc<dyn Model> = Arc::new(FnModel::new("fake/m", move |req| {
+        seen.fetch_add(1, Ordering::SeqCst);
+        let ran = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if ran {
+            return text_reply("late answer", 10);
+        }
+        Ok(CompletionResponse {
+            message: Message::new(
+                Role::Assistant,
+                vec![ContentPart::ToolCall {
+                    id: "n1".into(),
+                    name: "nap".into(),
+                    arguments: json!({"a": 1, "b": 2}),
+                }],
+            )
+            .unwrap(),
+            usage: Usage::default(),
+            stop: StopReason::ToolUse,
+        })
+    }));
+    let nap = troupekit::tool("nap", "Naps", |_x: AddArgs| async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        0
+    });
+    let built = team_agent("manager", delegate_then_answer())
+        .members([team_agent("tech", napper).tool(nap)], TeamMode::Coordinate)
+        .build()
+        .await
+        .unwrap();
+    let ran = tokio::time::timeout(Duration::from_millis(100), built.run("Fix my network")).await;
+    assert!(ran.is_err(), "the run is still in the member's nap");
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert_eq!(
+        member_calls.load(Ordering::SeqCst),
+        1,
+        "the member made a model call after the run was dropped"
+    );
+}
