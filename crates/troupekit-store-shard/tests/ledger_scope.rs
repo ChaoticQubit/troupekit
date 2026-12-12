@@ -12,7 +12,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
 use troupekit_core::message::{Message, Role};
-use troupekit_core::store::{CheckpointStore, Hold, JobQueue};
+use troupekit_core::store::{CheckpointStore, Hold, JobQueue, JobState};
 use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{GraphIo, GraphRun, SimpleGraphIo, Workflow};
 use troupekit_host::{InMemQueue, Runner, TickOptions};
@@ -41,16 +41,17 @@ struct Env {
     ledger: Arc<SqliteStore>,
     io: Arc<dyn GraphIo>,
     clock: Arc<FixedClock>,
+    acme_queue: Arc<InMemQueue>,
     _dir: tempfile::TempDir,
 }
 
-fn shard(name: &str, clock: &Arc<FixedClock>) -> Shard {
+fn shard(name: &str, queue: Arc<InMemQueue>) -> Shard {
     Shard::from_parts(
         name,
         Arc::new(InMemCheckpoints::with_history()),
         Arc::new(InMemMemory::default()),
         Arc::new(InMemBlobs::default()),
-        Arc::new(InMemQueue::new(clock.clone())),
+        queue,
     )
 }
 
@@ -91,16 +92,19 @@ async fn env(tool_cost: u64) -> Env {
             .tenant("globex", "globex-db")
             .strict(),
     );
+    let queue = || Arc::new(InMemQueue::new(clock.clone()));
+    let acme_queue = queue();
     let parts = vec![
-        shard("main", &clock),
-        shard("acme-db", &clock),
-        shard("globex-db", &clock),
+        shard("main", queue()),
+        shard("acme-db", acme_queue.clone()),
+        shard("globex-db", queue()),
     ];
     Env {
         sharded: Sharded::open(parts, router).await.unwrap(),
         ledger,
         io,
         clock,
+        acme_queue,
         _dir: dir,
     }
 }
@@ -700,4 +704,96 @@ async fn h1_an_honest_owed_run_settles_through_the_tenant_ledger() {
     assert_eq!(env.ledger.held("acme:day").await.unwrap(), 0);
     assert_eq!(env.ledger.held("acme:user-1").await.unwrap(), 0);
     assert_eq!(env.ledger.period_total("acme:day").await.unwrap(), 300_000);
+}
+
+const LEASE_MS: i64 = 300_000;
+
+fn widen(state: &mut serde_json::Value) {
+    state["limits"]["user"]["max_usd_micros"] = json!(1_000_000_000u64);
+}
+
+async fn abandon_claims(env: &Env, claims: u32) {
+    for _ in 0..claims {
+        let leases = env.acme_queue.claim_due(1, LEASE_MS).await.unwrap();
+        assert_eq!(leases.len(), 1);
+        env.clock.advance(LEASE_MS + 1);
+    }
+}
+
+fn counting_io(env: &Env, calls: &Arc<std::sync::atomic::AtomicUsize>) -> Arc<dyn GraphIo> {
+    let calls = calls.clone();
+    let model = Arc::new(FnModel::new("fake/m", move |_| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        text_reply(r#"{"steps": ["warm up", "run"]}"#, 10)
+    }));
+    let mut agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    agent.ledger = env.ledger.clone();
+    agent.clock = env.clock.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("planner.toml".to_string(), PERSONA.to_string())],
+    ))]);
+    Arc::new(SimpleGraphIo::new(Arc::new(agent), personas))
+}
+
+fn bare_runner(env: &Env, io: Arc<dyn GraphIo>) -> Runner {
+    Runner::new(
+        Arc::new(env.sharded.clone()),
+        Arc::new(env.sharded.clone()),
+        io,
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c1_a_job_past_its_claim_limit_fails_though_the_ledger_lookup_errors() {
+    let env = env(0).await;
+    let id = submit(&env, PLAN_ONLY, goal(), |_| {}).await;
+    abandon_claims(&env, 5).await;
+    let runner = bare_runner(&env, env.io.clone())
+        .ledger_for(|_| async { Err(CoreError::Store("provider down".into())) });
+    runner.tick(TickOptions::default()).await.unwrap();
+    assert!(
+        matches!(env.acme_queue.job(id), Some(JobState::Failed { .. })),
+        "{:?}",
+        env.acme_queue.job(id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c2_a_job_below_its_claim_limit_still_retries_when_the_ledger_lookup_errors() {
+    let env = env(0).await;
+    let id = submit(&env, PLAN_ONLY, goal(), |_| {}).await;
+    abandon_claims(&env, 2).await;
+    let runner = bare_runner(&env, env.io.clone())
+        .ledger_for(|_| async { Err(CoreError::Store("provider down".into())) });
+    runner.tick(TickOptions::default()).await.unwrap();
+    assert!(
+        matches!(env.acme_queue.job(id), Some(JobState::Pending { .. })),
+        "{:?}",
+        env.acme_queue.job(id)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c3_a_lease_lost_during_the_ledger_lookup_stops_the_step() {
+    let env = env(0).await;
+    submit(&env, PLAN_ONLY, goal(), widen).await;
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let thief = env.acme_queue.clone();
+    let clock = env.clock.clone();
+    let ledger: Arc<dyn UsageLedger> = env.ledger.clone();
+    let runner = bare_runner(&env, counting_io(&env, &calls)).ledger_for(move |_| {
+        let thief = thief.clone();
+        let clock = clock.clone();
+        let ledger = ledger.clone();
+        async move {
+            clock.advance(LEASE_MS + 1);
+            let stolen = thief.claim_due(1, LEASE_MS).await.unwrap();
+            assert_eq!(stolen.len(), 1);
+            Ok(ledger)
+        }
+    });
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(report.lost, 1, "{report:?}");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

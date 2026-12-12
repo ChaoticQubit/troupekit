@@ -533,13 +533,6 @@ impl Runner {
                 return Err(e.into());
             }
         };
-        if let Err(e) = self.apply_limits(&mut run).await {
-            return Err(self.store_failed(lease, e).await);
-        }
-        let io = match self.job_io(lease.run_id).await {
-            Ok(io) => io,
-            Err(e) => return Err(self.store_failed(lease, e).await),
-        };
         let before = run.steps();
         let owed = run.owes();
         let claims_max = if owed {
@@ -560,6 +553,16 @@ impl Runner {
             };
             self.fail_job(lease, &error, CLAIM_CAP_FIXED_TEXT).await?;
             return Err(CoreError::Store(error).into());
+        }
+        if let Err(e) = self.apply_limits(&mut run).await {
+            return Err(self.store_failed(lease, e).await);
+        }
+        let io = match self.job_io(lease.run_id).await {
+            Ok(io) => io,
+            Err(e) => return Err(self.store_failed(lease, e).await),
+        };
+        if keeper.check().await.is_err() {
+            return Ok(Processed::Lost);
         }
         let stepped = if run.over_time() {
             let limit_ms = run
