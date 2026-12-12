@@ -484,21 +484,26 @@ impl AgentTool {
 
     /// Records what member `run` still owes after the hand-over: debt under
     /// its own ledger keys, which its caller never records. Tries
-    /// `OWN_SETTLE_TRIES` times and saves the run, so a stored member keeps
-    /// what is left. Returns `outcome`, or `Failed` naming the unrecorded
-    /// amount when the debt remains, so it is never dropped silently.
+    /// `OWN_SETTLE_TRIES` times and saves the run after each try, so every
+    /// save is the next step and a stored member keeps what is left; a save
+    /// that fails ends the settle as `Failed` naming the reason. Returns
+    /// `outcome`, or `Failed` naming the unrecorded amount when the debt
+    /// remains, so it is never dropped silently.
     async fn settle_own(&self, run: &mut AgentRun, outcome: StepOutcome) -> StepOutcome {
         let mut tries = 0;
         while run.owes() && tries < OWN_SETTLE_TRIES {
             tries += 1;
-            if run.settle_owed(self.io.as_ref()).await.is_ok() {
+            let settled = run.settle_owed(self.io.as_ref()).await;
+            if let Some(store) = &self.settings.store
+                && let Err(e) = store.save(run.checkpoint()).await
+            {
+                return StepOutcome::Failed(format!(
+                    "member checkpoint after a debt settle try: {e}"
+                ));
+            }
+            if settled.is_ok() {
                 break;
             }
-        }
-        if tries > 0
-            && let Some(store) = &self.settings.store
-        {
-            let _ = store.save(run.checkpoint()).await;
         }
         if !run.owes() {
             return outcome;

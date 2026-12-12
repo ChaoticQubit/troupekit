@@ -2469,3 +2469,54 @@ async fn a_member_that_cannot_record_its_own_key_debt_fails_naming_it() {
         out.content
     );
 }
+
+/// A member whose ledger refuses its step record and its first settle try
+/// settles on the second try. Each save of the member is the next step, so
+/// the stored member carries no debt and a later restore records nothing.
+#[tokio::test]
+async fn a_member_saved_after_a_retried_settle_carries_no_debt() {
+    let ledger = Arc::new(FailsFirst {
+        inner: InMemoryLedger::default(),
+        fail: 3,
+        seen: AtomicUsize::new(0),
+    });
+    let model = FakeModel::new(vec![text("member answer")]);
+    let mut member_io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    member_io.ledger = ledger.clone();
+    let store = Arc::new(troupekit_core::inmem::InMemCheckpoints::default());
+    let tool = AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        helper(),
+        Arc::new(member_io),
+        DelegateSettings::default()
+            .with_limits(goal())
+            .with_store(store.clone()),
+    )
+    .unwrap();
+    let ctx = ToolContext::for_call(troupekit_core::ids::RunId::new(), 3, 0);
+    let out = Tool::call(&tool, json!({"task": "Go"}), &ctx)
+        .await
+        .unwrap();
+    let spent = out.usage.cost_usd_micros;
+    assert!(spent > 0);
+    assert_eq!(ledger.inner.usage("goal:1").cost_usd_micros, spent);
+    let body: serde_json::Value = serde_json::from_str(&out.content).unwrap();
+    let id = body["member_run_id"].as_str().unwrap().parse().unwrap();
+    let cp = troupekit_core::store::CheckpointStore::latest(store.as_ref(), id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !AgentRun::from_checkpoint(&cp).unwrap().owes(),
+        "the stored member keeps debt the ledger already took"
+    );
+    Tool::call(&tool, json!({"task": "Go"}), &ctx)
+        .await
+        .unwrap();
+    assert_eq!(
+        ledger.inner.usage("goal:1").cost_usd_micros,
+        spent,
+        "a restore recorded the debt again"
+    );
+}
