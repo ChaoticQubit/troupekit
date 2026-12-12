@@ -1213,6 +1213,78 @@ async fn a_settled_hold_is_not_recorded_again_by_record_held() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn settle_hold_records_nothing_for_a_key_the_hold_never_had() {
+    let Some(url) = url("settle_hold_records_nothing_for_a_key_the_hold_never_had") else {
+        return;
+    };
+    let store = fresh(&url).await;
+    let id = store.try_hold(&[("user", 100)], 10).await.unwrap().unwrap();
+    store
+        .settle_hold(id, &["user", "scope"], cost(4))
+        .await
+        .unwrap();
+    assert_eq!(store.period_total("user").await.unwrap(), 4);
+    assert_eq!(store.period_total("scope").await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_settles_of_one_hold_race_and_count_it_once() {
+    let Some(url) = url("two_settles_of_one_hold_race_and_count_it_once") else {
+        return;
+    };
+    let schema = fresh_schema();
+    let one = builder(&url, &schema).open().await.unwrap();
+    let two = builder(&url, &schema).open().await.unwrap();
+    for round in 0..20u64 {
+        let (sa, sb) = (format!("a{round}"), format!("b{round}"));
+        let (a, b) = (sa.as_str(), sb.as_str());
+        let keys = [a, b];
+        let id = one
+            .try_hold(&[(a, 1_000_000), (b, 1_000_000)], 3)
+            .await
+            .unwrap()
+            .unwrap();
+        let (r1, r2) = tokio::join!(
+            one.settle_hold(id, &keys, cost(5)),
+            two.settle_hold(id, &keys, cost(5)),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(one.period_total(a).await.unwrap(), 5, "round {round}");
+        assert_eq!(one.period_total(b).await.unwrap(), 5, "round {round}");
+        assert_eq!(one.held_total(a).await.unwrap(), 0, "round {round}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_settle_racing_record_held_on_one_hold_counts_it_once() {
+    let Some(url) = url("a_settle_racing_record_held_on_one_hold_counts_it_once") else {
+        return;
+    };
+    let schema = fresh_schema();
+    let one = builder(&url, &schema).open().await.unwrap();
+    let two = builder(&url, &schema).open().await.unwrap();
+    for round in 0..20u64 {
+        let (sa, sb) = (format!("a{round}"), format!("b{round}"));
+        let (a, b) = (sa.as_str(), sb.as_str());
+        let keys = [a, b];
+        let id = one
+            .try_hold(&[(a, 1_000_000), (b, 1_000_000)], 3)
+            .await
+            .unwrap()
+            .unwrap();
+        let (r1, r2) = tokio::join!(
+            one.settle_hold(id, &keys, cost(5)),
+            two.record_held(a, cost(5), id),
+        );
+        r1.unwrap();
+        r2.unwrap();
+        assert_eq!(one.period_total(a).await.unwrap(), 5, "round {round}");
+        assert_eq!(one.period_total(b).await.unwrap(), 5, "round {round}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_debt_hold_expires_once_its_last_key_is_recorded() {
     let Some(url) = url("a_debt_hold_expires_once_its_last_key_is_recorded") else {
         return;
