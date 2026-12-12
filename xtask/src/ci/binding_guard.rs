@@ -197,31 +197,218 @@ fn every_builder_is_wrapped(
     Ok(())
 }
 
-/// The job's `timeout-minutes`, read from its header. Input: the workflow, the
-/// job and the job after it. Output: the minutes, or why the job has none.
+/// The job's `timeout-minutes`. Input: the workflow, the job and the job after
+/// it. Output: the minutes, or why the job has no single job-level key.
 fn job_timeout(workflow: &str, name: &str, next: &str) -> Result<u32, String> {
-    header(job_block(workflow, name, next))
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("timeout-minutes: "))
-        .and_then(|m| m.trim().parse::<u32>().ok())
-        .ok_or_else(|| format!("the {name} job must set timeout-minutes"))
+    block_timeout(job_block(workflow, name, next), name)
 }
 
-/// Pins a helper's spend hold to its job. Input: the helper text, the line that
-/// declares its minutes (up to the `=`), the line that turns them into the
-/// hold, and the job's timeout. Output: an error when the declared minutes are
-/// below the timeout or the hold is not those minutes in milliseconds.
+/// The one `timeout-minutes` at the job's own key indent. Input: the job block,
+/// header line first, and its name. Output: the minutes; a missing key, two
+/// job-level keys, or any other `timeout-minutes` line deeper in the job (an
+/// `env` value or a step) is refused, so a decoy cannot stand for the key.
+fn block_timeout(block: &str, name: &str) -> Result<u32, String> {
+    let mut lines = block.lines().skip(1).filter(|l| !l.trim().is_empty());
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let key_indent = lines
+        .by_ref()
+        .find(|l| !l.trim_start().starts_with('#'))
+        .map(indent)
+        .ok_or_else(|| format!("the {name} job is empty"))?;
+    let mut found: Vec<&str> = Vec::new();
+    for line in block.lines().skip(1) {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with("timeout-minutes") {
+            continue;
+        }
+        if indent(line) != key_indent {
+            return Err(format!(
+                "the {name} job has a `timeout-minutes` below its own keys: `{}`",
+                line.trim()
+            ));
+        }
+        found.push(trimmed);
+    }
+    let [only] = found.as_slice() else {
+        return Err(format!(
+            "the {name} job must set timeout-minutes exactly once at its own indent, found {}",
+            found.len()
+        ));
+    };
+    only.strip_prefix("timeout-minutes:")
+        .map(|m| m.split('#').next().unwrap_or("").trim())
+        .and_then(|m| m.parse::<u32>().ok())
+        .ok_or_else(|| format!("the {name} job timeout-minutes is not a number"))
+}
+
+#[derive(Clone, Copy)]
+enum Lang {
+    Python,
+    Kotlin,
+    Swift,
+}
+
+impl Lang {
+    fn extension(self) -> &'static str {
+        match self {
+            Lang::Python => ".py",
+            Lang::Kotlin => ".kt",
+            Lang::Swift => ".swift",
+        }
+    }
+
+    fn ledger_call(self) -> &'static str {
+        match self {
+            Lang::Python => "spend_ledger",
+            Lang::Kotlin | Lang::Swift => "spendLedger",
+        }
+    }
+}
+
+/// Blanks the comments and the docstrings of `src`, keeping every other byte
+/// and every newline, so a decoy declaration or call in either is not code.
+/// Input: the source and its language. Output: the code, or why the source does
+/// not lex (an unterminated comment or string).
+fn code_only(src: &str, lang: Lang) -> Result<String, String> {
+    let bytes = src.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let blank = |out: &mut Vec<u8>, from: usize, to: usize| {
+        out.extend(
+            bytes[from..to]
+                .iter()
+                .map(|&b| if b == b'\n' { b'\n' } else { b' ' }),
+        );
+    };
+    let mut i = 0;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        let triple = |q: &[u8]| rest.starts_with(q);
+        let line_comment = match lang {
+            Lang::Python => rest[0] == b'#',
+            _ => triple(b"//"),
+        };
+        if line_comment {
+            let end = rest
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |n| i + n);
+            blank(&mut out, i, end);
+            i = end;
+        } else if !matches!(lang, Lang::Python) && triple(b"/*") {
+            let mut depth = 0;
+            let mut j = i;
+            loop {
+                if bytes[j..].starts_with(b"/*") {
+                    depth += 1;
+                    j += 2;
+                } else if bytes[j..].starts_with(b"*/") {
+                    depth -= 1;
+                    j += 2;
+                    if depth == 0 {
+                        break;
+                    }
+                } else {
+                    j += 1;
+                }
+                if j >= bytes.len() {
+                    return Err("an unterminated block comment".to_string());
+                }
+            }
+            blank(&mut out, i, j);
+            i = j;
+        } else if triple(b"\"\"\"") || (matches!(lang, Lang::Python) && triple(b"'''")) {
+            let q = &rest[..3];
+            let mut j = i + 3;
+            while !bytes[j..].starts_with(q) {
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+                if j >= bytes.len() {
+                    return Err("an unterminated triple-quoted string".to_string());
+                }
+            }
+            blank(&mut out, i, j + 3);
+            i = j + 3;
+        } else if rest[0] == b'"' || (rest[0] == b'\'' && !matches!(lang, Lang::Swift)) {
+            let q = rest[0];
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j] != q && bytes[j] != b'\n' {
+                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            }
+            let end = (j + 1).min(bytes.len());
+            out.extend_from_slice(&bytes[i..end]);
+            i = end;
+        } else {
+            out.push(rest[0]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|e| e.to_string())
+}
+
+fn tree_code(files: &Files, lang: Lang) -> Result<String, String> {
+    let mut parts = Vec::new();
+    for (path, bytes) in files {
+        if path.ends_with(lang.extension()) {
+            parts.push(code_only(&String::from_utf8_lossy(bytes), lang)?);
+        }
+    }
+    Ok(parts.join("\n"))
+}
+
+fn ident_count(code: &str, name: &str) -> usize {
+    let word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    let bytes = code.as_bytes();
+    code.match_indices(name)
+        .filter(|(at, _)| {
+            let before = *at == 0 || !word(bytes[at - 1]);
+            let after = bytes.get(at + name.len()).is_none_or(|&b| !word(b));
+            before && after
+        })
+        .count()
+}
+
+fn declared_name(decl: &str) -> &str {
+    decl.split([':', '='])
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .last()
+        .unwrap_or("")
+}
+
+/// The one place `needle` starts in `code`, and the code from it on. A second
+/// start is refused: a later definition could replace the checked one.
+fn section<'a>(code: &'a str, needle: &str) -> Result<&'a str, String> {
+    let mut at = code.match_indices(needle);
+    match (at.next(), at.next()) {
+        (Some((i, _)), None) => Ok(&code[i..]),
+        (None, _) => Err(format!("no `{needle}`")),
+        _ => Err(format!("`{needle}` is defined more than once")),
+    }
+}
+
+/// Pins a helper's spend hold to its job. Input: the helper code, the tree's
+/// code, the line that declares its minutes (up to the `=`), the line that
+/// turns them into the hold, and the job's timeout. Output: an error when the
+/// minutes and the hold are not each declared once at column 0 and used once,
+/// when the declared minutes are below the timeout, or when the hold is not
+/// those minutes in milliseconds.
 fn hold_pinned(
     name: &str,
-    text: &str,
+    code: &str,
+    tree: &str,
     minutes_decl: &str,
     hold_decl: &str,
     job_minutes: u32,
 ) -> Result<(), String> {
-    let line = text
-        .lines()
-        .find(|l| l.trim_start().starts_with(minutes_decl))
+    let mut decls = code.lines().filter(|l| l.starts_with(minutes_decl));
+    let line = decls
+        .next()
         .ok_or_else(|| format!("{name} declares no job timeout for its spend hold"))?;
+    if decls.next().is_some() || ident_count(tree, declared_name(minutes_decl)) != 2 {
+        return Err(format!(
+            "the {name} job timeout minutes must be declared once and used once, by the hold"
+        ));
+    }
     let minutes: u32 = line
         .rsplit('=')
         .next()
@@ -235,28 +422,57 @@ fn hold_pinned(
             "the {name} spend hold is {minutes} minutes but its e2e job runs up to {job_minutes}"
         ));
     }
-    if !text.lines().any(|l| l.trim() == hold_decl) {
+    if code.lines().filter(|l| l.trim_end() == hold_decl).count() != 1 {
         return Err(format!(
-            "the {name} hold must be `{hold_decl}`: its minutes in milliseconds"
+            "the {name} hold must be `{hold_decl}` once at column 0: its minutes in milliseconds"
+        ));
+    }
+    if ident_count(tree, declared_name(hold_decl)) != 2 {
+        return Err(format!(
+            "the {name} hold must be declared once and used once, by the ledger call"
         ));
     }
     Ok(())
 }
 
+/// The helper's code and the tree's code with the hold checked, and the ledger
+/// call counted once. Output: the helper's code.
+fn checked_helper(
+    name: &str,
+    files: &Files,
+    path: &str,
+    lang: Lang,
+    decls: (&str, &str),
+    job_minutes: u32,
+) -> Result<String, String> {
+    let code = code_only(file(files, path), lang)?;
+    let tree = tree_code(files, lang)?;
+    hold_pinned(name, &code, &tree, decls.0, decls.1, job_minutes)?;
+    if ident_count(&tree, lang.ledger_call()) != 1 {
+        return Err(format!(
+            "the {name} helper must call the ledger exactly once"
+        ));
+    }
+    Ok(code)
+}
+
 fn python_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
-    let text = file(files, "test_real_model.py");
-    hold_pinned(
+    let text = &checked_helper(
         "python",
-        text,
-        "E2E_JOB_TIMEOUT_MINUTES =",
-        "LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000",
+        files,
+        "test_real_model.py",
+        Lang::Python,
+        (
+            "E2E_JOB_TIMEOUT_MINUTES =",
+            "LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000",
+        ),
         job_minutes,
     )?;
     let cap = harness_cap();
     if !text.contains(&format!("LEDGER_CAP_USD_MICROS = {}", group(cap, '_'))) {
         return Err(format!("the python ledger cap is not the e2e cap of {cap}"));
     }
-    let body = &text[text.find("def capped(").ok_or("no `capped` helper")?..];
+    let body = section(text, "def capped(")?;
     in_order(
         body,
         &[
@@ -270,9 +486,7 @@ fn python_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
             "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS, hold_ms=LEDGER_HOLD_MS)",
         ],
     )?;
-    let identity = &text[text
-        .find("def github_identity_error(")
-        .ok_or("no identity check")?..];
+    let identity = section(text, "def github_identity_error(")?;
     in_order(
         identity,
         &[
@@ -298,19 +512,22 @@ fn python_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
 }
 
 fn kotlin_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
-    let text = file(files, "kotlin/dev/troupekit/real/RealSupport.kt");
-    hold_pinned(
+    let text = &checked_helper(
         "kotlin",
-        text,
-        "private const val E2E_JOB_TIMEOUT_MINUTES =",
-        "internal const val LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000uL",
+        files,
+        "kotlin/dev/troupekit/real/RealSupport.kt",
+        Lang::Kotlin,
+        (
+            "private const val E2E_JOB_TIMEOUT_MINUTES =",
+            "internal const val LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000uL",
+        ),
         job_minutes,
     )?;
     let cap = harness_cap();
     if !text.contains(&format!("LEDGER_CAP_USD_MICROS = {}uL", group(cap, '_'))) {
         return Err(format!("the kotlin ledger cap is not the e2e cap of {cap}"));
     }
-    let body = &text[text.find("fun capped(").ok_or("no `capped` helper")?..];
+    let body = section(text, "fun capped(")?;
     in_order(
         body,
         &[
@@ -324,9 +541,7 @@ fn kotlin_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
             "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)",
         ],
     )?;
-    let identity = &text[text
-        .find("fun githubIdentityError(")
-        .ok_or("no identity check")?..];
+    let identity = section(text, "fun githubIdentityError(")?;
     in_order(
         identity,
         &[
@@ -400,12 +615,15 @@ fn with_replaced(files: &Files, path: &str, from: &str, to: &str) -> Files {
 }
 
 fn swift_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
-    let text = file(files, "RealSupport.swift");
-    hold_pinned(
+    let text = &checked_helper(
         "swift",
-        text,
-        "let swiftJobTimeoutMinutes: UInt64 =",
-        "let swiftSpendHoldMs: UInt64 = swiftJobTimeoutMinutes * 60_000",
+        files,
+        "RealSupport.swift",
+        Lang::Swift,
+        (
+            "let swiftJobTimeoutMinutes: UInt64 =",
+            "let swiftSpendHoldMs: UInt64 = swiftJobTimeoutMinutes * 60_000",
+        ),
         job_minutes,
     )?;
     let line = text
@@ -426,7 +644,7 @@ fn swift_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
             "swift caps its ledger at {cap} but the e2e job reserves {bound}"
         ));
     }
-    let body = &text[text.find("func capped(").ok_or("no `capped` helper")?..];
+    let body = section(text, "func capped(")?;
     in_order(
         body,
         &[
@@ -437,9 +655,7 @@ fn swift_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
             "builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros, holdMs: swiftSpendHoldMs)",
         ],
     )?;
-    let identity = &text[text
-        .find("func swiftRunIdentity(")
-        .ok_or("no run identity")?..];
+    let identity = section(text, "func swiftRunIdentity(")?;
     in_order(
         identity,
         &[
@@ -577,11 +793,7 @@ fn ledger_is_job_local(e2e: &str) -> Result<(), String> {
     if !header(e2e).contains("\n    runs-on: ubuntu-latest\n") {
         return Err("the e2e job must run on a fresh hosted runner: ubuntu-latest".into());
     }
-    let minutes = header(e2e)
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("timeout-minutes: "))
-        .and_then(|m| m.trim().parse::<u32>().ok())
-        .ok_or("the e2e job must set timeout-minutes")?;
+    let minutes = block_timeout(e2e, "e2e")?;
     if minutes > 360 {
         return Err(
             "the e2e job must time out within 6 hours, far under the 30 day hold sweep".into(),
@@ -1169,4 +1381,243 @@ fn a_symlink_in_a_tree_is_refused_whatever_it_points_at() {
     let via_root = dir.path().join("rootlink");
     std::os::unix::fs::symlink(&root, &via_root).unwrap();
     assert!(read_tree_at(&via_root).is_err(), "a root that is a link");
+}
+
+const JOB_KEY: &str = "    environment: e2e\n    timeout-minutes: 120\n";
+const E2E_ENV_FIRST: &str = "      E2E_REQUIRE: anthropic,gguf,ollama,strace\n";
+
+#[test]
+fn a_decoy_or_missing_job_timeout_is_refused() {
+    assert!(WORKFLOW.contains(JOB_KEY));
+    assert_eq!(WORKFLOW.matches(E2E_ENV_FIRST).count(), 1);
+    assert_eq!(job_timeout(WORKFLOW, "e2e", "swift"), Ok(120));
+    let decoy = format!("      timeout-minutes: 120\n{E2E_ENV_FIRST}");
+    let no_key = WORKFLOW.replacen(JOB_KEY, "    environment: e2e\n", 1);
+    let raised = WORKFLOW.replacen(
+        JOB_KEY,
+        "    environment: e2e\n    timeout-minutes: 300\n",
+        1,
+    );
+    let step_decoy = WORKFLOW.replacen(
+        "      - name: strace for the private egress row",
+        "      - name: late\n        timeout-minutes: 120\n      - name: strace for the private egress row",
+        1,
+    );
+    let twice = WORKFLOW.replacen(JOB_KEY, &format!("{JOB_KEY}    timeout-minutes: 30\n"), 1);
+    for (what, workflow) in [
+        ("a dropped job key", no_key.clone()),
+        (
+            "a dropped job key with a decoy under env",
+            no_key.replacen(E2E_ENV_FIRST, &decoy, 1),
+        ),
+        (
+            "a raised job key with a decoy under env",
+            raised.replacen(E2E_ENV_FIRST, &decoy, 1),
+        ),
+        ("a decoy in a step", step_decoy),
+        ("two job-level keys", twice),
+    ] {
+        assert!(job_timeout(&workflow, "e2e", "swift").is_err(), "{what}");
+        assert!(identity_workflow(&workflow).is_err(), "{what}");
+    }
+    assert_eq!(job_timeout(&raised, "e2e", "swift"), Ok(300));
+}
+
+type Edit = (&'static str, &'static str, &'static str, String);
+
+fn refused(
+    what: &str,
+    tree: &Files,
+    minutes: u32,
+    check: fn(&Files, u32) -> Result<(), String>,
+    edits: &[Edit],
+) {
+    for (label, path, from, to) in edits {
+        let edited = with_replaced(tree, path, from, to);
+        assert!(check(&edited, minutes).is_err(), "{what}: {label}");
+    }
+}
+
+#[test]
+fn the_python_helper_refuses_decoy_holds_and_calls() {
+    let tree = read_tree(PYTHON_DIR);
+    let minutes = job_timeout(WORKFLOW, "e2e", "swift").unwrap();
+    let minutes_decl = "E2E_JOB_TIMEOUT_MINUTES = 120";
+    let hold = "LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000";
+    let call = "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS, hold_ms=LEDGER_HOLD_MS)";
+    let weak = "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS, hold_ms=1)";
+    let edits: Vec<Edit> = vec![
+        (
+            "a second hold assignment",
+            PY_FILE,
+            hold,
+            format!("{hold}\nLEDGER_HOLD_MS = 1"),
+        ),
+        (
+            "a second minutes assignment",
+            PY_FILE,
+            minutes_decl,
+            format!("{minutes_decl}\nE2E_JOB_TIMEOUT_MINUTES = 1"),
+        ),
+        (
+            "a hold decoy in a comment",
+            PY_FILE,
+            hold,
+            format!("# {hold}\nLEDGER_HOLD_MS = 1"),
+        ),
+        (
+            "a hold decoy in a docstring",
+            PY_FILE,
+            hold,
+            format!("\"\"\"\n{hold}\n\"\"\"\nLEDGER_HOLD_MS = 1"),
+        ),
+        (
+            "a local shadow of the hold",
+            PY_FILE,
+            "return builder.spend_ledger(",
+            "LEDGER_HOLD_MS = 1\n    return builder.spend_ledger(".to_string(),
+        ),
+        (
+            "a commented call and a real call with hold 1",
+            PY_FILE,
+            call,
+            format!("# {call}\n    {weak}"),
+        ),
+        (
+            "a docstring call and a real call with hold 1",
+            PY_FILE,
+            call,
+            format!("\"\"\"{call}\"\"\"\n    {weak}"),
+        ),
+        (
+            "two ledger calls",
+            PY_FILE,
+            call,
+            format!("{call}\n    {weak}"),
+        ),
+    ];
+    refused("python", &tree, minutes, python_helper, &edits);
+}
+
+#[test]
+fn the_kotlin_helper_refuses_decoy_holds_and_calls() {
+    let tree = read_tree(KOTLIN_DIR);
+    let minutes = job_timeout(WORKFLOW, "e2e", "swift").unwrap();
+    let minutes_decl = "private const val E2E_JOB_TIMEOUT_MINUTES = 120uL";
+    let hold = "internal const val LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000uL";
+    let call = "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)";
+    let weak = "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS, 1uL)";
+    let edits: Vec<Edit> = vec![
+        (
+            "a second hold assignment",
+            KT_FILE,
+            hold,
+            format!("{hold}\ninternal const val LEDGER_HOLD_MS = 1uL"),
+        ),
+        (
+            "a second minutes assignment",
+            KT_FILE,
+            minutes_decl,
+            format!("{minutes_decl}\nprivate const val E2E_JOB_TIMEOUT_MINUTES = 1uL"),
+        ),
+        (
+            "a hold decoy in a line comment",
+            KT_FILE,
+            hold,
+            format!("// {hold}\ninternal const val LEDGER_HOLD_MS = 1uL"),
+        ),
+        (
+            "a hold decoy in a block comment",
+            KT_FILE,
+            hold,
+            format!("/*\n{hold}\n*/\ninternal const val LEDGER_HOLD_MS = 1uL"),
+        ),
+        (
+            "a local shadow of the hold",
+            KT_FILE,
+            "return builder.spendLedger(",
+            "val LEDGER_HOLD_MS = 1uL\n    return builder.spendLedger(".to_string(),
+        ),
+        (
+            "a commented call and a real call with hold 1",
+            KT_FILE,
+            call,
+            format!("// {call}\n    {weak}"),
+        ),
+        (
+            "a block-commented call and a real call with hold 1",
+            KT_FILE,
+            call,
+            format!("/* {call} */\n    {weak}"),
+        ),
+        (
+            "two ledger calls",
+            KT_FILE,
+            call,
+            format!("{call}\n    {weak}"),
+        ),
+    ];
+    refused("kotlin", &tree, minutes, kotlin_helper, &edits);
+}
+
+#[test]
+fn the_swift_helper_refuses_decoy_holds_and_calls() {
+    let tree = read_tree(SWIFT_DIR);
+    let minutes = job_timeout(WORKFLOW, "swift", "mobile").unwrap();
+    let file = "RealSupport.swift";
+    let minutes_decl = "let swiftJobTimeoutMinutes: UInt64 = 60";
+    let hold = "let swiftSpendHoldMs: UInt64 = swiftJobTimeoutMinutes * 60_000";
+    let call = "builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros, holdMs: swiftSpendHoldMs)";
+    let weak = "builder.spendLedger(path: path, key: swiftSpendKey, maxUsdMicros: swiftSpendCapMicros, holdMs: 1)";
+    let edits: Vec<Edit> = vec![
+        (
+            "a second hold assignment",
+            file,
+            hold,
+            format!("{hold}\nlet swiftSpendHoldMs: UInt64 = 1"),
+        ),
+        (
+            "a second minutes assignment",
+            file,
+            minutes_decl,
+            format!("{minutes_decl}\nlet swiftJobTimeoutMinutes: UInt64 = 1"),
+        ),
+        (
+            "a hold decoy in a line comment",
+            file,
+            hold,
+            format!("// {hold}\nlet swiftSpendHoldMs: UInt64 = 1"),
+        ),
+        (
+            "a hold decoy in a block comment",
+            file,
+            hold,
+            format!("/*\n{hold}\n*/\nlet swiftSpendHoldMs: UInt64 = 1"),
+        ),
+        (
+            "a local shadow of the hold",
+            file,
+            "return builder.spendLedger(",
+            "let swiftSpendHoldMs: UInt64 = 1\n    return builder.spendLedger(".to_string(),
+        ),
+        (
+            "a commented call and a real call with hold 1",
+            file,
+            call,
+            format!("// {call}\n    return {weak}"),
+        ),
+        (
+            "a block-commented call and a real call with hold 1",
+            file,
+            call,
+            format!("/* {call} */\n    return {weak}"),
+        ),
+        (
+            "two ledger calls",
+            file,
+            call,
+            format!("{call}\n    return {weak}"),
+        ),
+    ];
+    refused("swift", &tree, minutes, swift_helper, &edits);
 }
