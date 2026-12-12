@@ -1126,3 +1126,36 @@ async fn work_survives_a_job_whose_step_panics() {
         .expect("the worker stops on shutdown")
         .unwrap();
 }
+
+#[tokio::test]
+async fn a_panicking_step_leaves_its_held_bound_counted_against_the_cap() {
+    use troupekit_agent::budget::reserved_in_process;
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let (tools, _) = saving_tools(false);
+    let s = common::stack_with_ledger(exploding_model(), tools, ledger.clone());
+    let limits = || troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let runner = s.runner();
+    let mut ids = Vec::new();
+    for goal in ["explode", "fine"] {
+        let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+        let input = [("goal".to_string(), json!(goal))].into_iter().collect();
+        let run = troupekit_graph::GraphRun::new(wf, input, limits(), s.io.as_ref())
+            .await
+            .unwrap();
+        runner.enqueue(&run).await.unwrap();
+        ids.push(run.run_id());
+    }
+    runner.tick(TickOptions::default()).await.unwrap();
+    assert!(matches!(s.queue.job(ids[0]), Some(JobState::Failed { .. })));
+    assert_eq!(s.queue.job(ids[1]), Some(JobState::Done));
+    assert!(
+        reserved_in_process(ledger.as_ref(), "user-1") > 0,
+        "the panicked step's bound stays counted"
+    );
+}

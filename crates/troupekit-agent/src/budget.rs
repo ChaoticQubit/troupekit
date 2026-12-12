@@ -407,7 +407,19 @@ impl HandedRoom {
 impl Drop for Reservation {
     /// Subtracts the amount from every key it holds and removes a key
     /// whose reservations reach zero.
+    ///
+    /// # Panics
+    ///
+    /// Never panics itself. While the thread unwinds from a panic, the
+    /// call this hold covered may have been paid and not yet recorded, and
+    /// the drop cannot record it, since a ledger records asynchronously. So
+    /// the drop keeps the hold, and every cap on its keys keeps counting the
+    /// full bound as spent, for the life of the process. A store hold is
+    /// unaffected: it lasts until the store expires it.
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
         let mut table = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
         for slot in &self.slots {
             let held = table.get_mut(slot).expect("a held slot is in the table");
@@ -1119,6 +1131,39 @@ mod tests {
             &ledger,
         ));
         assert!(admitted.unwrap().is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_reservation_dropped_in_a_panic_keeps_its_bound_counted() {
+        let ledger = InMemoryLedger::default();
+        let limits = capped("goal:panic", 150);
+        let held = admit(&limits, &PRICE, 0, 100, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = held;
+            panic!("the step panicked after the paid call");
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(reserved(ledger_id(&ledger), "goal:panic"), 100);
+        assert_eq!(
+            check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
+            Some("scope_held")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reservation_dropped_without_a_panic_still_releases() {
+        let ledger = InMemoryLedger::default();
+        let limits = capped("goal:calm", 150);
+        let held = admit(&limits, &PRICE, 0, 100, &ledger)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(reserved(ledger_id(&ledger), "goal:calm"), 100);
+        drop(held);
+        assert_eq!(reserved(ledger_id(&ledger), "goal:calm"), 0);
     }
 
     #[tokio::test]
