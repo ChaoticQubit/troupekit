@@ -1,11 +1,14 @@
 use crate::error::HostError;
+use crate::job_io::JobIo;
 use crate::queue::{JobQueue, JobState, Lease};
 use serde_json::Value;
 use std::collections::BTreeSet;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
-use troupekit_agent::Limits;
+use troupekit_agent::{Limits, UsageLedger};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::join::join_all;
@@ -191,6 +194,16 @@ impl Default for WorkOptions {
     }
 }
 
+type LedgerFor = Arc<
+    dyn Fn(RunId) -> Pin<Box<dyn Future<Output = Result<Arc<dyn UsageLedger>, CoreError>> + Send>>
+        + Send
+        + Sync,
+>;
+
+type LimitsFor = Arc<
+    dyn Fn(RunId) -> Pin<Box<dyn Future<Output = Result<Limits, CoreError>> + Send>> + Send + Sync,
+>;
+
 /// Runs graph runs from a job queue.
 ///
 /// Claims due jobs, loads each run's latest checkpoint, steps it once,
@@ -204,6 +217,8 @@ pub struct Runner {
     lease_ms: i64,
     trace_sink: Option<Arc<dyn TraceSink>>,
     trace_content: bool,
+    ledger_for: Option<LedgerFor>,
+    limits_for: Option<LimitsFor>,
 }
 
 impl Runner {
@@ -223,6 +238,8 @@ impl Runner {
             lease_ms: DEFAULT_LEASE_MS,
             trace_sink: None,
             trace_content: false,
+            ledger_for: None,
+            limits_for: None,
         }
     }
 
@@ -243,8 +260,74 @@ impl Runner {
         self
     }
 
-    async fn step(&self, run: &mut GraphRun) -> Result<GraphOutcome, GraphError> {
-        let io = self.io.as_ref();
+    /// Gives each job the ledger `f` returns for its run id, in place of the
+    /// io's ledger, on every path a job reaches the ledger: graph, agent and
+    /// tool nodes, delegated members and the settling of owed or lost spend.
+    ///
+    /// A worker shared by tenants that write their own checkpoints must give
+    /// each job its tenant's ledger, because the money fields of a checkpoint
+    /// (stored limits, owed entries, hold ids) name any key and hold on the
+    /// one shared ledger. Use one that refuses keys the job's tenant does not
+    /// own, such as `troupekit_store_shard::TenantLedger`;
+    /// `Sharded::tenant_ledgers` builds `f` from a sharded store. This keeps
+    /// every tenant's keys and holds out of other tenants' reach; it does not
+    /// bind a tenant that writes its own checkpoints to its own period cap,
+    /// because a run's owed spend and hold ids live in its checkpoint. When `f` fails with a store error the job is
+    /// retried; any other error fails the job without stepping it. Off by
+    /// default.
+    #[must_use]
+    pub fn ledger_for<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(RunId) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Arc<dyn UsageLedger>, CoreError>> + Send + 'static,
+    {
+        self.ledger_for = Some(Arc::new(move |id| Box::pin(f(id))));
+        self
+    }
+
+    /// Tightens each restored run with the `Limits` that `f` returns for its
+    /// run id, after the restore and before its first step or any settle.
+    ///
+    /// Tightening keeps the stricter of the stored and the host's layer, and
+    /// keeps a stored period layer (`scope`, `user`) that the host leaves
+    /// unset, so set every period key a tenant must not leave. Run caps
+    /// (`call`, `run`) live in the checkpoint, which a tenant that writes its
+    /// checkpoints can lower or lift, so only period caps on host-set keys
+    /// hold against such a tenant. A shared worker over tenant stores must
+    /// set these limits and give each job its tenant's ledger with
+    /// [`ledger_for`](Self::ledger_for), which refuses a stored key outside
+    /// the tenant's scope. When `f` fails with a store error the job is
+    /// retried; any other error fails the job. Off by default.
+    #[must_use]
+    pub fn limits_for<F, Fut>(mut self, f: F) -> Self
+    where
+        F: Fn(RunId) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Limits, CoreError>> + Send + 'static,
+    {
+        self.limits_for = Some(Arc::new(move |id| Box::pin(f(id))));
+        self
+    }
+
+    /// Returns the io job `run_id` steps on: the runner's io, or that io
+    /// with the ledger `ledger_for` returns for the run.
+    async fn job_io(&self, run_id: RunId) -> Result<Arc<dyn GraphIo>, CoreError> {
+        let Some(ledger_for) = &self.ledger_for else {
+            return Ok(self.io.clone());
+        };
+        let ledger = ledger_for(run_id).await?;
+        Ok(Arc::new(JobIo::new(self.io.clone(), ledger)))
+    }
+
+    /// Tightens `run` with the limits `limits_for` returns for it, if set.
+    async fn apply_limits(&self, run: &mut GraphRun) -> Result<(), CoreError> {
+        if let Some(limits_for) = &self.limits_for {
+            let limits = limits_for(run.run_id()).await?;
+            run.tighten(&limits);
+        }
+        Ok(())
+    }
+
+    async fn step(&self, run: &mut GraphRun, io: &dyn GraphIo) -> Result<GraphOutcome, GraphError> {
         let store = self.checkpoints.as_ref();
         let scope = troupekit_trace::current();
         let (Some(sink), Some(spec), None) = (&self.trace_sink, run.trace(), scope) else {
@@ -471,21 +554,33 @@ impl Runner {
             self.fail_job(lease, &error, CLAIM_CAP_FIXED_TEXT).await?;
             return Err(CoreError::Store(error).into());
         }
+        if let Err(e) = self.apply_limits(&mut run).await {
+            return Err(self.store_failed(lease, e).await);
+        }
+        let io = match self.job_io(lease.run_id).await {
+            Ok(io) => io,
+            Err(e) => return Err(self.store_failed(lease, e).await),
+        };
+        if keeper.check().await.is_err() {
+            return Ok(Processed::Lost);
+        }
         let stepped = if run.over_time() {
             let limit_ms = run
                 .time_limit_ms()
                 .expect("only a limited run is over time");
             let _finished = run.stop(Stop::TimeLimit { limit_ms });
-            self.step(&mut run).await
+            self.step(&mut run, io.as_ref()).await
         } else {
             let started = self.now();
-            let stepped = self.step(&mut run).await;
+            let stepped = self.step(&mut run, io.as_ref()).await;
             run.add_active_ms(u64::try_from(self.now() - started).unwrap_or(0));
             stepped
         };
         let outcome = match stepped {
             Ok(outcome) => outcome,
-            Err(GraphError::Store(CoreError::Conflict { .. })) => return self.lost(&run).await,
+            Err(GraphError::Store(CoreError::Conflict { .. })) => {
+                return self.lost(&run, io.as_ref()).await;
+            }
             Err(GraphError::Store(e)) => {
                 let owing = (owed && run.owes()).then_some(&run);
                 return Err(self
@@ -497,11 +592,11 @@ impl Runner {
         let moved = run.steps() != before;
         if moved {
             if keeper.check().await.is_err() {
-                return self.lost(&run).await;
+                return self.lost(&run, io.as_ref()).await;
             }
             match self.save_run(&run).await {
                 Ok(()) => {}
-                Err(CoreError::Conflict { .. }) => return self.lost(&run).await,
+                Err(CoreError::Conflict { .. }) => return self.lost(&run, io.as_ref()).await,
                 Err(e) => {
                     let owing = (owed && run.owes()).then_some(&run);
                     return Err(self
@@ -553,9 +648,9 @@ impl Runner {
     /// before its step was saved, as `settle_lost` does, leaving the job to
     /// that holder. Output: `Lost`, or the store error naming each entry the
     /// ledger did not record.
-    async fn lost(&self, run: &GraphRun) -> Result<Processed, HostError> {
+    async fn lost(&self, run: &GraphRun, io: &dyn GraphIo) -> Result<Processed, HostError> {
         let run_id = run.run_id();
-        let unsettled = settle_lost(run_id, self.io.agent().ledger(), run.owed_entries()).await;
+        let unsettled = settle_lost(run_id, io.agent().ledger(), run.owed_entries()).await;
         if unsettled.is_empty() {
             return Ok(Processed::Lost);
         }
