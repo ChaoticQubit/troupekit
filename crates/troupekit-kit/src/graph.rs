@@ -1392,6 +1392,7 @@ impl BuiltGraph {
         {
             self.keep_held(run, keeper).await.map_err(in_run)?;
         }
+        run.set_stop(cancel.stop());
         let cap =
             2 * u64::from(inner.workflow.max_steps) + u64::from(inner.workflow.max_retries) + 8;
         for _ in 0..cap {

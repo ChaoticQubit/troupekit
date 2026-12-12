@@ -22,7 +22,9 @@ use troupekit_core::ids::RunId;
 use troupekit_core::join::join_all;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId, check_record_op};
-use troupekit_tools::{HeldRoom, OwedEntry, ToolContext, ToolError, ToolRegistry, fence_untrusted};
+use troupekit_tools::{
+    HeldRoom, OwedEntry, StopFlag, ToolContext, ToolError, ToolRegistry, fence_untrusted,
+};
 use troupekit_trace::{Span, Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized graph run of a 0.1 workflow.
@@ -590,6 +592,20 @@ pub struct GraphRun {
     rooms: Rooms,
     #[serde(skip)]
     owed_guards: OwedGuards,
+    #[serde(skip)]
+    stop: GraphStop,
+}
+
+/// The stop flag a host gives a graph run, handed to its agent nodes, tool
+/// nodes and subflows. Kept in this process only, never saved; two runs
+/// compare equal whatever it holds.
+#[derive(Debug, Clone, Default)]
+struct GraphStop(StopFlag);
+
+impl PartialEq for GraphStop {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// In-process budget room a tool handed over with debt this run's ledger
@@ -799,6 +815,7 @@ impl GraphRun {
             owed_taken: Vec::new(),
             rooms: Rooms::default(),
             owed_guards: OwedGuards::default(),
+            stop: GraphStop::default(),
             caps_read: false,
             seq: 0,
             steps: 0,
@@ -1740,6 +1757,14 @@ impl GraphRun {
         self.branches[i].at = At::Left;
         self.queue();
         Ok(())
+    }
+
+    /// Gives the run the host's stop flag. Each agent node, tool node and
+    /// subflow carries it, so a member run an agent node delegates to stops
+    /// between its steps once the host sets it. The run never reads the flag
+    /// itself and never saves it.
+    pub fn set_stop(&mut self, stop: StopFlag) {
+        self.stop = GraphStop(stop);
     }
 
     /// Tightens the graph limits with `limits`, each layer the stricter of
@@ -3601,6 +3626,7 @@ impl GraphRun {
         let (wf, run_id, step) = (&self.workflow, self.run_id, self.steps);
         let state = merged.as_ref().unwrap_or(&self.state);
         let regs = &self.registries.0;
+        let stop = &self.stop.0;
         let untracked: &[String] = self.flow.as_ref().map_or(&[], |f| f.untracked());
         let print = (store.is_some() && self.steps == 1).then(|| self.flow_print());
         let print = print.as_ref();
@@ -3629,6 +3655,7 @@ impl GraphRun {
                     let node = wf.node(&b.node).expect("branches sit at workflow nodes");
                     let (work, finished) = match (&mut b.at, &node.kind) {
                         (At::Flow { run }, _) => {
+                            run.set_stop(stop.clone());
                             let out = match store {
                                 Some(store) => match Box::pin(run.step_with(io, Some(store))).await
                                 {
@@ -3647,6 +3674,7 @@ impl GraphRun {
                             (Work::Flow(out), finished)
                         }
                         (At::Agent { run, .. }, NodeKind::Agent { persona, .. }) => {
+                            run.set_stop(stop.clone());
                             let nio = NodeIo::new(em, &node.id, persona)
                                 .with_tools(regs.get(&node.id).map(|r| r.as_ref()));
                             let span = graph_step_span(&node.id, "agent", step);
@@ -3666,7 +3694,8 @@ impl GraphRun {
                                 .with_max_usd_micros(tool_cap)
                                 .with_max_run_usd_micros(run_cap)
                                 .with_ledger(ledger, ledger_keys.clone())
-                                .with_periods(periods.0.clone(), periods.1.clone());
+                                .with_periods(periods.0.clone(), periods.1.clone())
+                                .with_stop(stop.clone());
                             let span = graph_step_span(&node.id, "tool", step);
                             let target = ToolNode {
                                 node,
