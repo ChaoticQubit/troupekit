@@ -311,8 +311,8 @@ impl PgStore {
         tx.commit().await.map_err(pg)
     }
 
-    /// Adds `usage` under each of the distinct `keys` and ends the hold
-    /// `id` in one transaction, so no reader sees the cost both recorded
+    /// Adds `usage` under each of `keys` the hold `id` still holds and ends
+    /// the hold in one transaction, so no reader sees the cost both recorded
     /// and held. The hold's row is kept, ended, as `release_hold` keeps it.
     ///
     /// Each key the hold held is recorded once, however often the call is
