@@ -770,7 +770,7 @@ pub trait UsageLedger: Send + Sync {
     async fn release_within(
         &self,
         id: u64,
-        scope: &(dyn Fn(&str) -> bool + Send + Sync),
+        scope: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
     ) -> Result<bool, CoreError> {
         let _ = (id, scope);
         Err(CoreError::Store(
