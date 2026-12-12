@@ -1368,3 +1368,58 @@ async fn dropping_a_team_run_stops_the_member_it_delegated_to() {
         "the member made a model call after the run was dropped"
     );
 }
+
+struct SlowReply {
+    calls: Arc<AtomicUsize>,
+}
+
+#[async_trait::async_trait]
+impl Model for SlowReply {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(
+        &self,
+        _req: &troupekit_providers::CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        text_reply("slow answer", 10)
+    }
+
+    async fn stream(
+        &self,
+        req: &troupekit_providers::CompletionRequest,
+        _on_delta: &mut (dyn for<'d> FnMut(&'d troupekit_providers::Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn dropping_a_team_run_mid_member_call_records_its_spend_once() {
+    use troupekit_core::store::UsageLedger;
+    let member_calls = Arc::new(AtomicUsize::new(0));
+    let slow: Arc<dyn Model> = Arc::new(SlowReply {
+        calls: member_calls.clone(),
+    });
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let built = team_agent("manager", delegate_then_answer())
+        .price(PAID)
+        .limits(user_cap(100_000))
+        .ledger(ledger.clone())
+        .members([team_agent("tech", slow).price(PAID)], TeamMode::Coordinate)
+        .build()
+        .await
+        .unwrap();
+    let ran = tokio::time::timeout(Duration::from_millis(100), built.run("Fix my network")).await;
+    assert!(ran.is_err(), "the run is still in the member's model call");
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert_eq!(member_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        40,
+        "one manager call and the member call, 20 micros each, each recorded once"
+    );
+}
