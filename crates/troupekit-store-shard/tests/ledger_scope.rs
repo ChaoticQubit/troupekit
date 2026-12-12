@@ -797,7 +797,8 @@ async fn a_member_on_another_ledger_is_refused_when_it_settles_from_a_stored_run
     )
     .ledger_for(env.sharded.tenant_ledgers(shared.clone()))
     .tick(TickOptions::default())
-    .await;
+    .await
+    .unwrap();
     let leaked = env.ledger.period_total("globex:c").await.unwrap();
     assert_eq!(leaked, 0, "acme's crafted member debt charged globex");
 }
