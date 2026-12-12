@@ -24,6 +24,11 @@
 //! its own `AgentIo` settles on its own ledger, and a delegated member that
 //! restores from a checkpoint store on another ledger than the job's is
 //! refused.
+//!
+//! A ledger hold id is the only thing that lets a holder end that hold, so a
+//! host must not show hold ids to tenants: they appear in `budget.handed`
+//! trace events and in `KitError::SpendNotRecorded`. The SQLite and Postgres
+//! ledgers draw hold ids at random, so a tenant cannot guess another's.
 
 mod ledger;
 #[cfg(feature = "sqlite")]
