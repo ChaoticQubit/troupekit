@@ -1409,10 +1409,7 @@ async fn dropping_a_team_run_mid_member_call_records_its_spend_once() {
         .price(PAID)
         .limits(user_cap(100_000))
         .ledger(ledger.clone())
-        .members(
-            [team_agent("tech", slow).price(PAID)],
-            TeamMode::Coordinate,
-        )
+        .members([team_agent("tech", slow).price(PAID)], TeamMode::Coordinate)
         .build()
         .await
         .unwrap();
