@@ -1478,7 +1478,7 @@ mod tests {
     #[test]
     fn estimate_prices_the_prompt_as_a_cold_cache_write() {
         let cached = Price {
-            cache_write_usd_micros_per_mtok: Some(1_250_000),
+            cache_write_usd_micros_per_mtok: Some(1_250_000.into()),
             ..PRICE
         };
         let r = req();

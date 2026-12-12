@@ -51,8 +51,7 @@ internal class LockboxTool(private val code: String, private val marker: File? =
  * Input: the database path and the tool. Output: the built agent.
  */
 internal suspend fun keeper(database: String, tool: LockboxTool): AgentHandle =
-    AgentBuilder.fromToml(KEEPER.trimIndent())
-        .apiKeyEnv("ANTHROPIC_API_KEY")
+    capped(AgentBuilder.fromToml(KEEPER.trimIndent()).apiKeyEnv("ANTHROPIC_API_KEY"))
         .sqlite(database)
         .leaseMs(1_000uL)
         .tool(tool)

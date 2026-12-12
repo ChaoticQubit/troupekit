@@ -1,5 +1,6 @@
 package dev.troupekit.real
 
+import dev.troupekit.AgentBuilder
 import dev.troupekit.HostTool
 import dev.troupekit.RuntimeSettings
 import dev.troupekit.TroupekitException
@@ -11,6 +12,51 @@ internal const val PAUSED = 12u
 private const val INVALID_ARGUMENT = 16u
 
 private const val EVENT_BUFFER = 16
+
+private const val MODEL_KEY_ENV = "ANTHROPIC_API_KEY"
+
+internal const val LEDGER_CAP_USD_MICROS = 5_000_000uL
+
+/**
+ * Says why the ledger identity is not the GitHub run's own.
+ * Input: the environment, `E2E_SPEND_DB` and `E2E_RUN_KEY`. Output: null
+ * outside GitHub Actions or when both equal the run's identity, else the
+ * reason. `GITHUB_*` and `RUNNER_*` cannot be overridden by a step; `E2E_*`
+ * can.
+ */
+internal fun githubIdentityError(env: Map<String, String>, path: String, runKey: String): String? {
+    if (env["GITHUB_ACTIONS"].isNullOrEmpty()) return null
+    val runId = env["GITHUB_RUN_ID"].orEmpty()
+    val attempt = env["GITHUB_RUN_ATTEMPT"].orEmpty()
+    val temp = env["RUNNER_TEMP"].orEmpty()
+    if (runId.isEmpty() || attempt.isEmpty() || temp.isEmpty()) {
+        return "GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT and RUNNER_TEMP must be set under GITHUB_ACTIONS"
+    }
+    if (runKey != "$runId-$attempt") return "E2E_RUN_KEY must be $runId-$attempt under GITHUB_ACTIONS"
+    val own = java.io.File(temp, "e2e-spend.db").path
+    if (path != own) return "E2E_SPEND_DB must be $own under GITHUB_ACTIONS"
+    return null
+}
+
+/**
+ * Records every call of the agent in the shared e2e spend ledger.
+ * Input: an agent builder. Output: the builder with the ledger attached at
+ * the 5 USD e2e cap. Fails, never skips, when a model key is set and
+ * `E2E_SPEND_DB` or `E2E_RUN_KEY` is missing, empty or, under GitHub
+ * Actions, not the run's own; without a key it returns the builder, as
+ * nothing can spend.
+ */
+internal fun capped(builder: AgentBuilder): AgentBuilder {
+    if (System.getenv(MODEL_KEY_ENV).isNullOrBlank()) return builder
+    val path = System.getenv("E2E_SPEND_DB")?.trim().orEmpty()
+    val runKey = System.getenv("E2E_RUN_KEY")?.trim().orEmpty()
+    check(path.isNotEmpty() && runKey.isNotEmpty()) {
+        "E2E_SPEND_DB and E2E_RUN_KEY are required with a model key: a paid run must record in the e2e ledger"
+    }
+    val why = githubIdentityError(System.getenv(), path, runKey)
+    check(why == null) { why.orEmpty() }
+    return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS)
+}
 
 /**
  * A host tool that returns fixed output and records each call.

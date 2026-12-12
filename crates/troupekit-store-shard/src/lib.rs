@@ -839,7 +839,7 @@ impl CheckpointStore for Sharded {
             };
             if child != index {
                 return Err(CoreError::Store(format!(
-                    "fork {} lives on shard `{}` but its parent on `{}`: assign the child the parent's tenant before its first save",
+                    "fork {} lives on shard `{}` but its parent on `{}`: link the fork before its first save",
                     link.child(),
                     self.name(child),
                     self.name(index)

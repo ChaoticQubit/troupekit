@@ -7,6 +7,7 @@
 pub mod anthropic;
 pub mod gemini;
 pub mod openai;
+pub mod openai_responses;
 
 use crate::request::{CompletionRequest, Delta};
 use crate::sse::SseEvent;
@@ -18,8 +19,9 @@ use troupekit_core::error::{ProviderError, ProviderErrorKind};
 /// The wire protocols Troupekit speaks.
 ///
 /// OpenAI-compatible vendors use the OpenAI Chat Completions encoding with
-/// their own [`Quirks`]. Serializes as `anthropic`, `openai`, `gemini`,
-/// `openai_compatible`.
+/// their own [`Quirks`]. `OpenAiResponses` is the OpenAI Responses API; a
+/// catalog model row selects it with `api = "responses"`. Serializes as
+/// `anthropic`, `openai`, `gemini`, `openai_compatible`, `openai_responses`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Protocol {
     #[serde(rename = "anthropic")]
@@ -30,6 +32,8 @@ pub enum Protocol {
     Gemini,
     #[serde(rename = "openai_compatible")]
     OpenAiCompatible,
+    #[serde(rename = "openai_responses")]
+    OpenAiResponses,
 }
 
 /// How a vendor takes its API key: a bearer token, an `x-api-key` or
@@ -76,7 +80,39 @@ pub enum SchemaMode {
     Unsupported,
 }
 
+/// The `reasoning_effort` a Chat Completions request asks for.
+///
+/// Serializes as `none`, `minimal`, `low`, `medium`, `high`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasoningEffort {
+    None,
+    Minimal,
+    Low,
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    /// The wire string of this effort.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReasoningEffort::None => "none",
+            ReasoningEffort::Minimal => "minimal",
+            ReasoningEffort::Low => "low",
+            ReasoningEffort::Medium => "medium",
+            ReasoningEffort::High => "high",
+        }
+    }
+}
+
 /// Per-vendor differences inside one protocol, read from the catalog.
+///
+/// `developer_role` sends system text on the Responses API as a `developer`
+/// message; false sends a `system` one, for servers that only know that role.
+///
+/// `store` asks OpenAI to keep the response server-side; it applies to the
+/// Responses API only and defaults to false.
 ///
 /// Every field has a default, so most vendors set none of them; unknown
 /// fields are rejected so a typo cannot pass silently.
@@ -88,6 +124,9 @@ pub struct Quirks {
     pub output_schema: SchemaMode,
     pub temperature: bool,
     pub prompt_cache_key: bool,
+    pub store: bool,
+    pub tools_reasoning_effort: Option<ReasoningEffort>,
+    pub developer_role: bool,
 }
 
 impl Default for Quirks {
@@ -98,16 +137,20 @@ impl Default for Quirks {
             output_schema: SchemaMode::JsonSchema,
             temperature: true,
             prompt_cache_key: false,
+            store: false,
+            tools_reasoning_effort: None,
+            developer_role: true,
         }
     }
 }
 
 /// Encodes `req` as the JSON body `protocol` expects for wire `model`.
 ///
-/// Pure, so goldens pin the exact shape. OpenAI documents that GPT-6 Luna
-/// accepts tools on Chat Completions only with `reasoning_effort` set to
-/// `none`, so such a body carries it; GPT-6.1 Terra gets the same as a safe
-/// default. GPT-6.2 Sol rejects `none` and is left unchanged.
+/// Pure, so goldens pin the exact shape. The model name never changes the
+/// body beyond its `model` field. On the Chat Completions encoding (`OpenAi`
+/// and `OpenAiCompatible`), a request that carries tools also carries
+/// `reasoning_effort` when [`Quirks::tools_reasoning_effort`] is set; the
+/// catalog sets it per model.
 ///
 /// # Errors
 ///
@@ -121,17 +164,22 @@ pub fn encode(
     req: &CompletionRequest,
     stream: bool,
 ) -> Result<Value, ProviderError> {
-    let req = &req.sendable(protocol == Protocol::Anthropic)?;
+    let req = &req.sendable_with(
+        protocol == Protocol::Anthropic,
+        protocol == Protocol::OpenAiResponses,
+    )?;
     match protocol {
         Protocol::Anthropic => anthropic::encode(quirks, model, req, stream),
-        Protocol::OpenAi => {
+        Protocol::OpenAi | Protocol::OpenAiCompatible => {
             let mut body = openai::encode(quirks, model, req, stream)?;
-            if !req.tools.is_empty() && matches!(model, "gpt-6-luna" | "gpt-6.1-terra") {
-                body["reasoning_effort"] = Value::from("none");
+            if !req.tools.is_empty()
+                && let Some(effort) = quirks.tools_reasoning_effort
+            {
+                body["reasoning_effort"] = Value::from(effort.as_str());
             }
             Ok(body)
         }
-        Protocol::OpenAiCompatible => openai::encode(quirks, model, req, stream),
+        Protocol::OpenAiResponses => openai_responses::encode(quirks, model, req, stream),
         Protocol::Gemini => gemini::encode(quirks, model, req, stream),
     }
 }
@@ -148,6 +196,7 @@ pub fn decode_body(protocol: Protocol, body: &Value) -> Result<Vec<Delta>, Provi
         Protocol::Anthropic => anthropic::decode_body(body),
         Protocol::OpenAi | Protocol::OpenAiCompatible => openai::decode_body(body),
         Protocol::Gemini => gemini::decode_body(body),
+        Protocol::OpenAiResponses => openai_responses::decode_body(body),
     }
 }
 
@@ -159,7 +208,45 @@ pub(crate) fn body_usage(protocol: Protocol, body: &Value) -> Delta {
         Protocol::Anthropic => anthropic::body_usage(body),
         Protocol::OpenAi | Protocol::OpenAiCompatible => openai::body_usage(body),
         Protocol::Gemini => gemini::body_usage(body),
+        Protocol::OpenAiResponses => openai_responses::body_usage(body),
     }
+}
+
+/// Reports whether a whole reply `body` of `protocol` may have been billed
+/// though it reports no complete usage: it carries output content in its
+/// protocol's shape (items, choices, content blocks or candidates), or its
+/// usage object is present but misses the input or the output count
+/// (partial or malformed). A declared error with no usage and no output is
+/// free, one with complete usage is billed that usage, any other is billed
+/// the bound.
+pub(crate) fn body_may_be_billed(protocol: Protocol, body: &Value) -> bool {
+    let key = match protocol {
+        Protocol::Gemini => "usageMetadata",
+        _ => "usage",
+    };
+    let present = body.get(key).is_some_and(|u| !u.is_null());
+    let partial = present && !usage_complete(&body_usage(protocol, body));
+    let output = match protocol {
+        Protocol::OpenAiResponses => openai_responses::body_has_output(body),
+        Protocol::OpenAi | Protocol::OpenAiCompatible => !blank(&body["choices"]),
+        Protocol::Anthropic => !blank(&body["content"]),
+        Protocol::Gemini => !blank(&body["candidates"]),
+    };
+    output || partial
+}
+
+/// Reports whether a usage `delta` carries both the input and the output
+/// count, the one rule every protocol shares for billing a declared error
+/// exactly. A delta missing either is partial and bills the bound.
+pub(crate) fn usage_complete(delta: &Delta) -> bool {
+    matches!(
+        delta,
+        Delta::Usage {
+            input_tokens: Some(_),
+            output_tokens: Some(_),
+            ..
+        }
+    )
 }
 
 /// The streaming decoder for one reply, chosen by protocol.
@@ -189,6 +276,7 @@ pub enum Decoder {
     Anthropic(anthropic::StreamDecoder),
     OpenAi(openai::StreamDecoder),
     Gemini(gemini::StreamDecoder),
+    OpenAiResponses(openai_responses::StreamDecoder),
 }
 
 impl Decoder {
@@ -200,6 +288,7 @@ impl Decoder {
             Protocol::Anthropic => Decoder::Anthropic(Default::default()),
             Protocol::OpenAi | Protocol::OpenAiCompatible => Decoder::OpenAi(Default::default()),
             Protocol::Gemini => Decoder::Gemini(Default::default()),
+            Protocol::OpenAiResponses => Decoder::OpenAiResponses(Default::default()),
         }
     }
 
@@ -218,6 +307,31 @@ impl Decoder {
             Decoder::Anthropic(d) => d.event(data),
             Decoder::OpenAi(d) => d.event(data),
             Decoder::Gemini(d) => d.event(data),
+            Decoder::OpenAiResponses(d) => d.event(data),
+        }
+    }
+
+    /// Reports whether any event so far may have generated tokens, so a
+    /// stream that fails now may have been billed for output. Each decoder
+    /// lists the few events that carry none; every other event counts.
+    pub(crate) fn output_started(&self) -> bool {
+        match self {
+            Decoder::Anthropic(d) => d.output_started(),
+            Decoder::OpenAi(d) => d.output_started(),
+            Decoder::Gemini(d) => d.output_started(),
+            Decoder::OpenAiResponses(d) => d.output_started(),
+        }
+    }
+
+    /// Takes the usage the error that ended the stream reported, when the
+    /// protocol sends usage on its error event and no delta carried it.
+    /// Anthropic `error` events carry none.
+    pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
+        match self {
+            Decoder::OpenAi(d) => d.take_error_usage(),
+            Decoder::Gemini(d) => d.take_error_usage(),
+            Decoder::OpenAiResponses(d) => d.take_error_usage(),
+            Decoder::Anthropic(_) => None,
         }
     }
 
@@ -255,6 +369,19 @@ pub(crate) fn push_turn(turns: &mut Vec<Value>, role: &str, key: &str, items: Ve
     turn.insert("role".into(), Value::from(role));
     turn.insert(key.into(), Value::Array(items));
     turns.push(Value::Object(turn));
+}
+
+/// Whether `value` holds nothing: null, an empty string, or an array or
+/// object whose every element is itself blank. Any other value may carry
+/// generated tokens.
+pub(crate) fn blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(items) => items.iter().all(blank),
+        Value::Object(fields) => fields.values().all(blank),
+        _ => false,
+    }
 }
 
 pub(crate) fn str_at<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {

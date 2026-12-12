@@ -5,6 +5,8 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
+#[cfg(test)]
+mod binding_guard;
 pub mod build_aar;
 pub mod build_wheel;
 pub mod build_xcframework;

@@ -2243,7 +2243,7 @@ async fn a_remote_target_metered_below_its_declared_price_bills_the_declared_pri
 }
 
 #[tokio::test]
-async fn a_cheaper_long_context_rate_never_bills_below_the_replys_own_cost() {
+async fn a_cheaper_long_context_rate_is_refused_at_build() {
     let declared = Price {
         long_context: Some(LongContextPrice {
             above_input_tokens: 15,
@@ -2254,18 +2254,15 @@ async fn a_cheaper_long_context_rate_never_bills_below_the_replys_own_cost() {
         }),
         ..price(1_000_000, 2_000_000)
     };
-    let (model, ledger) = declared_cloud("", retried_at(price(1, 1)), declared);
-    let (reply, spent) = model.complete_split(&req()).await.unwrap();
-    assert_eq!(
-        reply.usage.cost_usd_micros, 30,
-        "the reply alone stays below the long-context threshold"
-    );
-    assert_eq!(spent.cost_usd_micros, 0);
-    assert_eq!(
-        ledger.costs(),
-        [30],
-        "the bill is never below the reply's own cost"
-    );
+    let (local, _) = scripted("local", vec![]);
+    let err = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", retried_at(price(1, 1)), declared)
+        .build()
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(err, RouteError::Bind { .. }), "{err}");
+    assert!(err.to_string().contains("below its base price"), "{err}");
 }
 
 #[tokio::test]
@@ -3492,4 +3489,21 @@ async fn a_failed_release_of_a_route_store_hold_is_traced() {
         .find(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_hold_released")
         .expect("the failed release of the call's store hold is traced");
     assert_eq!(law["fields"]["held"], false);
+}
+
+#[test]
+fn a_remote_price_billing_cannot_bound_is_refused_at_build() {
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![]);
+    let bad = Price {
+        cache_read_usd_micros_per_mtok: Some(9),
+        ..price(1, 2)
+    };
+    let err = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, bad)
+        .build()
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(err, RouteError::Bind { .. }), "{err}");
 }

@@ -33,6 +33,11 @@ pub const OPENAI: Online = Online {
     model: "openai/gpt-6-luna",
     key_env: "OPENAI_API_KEY",
 };
+pub const OPENAI_RESPONSES: Online = Online {
+    need: "openai",
+    model: "openai/gpt-6.2-sol",
+    key_env: "OPENAI_API_KEY",
+};
 pub const GEMINI: Online = Online {
     need: "gemini",
     model: "google/gemini-3.5-flash-lite",

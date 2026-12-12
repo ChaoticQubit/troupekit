@@ -844,7 +844,8 @@ impl VectorStore for SqliteVectors {
             }))
             .await;
         if let Err(e) = &result {
-            span.fail(e.to_string());
+            span.fail("vector upsert failed");
+            span.record("error", troupekit_trace::content(e.to_string()));
         }
         result
     }

@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use toml::Value as Toml;
 use troupekit_agent::delegate::{AgentTool, DelegateSettings, DelegationTools};
@@ -24,6 +25,7 @@ use troupekit_graph::{GraphIo, GraphOutcome, GraphRun, SimpleGraphIo};
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, ToolRegistry, ToolSpec};
 
 const MEMBERS_MAX: usize = 64;
+const TREE_MEMBERS_MAX: usize = 256;
 const NEST_MAX: u32 = 16;
 
 /// The member agents of a leader: agents called as tools and coworkers
@@ -37,6 +39,8 @@ pub(crate) struct Members {
     tool_names: Vec<String>,
     nest: u32,
     team: Option<(TeamMode, Vec<Agent>)>,
+    mode_clash: Option<(TeamMode, TeamMode)>,
+    tree_builds: Option<Arc<AtomicUsize>>,
     handoffs: Vec<Agent>,
 }
 
@@ -133,7 +137,8 @@ impl Agent {
     /// `ask_question`, each naming one coworker. Coworkers run like
     /// `agent_tool` members, with the leader's ledger and, unless they set
     /// their own, its storage. `build` refuses an empty set, duplicate
-    /// names and more than 64 members.
+    /// names and more than 64 members, or more than 256 across the member
+    /// tree.
     pub fn delegates(mut self, coworkers: impl IntoIterator<Item = Agent>) -> Self {
         self.members.delegates.extend(coworkers);
         self.members.delegating = true;
@@ -144,10 +149,15 @@ impl Agent {
     /// agent and its members build into one flow from the team pattern and
     /// run as a graph behind `run` and `run_with`. Members run under the
     /// leader's limits, ledger and storage, so `build` refuses their own.
+    /// Later calls add members; one in another mode, or `manages` after a
+    /// mode other than `Coordinate`, makes `build` fail.
     pub fn members(mut self, members: impl IntoIterator<Item = Agent>, mode: TeamMode) -> Self {
-        let mut list = self.members.team.take().map(|(_, l)| l).unwrap_or_default();
+        let (first, mut list) = self.members.team.take().unwrap_or((mode, Vec::new()));
+        if first != mode && self.members.mode_clash.is_none() {
+            self.members.mode_clash = Some((first, mode));
+        }
         list.extend(members);
-        self.members.team = Some((mode, list));
+        self.members.team = Some((first, list));
         self
     }
 
@@ -193,22 +203,42 @@ impl Agent {
             let m = format!("members nest deeper than {NEST_MAX} agents");
             return Err(KitError::config(&leader, m));
         }
-        if members.agent_tools.len() + members.delegates.len() > MEMBERS_MAX {
+        let count = members.agent_tools.len() + members.delegates.len();
+        if count > MEMBERS_MAX {
             let m = format!("more than {MEMBERS_MAX} member agents");
+            return Err(KitError::config(&leader, m));
+        }
+        let tree = members.tree_builds.clone().unwrap_or_default();
+        if tree.fetch_add(count, Ordering::SeqCst) + count > TREE_MEMBERS_MAX {
+            let m = format!("more than {TREE_MEMBERS_MAX} member agents across the member tree");
             return Err(KitError::config(&leader, m));
         }
         let mut names = Vec::new();
         for member in members.agent_tools {
-            let built =
-                build_member(member, members.nest, &leader, &shared, store.as_ref()).await?;
+            let built = build_member(
+                member,
+                members.nest,
+                &leader,
+                &shared,
+                store.as_ref(),
+                &tree,
+            )
+            .await?;
             names.push(built.persona().name.clone());
             self = self.tool_arc(built.agent_tool().clone());
         }
         if members.delegating {
             let mut coworkers = Vec::with_capacity(members.delegates.len());
             for member in members.delegates {
-                let built =
-                    build_member(member, members.nest, &leader, &shared, store.as_ref()).await?;
+                let built = build_member(
+                    member,
+                    members.nest,
+                    &leader,
+                    &shared,
+                    store.as_ref(),
+                    &tree,
+                )
+                .await?;
                 let persona = built.persona();
                 let settings = member_settings(built.limits(), built.store());
                 let tool = AgentTool::new(
@@ -231,6 +261,7 @@ impl Agent {
             tool_names: names,
             nest: members.nest,
             team: members.team,
+            mode_clash: members.mode_clash,
             handoffs: members.handoffs,
             ..Members::default()
         };
@@ -239,7 +270,8 @@ impl Agent {
     }
 }
 
-/// Builds tool member `member` of leader `leader` at depth `nest + 1`.
+/// Builds tool member `member` of leader `leader` at depth `nest + 1`,
+/// counted in `tree`, the member builds of the whole tree.
 /// A member that sets no ledger writes `shared`, the leader's, so the
 /// leader's period limits hold for it; one that sets no storage keeps its
 /// member runs in `store`, the leader's, when the leader has one. Fails
@@ -251,8 +283,10 @@ async fn build_member(
     leader: &str,
     shared: &Arc<dyn UsageLedger>,
     store: Option<&Arc<dyn CheckpointStore>>,
+    tree: &Arc<AtomicUsize>,
 ) -> Result<BuiltAgent, KitError> {
     member.members.nest = nest + 1;
+    member.members.tree_builds = Some(tree.clone());
     if member.ledger.is_none() {
         member.leader_ledger = Some(shared.clone());
     }
@@ -402,6 +436,14 @@ impl Agent {
         let name = self.name().to_string();
         let leader = self.persona_identity()?.0;
         let team = self.members.team.take();
+        if let Some((a, b)) = self.members.mode_clash.take() {
+            let m = format!(
+                "members were set in modes `{}` and `{}`; an agent leads its team in one mode",
+                a.as_str(),
+                b.as_str()
+            );
+            return Err(KitError::config(&name, m));
+        }
         let handoffs = std::mem::take(&mut self.members.handoffs);
         match (team, handoffs.is_empty()) {
             (Some(_), false) => {

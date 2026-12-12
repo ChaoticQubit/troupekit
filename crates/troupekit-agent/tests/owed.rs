@@ -2334,3 +2334,51 @@ async fn the_in_memory_ledger_forgets_a_record_once_op_after_30_days() {
         "an op older than 30 days was kept for ever"
     );
 }
+
+/// A tool hands back debt with no hold and no op, and the only record lands
+/// and then errs, so the run retries it. The entry takes an op of its own,
+/// so a ledger that dedupes by op counts it once.
+#[tokio::test]
+async fn a_handed_debt_with_no_hold_or_op_counts_once_when_its_record_lands_then_errs() {
+    let ledger = Arc::new(LandsThenFails {
+        inner: InMemoryLedger::default(),
+        fail_at: 2,
+        seen: AtomicUsize::new(0),
+        dedupe: true,
+    });
+    let mut s = setup(vec![calls(&[("c1", "member")]), text("done")], PRICE);
+    s.io.ledger = ledger.clone();
+    let owed = Usage {
+        cost_usd_micros: 300,
+        ..Usage::default()
+    };
+    s.io.tools
+        .register(Arc::new(typed_tool(
+            "member",
+            "test tool",
+            move |_: Q, _: ToolContext| async move {
+                Ok(ToolOutput::text("ok")
+                    .with_owed(vec![OwedEntry::new("goal:1", owed, None, None)]))
+            },
+        )))
+        .unwrap();
+    let mut run = AgentRun::new(
+        &persona("tools = ['member']"),
+        vec![Message::text(Role::User, "Go")],
+        goal(),
+        &s.io,
+    )
+    .await
+    .unwrap();
+    step_to_end(&mut run, &s.io).await;
+    assert!(!run.owes());
+    assert!(
+        ledger.seen.load(Ordering::SeqCst) > 2,
+        "the owed entry was recorded"
+    );
+    assert_eq!(
+        ledger.inner.usage("goal:1").cost_usd_micros,
+        run.usage().cost_usd_micros + 300,
+        "a landed record was recorded again"
+    );
+}
