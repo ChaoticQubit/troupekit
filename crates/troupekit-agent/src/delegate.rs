@@ -36,6 +36,10 @@ const ANSWER_CHARS_MAX: usize = 64 * 1024;
 const STEPS_PER_TURN: u64 = 4;
 const STEPS_SLACK: u64 = 8;
 
+/// How many times a member retries recording the debt it keeps under its
+/// own ledger keys, which its caller never records, before it refuses.
+const OWN_SETTLE_TRIES: u32 = 3;
+
 static ACTIVE: Mutex<BTreeMap<RunId, u32>> = Mutex::new(BTreeMap::new());
 
 /// Bounds and options for agents called as tools: delegation depth, base
@@ -465,6 +469,7 @@ impl AgentTool {
                 && owed.iter().all(|e| recorded.contains(&e.key)),
             "only caller keys are reported as recorded or owed"
         );
+        let outcome = self.settle_own(&mut run, outcome).await;
         let outcome = settled(&run, outcome, owed_before);
         let out = self
             .reply(member, outcome, run.usage())
@@ -474,6 +479,33 @@ impl AgentTool {
             return out;
         }
         out.with_room(HeldRoom(Arc::new(HandedRoom::new(room))))
+    }
+
+    /// Records what member `run` still owes after the hand-over: debt under
+    /// its own ledger keys, which its caller never records. Tries
+    /// `OWN_SETTLE_TRIES` times and saves the run, so a stored member keeps
+    /// what is left. Returns `outcome`, or `Failed` naming the unrecorded
+    /// amount when the debt remains, so it is never dropped silently.
+    async fn settle_own(&self, run: &mut AgentRun, outcome: StepOutcome) -> StepOutcome {
+        let mut tries = 0;
+        while run.owes() && tries < OWN_SETTLE_TRIES {
+            tries += 1;
+            if run.settle_owed(self.io.as_ref()).await.is_ok() {
+                break;
+            }
+        }
+        if tries > 0
+            && let Some(store) = &self.settings.store
+        {
+            let _ = store.save(run.checkpoint()).await;
+        }
+        if !run.owes() {
+            return outcome;
+        }
+        let amount: u64 = run.owed().iter().map(|(_, u, _)| u.cost_usd_micros).sum();
+        StepOutcome::Failed(format!(
+            "member debt of {amount} micro-USD under its own ledger key was not recorded"
+        ))
     }
 
     /// Hands the caller what member `run` owes under the `shared` caller

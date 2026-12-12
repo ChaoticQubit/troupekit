@@ -2382,3 +2382,90 @@ async fn a_handed_debt_with_no_hold_or_op_counts_once_when_its_record_lands_then
         "a landed record was recorded again"
     );
 }
+
+fn own_key_member(ledger: Arc<dyn UsageLedger>, model: Arc<FakeModel>) -> AgentTool {
+    let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+    io.ledger = ledger;
+    let own = Limits {
+        scope: Some(PeriodLimit {
+            key: "own:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    AgentTool::new(
+        "helper",
+        "Asks the helper.",
+        helper(),
+        Arc::new(io),
+        DelegateSettings::default().with_limits(own),
+    )
+    .unwrap()
+}
+
+/// A ledger whose first `fail` records fail with a store error; every later
+/// record reaches the in-memory totals.
+struct FailsFirst {
+    inner: InMemoryLedger,
+    fail: usize,
+    seen: AtomicUsize,
+}
+
+#[async_trait]
+impl UsageLedger for FailsFirst {
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.seen.fetch_add(1, Ordering::SeqCst) < self.fail {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// A member with its own scope key that the caller does not share: the
+/// ledger refuses its writes while it settles until its step returns
+/// `Retry`, so the debt sits under `own:1`, a key the caller never
+/// records. The member records it itself before it returns, then reports
+/// the transient failure, so its answer is not lost: with a store it
+/// resumes with no debt.
+#[tokio::test]
+async fn a_member_records_its_own_key_debt_before_it_returns() {
+    let ledger = Arc::new(FailsFirst {
+        inner: InMemoryLedger::default(),
+        fail: 2,
+        seen: AtomicUsize::new(0),
+    });
+    let tool = own_key_member(ledger.clone(), FakeModel::new(vec![text("member answer")]));
+    let ctx = ToolContext::for_call(troupekit_core::ids::RunId::new(), 3, 0);
+    let out = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    assert!(out.content.contains("transient failure"), "{}", out.content);
+    assert!(out.owed.is_empty() && out.recorded_keys.is_empty());
+    assert_eq!(
+        ledger.inner.usage("own:1").cost_usd_micros,
+        out.usage.cost_usd_micros,
+        "the member's debt under its own key was dropped"
+    );
+    assert!(out.usage.cost_usd_micros > 0);
+}
+
+/// The same member on a ledger that stays down: it refuses rather than drop
+/// the debt, and says how much is unrecorded.
+#[tokio::test]
+async fn a_member_that_cannot_record_its_own_key_debt_fails_naming_it() {
+    let ledger = Arc::new(DownLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    let tool = own_key_member(ledger.clone(), FakeModel::new(vec![text("member answer")]));
+    let ctx = ToolContext::for_call(troupekit_core::ids::RunId::new(), 3, 0);
+    let out = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    assert!(out.is_error, "{}", out.content);
+    let cost = out.usage.cost_usd_micros;
+    assert!(cost > 0);
+    assert!(
+        out.content.contains(&format!("{cost} micro-USD")) && out.content.contains("not recorded"),
+        "{}",
+        out.content
+    );
+}
