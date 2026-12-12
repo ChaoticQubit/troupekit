@@ -759,8 +759,10 @@ pub trait UsageLedger: Send + Sync {
     /// The keys checked are the keys left on the hold: a key a
     /// `record_held` already took off it is not checked. Returns whether
     /// the hold ended. An unknown, expired or released id, a hold with no
-    /// key left, or a hold with any key outside `scope`, is a no-op that
-    /// returns `Ok(false)`. `scope` must depend on the key alone.
+    /// key left, a debt hold taken by `hold_debt`, or a hold with any key
+    /// outside `scope`, is a no-op that returns `Ok(false)`: a debt ends
+    /// only by `record_held` or `record_once`. `scope` must depend on the
+    /// key alone.
     ///
     /// # Errors
     ///
