@@ -27,12 +27,20 @@ tempfile = "3"
 troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.4.1" }
 troupekit-store-conformance = { path = "../troupekit-store-conformance" }
 troupekit-host = { path = "../troupekit-host", default-features = false, version = "0.4.1" }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
+troupekit-agent = { path = "../troupekit-agent", default-features = false, version = "0.4.1" }
+troupekit-graph = { path = "../troupekit-graph", default-features = false, version = "0.4.1" }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.1" }
+troupekit-providers = { path = "../troupekit-providers", default-features = false, version = "0.4.1" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
 serde_json.workspace = true
 
 [[test]]
 name = "main"
 path = "tests/main.rs"
+
+[[test]]
+name = "tenant_child"
+path = "tests/tenant_child.rs"
 
 [lints]
 workspace = true

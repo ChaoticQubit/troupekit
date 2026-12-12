@@ -1,7 +1,3 @@
-#[path = "common/mod.rs"]
-mod common;
-
-use common::stack_on;
 use serde_json::json;
 use std::sync::Arc;
 use troupekit_agent::Limits;
@@ -14,6 +10,16 @@ use troupekit_graph::{Flow, GraphRun};
 use troupekit_host::{InMemQueue, Runner, TickOptions};
 use troupekit_store_shard::{Directory, Router, Shard, Sharded, TenantView};
 use troupekit_tools::{ToolOutput, ToolRegistry};
+
+const PRICE: troupekit_providers::Price = troupekit_providers::Price {
+    input_usd_micros_per_mtok: 1_000_000,
+    output_usd_micros_per_mtok: 2_000_000,
+    verified: true,
+    long_context: None,
+    search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
+};
 
 const NEST: &str = "name = 'nest'\nstart = 'seed'\n[state]\ngoal = 'string'\na = 'string?'\n[[nodes]]\nid = 'seed'\nkind = 'tool'\ntool = 'seed'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'a'\n[[nodes]]\nid = 'done'\nkind = 'end'\n[[edges]]\nfrom = 'seed'\nto = 'f'\n[[edges]]\nfrom = 'f'\nto = 'done'\n";
 
@@ -112,7 +118,14 @@ async fn env(strict: bool) -> Env {
             Ok(ToolOutput::text("A"))
         }))
         .unwrap();
-    let s = stack_on(model, tools, InMemCheckpoints::with_history());
+    let clock = Arc::new(troupekit_core::clock::FixedClock::new(1_000_000));
+    let mut agent =
+        troupekit_agent::SimpleIo::new(tools).with_model("fake/m", Arc::new(model), PRICE);
+    agent.clock = clock.clone();
+    let graph_io = Arc::new(troupekit_graph::SimpleGraphIo::new(
+        Arc::new(agent),
+        troupekit_agent::PersonaLoader::new(Vec::new()),
+    ));
     let cps: Vec<Arc<InMemCheckpoints>> = (0..3)
         .map(|_| Arc::new(InMemCheckpoints::with_history()))
         .collect();
@@ -127,7 +140,7 @@ async fn env(strict: bool) -> Env {
                     as Arc<dyn CheckpointStore>,
                 Arc::new(InMemMemory::default()),
                 Arc::new(InMemBlobs::default()),
-                Arc::new(InMemQueue::new(s.clock.clone())) as Arc<dyn JobQueue>,
+                Arc::new(InMemQueue::new(clock.clone())) as Arc<dyn JobQueue>,
             )
         })
         .collect();
@@ -141,10 +154,10 @@ async fn env(strict: bool) -> Env {
     Env {
         writes,
         reads,
-        clock: s.clock.clone(),
+        clock,
         cps,
         sharded,
-        io: Arc::new(KidIo(s.io.clone())),
+        io: Arc::new(KidIo(graph_io)),
     }
 }
 
@@ -300,8 +313,7 @@ async fn a_member_run_lands_on_the_calling_tenant_shard() {
         let parent = RunId::new();
         va.save(common_cp(parent)).await.unwrap();
         let model = Arc::new(FnModel::new("fake/m", |_req| text_reply("done", 1)));
-        let io =
-            Arc::new(SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, common::PRICE));
+        let io = Arc::new(SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE));
         let persona = Persona::parse(
             "test/helper.toml",
             "name = 'helper'\ndisplay_name = 'helper'\nrole = 'Helps.'\ngoal = 'An answer.'\ninstructions = 'Answer it.'\nmodel = 'fake/m'\n",
@@ -393,8 +405,8 @@ fn desk_io(e: &Env, members: Arc<dyn CheckpointStore>) -> Arc<dyn troupekit_grap
     use troupekit_graph::SimpleGraphIo;
     let helper = Arc::new(FnModel::new("fake/h", |_| text_reply("member says hi", 10)));
     let mut agent = SimpleIo::new(ToolRegistry::new())
-        .with_model("fake/m", leader_model(), common::PRICE)
-        .with_model("fake/h", helper, common::PRICE);
+        .with_model("fake/m", leader_model(), PRICE)
+        .with_model("fake/h", helper, PRICE);
     agent.clock = e.clock.clone();
     let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
         "test",
@@ -497,7 +509,7 @@ async fn a_flow_child_without_a_derivation_key_is_refused_at_load() {
 async fn a_forked_agent_run_id_cannot_meet_another_agent_run_id() {
     use troupekit_agent::{MemorySource, PersonaLoader, SimpleIo};
     let model = Arc::new(FnModel::new("fake/m", |_| text_reply("ok", 10)));
-    let agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, common::PRICE);
+    let agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
     let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
         "test",
         [
@@ -960,8 +972,7 @@ async fn seed_b(e: &Env) -> RunId {
     let xb = RunId::new();
     vb.save(common_cp(xb)).await.unwrap();
     let model = Arc::new(FnModel::new("fake/h", |_req| text_reply("B SECRET", 1)));
-    let io =
-        Arc::new(SimpleIo::new(ToolRegistry::new()).with_model("fake/h", model, common::PRICE));
+    let io = Arc::new(SimpleIo::new(ToolRegistry::new()).with_model("fake/h", model, PRICE));
     let persona = Persona::parse("test/helper.toml", HELPER).unwrap();
     let tool = AgentTool::new(
         "helper",

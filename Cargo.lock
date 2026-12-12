@@ -2456,7 +2456,6 @@ dependencies = [
  "troupekit-core",
  "troupekit-graph",
  "troupekit-providers",
- "troupekit-store-shard",
  "troupekit-tools",
  "troupekit-trace",
 ]
@@ -2581,11 +2580,15 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
+ "troupekit-agent",
  "troupekit-core",
+ "troupekit-graph",
  "troupekit-host",
+ "troupekit-providers",
  "troupekit-store-conformance",
  "troupekit-store-shard",
  "troupekit-store-sqlite",
+ "troupekit-tools",
  "troupekit-trace",
 ]
 
