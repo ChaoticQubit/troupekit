@@ -930,7 +930,7 @@ impl UsageLedger for SqliteStore {
         let seen = self
             .call(move |conn| live_hold_keys(conn, id, clock.now_ms()))
             .await?;
-        let passes = !seen.is_empty() && seen.iter().map(String::as_str).all(|key| scope(key));
+        let passes = !seen.is_empty() && seen.iter().map(String::as_str).all(scope);
         if !passes {
             return Ok(false);
         }

@@ -528,7 +528,7 @@ impl UsageLedger for PgStore {
         for row in &rows {
             keys.push(row.try_get::<_, String>(0).map_err(pg)?);
         }
-        if keys.is_empty() || !keys.iter().all(|key| scope(key.as_str())) {
+        if keys.is_empty() || !keys.iter().map(String::as_str).all(scope) {
             return Ok(false);
         }
         end_hold(&tx, s, id, now).await?;
