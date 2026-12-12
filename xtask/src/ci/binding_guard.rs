@@ -204,7 +204,7 @@ fn every_builder_is_wrapped(
 
 /// The job's `timeout-minutes`. Input: the workflow and the job. Output: the minutes, or why the job has no single job-level key.
 fn job_timeout(workflow: &str, name: &str) -> Result<u32, String> {
-    block_timeout(job_block(workflow, name), name)
+    block_timeout(job_block(workflow, name)?, name)
 }
 
 /// The one `timeout-minutes` at the job's own key indent. Input: the job block,
@@ -689,33 +689,68 @@ fn swift_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
     )
 }
 
-/// The job's text, from its `  <name>:` key under `jobs:` to the next line at or
-/// below that key's indent (the next job or a top-level key). Input: the
-/// workflow and the job name. Output: the block, header line first.
-fn job_block<'a>(workflow: &'a str, name: &str) -> &'a str {
-    let jobs = workflow.find("\njobs:\n").expect("a jobs section") + 1;
-    let key = format!("  {name}:");
-    let mut start = None;
-    let mut at = jobs;
-    for line in workflow[jobs..].split_inclusive('\n') {
+/// The job's text, from its `  <name>:` key under `jobs:` to the next job key
+/// or top-level key. Input: the workflow and the job name. Output: the block,
+/// header line first; a workflow whose `jobs:` section has a second `jobs:`
+/// key, a repeated job id, or any line at indent 2 or less that is not a job
+/// key or a top-level key (a flow mapping closed at a low indent) is refused,
+/// so every check reads the same bounded block.
+fn job_block<'a>(workflow: &'a str, name: &str) -> Result<&'a str, String> {
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let mut jobs_keys = 0;
+    let mut in_jobs = false;
+    let mut at = 0;
+    let mut ids: Vec<&str> = Vec::new();
+    let mut found: Option<(usize, usize)> = None;
+    for line in workflow.split_inclusive('\n') {
         let body = line.trim_end_matches('\n');
-        let indent = body.len() - body.trim_start().len();
-        match start {
-            None if body == key => start = Some(at),
-            Some(from)
-                if indent <= 2
-                    && !body.trim().is_empty()
-                    && !body.trim_start().starts_with('#') =>
-            {
-                return &workflow[from..at];
+        let trimmed = body.trim();
+        let skip = trimmed.is_empty() || trimmed.starts_with('#');
+        if !skip && indent(body) == 0 {
+            if let Some(from) = found.as_mut().filter(|f| f.1 == usize::MAX) {
+                from.1 = at;
             }
-            _ => {}
+            in_jobs = body.starts_with("jobs:") && {
+                jobs_keys += 1;
+                true
+            };
+            if !body.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '"') {
+                return Err(format!("a stray top-level line: `{trimmed}`"));
+            }
+        } else if in_jobs && !skip && indent(body) <= 2 {
+            let id = body
+                .strip_prefix("  ")
+                .and_then(|r| r.split_once(':'))
+                .filter(|(id, rest)| {
+                    !id.is_empty()
+                        && id
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                        && (rest.trim().is_empty() || rest.trim_start().starts_with('#'))
+                })
+                .map(|(id, _)| id)
+                .ok_or_else(|| format!("a stray line in the jobs section: `{trimmed}`"))?;
+            if ids.contains(&id) {
+                return Err(format!("the job `{id}` is declared twice"));
+            }
+            ids.push(id);
+            if let Some(from) = found.as_mut().filter(|f| f.1 == usize::MAX) {
+                from.1 = at;
+            }
+            if id == name {
+                found = Some((at, usize::MAX));
+            }
         }
         at += line.len();
     }
-    match start {
-        Some(from) => &workflow[from..],
-        None => panic!("job {name}"),
+    if jobs_keys != 1 {
+        return Err(format!(
+            "the workflow must have one jobs key, found {jobs_keys}"
+        ));
+    }
+    match found {
+        Some((from, to)) => Ok(&workflow[from..to.min(workflow.len())]),
+        None => Err(format!("the workflow has no job {name}")),
     }
 }
 
@@ -740,8 +775,8 @@ fn header(job: &str) -> &str {
 }
 
 fn swift_workflow(workflow: &str) -> Result<(), String> {
-    let e2e = job_block(workflow, "e2e");
-    let swift = job_block(workflow, "swift");
+    let e2e = job_block(workflow, "e2e")?;
+    let swift = job_block(workflow, "swift")?;
     let e2e_steps = steps_of(e2e);
     let at = |name: &str| e2e_steps.iter().position(|s| step_name(s) == name);
     let reserve = at("swift binding rows reserve").ok_or("the e2e job has no swift reserve")?;
@@ -794,7 +829,7 @@ const GUARD_RUN: &str = "        run: cargo test -p xtask --locked -- ci::bindin
 /// sets the run key and the ledger path exactly once, to the values the
 /// runner's own variables give, and nothing else assigns them.
 fn identity_workflow(workflow: &str) -> Result<(), String> {
-    let e2e = job_block(workflow, "e2e");
+    let e2e = job_block(workflow, "e2e")?;
     if !header(e2e).contains(RUN_KEY_LINE) {
         return Err("the e2e job must set E2E_RUN_KEY to run_id-run_attempt".into());
     }
@@ -846,7 +881,7 @@ fn ledger_is_job_local(e2e: &str) -> Result<(), String> {
 /// The guard job runs the guard tests with no secrets, and the paid e2e job
 /// needs its success.
 fn gate_workflow(workflow: &str) -> Result<(), String> {
-    let gate = job_block(workflow, "binding-guard");
+    let gate = job_block(workflow, "binding-guard")?;
     if !gate.contains(GUARD_RUN) {
         return Err(
             "the binding-guard job must run `cargo test -p xtask --locked -- ci::binding_guard`"
@@ -864,7 +899,7 @@ fn gate_workflow(workflow: &str) -> Result<(), String> {
             return Err(format!("the binding-guard job must not use `{banned}`"));
         }
     }
-    let head = header(job_block(workflow, "e2e"));
+    let head = header(job_block(workflow, "e2e")?);
     if !head.contains("\n    needs: [changes, binding-guard]\n") {
         return Err("the e2e job must need the binding-guard job".into());
     }
@@ -1416,6 +1451,36 @@ fn a_symlink_in_a_tree_is_refused_whatever_it_points_at() {
 
 const JOB_KEY: &str = "    environment: e2e\n    timeout-minutes: 120\n";
 const E2E_ENV_FIRST: &str = "      E2E_REQUIRE: anthropic,gguf,ollama,strace\n";
+
+#[test]
+fn a_stray_low_indent_line_or_a_duplicate_key_in_the_jobs_section_is_refused() {
+    let no_key = WORKFLOW.replacen(JOB_KEY, "    environment: e2e\n", 1);
+    let probe = no_key.replacen(
+        "\n  swift:\n",
+        "\n      - run: \"true\"\n        env: {A: x,\n    timeout-minutes: 120 # c\n  }\n    timeout-minutes: 360\n      - uses: actions/download-artifact@x\n\n  swift:\n",
+        1,
+    );
+    assert_ne!(probe, no_key, "the probe landed");
+    let twin_job = WORKFLOW.replacen(
+        "\n  swift:\n",
+        "\n  e2e:\n    runs-on: ubuntu-latest\n    steps: []\n\n  swift:\n",
+        1,
+    );
+    let twin_jobs = format!("{WORKFLOW}\njobs:\n  extra:\n    runs-on: ubuntu-latest\n");
+    let stray_top = format!("{WORKFLOW}\n}}\n");
+    for (what, workflow) in [
+        ("a dedented brace that ends the job early", probe),
+        ("a duplicate e2e job key", twin_job),
+        ("a second jobs key", twin_jobs),
+        ("a stray top-level line", stray_top),
+    ] {
+        assert!(job_timeout(&workflow, "e2e").is_err(), "{what}");
+        assert!(identity_workflow(&workflow).is_err(), "{what}");
+        assert!(swift_workflow(&workflow).is_err(), "{what}");
+        assert!(gate_workflow(&workflow).is_err(), "{what}");
+    }
+    assert_eq!(job_timeout(WORKFLOW, "e2e"), Ok(120));
+}
 
 #[test]
 fn a_decoy_or_missing_job_timeout_is_refused() {
