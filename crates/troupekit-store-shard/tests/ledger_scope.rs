@@ -649,6 +649,49 @@ async fn t2_two_runners_over_one_ledger_without_holds_share_one_tenant_wrapper()
     overlapping_ticks(&env, &meeting, runners, ids).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn x1_a_stored_limit_outside_the_tenant_fails_the_job_instead_of_retrying_it() {
+    let env = env(0).await;
+    let id = submit(&env, PLAN_ONLY, goal(), |state| {
+        widen(state);
+        state["limits"]["scope"] = json!({"key": "globex:day", "max_usd_micros": 1_000_000u64});
+    })
+    .await;
+    let inner: Arc<dyn UsageLedger> = env.ledger.clone();
+    let sharded = env.sharded.clone();
+    let user_only = move |id: RunId| {
+        let sharded = sharded.clone();
+        async move {
+            let tenant = sharded.tenant_of(id).await?.unwrap();
+            Ok(Limits {
+                user: Some(PeriodLimit {
+                    key: format!("{tenant}:user-1"),
+                    max_usd_micros: 1_000_000_000,
+                }),
+                ..Limits::default()
+            })
+        }
+    };
+    let runner = Runner::new(
+        Arc::new(env.sharded.clone()),
+        Arc::new(env.sharded.clone()),
+        env.io.clone(),
+    )
+    .ledger_for(env.sharded.tenant_ledgers(inner))
+    .limits_for(user_only);
+    for _ in 0..3 {
+        runner.tick(TickOptions::default()).await.unwrap();
+        env.clock.advance(2_000);
+    }
+    assert!(
+        matches!(env.acme_queue.job(id), Some(JobState::Failed { .. })),
+        "{:?}",
+        env.acme_queue.job(id)
+    );
+    assert_eq!(saved_cost(&env, id).await, 0);
+    assert_eq!(env.ledger.period_total("globex:day").await.unwrap(), 0);
+}
+
 struct Refusing {
     inner: Arc<dyn UsageLedger>,
     refusing: std::sync::atomic::AtomicBool,

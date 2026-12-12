@@ -23,7 +23,9 @@ type Scope = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 /// whatever the tenant chose. Give each job a `TenantLedger` and a key
 /// outside its scope is refused before it reaches the shared ledger: no
 /// read, record, hold or release of another tenant's key, and no hold of
-/// another tenant ends.
+/// another tenant ends. The refusal is [`CoreError::InvalidMessage`], not
+/// [`CoreError::Store`], so a host that retries store errors fails the job
+/// instead of retrying a key that no retry makes valid.
 ///
 /// Every trait method is overridden. A hold ends only when every key still
 /// on it is in scope, through [`UsageLedger::release_within`] on the inner
@@ -104,7 +106,7 @@ impl TenantLedger {
         if (self.scope)(key) {
             return Ok(());
         }
-        Err(CoreError::Store(
+        Err(CoreError::InvalidMessage(
             "the ledger key is outside this tenant's scope".into(),
         ))
     }
