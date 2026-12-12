@@ -1135,7 +1135,9 @@ fn insert_hold(tx: &Transaction<'_>, amount: i64, expires_at_ms: i64) -> Result<
             return Ok(id);
         }
     }
-    Err(CoreError::Store("no free hold id after repeated draws".into()))
+    Err(CoreError::Store(
+        "no free hold id after repeated draws".into(),
+    ))
 }
 
 /// Returns the keys hold `id` still holds, empty when the hold is unknown,
