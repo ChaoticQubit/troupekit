@@ -3609,9 +3609,18 @@ impl GraphRun {
         })
     }
 
+    /// The run's remaining room, before any split among branches.
+    /// Output: the room, `None` with no run cap.
+    fn run_left(&self) -> Option<u64> {
+        self.limits
+            .run
+            .map(|max| max.saturating_sub(self.usage().cost_usd_micros))
+    }
+
     /// Holds the tool cap under the period caps once per tool branch that
     /// enters this step with a tool that `needs_held_room`, so another run
-    /// of the same user cannot spend that room while the tools run. Output:
+    /// of the same user cannot spend that room while the tools run. Such a
+    /// branch is refused with the `run` pause when the run cap is spent. Output:
     /// the holds by branch, or the budget pause when another run took the
     /// room, with every hold taken released.
     async fn hold_tools(
@@ -3623,6 +3632,7 @@ impl GraphRun {
         let workers = self.workers();
         let tool_cap = self.tool_cap(&workers, period).unwrap_or(0);
         let starved = period.is_some_and(|room| room / Self::working(&workers) == 0);
+        let run_spent = self.run_left() == Some(0);
         let ledger = io.agent().ledger();
         let mut holds: Vec<Option<PeriodHold>> = Vec::with_capacity(self.branches.len());
         for (i, (b, works)) in self.branches.iter().zip(&workers).enumerate() {
@@ -3636,6 +3646,7 @@ impl GraphRun {
                 && matches!(&node.kind, NodeKind::Tool { tool }
                     if io.agent().tools().get(tool).is_some_and(|t| t.needs_held_room()));
             let taken = match held {
+                true if run_spent => Ok(Some(Err("run"))),
                 true if starved || tool_cap > 0 => {
                     let amount = if starved { 0 } else { tool_cap };
                     troupekit_agent::budget::hold_room(&self.limits, amount, ledger).await

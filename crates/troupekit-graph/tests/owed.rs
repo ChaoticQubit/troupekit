@@ -1543,3 +1543,33 @@ async fn a_refused_handed_debt_stays_owed_under_its_own_op() {
     assert!(!run.owes());
     assert_eq!(ledger.usage_of("goal:1"), 300, "recorded once");
 }
+
+const TWO_PAID: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\ny = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 't'\nwrites = 'y'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'b'\nto = 'e'\n";
+
+#[tokio::test]
+async fn a_paid_tool_node_is_refused_when_the_run_cap_is_spent() {
+    let ledger = Arc::new(InMemoryLedger::default());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let io = io(
+        calls_then_answers(),
+        paid_tool(calls.clone()),
+        ledger.clone(),
+        "",
+    );
+    let limits = Limits {
+        run: Some(700),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TWO_PAID).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    let out = drive(&mut run, &io).await;
+    assert!(
+        matches!(&out, GraphOutcome::Waiting(PauseReason::Budget { limit }) if limit == "run"),
+        "expected a `run` pause: {out:?}"
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the second node ran at cap 0"
+    );
+}
