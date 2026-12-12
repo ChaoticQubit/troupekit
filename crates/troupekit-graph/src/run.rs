@@ -339,11 +339,7 @@ fn child_key_of(child: &GraphRun) -> Result<&str, GraphError> {
 /// # Errors
 ///
 /// Returns `GraphError::Checkpoint` naming both runs when it has none.
-fn agent_key_of<'a>(
-    parent: RunId,
-    agent: RunId,
-    key: Option<&'a str>,
-) -> Result<&'a str, GraphError> {
+fn agent_key_of(parent: RunId, agent: RunId, key: Option<&str>) -> Result<&str, GraphError> {
     key.ok_or_else(|| {
         GraphError::Checkpoint(format!(
             "agent run {agent} of run {parent} has no derivation key"
