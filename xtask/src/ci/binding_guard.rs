@@ -2,6 +2,11 @@
 //! tests live in a closed directory pinned by a digest over every file in
 //! it, and each directory's support helper must record every paid agent in
 //! the shared e2e spend ledger and fail closed without it.
+//!
+//! The text checks here catch honest mistakes. Deliberate disguised edits
+//! (f-string or interpolation side effects, computed names, string-lexing
+//! tricks) are stopped by the tree digest pins: any helper edit must bump a
+//! pin in this file, and that bump is reviewed.
 
 use std::path::{Path, PathBuf};
 
@@ -197,10 +202,9 @@ fn every_builder_is_wrapped(
     Ok(())
 }
 
-/// The job's `timeout-minutes`. Input: the workflow, the job and the job after
-/// it. Output: the minutes, or why the job has no single job-level key.
-fn job_timeout(workflow: &str, name: &str, next: &str) -> Result<u32, String> {
-    block_timeout(job_block(workflow, name, next), name)
+/// The job's `timeout-minutes`. Input: the workflow and the job. Output: the minutes, or why the job has no single job-level key.
+fn job_timeout(workflow: &str, name: &str) -> Result<u32, String> {
+    block_timeout(job_block(workflow, name), name)
 }
 
 /// The one `timeout-minutes` at the job's own key indent. Input: the job block,
@@ -267,8 +271,10 @@ impl Lang {
 
 /// Blanks the comments and the docstrings of `src`, keeping every other byte
 /// and every newline, so a decoy declaration or call in either is not code.
-/// Input: the source and its language. Output: the code, or why the source does
-/// not lex (an unterminated comment or string).
+/// A best-effort lexer for honest mistakes, not a defence against disguised
+/// edits, which the tree digest pins stop. Kotlin triple quotes are raw, with
+/// no backslash escape. Input: the source and its language. Output: the code,
+/// or why the source does not lex (an unterminated comment or string).
 fn code_only(src: &str, lang: Lang) -> Result<String, String> {
     let bytes = src.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -319,11 +325,15 @@ fn code_only(src: &str, lang: Lang) -> Result<String, String> {
         } else if triple(b"\"\"\"") || (matches!(lang, Lang::Python) && triple(b"'''")) {
             let q = &rest[..3];
             let mut j = i + 3;
-            while !bytes[j..].starts_with(q) {
-                j += if bytes[j] == b'\\' { 2 } else { 1 };
+            let escapes = !matches!(lang, Lang::Kotlin);
+            loop {
                 if j >= bytes.len() {
                     return Err("an unterminated triple-quoted string".to_string());
                 }
+                if bytes[j..].starts_with(q) {
+                    break;
+                }
+                j += if escapes && bytes[j] == b'\\' { 2 } else { 1 };
             }
             blank(&mut out, i, j + 3);
             i = j + 3;
@@ -386,7 +396,8 @@ fn section<'a>(code: &'a str, needle: &str) -> Result<&'a str, String> {
     }
 }
 
-/// Pins a helper's spend hold to its job. Input: the helper code, the tree's
+/// Pins a helper's spend hold to its job. A text check for honest mistakes;
+/// disguised edits are stopped by the tree digest pins. Input: the helper code, the tree's
 /// code, the line that declares its minutes (up to the `=`), the line that
 /// turns them into the hold, and the job's timeout. Output: an error when the
 /// minutes and the hold are not each declared once at column 0 and used once,
@@ -678,14 +689,32 @@ fn swift_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
     )
 }
 
-fn job_block<'a>(workflow: &'a str, name: &str, next: &str) -> &'a str {
-    let start = workflow
-        .find(&format!("\n  {name}:\n"))
-        .unwrap_or_else(|| panic!("job {name}"))
-        + 1;
-    let rest = &workflow[start..];
-    let end = rest.find(&format!("\n  {next}:\n")).unwrap_or(rest.len());
-    &rest[..end]
+/// The job's text, from its `  <name>:` key under `jobs:` to the next line at or
+/// below that key's indent (the next job or a top-level key). Input: the
+/// workflow and the job name. Output: the block, header line first.
+fn job_block<'a>(workflow: &'a str, name: &str) -> &'a str {
+    let jobs = workflow.find("\njobs:\n").expect("a jobs section") + 1;
+    let key = format!("  {name}:");
+    let mut start = None;
+    let mut at = jobs;
+    for line in workflow[jobs..].split_inclusive('\n') {
+        let body = line.trim_end_matches('\n');
+        let indent = body.len() - body.trim_start().len();
+        match start {
+            None if body == key => start = Some(at),
+            Some(from) if !body.trim().is_empty() && !body.trim_start().starts_with('#') => {
+                if indent <= 2 {
+                    return &workflow[from..at];
+                }
+            }
+            _ => {}
+        }
+        at += line.len();
+    }
+    match start {
+        Some(from) => &workflow[from..],
+        None => panic!("job {name}"),
+    }
 }
 
 fn steps_of(job: &str) -> Vec<&str> {
@@ -709,8 +738,8 @@ fn header(job: &str) -> &str {
 }
 
 fn swift_workflow(workflow: &str) -> Result<(), String> {
-    let e2e = job_block(workflow, "e2e", "swift");
-    let swift = job_block(workflow, "swift", "mobile");
+    let e2e = job_block(workflow, "e2e");
+    let swift = job_block(workflow, "swift");
     let e2e_steps = steps_of(e2e);
     let at = |name: &str| e2e_steps.iter().position(|s| step_name(s) == name);
     let reserve = at("swift binding rows reserve").ok_or("the e2e job has no swift reserve")?;
@@ -763,7 +792,7 @@ const GUARD_RUN: &str = "        run: cargo test -p xtask --locked -- ci::bindin
 /// sets the run key and the ledger path exactly once, to the values the
 /// runner's own variables give, and nothing else assigns them.
 fn identity_workflow(workflow: &str) -> Result<(), String> {
-    let e2e = job_block(workflow, "e2e", "swift");
+    let e2e = job_block(workflow, "e2e");
     if !header(e2e).contains(RUN_KEY_LINE) {
         return Err("the e2e job must set E2E_RUN_KEY to run_id-run_attempt".into());
     }
@@ -815,7 +844,7 @@ fn ledger_is_job_local(e2e: &str) -> Result<(), String> {
 /// The guard job runs the guard tests with no secrets, and the paid e2e job
 /// needs its success.
 fn gate_workflow(workflow: &str) -> Result<(), String> {
-    let gate = job_block(workflow, "binding-guard", "e2e");
+    let gate = job_block(workflow, "binding-guard");
     if !gate.contains(GUARD_RUN) {
         return Err(
             "the binding-guard job must run `cargo test -p xtask --locked -- ci::binding_guard`"
@@ -833,7 +862,7 @@ fn gate_workflow(workflow: &str) -> Result<(), String> {
             return Err(format!("the binding-guard job must not use `{banned}`"));
         }
     }
-    let head = header(job_block(workflow, "e2e", "swift"));
+    let head = header(job_block(workflow, "e2e"));
     if !head.contains("\n    needs: [changes, binding-guard]\n") {
         return Err("the e2e job must need the binding-guard job".into());
     }
@@ -878,7 +907,7 @@ fn a_new_or_edited_file_changes_a_tree_digest() {
 #[test]
 fn the_python_helper_records_every_agent_in_the_ledger_and_fails_closed() {
     let tree = read_tree(PYTHON_DIR);
-    let minutes = job_timeout(WORKFLOW, "e2e", "swift").unwrap();
+    let minutes = job_timeout(WORKFLOW, "e2e").unwrap();
     python_helper(&tree, minutes).unwrap();
     for (what, from, to) in [
         (
@@ -980,7 +1009,7 @@ fn the_python_helper_records_every_agent_in_the_ledger_and_fails_closed() {
 #[test]
 fn the_kotlin_helper_records_every_agent_in_the_ledger_and_fails_closed() {
     let tree = read_tree(KOTLIN_DIR);
-    let minutes = job_timeout(WORKFLOW, "e2e", "swift").unwrap();
+    let minutes = job_timeout(WORKFLOW, "e2e").unwrap();
     kotlin_helper(&tree, minutes).unwrap();
     let model = "kotlin/dev/troupekit/real/RealModelTest.kt";
     let worker = "kotlin/dev/troupekit/real/KillWorker.kt";
@@ -1091,7 +1120,7 @@ fn the_swift_tree_is_the_one_the_ledger_guard_was_written_for() {
 #[test]
 fn the_swift_helper_caps_its_ledger_at_the_bound_the_e2e_job_reserves() {
     let tree = read_tree(SWIFT_DIR);
-    let minutes = job_timeout(WORKFLOW, "swift", "mobile").unwrap();
+    let minutes = job_timeout(WORKFLOW, "swift").unwrap();
     swift_helper(&tree, minutes).unwrap();
     let model = "RealModelTests.swift";
     for (what, path, from, to) in [
@@ -1390,7 +1419,7 @@ const E2E_ENV_FIRST: &str = "      E2E_REQUIRE: anthropic,gguf,ollama,strace\n";
 fn a_decoy_or_missing_job_timeout_is_refused() {
     assert!(WORKFLOW.contains(JOB_KEY));
     assert_eq!(WORKFLOW.matches(E2E_ENV_FIRST).count(), 1);
-    assert_eq!(job_timeout(WORKFLOW, "e2e", "swift"), Ok(120));
+    assert_eq!(job_timeout(WORKFLOW, "e2e"), Ok(120));
     let decoy = format!("      timeout-minutes: 120\n{E2E_ENV_FIRST}");
     let no_key = WORKFLOW.replacen(JOB_KEY, "    environment: e2e\n", 1);
     let raised = WORKFLOW.replacen(
@@ -1417,10 +1446,54 @@ fn a_decoy_or_missing_job_timeout_is_refused() {
         ("a decoy in a step", step_decoy),
         ("two job-level keys", twice),
     ] {
-        assert!(job_timeout(&workflow, "e2e", "swift").is_err(), "{what}");
+        assert!(job_timeout(&workflow, "e2e").is_err(), "{what}");
         assert!(identity_workflow(&workflow).is_err(), "{what}");
     }
-    assert_eq!(job_timeout(&raised, "e2e", "swift"), Ok(300));
+    assert_eq!(job_timeout(&raised, "e2e"), Ok(300));
+}
+
+#[test]
+fn a_sibling_job_before_swift_cannot_stand_for_the_e2e_key() {
+    let no_key = WORKFLOW.replacen(JOB_KEY, "    environment: e2e\n", 1);
+    let sibling = no_key.replacen(
+        "\n  swift:\n",
+        "\n  extra:\n    runs-on: ubuntu-latest\n    timeout-minutes: 120\n\n  swift:\n",
+        1,
+    );
+    assert!(job_timeout(&sibling, "e2e").is_err());
+    assert!(identity_workflow(&sibling).is_err());
+    assert_eq!(job_timeout(WORKFLOW, "e2e"), Ok(120));
+}
+
+#[test]
+fn an_unterminated_triple_quote_at_the_end_is_an_error_not_a_panic() {
+    for (src, lang) in [
+        ("x = \"\"\"", Lang::Python),
+        ("x = \'\'\'", Lang::Python),
+        ("val x = \"\"\"", Lang::Kotlin),
+        ("let x = \"\"\"", Lang::Swift),
+        ("x = \"\"\"ab\\", Lang::Python),
+    ] {
+        assert_eq!(
+            code_only(src, lang),
+            Err("an unterminated triple-quoted string".to_string()),
+            "{src}"
+        );
+    }
+}
+
+#[test]
+fn a_kotlin_raw_string_keeps_its_backslash_literal() {
+    let src = "val pathHint = \"\"\"C:\\tmp\\\"\"\"\nval after = 1\n";
+    let code = code_only(src, Lang::Kotlin).unwrap();
+    assert!(code.contains("val after = 1"));
+    assert!(!code.contains("tmp"));
+    let swift = "let s = \"\"\"a\\\"\"\"b\"\"\"\nlet after = 1\n";
+    assert!(
+        code_only(swift, Lang::Swift)
+            .unwrap()
+            .contains("let after = 1")
+    );
 }
 
 type Edit = (&'static str, &'static str, &'static str, String);
@@ -1441,7 +1514,7 @@ fn refused(
 #[test]
 fn the_python_helper_refuses_decoy_holds_and_calls() {
     let tree = read_tree(PYTHON_DIR);
-    let minutes = job_timeout(WORKFLOW, "e2e", "swift").unwrap();
+    let minutes = job_timeout(WORKFLOW, "e2e").unwrap();
     let minutes_decl = "E2E_JOB_TIMEOUT_MINUTES = 120";
     let hold = "LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000";
     let call = "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS, hold_ms=LEDGER_HOLD_MS)";
@@ -1502,7 +1575,7 @@ fn the_python_helper_refuses_decoy_holds_and_calls() {
 #[test]
 fn the_kotlin_helper_refuses_decoy_holds_and_calls() {
     let tree = read_tree(KOTLIN_DIR);
-    let minutes = job_timeout(WORKFLOW, "e2e", "swift").unwrap();
+    let minutes = job_timeout(WORKFLOW, "e2e").unwrap();
     let minutes_decl = "private const val E2E_JOB_TIMEOUT_MINUTES = 120uL";
     let hold = "internal const val LEDGER_HOLD_MS = E2E_JOB_TIMEOUT_MINUTES * 60_000uL";
     let call = "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)";
@@ -1563,7 +1636,7 @@ fn the_kotlin_helper_refuses_decoy_holds_and_calls() {
 #[test]
 fn the_swift_helper_refuses_decoy_holds_and_calls() {
     let tree = read_tree(SWIFT_DIR);
-    let minutes = job_timeout(WORKFLOW, "swift", "mobile").unwrap();
+    let minutes = job_timeout(WORKFLOW, "swift").unwrap();
     let file = "RealSupport.swift";
     let minutes_decl = "let swiftJobTimeoutMinutes: UInt64 = 60";
     let hold = "let swiftSpendHoldMs: UInt64 = swiftJobTimeoutMinutes * 60_000";
