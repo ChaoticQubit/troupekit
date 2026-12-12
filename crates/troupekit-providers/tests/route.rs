@@ -3586,3 +3586,38 @@ fn a_route_view_prices_every_usage_at_least_as_high_as_each_target() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_metered_route_reserves_the_free_local_target_after_a_counted_failure() {
+    let policy = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\ndefault = \"cloud\"\norder = [\"cloud\", \"local\"]\n[[target]]\nid = \"cloud\"\n[[target]]\nid = \"local\"\n[fallback]\non_error = true\n",
+    )
+    .unwrap();
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let route = RoutedModel::builder(policy)
+        .on_device("local", Arc::new(ZeroFailures(local)), Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .build()
+        .unwrap();
+    let metered = MeteredModel::new(Box::new(route), price(1, 2));
+    let request = req();
+    let extra = metered.extra_calls(&request);
+    assert_eq!(
+        extra, 1,
+        "the cloud try and the free local reply are both reserved through the meter"
+    );
+    let reply = metered.complete_billed(&request).await.unwrap();
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    let bound = u64::from(request.max_tokens);
+    assert!(
+        reply.usage.output_tokens > 10,
+        "the reply carries the cloud failure's tokens as well as the local reply's"
+    );
+    assert!(
+        reply.usage.output_tokens <= u64::from(extra + 1) * bound,
+        "the reply bills more tries than the meter reserved"
+    );
+}
