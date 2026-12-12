@@ -1215,3 +1215,66 @@ async fn a_crafted_checkpoint_never_reads_or_writes_a_run_that_is_not_the_tenant
         bad.join("\n")
     );
 }
+
+async fn child_checkpoint(e: &Env) -> Checkpoint {
+    let flow = Flow::parse("test/nest.toml", NEST).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let mut run = GraphRun::start(flow, input, Limits::default(), e.io.as_ref())
+        .await
+        .unwrap();
+    loop {
+        let cp = run.checkpoint();
+        if cp.state["branches"][0]["at"]["run"].is_object() {
+            return cp;
+        }
+        run.step(e.io.as_ref()).await;
+    }
+}
+
+#[tokio::test]
+async fn a_flow_child_whose_key_does_not_derive_its_id_is_refused_at_load() {
+    let e = env(false).await;
+    let mut cp = child_checkpoint(&e).await;
+    assert!(GraphRun::from_checkpoint(&cp).is_ok());
+    cp.state["branches"][0]["at"]["run"]["key"] = json!("f:child:7");
+    let Err(troupekit_graph::GraphError::Checkpoint(m)) = GraphRun::from_checkpoint(&cp) else {
+        panic!("a flow child whose key does not derive its id must not load");
+    };
+    assert!(m.contains("does not derive"), "{m}");
+}
+
+#[tokio::test]
+async fn an_agent_branch_whose_key_does_not_derive_its_id_is_refused_at_load() {
+    let e = env(false).await;
+    let bare = keyless_agent_checkpoint(&e, false).await;
+    let mut cp = bare.clone();
+    assert!(GraphRun::from_checkpoint(&cp).is_ok());
+    cp.state["branches"][0]["at"]["key"] = json!("agent:other:9");
+    let Err(troupekit_graph::GraphError::Checkpoint(m)) = GraphRun::from_checkpoint(&cp) else {
+        panic!("an agent branch whose key does not derive its id must not load");
+    };
+    assert!(m.contains("does not derive"), "{m}");
+}
+
+#[tokio::test]
+async fn a_worker_fails_a_job_whose_child_key_does_not_derive_its_id_instead_of_rescheduling() {
+    for strict in [false, true] {
+        let e = env(strict).await;
+        let mut cp = child_checkpoint(&e).await;
+        cp.state["branches"][0]["at"]["run"]["key"] = json!("f:child:7");
+        cp.step = 0;
+        cp.state["steps"] = json!(0);
+        let view = e.view("a");
+        view.save(cp.clone()).await.unwrap();
+        view.enqueue(cp.run_id, 0).await.unwrap();
+        let worker = e.worker();
+        let mut errors = Vec::new();
+        for _ in 0..4 {
+            let r = worker.tick(TickOptions::default()).await.unwrap();
+            errors.extend(r.errors.iter().map(ToString::to_string));
+            e.clock.advance(1_500);
+        }
+        assert_eq!(errors.len(), 1, "strict={strict}: {errors:?}");
+        assert!(errors[0].contains("does not derive"), "{errors:?}");
+    }
+}

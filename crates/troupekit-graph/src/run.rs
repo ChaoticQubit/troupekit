@@ -4635,10 +4635,30 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
                 b.node
             ));
         }
+        if let At::Agent {
+            run: agent,
+            key: Some(key),
+            ..
+        } = &b.at
+            && RunId::derived(run.run_id, key) != agent.run_id()
+        {
+            return Err(format!(
+                "node `{}`: key `{key}` does not derive agent run {} of run {}",
+                b.node,
+                agent.run_id(),
+                run.run_id
+            ));
+        }
         if let At::Flow { run: child } = &b.at {
-            if child.key.is_none() {
+            let Some(key) = child.key.as_deref() else {
                 return Err(format!(
                     "node `{}`: child run {} of run {} has no derivation key",
+                    b.node, child.run_id, run.run_id
+                ));
+            };
+            if RunId::derived(run.run_id, key) != child.run_id {
+                return Err(format!(
+                    "node `{}`: key `{key}` does not derive child run {} of run {}",
                     b.node, child.run_id, run.run_id
                 ));
             }
