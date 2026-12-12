@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde_json::{Map, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use troupekit_agent::run::{AgentRun, StepOutcome};
 use troupekit_agent::{
     Limits, MemorySource, PeriodLimit, Persona, PersonaLoader, SimpleIo, UsageLedger,
@@ -548,15 +549,23 @@ impl UsageLedger for NoHold {
     }
 }
 
-fn meeting_io(env: &Env) -> Arc<dyn GraphIo> {
-    let arrived = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+struct Meeting {
+    io: Arc<dyn GraphIo>,
+    ticks_done: Arc<AtomicUsize>,
+    met: Arc<AtomicBool>,
+}
+
+fn meeting_io(env: &Env) -> Meeting {
+    let ticks_done = Arc::new(AtomicUsize::new(0));
+    let met = Arc::new(AtomicBool::new(false));
+    let (waiting, seen) = (ticks_done.clone(), met.clone());
     let model = Arc::new(FnModel::new("fake/m", move |_| {
-        arrived.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
-        while arrived.load(std::sync::atomic::Ordering::SeqCst) < 2
-            && std::time::Instant::now() < deadline
-        {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while waiting.load(Ordering::SeqCst) < 1 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        if waiting.load(Ordering::SeqCst) >= 1 {
+            seen.store(true, Ordering::SeqCst);
         }
         text_reply(r#"{"steps": ["warm up", "run"]}"#, 10)
     }));
@@ -567,46 +576,77 @@ fn meeting_io(env: &Env) -> Arc<dyn GraphIo> {
         "test",
         [("planner.toml".to_string(), PERSONA.to_string())],
     ))]);
-    Arc::new(SimpleGraphIo::new(Arc::new(agent), personas))
+    Meeting {
+        io: Arc::new(SimpleGraphIo::new(Arc::new(agent), personas)),
+        ticks_done,
+        met,
+    }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn t1_two_jobs_of_one_tenant_share_one_wrapper_over_a_ledger_without_holds() {
-    let env = env(0).await;
-    let plain = Arc::new(NoHold::default());
-    let wide = |state: &mut serde_json::Value| {
-        state["limits"]["user"]["max_usd_micros"] = json!(1_000_000_000u64);
-    };
-    let ids = [
-        submit(&env, PLAN_ONLY, goal(), wide).await,
-        submit(&env, PLAN_ONLY, goal(), wide).await,
-    ];
-    let runner = Arc::new(runner_over(&env, meeting_io(&env), plain.clone(), 12_000));
+async fn overlapping_ticks(
+    env: &Env,
+    meeting: &Meeting,
+    runners: [Arc<Runner>; 2],
+    ids: [RunId; 2],
+) {
     let one_job = TickOptions {
         max_jobs: 1,
         ..TickOptions::default()
     };
-    let ticks: Vec<_> = (0..2)
-        .map(|_| {
-            let runner = runner.clone();
+    let ticks: Vec<_> = runners
+        .into_iter()
+        .map(|runner| {
+            let done = meeting.ticks_done.clone();
             std::thread::spawn(move || {
                 tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .unwrap()
                     .block_on(runner.tick(one_job))
-                    .unwrap()
+                    .unwrap();
+                done.fetch_add(1, Ordering::SeqCst);
             })
         })
         .collect();
     for tick in ticks {
         tick.join().unwrap();
     }
+    assert!(
+        meeting.met.load(Ordering::SeqCst),
+        "the paid call ended without the other job's tick finishing during it"
+    );
     let mut costs = Vec::new();
     for id in ids {
-        costs.push(saved_cost(&env, id).await);
+        costs.push(saved_cost(env, id).await);
     }
     assert_eq!(costs.iter().filter(|c| **c > 0).count(), 1, "{costs:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t1_two_jobs_of_one_tenant_share_one_wrapper_over_a_ledger_without_holds() {
+    let env = env(0).await;
+    let plain = Arc::new(NoHold::default());
+    let ids = [
+        submit(&env, PLAN_ONLY, goal(), widen).await,
+        submit(&env, PLAN_ONLY, goal(), widen).await,
+    ];
+    let meeting = meeting_io(&env);
+    let runner = Arc::new(runner_over(&env, meeting.io.clone(), plain, 12_000));
+    overlapping_ticks(&env, &meeting, [runner.clone(), runner], ids).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn t2_two_runners_over_one_ledger_without_holds_share_one_tenant_wrapper() {
+    let env = env(0).await;
+    let plain = Arc::new(NoHold::default());
+    let ids = [
+        submit(&env, PLAN_ONLY, goal(), widen).await,
+        submit(&env, PLAN_ONLY, goal(), widen).await,
+    ];
+    let meeting = meeting_io(&env);
+    let runners =
+        [(); 2].map(|()| Arc::new(runner_over(&env, meeting.io.clone(), plain.clone(), 12_000)));
+    overlapping_ticks(&env, &meeting, runners, ids).await;
 }
 
 struct Refusing {
