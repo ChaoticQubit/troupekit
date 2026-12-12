@@ -189,7 +189,8 @@ impl From<CacheWritePrice> for CacheWriteRepr {
 /// `search_usd_micros` is the vendor's fee per hosted web search.
 /// Cache reads and writes have their own prices; an unset read price is
 /// the input price and an unset write price twice the input price, the
-/// highest write multiplier our wires can trigger, so neither under-counts.
+/// default write multiplier, which a model may raise: a [`CacheWritePrice`]
+/// sets its long-lived write rate, so a price can bill above twice input.
 /// A [`CacheWritePrice`] sets the long-lived write rate for a model whose
 /// vendor bills it differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -374,6 +375,66 @@ impl Price {
             ))),
             None => Ok(()),
         }
+    }
+
+    /// A flat price whose every rate is the highest any of `prices` bills
+    /// at any input size, so its cost for a usage is at least each one's.
+    ///
+    /// Input, output, cache read, short write and long write take the
+    /// per-rate maximum over each price's base and long-context tiers; the
+    /// search fee takes its maximum and `verified` holds only if all are.
+    /// An empty `prices` gives [`Price::FREE`].
+    pub(crate) fn ceiling(prices: impl Iterator<Item = Price>) -> Price {
+        let mut out = Price::FREE;
+        let mut top = Rates {
+            input: 0,
+            output: 0,
+            cache_read: 0,
+            cache_write: 0,
+            cache_write_long: 0,
+        };
+        for p in prices {
+            let above = p
+                .long_context
+                .map_or(0, |l| l.above_input_tokens.saturating_add(1));
+            for tier in [p.rates(0), p.rates(above)] {
+                top.input = top.input.max(tier.input);
+                top.output = top.output.max(tier.output);
+                top.cache_read = top.cache_read.max(tier.cache_read);
+                top.cache_write = top.cache_write.max(tier.cache_write);
+                top.cache_write_long = top.cache_write_long.max(tier.cache_write_long);
+            }
+            out.search_usd_micros = out.search_usd_micros.max(p.search_usd_micros);
+            out.verified = out.verified && p.verified;
+        }
+        out.input_usd_micros_per_mtok = top.input;
+        out.output_usd_micros_per_mtok = top.output;
+        let floor = out.rates(0);
+        if top.cache_read > floor.cache_read {
+            out.cache_read_usd_micros_per_mtok = Some(top.cache_read);
+        }
+        if top.cache_write > floor.cache_write || top.cache_write_long > floor.cache_write_long {
+            let write = top.cache_write.max(floor.cache_write);
+            let permille = (top.cache_write_long > write.max(floor.cache_write_long))
+                .then(|| {
+                    let scaled = u128::from(top.cache_write_long) * 1000;
+                    let permille = scaled.div_ceil(u128::from(top.input.max(1)));
+                    u64::try_from(permille).unwrap_or(u64::MAX)
+                })
+                .map(|m| m.max(MIN_LONG_WRITE_PERMILLE));
+            out.cache_write_usd_micros_per_mtok =
+                Some(CacheWritePrice::new(write, permille).expect("the multiple is at least 1000"));
+        }
+        let view = out.rates(0);
+        assert!(
+            view.input >= top.input
+                && view.output >= top.output
+                && view.cache_read >= top.cache_read
+                && view.cache_write >= top.cache_write
+                && view.cache_write_long >= top.cache_write_long,
+            "a ceiling price bills every rate at least as high as each price"
+        );
+        out
     }
 
     fn resolved(&self, input_tokens: u64) -> Rates {
