@@ -310,3 +310,143 @@ async fn a_member_run_lands_on_the_calling_tenant_shard() {
         assert!(vb.latest(member).await.unwrap().is_none());
     }
 }
+
+const LEADER: &str = "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n";
+const HELPER: &str = "name = 'helper'\ndisplay_name = 'H'\nrole = 'Helps.'\ngoal = 'Answer.'\ninstructions = 'Help.'\nmodel = 'fake/h'\n";
+const DESK: &str = "name = 'desk'\nstart = 'a'\n[state]\nout = 'string?'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'out'\ndelegates = ['helper']\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+
+const OUTER: &str = "name = 'outer'\nstart = 'f'\n[state]\na = 'string?'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'desk'\nreturns = 'out'\nwrites = 'a'\n[[nodes]]\nid = 'done'\nkind = 'end'\n[[edges]]\nfrom = 'f'\nto = 'done'\n";
+
+struct DeskIo(Arc<troupekit_graph::SimpleGraphIo>);
+
+#[async_trait::async_trait]
+impl troupekit_graph::GraphIo for DeskIo {
+    fn agent(&self) -> &dyn troupekit_agent::AgentIo {
+        self.0.agent()
+    }
+    async fn persona(
+        &self,
+        name: &str,
+    ) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
+        self.0.persona(name).await
+    }
+    fn conditions(&self) -> &troupekit_graph::Conditions {
+        self.0.conditions()
+    }
+    fn agent_arc(&self) -> Option<Arc<dyn troupekit_agent::AgentIo>> {
+        self.0.agent_arc()
+    }
+    fn checkpoints(&self) -> Option<Arc<dyn CheckpointStore>> {
+        self.0.checkpoints()
+    }
+    async fn flow(&self, _name: &str) -> Result<Flow, troupekit_graph::GraphError> {
+        Flow::parse("test/desk.toml", DESK)
+            .map_err(|e| troupekit_graph::GraphError::Setup(e.to_string()))
+    }
+}
+
+fn leader_model() -> Arc<FnModel> {
+    use troupekit_core::message::{ContentPart, Message, Role};
+    use troupekit_providers::{CompletionResponse, StopReason};
+    Arc::new(FnModel::new("fake/m", |req| {
+        let done = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .find_map(|p| match p {
+                ContentPart::ToolResult { content, .. } => Some(content.clone()),
+                _ => None,
+            });
+        match done {
+            Some(content) => text_reply(&content, 10),
+            None => Ok(CompletionResponse {
+                message: Message {
+                    role: Role::Assistant,
+                    parts: vec![ContentPart::ToolCall {
+                        id: "c1".into(),
+                        name: "delegate_work".into(),
+                        arguments: json!({"coworker": "helper", "task": "say hi"}),
+                    }],
+                },
+                usage: troupekit_core::event::Usage {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    cost_usd_micros: 0,
+                    ..Default::default()
+                },
+                stop: StopReason::ToolUse,
+            }),
+        }
+    }))
+}
+
+#[tokio::test]
+async fn a_graph_agent_nodes_member_lands_on_the_tenant_shard() {
+    use troupekit_agent::{MemorySource, PersonaLoader, SimpleIo};
+    use troupekit_graph::GraphIo;
+    use troupekit_graph::SimpleGraphIo;
+    for (via_view, strict, nested) in [
+        (true, false, false),
+        (true, true, false),
+        (false, false, false),
+        (false, true, false),
+        (true, false, true),
+        (false, false, true),
+    ] {
+        let e = env(strict).await;
+        let members: Arc<dyn CheckpointStore> = if via_view {
+            e.view("a")
+        } else {
+            Arc::new(e.sharded.clone())
+        };
+        let helper = Arc::new(FnModel::new("fake/h", |_| text_reply("member says hi", 10)));
+        let mut agent = SimpleIo::new(ToolRegistry::new())
+            .with_model("fake/m", leader_model(), common::PRICE)
+            .with_model("fake/h", helper, common::PRICE);
+        agent.clock = e.clock.clone();
+        let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+            "test",
+            [
+                ("writer.toml".to_string(), LEADER.to_string()),
+                ("helper.toml".to_string(), HELPER.to_string()),
+            ],
+        ))]);
+        let io: Arc<dyn GraphIo> = Arc::new(DeskIo(Arc::new(
+            SimpleGraphIo::new(Arc::new(agent), personas).with_checkpoints(members),
+        )));
+        let (text, key) = if nested { (OUTER, "a") } else { (DESK, "out") };
+        let flow = Flow::parse("test/top.toml", text).unwrap();
+        let run = GraphRun::start(flow, Default::default(), Limits::default(), io.as_ref())
+            .await
+            .unwrap();
+        let view = e.view("a");
+        Runner::new(view.clone(), view, io.clone())
+            .enqueue(&run)
+            .await
+            .unwrap();
+        let worker = Runner::new(
+            Arc::new(e.sharded.clone()),
+            Arc::new(e.sharded.clone()),
+            io.clone(),
+        );
+        for _ in 0..8 {
+            let r = worker.tick(TickOptions::default()).await.unwrap();
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            e.clock.advance(1_500);
+        }
+        let cp = e.cps[1].latest(run.run_id()).await.unwrap().unwrap();
+        let label = format!("via_view={via_view} strict={strict} nested={nested}");
+        let saved = GraphRun::from_checkpoint(&cp).unwrap();
+        let out = saved.state()[key].to_string();
+        assert!(out.contains("member says hi"), "{label}: {out}");
+        let writes = e.writes.lock().unwrap().clone();
+        let mut ids: Vec<RunId> = writes.iter().map(|(_, id)| *id).collect();
+        ids.sort_by_key(ToString::to_string);
+        ids.dedup();
+        assert!(ids.len() >= 2, "{label}: the member saved");
+        assert!(
+            writes.iter().all(|(shard, _)| *shard == 1),
+            "{label}: {writes:?}"
+        );
+    }
+}

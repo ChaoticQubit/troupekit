@@ -319,27 +319,24 @@ fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
     RunId::derived(parent, &child_key(node, nth))
 }
 
-/// Returns the key `child` was derived from run `parent` with: the key it
-/// kept, else the one its node and a child count below `children` give.
-/// Returns `Checkpoint` for a child no key of `parent` derives.
+/// Returns the key `child`, a flow child of run `parent` at node `node`,
+/// was derived with: the key it kept, else the first key of a child count
+/// below `children`, at most `KEY_SCAN`, or of a fork branch below
+/// `branches` that derives its id. Returns `None` for an id no such key
+/// derives.
 fn child_key_of(
     parent: RunId,
-    children: u64,
+    (children, branches): (u64, usize),
     node: &str,
     child: &GraphRun,
-) -> Result<String, GraphError> {
+) -> Option<String> {
     if let Some(key) = &child.key {
-        return Ok(key.clone());
+        return Some(key.clone());
     }
-    (0..children)
+    (0..children.min(KEY_SCAN))
         .map(|nth| child_key(node, nth))
+        .chain((0..branches).map(|i| format!("fork:{i}")))
         .find(|key| RunId::derived(parent, key) == child.run_id)
-        .ok_or_else(|| {
-            GraphError::Checkpoint(format!(
-                "child run {} has no key derived from run {parent}",
-                child.run_id
-            ))
-        })
 }
 
 /// Returns the key `child_id` derives the child id with.
@@ -354,8 +351,14 @@ fn child_key(node: &str, nth: u64) -> String {
 /// matches it; `restore_dropping_kept` skips the count ahead, so the re-run
 /// makes a new one.
 fn agent_id(parent: RunId, node: &str, nth: u64) -> RunId {
-    RunId::derived(parent, &format!("{node}:agent:{nth}"))
+    RunId::derived(parent, &agent_key(node, nth))
 }
+
+/// Returns the key `agent_id` derives the agent run id with.
+fn agent_key(node: &str, nth: u64) -> String {
+    format!("{node}:agent:{nth}")
+}
+const KEY_SCAN: u64 = 1 << 12;
 const SEQ_STRIDE: u64 = 1 << 32;
 const MAX_SEQ_RANGES: usize = 1 << 16;
 
@@ -589,6 +592,8 @@ pub struct GraphRun {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     key: Option<String>,
     #[serde(skip)]
+    agent_keys: AgentKeys,
+    #[serde(skip)]
     marks: Option<Marks>,
     #[serde(skip)]
     merged: BTreeMap<String, BTreeMap<String, String>>,
@@ -630,6 +635,18 @@ pub struct GraphRun {
 struct Rooms(Vec<HeldRoom>);
 
 impl PartialEq for Rooms {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// The key each agent run this process made was derived with, from its
+/// parent run's id. Process memory only: a checkpoint leaves it out, and
+/// runs compare equal whatever they hold.
+#[derive(Debug, Clone, Default)]
+struct AgentKeys(BTreeMap<RunId, String>);
+
+impl PartialEq for AgentKeys {
     fn eq(&self, _: &Self) -> bool {
         true
     }
@@ -853,6 +870,7 @@ impl GraphRun {
             children: 0,
             agents: 0,
             key: None,
+            agent_keys: AgentKeys::default(),
         })
     }
 
@@ -1357,7 +1375,16 @@ impl GraphRun {
         for (i, b) in self.branches.iter_mut().enumerate() {
             b.call = None;
             match &mut b.at {
-                At::Agent { run, .. } => **run = run.fork(),
+                At::Agent { run, .. } => {
+                    let id = agent_id(run_id, &b.node, self.agents);
+                    self.agent_keys
+                        .0
+                        .insert(id, agent_key(&b.node, self.agents));
+                    self.agents = self.agents.checked_add(1).ok_or_else(|| {
+                        GraphError::Checkpoint(format!("run {run_id} made too many agent runs"))
+                    })?;
+                    **run = run.fork().with_run_id(id);
+                }
                 At::Flow { run } => {
                     run.rekey(RunId::derived(run_id, &format!("fork:{i}")))?;
                     run.key = Some(format!("fork:{i}"));
@@ -2115,10 +2142,12 @@ impl GraphRun {
         Ok(run)
     }
 
-    /// Binds each child run this run holds, and their children, to the
-    /// owner of its parent in `store` before the child's first read or
-    /// write, so a derived child id never lands on a shard its parent does
-    /// not live on. Returns the store error.
+    /// Binds each child run and agent run this run holds, and the same of
+    /// their children, to the owner of its parent in `store` before its
+    /// first read or write, so a derived id never lands on a shard its
+    /// parent does not live on. A child no key of its parent derives, and an
+    /// agent run a restored run holds, are left as they are: an agent run
+    /// was bound in the process that made it. Returns the store error.
     fn adopt_children<'a>(
         &'a self,
         store: &'a dyn CheckpointStore,
@@ -2126,13 +2155,27 @@ impl GraphRun {
     {
         Box::pin(async move {
             for b in &self.branches {
-                if let At::Flow { run: child } = &b.at {
-                    let key = child_key_of(self.run_id, self.children, &b.node, child)?;
-                    store
-                        .adopt_child(self.run_id, &key, child.run_id)
-                        .await
-                        .map_err(GraphError::Store)?;
-                    child.adopt_children(store).await?;
+                match &b.at {
+                    At::Flow { run: child } => {
+                        let span = (self.children, self.branches.len());
+                        if let Some(key) = child_key_of(self.run_id, span, &b.node, child) {
+                            store
+                                .adopt_child(self.run_id, &key, child.run_id)
+                                .await
+                                .map_err(GraphError::Store)?;
+                        }
+                        child.adopt_children(store).await?;
+                    }
+                    At::Agent { run, .. } => {
+                        let id = run.run_id();
+                        if let Some(key) = self.agent_keys.0.get(&id) {
+                            store
+                                .adopt_child(self.run_id, key, id)
+                                .await
+                                .map_err(GraphError::Store)?;
+                        }
+                    }
+                    _ => {}
                 }
             }
             Ok(())
@@ -2149,15 +2192,17 @@ impl GraphRun {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GraphError>> + Send + 'a>>
     {
         Box::pin(async move {
+            let span = (self.children, self.branches.len());
             for b in &mut self.branches {
                 let At::Flow { run: child } = &mut b.at else {
                     continue;
                 };
-                let key = child_key_of(self.run_id, self.children, &b.node, child)?;
-                store
-                    .adopt_child(self.run_id, &key, child.run_id)
-                    .await
-                    .map_err(GraphError::Store)?;
+                if let Some(key) = child_key_of(self.run_id, span, &b.node, child) {
+                    store
+                        .adopt_child(self.run_id, &key, child.run_id)
+                        .await
+                        .map_err(GraphError::Store)?;
+                }
                 mark_child(child, &b.node, store, false).await?;
                 child.mark_children(store).await?;
             }
@@ -2266,6 +2311,7 @@ impl GraphRun {
                             let _settled = current.take_owed();
                             let past = usage_past(kept.usage(), current.usage());
                             let id = agent_id(run_id, &slot.node, agents);
+                            self.agent_keys.0.insert(id, agent_key(&slot.node, agents));
                             agents = agents.checked_add(1).ok_or_else(|| {
                                 GraphError::Checkpoint(format!(
                                     "run {run_id} made too many agent runs"
@@ -4169,6 +4215,9 @@ impl GraphRun {
                             &node.id,
                             self.agents,
                         ));
+                        self.agent_keys
+                            .0
+                            .insert(run.run_id(), agent_key(&node.id, self.agents));
                         self.agents = self
                             .agents
                             .checked_add(1)
