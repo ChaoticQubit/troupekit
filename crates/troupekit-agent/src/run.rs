@@ -2580,7 +2580,8 @@ impl AgentRun {
             .flatten()
             .min()
             .map(|room| room / count);
-        let holds = match self.hold_tools(io, calls, each).await {
+        let starved = period.is_some_and(|room| room / count == 0);
+        let holds = match self.hold_tools(io, calls, each, starved).await {
             Ok(holds) => holds,
             Err(outcome) => return outcome,
         };
@@ -2702,6 +2703,7 @@ impl AgentRun {
         io: &dyn AgentIo,
         calls: &[PendingCall],
         each: Option<u64>,
+        starved: bool,
     ) -> Result<Vec<Option<budget::Reservation>>, StepOutcome> {
         let periods = Limits {
             scope: self.limits.scope.clone(),
@@ -2709,6 +2711,7 @@ impl AgentRun {
             ..Limits::default()
         };
         let amount = match each {
+            Some(_) if starved => 0,
             Some(each) if each > 0 && (periods.scope.is_some() || periods.user.is_some()) => {
                 each.min(i64::MAX as u64)
             }
@@ -2722,7 +2725,18 @@ impl AgentRun {
                 holds.push(None);
                 continue;
             }
-            let failed = match budget::admit(&periods, &Price::FREE, 0, amount, io.ledger()).await {
+            let admitted = match amount {
+                0 => match budget::spent_layer(&periods, io.ledger()).await {
+                    Ok(Some(layer)) => Ok(Err(layer)),
+                    Ok(None) => {
+                        holds.push(None);
+                        continue;
+                    }
+                    Err(e) => Err(e),
+                },
+                _ => budget::admit(&periods, &Price::FREE, 0, amount, io.ledger()).await,
+            };
+            let failed = match admitted {
                 Ok(Ok(reservation)) => {
                     holds.push(Some(reservation));
                     continue;

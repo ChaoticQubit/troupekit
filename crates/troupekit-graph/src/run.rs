@@ -3573,12 +3573,17 @@ impl GraphRun {
         Ok(())
     }
 
+    /// The number of branches that work this step, at least 1.
+    fn working(workers: &[bool]) -> u64 {
+        u64::try_from(workers.iter().filter(|w| **w).count().max(1))
+            .expect("a step has far fewer than 2^64 branches")
+    }
+
     /// The cap of each tool node entered this step: an even part of the
     /// run's room among the `workers`, at most an even part of the
     /// `period` room. Output: the cap, `None` when nothing caps it.
     fn tool_cap(&self, workers: &[bool], period: Option<u64>) -> Option<u64> {
-        let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
-            .expect("a step has far fewer than 2^64 branches");
+        let working = Self::working(workers);
         let tool_cap = [
             self.tool_run_cap(workers),
             period.map(|room| room / working),
@@ -3594,8 +3599,7 @@ impl GraphRun {
     /// the `workers`, without the period room. A member run a tool starts
     /// takes it as its run cap. Output: the part, `None` with no run cap.
     fn tool_run_cap(&self, workers: &[bool]) -> Option<u64> {
-        let working = u64::try_from(workers.iter().filter(|w| **w).count().max(1))
-            .expect("a step has far fewer than 2^64 branches");
+        let working = Self::working(workers);
         self.limits.run.map(|max| {
             let left = match self.even() {
                 true => self.free(false),
@@ -3618,6 +3622,7 @@ impl GraphRun {
     ) -> Result<Result<Vec<Option<PeriodHold>>, PauseReason>, CoreError> {
         let workers = self.workers();
         let tool_cap = self.tool_cap(&workers, period).unwrap_or(0);
+        let starved = period.is_some_and(|room| room / Self::working(&workers) == 0);
         let ledger = io.agent().ledger();
         let mut holds: Vec<Option<PeriodHold>> = Vec::with_capacity(self.branches.len());
         for (i, (b, works)) in self.branches.iter().zip(&workers).enumerate() {
@@ -3631,7 +3636,11 @@ impl GraphRun {
                 && matches!(&node.kind, NodeKind::Tool { tool }
                     if io.agent().tools().get(tool).is_some_and(|t| t.needs_held_room()));
             let taken = match held {
-                true => troupekit_agent::budget::hold_room(&self.limits, tool_cap, ledger).await,
+                true if starved || tool_cap > 0 => {
+                    let amount = if starved { 0 } else { tool_cap };
+                    troupekit_agent::budget::hold_room(&self.limits, amount, ledger).await
+                }
+                true => Ok(None),
                 false => Ok(None),
             };
             let failed = match taken {

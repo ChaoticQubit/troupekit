@@ -7,12 +7,12 @@ use std::time::Duration;
 use troupekit_agent::run::{AgentRun, StepOutcome};
 use troupekit_agent::{InMemoryLedger, Limits, PeriodLimit};
 use troupekit_core::error::CoreError;
-use troupekit_core::event::Usage;
+use troupekit_core::event::{PauseReason, Usage};
 use troupekit_core::store::{Hold, UsageLedger};
 use troupekit_core::tool::ToolSpec;
 use troupekit_tools::{Tool, ToolContext, ToolError, ToolOutput, typed_tool};
 
-use crate::run::{PRICE, Q, ask, calls, persona, run_to_end, setup, text};
+use crate::run::{PRICE, Q, ask, calls, persona, run_to_end, setup, step_to_end, text};
 
 const CAP: u64 = 1_000_000;
 
@@ -211,6 +211,67 @@ async fn a_step_of_free_tools_takes_no_hold() {
         Some(CAP - total),
         "a free tool's step held room: {seen:?}"
     );
+}
+
+async fn spend_the_rest_of_the_cap(s: &crate::run::Setup, key: &str) {
+    let left = CAP - s.ledger.period_total(key).await.unwrap();
+    s.ledger
+        .record(
+            key,
+            Usage {
+                cost_usd_micros: left,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(s.ledger.period_total(key).await.unwrap(), CAP);
+}
+
+async fn tool_step_at_a_spent_cap(needs_room: bool) -> (StepOutcome, usize, u64) {
+    let mut s = setup(vec![calls(&[("c1", "pay")]), text("done")], PRICE);
+    let ran = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = ran.clone();
+    let inner = typed_tool("pay", "pays 700", move |_: Q, _ctx: ToolContext| {
+        let seen = seen.clone();
+        async move {
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok(ToolOutput::text("paid").with_usage(Usage {
+                cost_usd_micros: 700,
+                ..Default::default()
+            }))
+        }
+    });
+    let tool: Arc<dyn Tool> = match needs_room {
+        true => Arc::new(inner),
+        false => Arc::new(Free(Arc::new(inner))),
+    };
+    s.io.tools.register(tool).unwrap();
+    let mut run = AgentRun::new(&persona("tools = ['pay']"), ask(), user_cap(), &s.io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    spend_the_rest_of_the_cap(&s, "user:u").await;
+    let out = step_to_end(&mut run, &s.io).await;
+    let total = s.ledger.period_total("user:u").await.unwrap();
+    (out, ran.load(Ordering::SeqCst), total)
+}
+
+#[tokio::test]
+async fn a_paid_tool_is_refused_when_the_period_cap_is_spent() {
+    let (out, ran, total) = tool_step_at_a_spent_cap(true).await;
+    assert!(
+        matches!(out, StepOutcome::Paused(PauseReason::Budget { ref limit }) if limit == "user"),
+        "a spent cap admitted the paid tool: {out:?}"
+    );
+    assert_eq!(ran, 0);
+    assert_eq!(total, CAP);
+}
+
+#[tokio::test]
+async fn a_tool_that_takes_no_hold_still_runs_at_a_spent_cap() {
+    let (_, ran, _) = tool_step_at_a_spent_cap(false).await;
+    assert_eq!(ran, 1);
 }
 
 #[tokio::test]

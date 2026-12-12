@@ -243,6 +243,81 @@ async fn a_tool_node_keeps_its_room_held_while_its_own_spend_is_owed() {
     );
 }
 
+fn paid_tool(calls: Arc<AtomicUsize>) -> ToolRegistry {
+    let mut tools = ToolRegistry::new();
+    let spend = Usage {
+        cost_usd_micros: 700,
+        ..Usage::default()
+    };
+    tools
+        .register(FnTool::new("t", move |_, _| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(ToolOutput::text("ok").with_usage(spend)) }
+        }))
+        .unwrap();
+    tools
+}
+
+async fn tool_node_at(cap: u64, used: u64) -> (GraphOutcome, usize, u64) {
+    let ledger = Arc::new(InMemoryLedger::default());
+    if used > 0 {
+        ledger
+            .record(
+                "user:u",
+                Usage {
+                    cost_usd_micros: used,
+                    ..Usage::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let io = io(
+        calls_then_answers(),
+        paid_tool(calls.clone()),
+        ledger.clone(),
+        "",
+    );
+    let limits = Limits {
+        user: Some(PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: cap,
+        }),
+        ..Limits::default()
+    };
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    let out = drive(&mut run, &io).await;
+    (
+        out,
+        calls.load(Ordering::SeqCst),
+        ledger.period_total("user:u").await.unwrap(),
+    )
+}
+
+/// A paid tool node whose user period cap is already spent is refused with
+/// a budget pause before the tool runs, so the ledger stays at the cap.
+#[tokio::test]
+async fn a_paid_tool_node_is_refused_when_its_period_cap_is_spent() {
+    let (out, ran, total) = tool_node_at(700, 700).await;
+    assert!(
+        matches!(out, GraphOutcome::Waiting(PauseReason::Budget { ref limit }) if limit == "user"),
+        "a spent cap admitted the paid tool: {out:?}"
+    );
+    assert_eq!(ran, 0, "the tool ran at a spent cap");
+    assert_eq!(total, 700, "the ledger passed the cap");
+}
+
+/// A paid tool node under a period cap with room still runs and records.
+#[tokio::test]
+async fn a_paid_tool_node_runs_when_its_period_cap_has_room() {
+    let (out, ran, total) = tool_node_at(1_400, 700).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+    assert_eq!(ran, 1);
+    assert_eq!(total, 1_400);
+}
+
 const THREE_TOOLS: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\ny = 'string'\nz = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'u'\nwrites = 'y'\n[[nodes]]\nid = 'c'\nkind = 'tool'\ntool = 'u'\nwrites = 'z'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'b'\nto = 'c'\n[[edges]]\nfrom = 'c'\nto = 'e'\n";
 
 /// A running graph retries its owed tool spend at the end of each step,
