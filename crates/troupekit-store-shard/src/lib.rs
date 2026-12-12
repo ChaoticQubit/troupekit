@@ -837,9 +837,9 @@ impl CheckpointStore for Sharded {
     /// child run's first write lands on the parent's shard. With a key it
     /// refuses a child that is not `RunId::derived(parent, key)`. Without
     /// one, a run id from a checkpoint written before 0.5, it refuses a
-    /// derived child and a child that already has data on the default
-    /// shard under no owner. Either way it refuses a child that already
-    /// names another owner, including the default shard. Under
+    /// derived child. Either way it refuses a child that already has data
+    /// on the default shard under no owner, and one that already names
+    /// another owner, including the default shard. Under
     /// `Router::Hash` it checks the derivation and does nothing more.
     async fn adopt_child(
         &self,
@@ -875,7 +875,7 @@ impl CheckpointStore for Sharded {
         let held = match self.owner_of(child).await? {
             Some(held) => held,
             None => {
-                if key.is_none() && owner != DEFAULT_OWNER {
+                if owner != DEFAULT_OWNER {
                     let Route::Directory { default, .. } = &self.inner.route else {
                         unreachable!("only a directory keeps owners");
                     };

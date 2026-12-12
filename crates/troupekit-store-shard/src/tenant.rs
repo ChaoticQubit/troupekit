@@ -199,10 +199,18 @@ impl CheckpointStore for TenantView {
         key: Option<&str>,
         child: RunId,
     ) -> Result<(), CoreError> {
-        if let Some(key) = key.filter(|key| child != RunId::derived(parent, key)) {
-            return Err(CoreError::Store(format!(
-                "run {child} is not derived from run {parent} with key `{key}`"
-            )));
+        match key {
+            Some(key) if child != RunId::derived(parent, key) => {
+                return Err(CoreError::Store(format!(
+                    "run {child} is not derived from run {parent} with key `{key}`"
+                )));
+            }
+            None if is_derived(child) => {
+                return Err(CoreError::Store(format!(
+                    "run {child} is derived but names no key to derive it from run {parent}"
+                )));
+            }
+            _ => {}
         }
         self.own(parent).await?;
         match self.tenancy(child).await? {
