@@ -261,8 +261,11 @@ impl Runner {
     }
 
     /// Gives each job the ledger `f` returns for its run id, in place of the
-    /// io's ledger, on every path a job reaches the ledger: graph, agent and
-    /// tool nodes, delegated members and the settling of owed or lost spend.
+    /// io's ledger, on every path the job's own io reaches the ledger: graph
+    /// and agent nodes and the settling of owed or lost spend. A tool that
+    /// carries its own `AgentIo` (a built agent or an `AgentTool`) uses its
+    /// own ledger, and such a delegated member that restores from a member
+    /// checkpoint store is refused when its ledger is not the job's.
     ///
     /// A worker shared by tenants that write their own checkpoints must give
     /// each job its tenant's ledger, because the money fields of a checkpoint
@@ -272,9 +275,9 @@ impl Runner {
     /// `Sharded::tenant_ledgers` builds `f` from a sharded store. This keeps
     /// every tenant's keys and holds out of other tenants' reach; it does not
     /// bind a tenant that writes its own checkpoints to its own period cap,
-    /// because a run's owed spend and hold ids live in its checkpoint. When `f` fails with a store error the job is
-    /// retried; any other error fails the job without stepping it. Off by
-    /// default.
+    /// because a run's owed spend and hold ids live in its checkpoint. When
+    /// `f` fails with a store error the job is retried; any other error fails
+    /// the job without stepping it. Off by default.
     #[must_use]
     pub fn ledger_for<F, Fut>(mut self, f: F) -> Self
     where
@@ -296,7 +299,8 @@ impl Runner {
     /// hold against such a tenant. A shared worker over tenant stores must
     /// set these limits and give each job its tenant's ledger with
     /// [`ledger_for`](Self::ledger_for), which refuses a stored key outside
-    /// the tenant's scope. When `f` fails with a store error the job is
+    /// the tenant's scope. Under `TenantLedger` a host limit key outside the
+    /// tenant's `"<tenant>:"` prefix fails the job closed. When `f` fails with a store error the job is
     /// retried; any other error fails the job. Off by default.
     #[must_use]
     pub fn limits_for<F, Fut>(mut self, f: F) -> Self
