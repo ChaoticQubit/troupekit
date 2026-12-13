@@ -130,6 +130,7 @@ final class ChatModel: ObservableObject {
             defaults.removeObject(forKey: Self.runIdKey)
         }
         lines.append(ChatLine(author: .notice, text: message))
+        progress = nil
         streaming = ""
         isRunning = false
     }

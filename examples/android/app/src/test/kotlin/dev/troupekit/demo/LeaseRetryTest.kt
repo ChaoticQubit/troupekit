@@ -15,7 +15,7 @@ class LeaseRetryTest {
 
     private fun held(error: Throwable): String? = (error as? Held)?.detail
 
-    private suspend fun <T> run(deadlineMs: Long = 45_000, attempt: suspend () -> T): T =
+    private suspend fun <T> retry(deadlineMs: Long = 45_000, attempt: suspend () -> T): T =
         LeaseRetry.run(
             deadlineMs = deadlineMs,
             now = { clock },
@@ -28,7 +28,7 @@ class LeaseRetryTest {
     @Test
     fun retriesUntilTheLeaseEnds() = runBlocking {
         var calls = 0
-        val value = run { if (++calls < 4) throw Held("held by another worker; about 29 s") else "ok" }
+        val value = retry { if (++calls < 4) throw Held("held by another worker; about 29 s") else "ok" }
         assertEquals("ok", value)
         assertEquals(4, calls)
         assertEquals(3, waits.size)
@@ -38,7 +38,7 @@ class LeaseRetryTest {
     @Test
     fun otherErrorsAreNotRetried() = runBlocking {
         var calls = 0
-        assertFailsWith<IllegalStateException> { run<String> { calls++; throw IllegalStateException("boom") } }
+        assertFailsWith<IllegalStateException> { retry<String> { calls++; throw IllegalStateException("boom") } }
         assertEquals(1, calls)
         assertTrue(waits.isEmpty())
     }
@@ -46,7 +46,7 @@ class LeaseRetryTest {
     @Test
     fun throwsTheLastRefusalAtTheDeadline() = runBlocking {
         var calls = 0
-        assertFailsWith<Held> { run<String>(deadlineMs = 5_000) { calls++; throw Held("held by another worker") } }
+        assertFailsWith<Held> { retry<String>(deadlineMs = 5_000) { calls++; throw Held("held by another worker") } }
         assertEquals(6, calls)
     }
 }

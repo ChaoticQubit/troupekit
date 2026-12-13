@@ -131,6 +131,7 @@ class ChatState(private val store: RunIdStore) {
     fun fail(message: String, resumable: Boolean) {
         if (!resumable) store.clear()
         mutableLines.add(ChatLine(Author.NOTICE, message))
+        progress = null
         streaming = ""
         isRunning = false
         onChange()

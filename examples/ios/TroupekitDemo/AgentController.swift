@@ -284,7 +284,7 @@ final class AgentController {
 
     private func report(_ error: Error) {
         if let failure = error as? TroupekitError, case let .Failure(_, detail, runId) = failure {
-            model.fail(message: detail, resumable: runId != nil)
+            model.fail(message: detail, resumable: runId != nil || Self.leaseDetail(error) != nil)
         } else {
             model.fail(message: error.localizedDescription, resumable: model.pendingRunId != nil)
         }

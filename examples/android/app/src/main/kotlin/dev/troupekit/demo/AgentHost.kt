@@ -224,7 +224,7 @@ object AgentHost {
     private fun report(error: Throwable) {
         Log.e("TroupekitDemo", "run failed", error)
         if (error is TroupekitException.Failure) {
-            state.fail(error.detail, resumable = error.runId != null)
+            state.fail(error.detail, resumable = error.runId != null || LeaseRetry.heldDetail(error) != null)
         } else {
             state.fail(error.message ?: error.toString(), resumable = state.pendingRunId != null)
         }
