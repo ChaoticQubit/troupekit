@@ -147,8 +147,15 @@ final class AgentController {
         defer { finishCall() }
         model.beginResume()
         do {
-            let answer = try await handle().resume(runId: runId)
+            let agent = try await handle()
+            let answer = try await LeaseRetry.run(
+                isHeld: Self.leaseDetail,
+                onWait: { [model] status in model.waiting(status) },
+                attempt: { try await agent.resume(runId: runId) }
+            )
             model.finish(answer: answer)
+        } catch is CancellationError {
+            return
         } catch {
             report(error)
         }
@@ -267,6 +274,12 @@ final class AgentController {
         case .pending:
             model.pending()
         }
+    }
+
+    private static func leaseDetail(_ error: Error) -> String? {
+        guard let failure = error as? TroupekitError, case let .Failure(code, detail, _) = failure,
+              LeaseRetry.isHeld(code: code, detail: detail) else { return nil }
+        return detail
     }
 
     private func report(_ error: Error) {

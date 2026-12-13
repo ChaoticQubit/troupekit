@@ -107,6 +107,12 @@ final class ChatModel: ObservableObject {
         isRunning = false
     }
 
+    /// Shows a wait status in the progress label while a resume is refused for a held lease.
+    /// Input: the status text. Output: none.
+    func waiting(_ status: String) {
+        progress = status
+    }
+
     /// Shows the final answer once and clears the stored run id.
     /// Input: the answer text. Output: none.
     func finish(answer: String) {
