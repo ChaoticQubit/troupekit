@@ -18,6 +18,17 @@
 //! of other tenants' reach. They do not bind a tenant that writes its own
 //! checkpoints to its own period cap: a run's owed spend and hold ids live
 //! in its checkpoint, so a tenant can zero or drop its own owed entries.
+//!
+//! A shared host that resumes tenant runs outside `Runner` builds them on
+//! that tenant's [`TenantLedger`]. A tool in the job's registry that carries
+//! its own `AgentIo` settles on its own ledger, and a delegated member that
+//! restores from a checkpoint store on another ledger than the job's is
+//! refused.
+//!
+//! A ledger hold id is the only thing that lets a holder end that hold, so a
+//! host must not show hold ids to tenants: they appear in `budget.handed`
+//! trace events and in `KitError::SpendNotRecorded`. The SQLite and Postgres
+//! ledgers draw hold ids at random, so a tenant cannot guess another's.
 
 mod ledger;
 #[cfg(feature = "sqlite")]

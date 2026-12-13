@@ -804,6 +804,107 @@ async fn h1_an_honest_owed_run_settles_through_the_tenant_ledger() {
     assert_eq!(env.ledger.period_total("acme:day").await.unwrap(), 300_000);
 }
 
+struct PrewrittenMember {
+    sharded: Sharded,
+    graph_run: std::sync::Mutex<Option<RunId>>,
+}
+
+#[async_trait]
+impl CheckpointStore for PrewrittenMember {
+    async fn save(&self, cp: troupekit_core::store::Checkpoint) -> Result<(), CoreError> {
+        self.sharded.save(cp).await
+    }
+    async fn latest(
+        &self,
+        id: RunId,
+    ) -> Result<Option<troupekit_core::store::Checkpoint>, CoreError> {
+        let graph = *self.graph_run.lock().unwrap();
+        if Some(id) != graph && !matches!(self.sharded.latest(id).await, Ok(Some(_))) {
+            let io = agent_io(Arc::new(InMemCheckpointsLedgerless));
+            let persona = Persona::parse("test/p.toml", PERSONA).unwrap();
+            let run = AgentRun::new(
+                &persona,
+                vec![Message::text(Role::User, "go")],
+                Limits::default(),
+                &io,
+            )
+            .await
+            .unwrap()
+            .with_run_id(id);
+            let mut cp = run.checkpoint();
+            cp.state["unrecorded"] = json!([["globex:c", usage(400_000), null]]);
+            self.sharded.tenant("acme").unwrap().save(cp).await?;
+        }
+        self.sharded.latest(id).await
+    }
+}
+
+struct InMemCheckpointsLedgerless;
+#[async_trait]
+impl UsageLedger for InMemCheckpointsLedgerless {
+    async fn period_total(&self, _: &str) -> Result<u64, CoreError> {
+        Ok(0)
+    }
+    async fn record(&self, _: &str, _: Usage) -> Result<(), CoreError> {
+        Ok(())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_on_another_ledger_is_refused_when_it_settles_from_a_stored_run() {
+    let env = env(0).await;
+    let store = Arc::new(PrewrittenMember {
+        sharded: env.sharded.clone(),
+        graph_run: Default::default(),
+    });
+    let persona = Persona::parse("test/p.toml", PERSONA).unwrap();
+    let shared: Arc<dyn UsageLedger> = env.ledger.clone();
+    let member_io: Arc<dyn troupekit_agent::AgentIo> = Arc::new(agent_io(shared.clone()));
+    let tool = troupekit_agent::AgentTool::new(
+        "t",
+        "member",
+        persona,
+        member_io,
+        troupekit_agent::DelegateSettings::default().with_store(store.clone()),
+    )
+    .unwrap();
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(tool)).unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model(), PRICE);
+    agent.ledger = shared.clone();
+    agent.clock = env.clock.clone();
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("planner.toml".to_string(), PERSONA.to_string())],
+    ))]);
+    let io: Arc<dyn GraphIo> = Arc::new(SimpleGraphIo::new(Arc::new(agent), personas));
+    let flow = "name = 'w'\nstart = 'a'\n[state]\ntask = 'string'\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nreads = ['task']\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let input: Map<String, serde_json::Value> =
+        [("task".to_string(), json!("go"))].into_iter().collect();
+    let wf = Workflow::parse("test/wf.toml", flow).unwrap();
+    let run = GraphRun::new(wf, input, acme_limits(), io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    *store.graph_run.lock().unwrap() = Some(id);
+    let acme = env.sharded.tenant("acme").unwrap();
+    let mut gcp = run.checkpoint();
+    gcp.state["limits"] = json!({});
+    acme.save(gcp).await.unwrap();
+    JobQueue::enqueue(&acme, id, 1_000_000).await.unwrap();
+    Runner::new(
+        Arc::new(env.sharded.clone()),
+        Arc::new(env.sharded.clone()),
+        io,
+    )
+    .ledger_for(env.sharded.tenant_ledgers(shared.clone()))
+    .tick(TickOptions::default())
+    .await
+    .unwrap();
+    let leaked = env.ledger.period_total("globex:c").await.unwrap();
+    assert_eq!(leaked, 0, "acme's crafted member debt charged globex");
+}
+
 const LEASE_MS: i64 = 300_000;
 
 fn widen(state: &mut serde_json::Value) {
