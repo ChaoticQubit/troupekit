@@ -868,17 +868,51 @@ pub async fn hold_period_room(
     Ok(Some(PeriodHold(held)))
 }
 
+/// The first period cap of `limits` whose recorded total has reached its
+/// maximum, scope before user, `None` when each has room or is only held.
+/// Both reads share one deadline, the ledger's `admission_timeout`.
+///
+/// # Errors
+///
+/// Returns a [`CoreError`] when a read fails, or when the reads take longer
+/// than the ledger's `admission_timeout`.
+pub(crate) async fn spent_layer(
+    limits: &Limits,
+    ledger: &dyn UsageLedger,
+) -> Result<Option<&'static str>, CoreError> {
+    let limit = ledger.admission_timeout();
+    let done = within(limit, async {
+        for (name, cap) in [("scope", &limits.scope), ("user", &limits.user)] {
+            if let Some(l) = cap
+                && ledger.period_total(&l.key).await? >= l.max_usd_micros
+            {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    })
+    .await;
+    done.unwrap_or_else(|| {
+        let waited = limit.as_millis();
+        Err(CoreError::Store(format!(
+            "usage ledger did not answer within {waited} ms"
+        )))
+    })
+}
+
 /// Holds `amount` under the scope and user caps of `limits` on `ledger`,
 /// as `admit` holds a call, for a spender outside a run such as a graph
 /// tool node. Input: limits, amount (clamped to `i64::MAX`), ledger.
-/// Output: `None` with no period cap or an amount of 0, else the hold or
-/// the crossed layer.
+/// Output: `None` with no period cap, else the hold or the crossed layer;
+/// an amount of 0 holds nothing and returns the spent layer when a cap's
+/// recorded total has reached its maximum, so a tool is never admitted into
+/// a spent period.
 pub async fn hold_room(
     limits: &Limits,
     amount: u64,
     ledger: &dyn UsageLedger,
 ) -> Result<Option<Result<PeriodHold, &'static str>>, CoreError> {
-    if (limits.scope.is_none() && limits.user.is_none()) || amount == 0 {
+    if limits.scope.is_none() && limits.user.is_none() {
         return Ok(None);
     }
     let periods = Limits {
@@ -886,6 +920,9 @@ pub async fn hold_room(
         user: limits.user.clone(),
         ..Limits::default()
     };
+    if amount == 0 {
+        return Ok(spent_layer(&periods, ledger).await?.map(Err));
+    }
     let amount = amount.min(i64::MAX as u64);
     let held = admit(&periods, &Price::FREE, 0, amount, ledger).await?;
     assert!(
@@ -1146,6 +1183,21 @@ mod tests {
             !TURNS.lock().unwrap().contains_key(&id),
             "a timed-out admission kept the ledger's lock"
         );
+    }
+
+    #[tokio::test]
+    async fn a_zero_amount_hold_on_a_hung_ledger_times_out() {
+        let ledger = HungLedger;
+        let held = tokio::time::timeout(
+            Duration::from_secs(5),
+            hold_room(&capped("goal:hung0", 150), 0, &ledger),
+        )
+        .await
+        .expect("a zero-amount hold waited on a hung ledger without end");
+        match held {
+            Err(CoreError::Store(m)) => assert!(m.contains("within 50 ms"), "{m}"),
+            other => panic!("a hung ledger read admitted a tool: {:?}", other.is_ok()),
+        }
     }
 
     #[test]
