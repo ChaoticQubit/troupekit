@@ -138,7 +138,9 @@ object AgentHost {
         val runId = state.pendingRunId ?: return
         if (!busy.compareAndSet(false, true)) return
         state.beginResume()
-        call({ handle().resume(runId) }) { result -> result.fold(state::finish, ::report) }
+        call({ LeaseRetry.run(onWait = { status -> main.post { state.waiting(status) } }) { handle().resume(runId) } }) { result ->
+            result.fold(state::finish, ::report)
+        }
     }
 
     /** Asks one question. Input: the text. Output: none; the answer or failure lands on the state. */
@@ -222,7 +224,7 @@ object AgentHost {
     private fun report(error: Throwable) {
         Log.e("TroupekitDemo", "run failed", error)
         if (error is TroupekitException.Failure) {
-            state.fail(error.detail, resumable = error.runId != null)
+            state.fail(error.detail, resumable = error.runId != null || LeaseRetry.heldDetail(error) != null)
         } else {
             state.fail(error.message ?: error.toString(), resumable = state.pendingRunId != null)
         }
