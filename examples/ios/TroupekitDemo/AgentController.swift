@@ -276,7 +276,7 @@ final class AgentController {
         }
     }
 
-    private static func leaseDetail(_ error: Error) -> String? {
+    private nonisolated static func leaseDetail(_ error: Error) -> String? {
         guard let failure = error as? TroupekitError, case let .Failure(code, detail, _) = failure,
               LeaseRetry.isHeld(code: code, detail: detail) else { return nil }
         return detail

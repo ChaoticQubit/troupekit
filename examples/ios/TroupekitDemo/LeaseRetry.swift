@@ -24,6 +24,7 @@ enum LeaseRetry {
 
     /// Runs `attempt` until it succeeds, fails with a non-lease error, the deadline passes, or the task is cancelled.
     /// Input: the attempt, the lease test, a status callback and injectable clock and sleep. Output: the attempt's value.
+    @MainActor
     static func run<T>(
         deadline: TimeInterval = deadlineSeconds,
         interval: UInt64 = intervalNanoseconds,
