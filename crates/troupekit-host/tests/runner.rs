@@ -9,7 +9,7 @@ use troupekit_agent::EventSink;
 use troupekit_core::event::{Event, EventBody, PauseReason};
 use troupekit_core::ids::RunId;
 use troupekit_graph::{GraphError, GraphOutcome, GraphStatus};
-use troupekit_host::{EventLog, HostError, JobState, TickOptions, WorkOptions};
+use troupekit_host::{EventLog, HostError, JobQueue, JobState, TickOptions, WorkOptions};
 
 #[tokio::test]
 async fn tick_runs_a_workflow_to_done() {
@@ -442,9 +442,323 @@ async fn a_failed_graph_that_owes_is_charged_before_its_job_fails() {
     );
 }
 
+/// A hosted graph that ends `Done` while its tool's spend is owed, on a
+/// ledger still down, keeps its job queued on the owed backoff; once the
+/// ledger is back, the next pickup records the spend once and only then
+/// completes the job.
+#[tokio::test]
+async fn a_done_graph_that_owes_keeps_its_job_until_it_records() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut tools = troupekit_tools::ToolRegistry::new();
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    tools
+        .register(troupekit_graph::testing::FnTool::new("t", move |_, _| async move {
+            Ok(troupekit_tools::ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", text).unwrap();
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let run = troupekit_graph::GraphRun::new(wf, Default::default(), limits, s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    let runner = s.runner();
+    runner.enqueue(&run).await.unwrap();
+    for _ in 0..10 {
+        if s.saved(id).await.status() == &GraphStatus::Done {
+            break;
+        }
+        runner.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    let done = s.saved(id).await;
+    assert_eq!(done.status(), &GraphStatus::Done);
+    assert!(done.owes(), "the refused spend is still owed");
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Pending { .. })),
+        "a done graph that owes keeps its job: {:?}",
+        s.queue.job(id)
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    s.clock.advance(600_000);
+    runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    assert!(!s.saved(id).await.owes());
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Done)),
+        "{:?}",
+        s.queue.job(id)
+    );
+}
+
+/// A checkpoint store whose every save fails with a backend error, as a
+/// locked or full disk does; reads and branch writes go to `inner`.
+struct FailingSaves(Arc<troupekit_core::inmem::InMemCheckpoints>);
+
+#[async_trait::async_trait]
+impl troupekit_core::store::CheckpointStore for FailingSaves {
+    async fn save(
+        &self,
+        _cp: troupekit_core::store::Checkpoint,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        Err(troupekit_core::error::CoreError::Store("disk full".into()))
+    }
+    async fn latest(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+        self.0.latest(run_id).await
+    }
+    async fn history(
+        &self,
+        run_id: RunId,
+    ) -> Result<Vec<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+        self.0.history(run_id).await
+    }
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: troupekit_core::store::BranchWrite,
+    ) -> Result<bool, troupekit_core::error::CoreError> {
+        self.0.save_branch(run_id, step, write).await
+    }
+    async fn branch_writes(
+        &self,
+        run_id: RunId,
+        step: u64,
+    ) -> Result<Vec<troupekit_core::store::BranchWrite>, troupekit_core::error::CoreError> {
+        self.0.branch_writes(run_id, step).await
+    }
+}
+
+fn owing_limits() -> troupekit_agent::Limits {
+    troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    }
+}
+
+/// A run whose checkpoint owes a cost the ledger keeps refusing keeps its
+/// job past `PAID_STORE_FAILURES_MAX` failed saves, each worker starting
+/// fresh: a failed job would never record the cost.
+#[tokio::test]
+async fn an_owing_graph_whose_saves_fail_keeps_its_job() {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tools, _) = saving_tools(false);
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::new(wf, input, owing_limits(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    let runner = s.runner();
+    runner.enqueue(&run).await.unwrap();
+    for _ in 0..10 {
+        if s.saved(id).await.owes() {
+            break;
+        }
+        runner.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    let owing = s.saved(id).await;
+    assert!(owing.owes(), "the refused cost is owed");
+    assert!(
+        !matches!(
+            owing.status(),
+            GraphStatus::Failed { .. } | GraphStatus::Done
+        ),
+        "the run is still in progress: {:?}",
+        owing.status()
+    );
+    let store = Arc::new(FailingSaves(s.checkpoints.clone()));
+    for _ in 0..12 {
+        let fresh = troupekit_host::Runner::new(s.queue.clone(), store.clone(), s.io.clone());
+        fresh.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Pending { .. })),
+        "the owed cost keeps its job: {:?}",
+        s.queue.job(id)
+    );
+    assert!(s.saved(id).await.owes());
+}
+
+/// Starts a one-tool graph whose tool spends 700 micro-dollars under
+/// `user-1` on a ledger that refuses every record, and enqueues it.
+/// Output: the stack and the run id.
+async fn owing_done_graph() -> (common::Stack, RunId) {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut tools = troupekit_tools::ToolRegistry::new();
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    tools
+        .register(troupekit_graph::testing::FnTool::new("t", move |_, _| async move {
+            Ok(troupekit_tools::ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    let s = common::stack_with_ledger(planner_model(), tools, ledger);
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", text).unwrap();
+    let run = troupekit_graph::GraphRun::new(wf, Default::default(), owing_limits(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    (s, id)
+}
+
+/// Ticks `id` with a runner from `runner` until its job leaves Pending,
+/// advancing the clock past every owed backoff, at most 400 times.
+/// Output: the job's error once it failed; panics otherwise.
+async fn tick_until_failed(
+    s: &common::Stack,
+    id: RunId,
+    runner: impl Fn() -> Arc<troupekit_host::Runner>,
+) -> String {
+    for _ in 0..400 {
+        if !matches!(s.queue.job(id), Some(JobState::Pending { .. })) {
+            break;
+        }
+        runner().tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    match s.queue.job(id) {
+        Some(JobState::Failed { error }) => error,
+        other => panic!("an owing job fails after about a day of tries: {other:?}"),
+    }
+}
+
+/// A done graph whose ledger refuses its 700 for good fails its job after
+/// about a day of owed tries, naming the run, the key and the amount, and
+/// keeps the debt in the run: a job is never retried without end.
+#[tokio::test]
+async fn an_owing_done_graph_fails_its_job_naming_the_debt_after_a_day() {
+    let (s, id) = owing_done_graph().await;
+    let runner = Arc::new(s.runner());
+    let error = tick_until_failed(&s, id, || runner.clone()).await;
+    assert!(error.contains(&id.to_string()), "{error}");
+    assert!(error.contains("user-1 700 micro-USD"), "{error}");
+    assert!(error.contains("total 700 micro-USD"), "{error}");
+    let run = s.saved(id).await;
+    assert_eq!(run.status(), &GraphStatus::Done);
+    assert!(run.owes(), "the debt stays in the run");
+    assert!(run.owed_tries() >= 295, "{}", run.owed_tries());
+}
+
+/// The owed try count is in the checkpoint, so a fresh worker per tick
+/// still fails the job at the bound.
+#[tokio::test]
+async fn an_owing_done_graph_fails_at_the_bound_with_a_fresh_runner_per_tick() {
+    let (s, id) = owing_done_graph().await;
+    let error = tick_until_failed(&s, id, || Arc::new(s.runner())).await;
+    assert!(error.contains(&id.to_string()), "{error}");
+    assert!(error.contains("user-1 700 micro-USD"), "{error}");
+    assert!(s.saved(id).await.owes());
+}
+
+/// A run whose checkpoint owes a cost the ledger keeps refusing and whose
+/// saves keep failing fails its job after about a day of owed tries past
+/// `PAID_STORE_FAILURES_MAX`, each worker starting fresh, naming the debt.
+#[tokio::test]
+async fn an_owing_graph_whose_saves_keep_failing_fails_naming_the_debt_after_a_day() {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tools, _) = saving_tools(false);
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::new(wf, input, owing_limits(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    let runner = s.runner();
+    runner.enqueue(&run).await.unwrap();
+    for _ in 0..10 {
+        if s.saved(id).await.owes() {
+            break;
+        }
+        runner.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    let owing = s.saved(id).await;
+    assert!(owing.owes(), "the refused cost is owed");
+    let store = Arc::new(FailingSaves(s.checkpoints.clone()));
+    let error = tick_until_failed(&s, id, || {
+        Arc::new(troupekit_host::Runner::new(
+            s.queue.clone(),
+            store.clone(),
+            s.io.clone(),
+        ))
+    })
+    .await;
+    assert!(
+        error.contains("paid tries in a row could not be saved"),
+        "{error}"
+    );
+    assert!(error.contains(&id.to_string()), "{error}");
+    assert!(error.contains("user-1 "), "{error}");
+    assert!(error.contains(" micro-USD"), "{error}");
+    assert!(s.saved(id).await.owes(), "the debt stays in the run");
+}
+
+/// A plain run that owes nothing and whose saves keep failing fails its
+/// job after `PAID_STORE_FAILURES_MAX` paid tries, each on a fresh worker:
+/// a single-node step counts as paid work and the count is durable.
+#[tokio::test]
+async fn a_linear_graph_whose_saves_fail_fails_after_five_paid_tries() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::new(wf, input, Default::default(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    let store = Arc::new(FailingSaves(s.checkpoints.clone()));
+    for _ in 0..20 {
+        let fresh = troupekit_host::Runner::new(s.queue.clone(), store.clone(), s.io.clone());
+        fresh.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(1_000);
+    }
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Failed { error }) if error.contains("5 paid tries")),
+        "{:?}",
+        s.queue.job(id)
+    );
+}
+
 /// A failed graph that owes a cost the ledger keeps refusing is picked up
-/// again after a wait that doubles per failed try, from one second, so a
-/// ledger that stays down costs one lease per backoff, not per second.
+/// again after a wait that doubles per owing step. The step that ended it
+/// counts as one, so the pickup after it is due in two seconds and each
+/// pickup that still owes waits 4, 8, 16 seconds: a ledger that stays down
+/// costs one lease per backoff, not per second.
 #[tokio::test]
 async fn a_failed_graph_that_owes_backs_off_while_the_ledger_is_down() {
     let ledger = Arc::new(Downable::default());
@@ -499,8 +813,766 @@ async fn a_failed_graph_that_owes_backs_off_while_the_ledger_is_down() {
     }
     assert_eq!(
         waits,
-        [2_000, 4_000, 8_000, 16_000],
-        "each failed try doubles the wait"
+        [4_000, 8_000, 16_000, 32_000],
+        "each owing step doubles the wait, the ending step counted as the first"
     );
     assert!(s.saved(id).await.owes());
+}
+
+/// A caller that drops `process` while the step's call is in flight does
+/// not cancel the step: once the call ends the checkpoint holds the step
+/// and the ledger its spend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_process_future_still_saves_the_step_and_its_spend() {
+    use crate::lease::{COST, Gate, gated};
+    use std::sync::atomic::Ordering;
+    use troupekit_core::store::UsageLedger;
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let runner = s.runner();
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let caller = tokio::spawn(async move { runner.process(&lease).await });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    caller.abort();
+    let _ = caller.await;
+    gate.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(id) != Some(JobState::Done) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the step finished after its caller dropped");
+    let saved = s.saved(id).await;
+    assert_eq!(saved.steps(), 1);
+    assert_eq!(saved.usage().cost_usd_micros, COST);
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A step still running after its caller dropped keeps its lease: a
+/// second worker's claim finds nothing, so no second paid call starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_detached_step_outliving_its_caller_is_not_leased_again() {
+    use crate::lease::{Gate, LEASE_MS, gated};
+    use std::sync::atomic::Ordering;
+    let gate = Arc::new(Gate::default());
+    let (s, _ledger, id) = gated(gate.clone()).await;
+    let runner = s.runner().with_lease_ms(LEASE_MS);
+    let lease = s.queue.claim_due(1, LEASE_MS).await.unwrap().remove(0);
+    let caller = tokio::spawn(async move { runner.process(&lease).await });
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    caller.abort();
+    let _ = caller.await;
+    for _ in 0..3 {
+        s.clock.advance(LEASE_MS - 1);
+        tokio::time::sleep(Duration::from_millis(u64::try_from(LEASE_MS).unwrap())).await;
+    }
+    assert!(
+        s.queue.claim_due(10, LEASE_MS).await.unwrap().is_empty(),
+        "a second worker leased a job whose step still runs"
+    );
+    assert!(s.queue.claim(id, LEASE_MS).await.unwrap().is_none());
+    gate.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(id) != Some(JobState::Done) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the step finished");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A caller that times out `process`, then calls it again with the same
+/// lease or a clone while the first step's paid call still runs, starts no
+/// second call: both get `Lost`, one call is paid and the ledger holds it
+/// once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_second_process_on_a_lease_whose_step_still_runs_makes_no_second_call() {
+    use crate::lease::{COST, Gate, gated};
+    use std::sync::atomic::Ordering;
+    use troupekit_core::store::UsageLedger;
+    use troupekit_host::Processed;
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let runner = s.runner();
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let first = tokio::time::timeout(Duration::from_millis(50), runner.process(&lease)).await;
+    assert!(first.is_err(), "the gated step is still running");
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    let again = tokio::time::timeout(Duration::from_secs(5), runner.process(&lease))
+        .await
+        .expect("a second process on a running run returns at once");
+    assert_eq!(again.unwrap(), Processed::Lost);
+    let cloned = lease.clone();
+    let third = tokio::time::timeout(Duration::from_secs(5), runner.clone().process(&cloned))
+        .await
+        .expect("a clone's process on a running run returns at once");
+    assert_eq!(third.unwrap(), Processed::Lost);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    gate.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(id) != Some(JobState::Done) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the step finished");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+    assert_eq!(s.saved(id).await.usage().cost_usd_micros, COST);
+}
+
+/// Two runners built apart over the same io, given the same lease while
+/// the first's paid call runs, start no second call: the second gets
+/// `Lost`, one call is paid and the ledger holds it once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_runners_given_the_same_lease_make_one_paid_call() {
+    use crate::lease::{COST, Gate, gated};
+    use std::sync::atomic::Ordering;
+    use troupekit_core::store::UsageLedger;
+    use troupekit_host::{Processed, Runner};
+    let gate = Arc::new(Gate::default());
+    let (s, ledger, id) = gated(gate.clone()).await;
+    let first = s.runner();
+    let second = Runner::new(s.queue.clone(), s.checkpoints.clone(), s.io.clone());
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let running = tokio::time::timeout(Duration::from_millis(50), first.process(&lease)).await;
+    assert!(running.is_err(), "the gated step is still running");
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the step started");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    let other = tokio::time::timeout(Duration::from_secs(5), second.process(&lease))
+        .await
+        .expect("a second runner on a running lease returns at once");
+    assert_eq!(other.unwrap(), Processed::Lost);
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    gate.open.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(id) != Some(JobState::Done) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the step finished");
+    assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+}
+
+const ASKS: &str = "name = 'asks'\nstart = 'h'\n[state]\ntopic = 'string'\nsummary = 'string?'\napproved = 'bool'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'approved'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'e'\n";
+
+const TWINS: &str = "name = 'twins'\nstart = 's'\n[state]\ntopic = 'string'\nseed = 'string?'\ny1 = 'string?'\ny2 = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'save_plan'\nreads = ['topic']\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'flow'\nflow = 'asks'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'y1'\n[[nodes]]\nid = 'b'\nkind = 'flow'\nflow = 'asks'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'y2'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+struct WithAsks(Arc<troupekit_graph::SimpleGraphIo>);
+
+#[async_trait::async_trait]
+impl troupekit_graph::GraphIo for WithAsks {
+    fn agent(&self) -> &dyn troupekit_agent::AgentIo {
+        self.0.agent()
+    }
+
+    async fn persona(
+        &self,
+        name: &str,
+    ) -> Result<troupekit_agent::Persona, troupekit_agent::AgentError> {
+        self.0.persona(name).await
+    }
+
+    fn conditions(&self) -> &troupekit_graph::Conditions {
+        self.0.conditions()
+    }
+
+    async fn flow(&self, name: &str) -> Result<troupekit_graph::Flow, GraphError> {
+        assert_eq!(name, "asks");
+        troupekit_graph::Flow::parse("test/asks.toml", ASKS)
+            .map_err(|e| GraphError::Setup(e.to_string()))
+    }
+}
+
+fn step(node: &str) -> troupekit_graph::ChildStep {
+    troupekit_graph::ChildStep {
+        node: node.into(),
+        item: None,
+    }
+}
+
+#[tokio::test]
+async fn resume_at_answers_the_child_that_asked() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let io = Arc::new(WithAsks(s.io.clone()));
+    let runner = troupekit_host::Runner::new(s.queue.clone(), s.checkpoints.clone(), io.clone());
+    let flow = troupekit_graph::Flow::parse("test/twins.toml", TWINS).unwrap();
+    let input = [("topic".to_string(), json!("t"))].into_iter().collect();
+    let run =
+        troupekit_graph::GraphRun::start(flow, input, troupekit_agent::Limits::default(), &*io)
+            .await
+            .unwrap();
+    let id = run.run_id();
+    runner.enqueue(&run).await.unwrap();
+    runner.tick(TickOptions::default()).await.unwrap();
+    let paths: Vec<_> = s
+        .saved(id)
+        .await
+        .pending_human()
+        .into_iter()
+        .map(|a| a.path)
+        .collect();
+    assert_eq!(paths, vec![vec![step("a")], vec![step("b")]]);
+
+    let bare = runner.resume(id, "h", json!(true)).await;
+    assert!(matches!(bare, Err(HostError::Graph(GraphError::Resume(_)))));
+    assert_eq!(s.saved(id).await.pending_human().len(), 2);
+
+    runner
+        .resume_at(id, &[step("b")], "h", json!(true))
+        .await
+        .unwrap();
+    let left = s.saved(id).await.pending_human();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].path, vec![step("a")]);
+    let wrong = runner.resume_at(id, &[step("b")], "h", json!(true)).await;
+    assert!(matches!(
+        wrong,
+        Err(HostError::Graph(GraphError::Resume(_)))
+    ));
+
+    runner
+        .resume_at(id, &[step("a")], "h", json!(true))
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        runner.tick(TickOptions::default()).await.unwrap();
+    }
+    assert_eq!(s.saved(id).await.status(), &GraphStatus::Done);
+}
+
+fn exploding_model() -> troupekit_graph::testing::FnModel {
+    use troupekit_core::message::Role;
+    troupekit_graph::testing::FnModel::new("fake/m", |req| {
+        let goal = req
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .map(|m| m.text_content())
+            .unwrap_or_default();
+        assert!(!goal.contains("explode"), "model exploded on purpose");
+        troupekit_graph::testing::text_reply(r#"{"steps": ["warm up", "run"]}"#, 10)
+    })
+}
+
+#[tokio::test]
+async fn tick_fails_a_job_whose_step_panics_and_runs_the_rest() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(exploding_model(), tools);
+    let bad = s.start(LINEAR, "explode").await;
+    let good = s.start(LINEAR, "fine").await;
+    let runner = s.runner();
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(report.errors.len(), 1);
+    assert!(report.errors[0].contains("model exploded on purpose"));
+    match s.queue.job(bad) {
+        Some(JobState::Failed { error }) => {
+            assert!(error.contains("panicked"), "{error}");
+            assert!(error.contains("model exploded on purpose"), "{error}");
+        }
+        other => panic!("the poisoned job should be failed, got {other:?}"),
+    }
+    assert_eq!(s.queue.job(good), Some(JobState::Done));
+    s.clock.advance(600_000);
+    let again = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(again.processed, 0);
+    assert!(matches!(s.queue.job(bad), Some(JobState::Failed { .. })));
+}
+
+#[tokio::test]
+async fn work_survives_a_job_whose_step_panics() {
+    let (tools, _) = saving_tools(false);
+    let s = stack(exploding_model(), tools);
+    let bad = s.start(LINEAR, "explode").await;
+    let good = s.start(LINEAR, "fine").await;
+    let runner = Arc::new(s.runner());
+    let (tx, rx) = watch::channel(false);
+    let worker = {
+        let runner = runner.clone();
+        let opts = WorkOptions {
+            idle_ms: 10,
+            ..WorkOptions::default()
+        };
+        tokio::spawn(async move { runner.work(opts, rx).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while s.queue.job(good) != Some(JobState::Done)
+            || !matches!(s.queue.job(bad), Some(JobState::Failed { .. }))
+        {
+            assert!(!worker.is_finished(), "the worker loop died");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the worker finishes the healthy job and fails the poisoned one");
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), worker)
+        .await
+        .expect("the worker stops on shutdown")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_panicking_step_leaves_its_held_bound_counted_against_the_cap() {
+    use troupekit_agent::budget::reserved_in_process;
+    let ledger = Arc::new(troupekit_agent::InMemoryLedger::default());
+    let (tools, _) = saving_tools(false);
+    let s = common::stack_with_ledger(exploding_model(), tools, ledger.clone());
+    let limits = || troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let runner = s.runner();
+    let mut ids = Vec::new();
+    for goal in ["explode", "fine"] {
+        let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+        let input = [("goal".to_string(), json!(goal))].into_iter().collect();
+        let run = troupekit_graph::GraphRun::new(wf, input, limits(), s.io.as_ref())
+            .await
+            .unwrap();
+        runner.enqueue(&run).await.unwrap();
+        ids.push(run.run_id());
+    }
+    runner.tick(TickOptions::default()).await.unwrap();
+    assert!(matches!(s.queue.job(ids[0]), Some(JobState::Failed { .. })));
+    assert_eq!(s.queue.job(ids[1]), Some(JobState::Done));
+    assert!(
+        reserved_in_process(ledger.as_ref(), "user-1") > 0,
+        "the panicked step's bound stays counted"
+    );
+}
+
+/// A caller that drops `process` after the step started does not stop the
+/// panic from failing the job: the job ends Failed with the panic text, not
+/// leased and claimed again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_dropped_process_future_still_fails_a_job_whose_step_panics() {
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = std::sync::Mutex::new(entered_tx);
+    let go_rx = std::sync::Mutex::new(go_rx);
+    let model = troupekit_graph::testing::FnModel::new("fake/m", move |_req| {
+        entered_tx.lock().unwrap().send(()).unwrap();
+        go_rx.lock().unwrap().recv().unwrap();
+        panic!("the step panicked after its caller left");
+    });
+    let (tools, _) = saving_tools(false);
+    let s = stack(model, tools);
+    let id = s.start(LINEAR, "fine").await;
+    let runner = s.runner();
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let caller = tokio::spawn(async move { runner.process(&lease).await });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || entered_rx.recv().unwrap()),
+    )
+    .await
+    .expect("the step started")
+    .unwrap();
+    caller.abort();
+    let _ = caller.await;
+    go_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !matches!(s.queue.job(id), Some(JobState::Failed { .. })) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the panicked job was failed after its caller dropped");
+    match s.queue.job(id) {
+        Some(JobState::Failed { error }) => {
+            assert!(error.contains("the step panicked"), "{error}");
+            assert!(error.contains("after its caller left"), "{error}");
+        }
+        other => panic!("the job should be failed, got {other:?}"),
+    }
+}
+
+fn panicking_model(
+    message: &'static str,
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+) -> troupekit_graph::testing::FnModel {
+    troupekit_graph::testing::FnModel::new("fake/m", move |_req| {
+        calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        panic!("{message}");
+    })
+}
+
+struct FailsRefused {
+    inner: Arc<troupekit_host::InMemQueue>,
+    refuse_first: usize,
+    refuse_all: bool,
+    texts: std::sync::Mutex<Vec<String>>,
+    gate: Option<Arc<FailGate>>,
+}
+
+struct FailGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    first: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait::async_trait]
+impl JobQueue for FailsRefused {
+    async fn enqueue(
+        &self,
+        run_id: RunId,
+        due_ms: i64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.enqueue(run_id, due_ms).await
+    }
+    async fn claim_due(
+        &self,
+        limit: usize,
+        lease_ms: i64,
+    ) -> Result<Vec<troupekit_host::Lease>, troupekit_core::error::CoreError> {
+        self.inner.claim_due(limit, lease_ms).await
+    }
+    async fn complete(
+        &self,
+        lease: &troupekit_host::Lease,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.complete(lease).await
+    }
+    async fn fail(
+        &self,
+        lease: &troupekit_host::Lease,
+        error: &str,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if let Some(gate) = self
+            .gate
+            .as_ref()
+            .filter(|g| !g.first.swap(true, std::sync::atomic::Ordering::SeqCst))
+        {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        let seen = {
+            let mut texts = self.texts.lock().unwrap();
+            texts.push(error.to_string());
+            texts.len()
+        };
+        if self.refuse_all || seen <= self.refuse_first {
+            return Err(troupekit_core::error::CoreError::Store(
+                "fail refused".into(),
+            ));
+        }
+        self.inner.fail(lease, error).await
+    }
+    async fn reschedule(
+        &self,
+        lease: &troupekit_host::Lease,
+        due_ms: i64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.reschedule(lease, due_ms).await
+    }
+    async fn retry(
+        &self,
+        lease: &troupekit_host::Lease,
+        due_ms: i64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.retry(lease, due_ms).await
+    }
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(troupekit_host::Lease, Option<JobState>)>, troupekit_core::error::CoreError>
+    {
+        self.inner.claim(run_id, lease_ms).await
+    }
+    fn renews(&self) -> bool {
+        self.inner.renews()
+    }
+    async fn renew(
+        &self,
+        lease: &troupekit_host::Lease,
+        lease_ms: i64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.renew(lease, lease_ms).await
+    }
+}
+
+fn refusing(s: &common::Stack, refuse_first: usize, refuse_all: bool) -> Arc<FailsRefused> {
+    Arc::new(FailsRefused {
+        inner: s.queue.clone(),
+        refuse_first,
+        refuse_all,
+        texts: std::sync::Mutex::new(Vec::new()),
+        gate: None,
+    })
+}
+
+fn runner_on(s: &common::Stack, queue: Arc<FailsRefused>) -> troupekit_host::Runner {
+    troupekit_host::Runner::new(queue, s.checkpoints.clone(), s.io.clone())
+}
+
+#[tokio::test]
+async fn a_panic_message_with_control_characters_fails_the_job_clean() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _) = saving_tools(false);
+    let s = stack(panicking_model("bad\0byte\x07 and\nline", calls), tools);
+    let id = s.start(LINEAR, "go").await;
+    s.runner().tick(TickOptions::default()).await.unwrap();
+    match s.queue.job(id) {
+        Some(JobState::Failed { error }) => {
+            assert!(error.contains("badbyte and"), "{error}");
+            assert!(!error.chars().any(char::is_control), "{error:?}");
+        }
+        other => panic!("the job should be failed, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_panic_fail_falls_back_to_a_fixed_text() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _) = saving_tools(false);
+    let s = stack(panicking_model("boom", calls), tools);
+    let id = s.start(LINEAR, "go").await;
+    let queue = refusing(&s, 1, false);
+    let report = runner_on(&s, queue.clone())
+        .tick(TickOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(report.errors.len(), 1);
+    let texts = queue.texts.lock().unwrap().clone();
+    assert_eq!(texts.len(), 2, "{texts:?}");
+    assert!(texts[0].contains("boom"), "{texts:?}");
+    assert_eq!(texts[1], "the step panicked");
+    assert_eq!(
+        s.queue.job(id),
+        Some(JobState::Failed {
+            error: "the step panicked".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_job_whose_fail_is_always_refused_is_not_run_unboundedly() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _) = saving_tools(false);
+    let s = stack(panicking_model("boom", calls.clone()), tools);
+    s.start(LINEAR, "go").await;
+    let queue = refusing(&s, 0, true);
+    let runner = runner_on(&s, queue);
+    let mut errors = 0;
+    for _ in 0..20 {
+        let report = runner.tick(TickOptions::default()).await.unwrap();
+        errors += report.errors.len();
+        s.clock.advance(600_000);
+    }
+    let ran = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(errors >= 1);
+    assert!((1..=5).contains(&ran), "the step ran {ran} times");
+}
+
+async fn owing_panicking_stack(
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+) -> (common::Stack, RunId) {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut tools = troupekit_tools::ToolRegistry::new();
+    let spend = troupekit_core::event::Usage {
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    tools
+        .register(troupekit_graph::testing::FnTool::new("t", move |_, _| async move {
+            Ok(troupekit_tools::ToolOutput::text("ok").with_usage(spend))
+        }))
+        .unwrap();
+    tools
+        .register(troupekit_graph::testing::FnTool::new("p", move |_, _| {
+            let calls = calls.clone();
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                panic!("tool exploded on purpose");
+                #[allow(unreachable_code)]
+                Ok(troupekit_tools::ToolOutput::text("ok"))
+            }
+        }))
+        .unwrap();
+    let s = common::stack_with_ledger(planner_model(), tools, ledger);
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\ny = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'p'\nwrites = 'y'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'b'\nto = 'e'\n";
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", text).unwrap();
+    let limits = troupekit_agent::Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Default::default()
+    };
+    let run = troupekit_graph::GraphRun::new(wf, Default::default(), limits, s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    (s, id)
+}
+
+#[tokio::test]
+async fn an_owing_run_that_keeps_panicking_and_whose_fail_is_refused_is_bounded() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (s, id) = owing_panicking_stack(calls.clone()).await;
+    let queue = refusing(&s, 0, true);
+    let runner = runner_on(&s, queue.clone());
+    let mut last = String::new();
+    let mut at_cap = 0;
+    for round in 0..420 {
+        let report = runner.tick(TickOptions::default()).await.unwrap();
+        if let Some(e) = report.errors.last() {
+            last = e.clone();
+        }
+        s.clock.advance(600_000);
+        if round == 380 {
+            at_cap = calls.load(std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let ran = calls.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(ran, at_cap, "the owing run is still stepped after the cap");
+    assert!(ran <= 305, "the step ran {ran} times");
+    assert!(last.contains("still owes"), "{last}");
+    assert!(last.contains("user-1"), "{last}");
+    assert!(
+        matches!(s.queue.job(id), Some(JobState::Leased { .. })),
+        "{:?}",
+        s.queue.job(id)
+    );
+}
+
+#[tokio::test]
+async fn an_owing_run_that_keeps_panicking_ends_failed_naming_the_debt() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (s, id) = owing_panicking_stack(calls.clone()).await;
+    let runner = s.runner();
+    for _ in 0..420 {
+        if matches!(s.queue.job(id), Some(JobState::Failed { .. })) {
+            break;
+        }
+        runner.tick(TickOptions::default()).await.unwrap();
+        s.clock.advance(600_000);
+    }
+    eprintln!(
+        "calls {} job {:?}",
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        s.queue.job(id)
+    );
+    match s.queue.job(id) {
+        Some(JobState::Failed { error }) => {
+            assert!(error.contains("still owes"), "{error}");
+            assert!(error.contains("user-1"), "{error}");
+        }
+        other => panic!("the owing run should be failed, got {other:?}"),
+    }
+}
+
+/// A kept agent write whose unrecorded entry has no hold and an over-long op
+/// makes naming the debt panic outside the step; the job still ends failed,
+/// `tick` returns and a healthy job in the same loop finishes.
+#[tokio::test]
+async fn panic_while_naming_the_debt_fails_the_job_and_spares_the_loop() {
+    use troupekit_core::store::{BranchWrite, CheckpointStore};
+    let s = common::stack_on(
+        planner_model(),
+        saving_tools(false).0,
+        troupekit_core::inmem::InMemCheckpoints::with_history(),
+    );
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'save_plan'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", text).unwrap();
+    let run =
+        troupekit_graph::GraphRun::new(wf, Default::default(), Default::default(), s.io.as_ref())
+            .await
+            .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    let cp = s.checkpoints.latest(id).await.unwrap().unwrap();
+    let usage = json!({"input_tokens": 1, "output_tokens": 1, "cost_usd_micros": 20});
+    let state = json!({
+        "format": 1, "run_id": "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b",
+        "spec": {"persona": "coach", "model": "fake/m", "system": "s", "tools": [], "evals": [], "output": null, "max_turns": 8, "max_tokens": 1024},
+        "limits": {"call": null, "run": 5000, "scope": null, "user": null},
+        "messages": [], "state": {"state": "check", "answer": "Done."},
+        "model_calls": 1, "repaired": false, "usage": usage, "seq": 6, "steps": 1,
+        "unrecorded": [["user:1", usage, null, 1, "x".repeat(513)]]
+    });
+    let write =
+        json!({"kind": "agent", "run": state, "outcome": {"outcome": "done", "output": "x"}});
+    s.checkpoints
+        .save_branch(id, cp.step + 1, BranchWrite::new(0, "a", write))
+        .await
+        .unwrap();
+    let healthy = s.start(LINEAR, "healthy").await;
+    let runner = s.runner();
+    let report = tokio::spawn(async move { runner.tick(TickOptions::default()).await })
+        .await
+        .expect("tick must not panic")
+        .unwrap();
+    assert!(!report.errors.is_empty());
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
+    assert_eq!(s.queue.job(healthy), Some(JobState::Done));
+}
+
+/// While a panicked step's job is still being failed, a second `process` with
+/// the same lease does not run the step again: the claim is held until the
+/// job is failed, not freed when the step task unwinds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panicked_steps_claim_is_held_until_its_job_is_failed() {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (tools, _) = saving_tools(false);
+    let s = stack(panicking_model("boom", calls.clone()), tools);
+    let id = s.start(LINEAR, "go").await;
+    let gate = Arc::new(FailGate {
+        entered: tokio::sync::Notify::new(),
+        release: tokio::sync::Notify::new(),
+        first: std::sync::atomic::AtomicBool::new(false),
+    });
+    let queue = Arc::new(FailsRefused {
+        inner: s.queue.clone(),
+        refuse_first: 0,
+        refuse_all: false,
+        texts: std::sync::Mutex::new(Vec::new()),
+        gate: Some(gate.clone()),
+    });
+    let runner = runner_on(&s, queue);
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    let first = {
+        let runner = runner.clone();
+        let lease = lease.clone();
+        tokio::spawn(async move { runner.process(&lease).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+        .await
+        .expect("the panicked job reached its fail");
+    let second = tokio::time::timeout(Duration::from_secs(5), runner.process(&lease))
+        .await
+        .expect("the second process returned");
+    let ran = calls.load(std::sync::atomic::Ordering::SeqCst);
+    gate.release.notify_one();
+    let first = first.await.unwrap();
+    assert!(
+        matches!(second, Ok(troupekit_host::Processed::Lost)),
+        "{second:?}"
+    );
+    assert_eq!(ran, 1, "the paid step ran again while its job was failing");
+    assert!(first.is_err(), "{first:?}");
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
 }

@@ -13,10 +13,11 @@ rust-version.workspace = true
 autotests = false
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.6" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.1" }
 troupekit-core.workspace = true
-troupekit-providers = { path = "../troupekit-providers", version = "0.4.6", default-features = false }
-troupekit-tools = { path = "../troupekit-tools", version = "0.4.6", default-features = false }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.1", default-features = false }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.1", default-features = false }
+troupekit-context = { path = "../troupekit-context", version = "0.4.1" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -30,7 +31,8 @@ reqwest = ["troupekit-tools/reqwest"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
-schemars = "1"
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.4.1" }
+tempfile = "3"
 
 [[test]]
 name = "main"

@@ -39,7 +39,7 @@
 //! #         "fake/m"
 //! #     }
 //! #     async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-//! #         let usage = Usage { input_tokens: 10, output_tokens: 5, cost_usd_micros: 0 };
+//! #         let usage = Usage { input_tokens: 10, output_tokens: 5, cost_usd_micros: 0, ..Usage::default() };
 //! #         Ok(CompletionResponse {
 //! #             message: Message::text(Role::Assistant, "hello"),
 //! #             usage,
@@ -63,6 +63,8 @@
 //!     verified: true,
 //!     long_context: None,
 //!     search_usd_micros: 0,
+//!     cache_read_usd_micros_per_mtok: None,
+//!     cache_write_usd_micros_per_mtok: None,
 //! };
 //! let io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", Arc::new(Hello), price);
 //! let persona = "name = 'helper'\ndisplay_name = 'Helper'\nrole = 'Greets.'\n\
@@ -88,22 +90,30 @@
 )]
 
 pub mod budget;
+pub mod delegate;
 pub mod dsl;
 pub mod error;
 pub mod eval;
 pub mod io;
 pub mod loader;
 pub mod persona;
+mod record;
 pub mod run;
 pub mod schema;
 
 pub use io::{AgentIo, EventSink, ModelHandle, SimpleIo, VecSink};
-pub use run::{AgentRun, PendingCall, RUN_FORMAT, RunState, StepOutcome, drive};
+pub use run::{
+    AgentRun, PendingCall, RUN_FORMAT, RunState, StepOutcome, drive, shared_cache_warning,
+};
+pub use troupekit_context::embed::Embedder;
 
 pub use budget::{InMemoryLedger, Limits, PeriodLimit, UsageLedger};
+pub use delegate::{AgentTool, DelegateSettings, DelegationTools};
 pub use dsl::{Call, parse_call};
 pub use error::{AgentError, PersonaError};
 pub use eval::{EvalFn, EvalRegistry};
 pub use loader::{DirSource, MemorySource, PersonaLoader, PersonaSource, builtin};
-pub use persona::{Budget, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, Persona};
+pub use persona::{
+    Budget, CacheMatch, CacheSettings, DEFAULT_MAX_TOKENS, DEFAULT_MAX_TURNS, Persona,
+};
 pub use schema::{compile_output, validate};

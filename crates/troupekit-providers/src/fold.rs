@@ -32,8 +32,10 @@ pub struct Fold {
     parts: Vec<ContentPart>,
     calls: BTreeMap<u32, (usize, String)>,
     hosted: BTreeMap<u32, (usize, String)>,
-    input_tokens: u64,
-    output_tokens: u64,
+    reasoning: BTreeMap<u32, usize>,
+    usage: Usage,
+    counted: (bool, bool),
+    reported: bool,
     stop: Option<StopReason>,
 }
 
@@ -89,6 +91,26 @@ impl Fold {
                     block: block.clone(),
                 });
             }
+            Delta::ReasoningStarted { index, block } => {
+                if self.reasoning.contains_key(index) {
+                    return Err(decode_error(format!("reasoning {index} started twice")));
+                }
+                self.reasoning.insert(*index, self.parts.len());
+                self.parts.push(ContentPart::Reasoning {
+                    text: reasoning_text(block),
+                    block: block.clone(),
+                });
+            }
+            Delta::ReasoningDelta { index, text } => {
+                let (part, block) = self.reasoning_part(*index)?;
+                part.push_str(text);
+                let joined = Value::String(part.clone());
+                block[REASONING_TEXT_KEY] = joined;
+            }
+            Delta::ReasoningSignature { index, signature } => {
+                let (_, block) = self.reasoning_part(*index)?;
+                block["signature"] = Value::String(signature.clone());
+            }
             Delta::ToolCallArgs { index, json } => match self
                 .calls
                 .get_mut(index)
@@ -104,12 +126,32 @@ impl Fold {
             Delta::Usage {
                 input_tokens,
                 output_tokens,
+                cache_read_tokens,
+                cache_write_tokens,
+                cache_write_1h_tokens,
             } => {
-                if let Some(n) = input_tokens {
-                    self.input_tokens = *n;
-                }
-                if let Some(n) = output_tokens {
-                    self.output_tokens = *n;
+                self.counted.0 |= input_tokens.is_some();
+                self.counted.1 |= output_tokens.is_some();
+                self.reported |= [
+                    input_tokens,
+                    output_tokens,
+                    cache_read_tokens,
+                    cache_write_tokens,
+                    cache_write_1h_tokens,
+                ]
+                .iter()
+                .any(|n| n.is_some());
+                let u = &mut self.usage;
+                for (slot, value) in [
+                    (&mut u.input_tokens, input_tokens),
+                    (&mut u.output_tokens, output_tokens),
+                    (&mut u.cache_read_tokens, cache_read_tokens),
+                    (&mut u.cache_write_tokens, cache_write_tokens),
+                    (&mut u.cache_write_1h_tokens, cache_write_1h_tokens),
+                ] {
+                    if let Some(n) = value {
+                        *slot = *n;
+                    }
                 }
             }
             Delta::Stop { reason } => self.stop = Some(reason.clone()),
@@ -117,16 +159,40 @@ impl Fold {
         Ok(())
     }
 
-    /// Returns the usage the deltas so far report, at zero cost, so a reply
-    /// that fails after its usage arrived can still be billed.
-    ///
-    /// The totals are the ones the last usage delta set, zero before any.
+    /// The text and block of the reasoning part started at `index`.
+    /// Returns `Decode` when no reasoning block started there.
+    fn reasoning_part(&mut self, index: u32) -> Result<(&mut String, &mut Value), ProviderError> {
+        let pos = *self
+            .reasoning
+            .get(&index)
+            .ok_or_else(|| decode_error(format!("reasoning for unknown block {index}")))?;
+        match &mut self.parts[pos] {
+            ContentPart::Reasoning { text, block } => Ok((text, block)),
+            _ => unreachable!("a reasoning slot always points at its reasoning part"),
+        }
+    }
+
+    /// The usage the deltas so far report, at zero cost, so a reply that
+    /// fails after its usage arrived can still be billed. Output: the
+    /// totals the last usage delta set, zero before any.
     pub fn usage(&self) -> Usage {
         Usage {
-            input_tokens: self.input_tokens,
-            output_tokens: self.output_tokens,
             cost_usd_micros: 0,
+            ..self.usage
         }
+    }
+
+    /// Reports whether usage deltas have set both the input and the output
+    /// count, so the totals are complete and a failed reply is billed them
+    /// exactly; a fold missing either bills the bound.
+    pub(crate) fn usage_complete(&self) -> bool {
+        self.counted.0 && self.counted.1
+    }
+
+    /// Reports whether any usage delta has set any count, even to zero, so
+    /// a partial report of zero is told apart from no report at all.
+    pub(crate) fn usage_reported(&self) -> bool {
+        self.reported
     }
 
     /// Reports whether a stop delta was pushed, which a reply sends at its
@@ -150,8 +216,10 @@ impl Fold {
             mut parts,
             calls,
             hosted,
-            input_tokens,
-            output_tokens,
+            reasoning: _,
+            usage,
+            counted: _,
+            reported: _,
             stop,
         } = self;
         let Some(mut stop) = stop else {
@@ -193,11 +261,24 @@ impl Fold {
         Ok(CompletionResponse {
             message,
             usage: Usage {
-                input_tokens,
-                output_tokens,
                 cost_usd_micros: 0,
+                ..usage
             },
             stop,
         })
     }
+}
+
+/// The key of a reasoning block that holds its readable text: Anthropic
+/// `thinking` blocks carry it there, and Gemini thought parts are
+/// rebuilt with it so both fold the same way.
+const REASONING_TEXT_KEY: &str = "thinking";
+
+/// The readable text a reasoning `block` starts with: its `thinking`
+/// field, or empty for a redacted block. Output: the text.
+fn reasoning_text(block: &Value) -> String {
+    block[REASONING_TEXT_KEY]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned()
 }

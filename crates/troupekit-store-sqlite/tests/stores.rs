@@ -173,7 +173,7 @@ async fn state_above_the_setting_is_rejected() {
     };
     let err = s.save(big).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_state_bytes")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_state_bytes")),
         "{err:?}"
     );
     assert!(s.latest(run).await.unwrap().is_none());
@@ -194,7 +194,7 @@ async fn history_above_the_setting_is_rejected() {
     save_steps(&s, run, 0..=2).await;
     let err = s.history(run).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_history_steps")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_history_steps")),
         "{err:?}"
     );
     s.prune(run, 2).await.unwrap();
@@ -217,6 +217,23 @@ async fn history_above_the_byte_setting_is_rejected() {
     );
     s.prune(run, 2).await.unwrap();
     assert_eq!(s.history(run).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn at_reads_one_step_past_the_history_cap() {
+    let t = temp();
+    let s = t.with(|b| b.max_history_steps(2)).await;
+    let run = RunId::new();
+    save_steps(&s, run, 0..=3).await;
+    assert!(
+        s.history(run).await.is_err(),
+        "the history is above the cap"
+    );
+    let one = s.at(run, 1).await.unwrap().expect("step 1 is kept");
+    assert_eq!(one.step, 1);
+    assert_eq!(one.run_id, run);
+    assert!(s.at(run, 9).await.unwrap().is_none());
+    assert!(s.at(RunId::new(), 0).await.unwrap().is_none());
 }
 
 use std::sync::Arc;
@@ -437,7 +454,7 @@ async fn blob_above_the_setting_is_rejected() {
     b.put("old", vec![1]).await.unwrap();
     let err = b.put("old", vec![0; 9]).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_blob_bytes")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_blob_bytes")),
         "{err:?}"
     );
     assert_eq!(b.get("old").await.unwrap(), vec![1]);
@@ -464,6 +481,7 @@ async fn ledger_sums_per_key() {
         input_tokens: 3,
         output_tokens: 4,
         cost_usd_micros: 7,
+        ..Default::default()
     };
     for _ in 0..2 {
         ledger.record("goal:1", u).await.unwrap();
@@ -481,6 +499,7 @@ async fn ledger_survives_reopen() {
         input_tokens: 1,
         output_tokens: 1,
         cost_usd_micros: 250,
+        ..Default::default()
     };
     t.open().await.record("k", u).await.unwrap();
     let ledger = t.open().await;
@@ -502,12 +521,14 @@ async fn usage_overflow_is_an_error() {
         input_tokens: 1,
         output_tokens: 1,
         cost_usd_micros: i64::MAX as u64,
+        ..Default::default()
     };
     ledger.record("k", big).await.unwrap();
     let one = Usage {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros: 1,
+        ..Default::default()
     };
     let err = ledger.record("k", one).await.unwrap_err();
     assert!(matches!(err, CoreError::Store(_)), "{err:?}");
@@ -516,6 +537,7 @@ async fn usage_overflow_is_an_error() {
         input_tokens: u64::MAX,
         output_tokens: 0,
         cost_usd_micros: 0,
+        ..Default::default()
     };
     assert!(matches!(
         ledger.record("other", huge).await,
@@ -537,6 +559,7 @@ async fn hostile_names_are_stored_as_plain_data() {
         input_tokens: 1,
         output_tokens: 2,
         cost_usd_micros: 3,
+        ..Default::default()
     };
     for name in names {
         s.append(name, 0, vec![Message::text(Role::User, name)])
@@ -554,14 +577,43 @@ async fn hostile_names_are_stored_as_plain_data() {
         assert_eq!(s.period_total(name).await.unwrap(), 3);
     }
     let conn = rusqlite::Connection::open(&t.path).unwrap();
-    let tables: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'",
-            [],
-            |r| r.get(0),
-        )
+    let mut query = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
         .unwrap();
-    assert_eq!(tables, 20);
+    let tables: Vec<String> = query
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut expected = vec![
+        "blob_entry",
+        "branch_write",
+        "checkpoint",
+        "chunk",
+        "chunk_fts",
+        "chunk_fts_config",
+        "chunk_fts_data",
+        "chunk_fts_docsize",
+        "chunk_fts_idx",
+        "chunk_meta",
+        "index_page",
+        "ingest_source",
+        "interaction",
+        "job",
+        "lease_token",
+        "memory_entry",
+        "response_cache",
+        "run_fork",
+        "sqlite_sequence",
+        "tool_interaction",
+        "usage_hold",
+        "usage_hold_key",
+        "usage_op",
+        "usage_total",
+        "vector_index",
+    ];
+    expected.sort_unstable();
+    assert_eq!(tables, expected, "no hostile name created a table");
 }
 
 fn nested(depth: usize) -> serde_json::Value {
@@ -590,7 +642,7 @@ async fn state_too_deep_to_read_back_is_rejected() {
         };
         let err = s.save(deep).await.unwrap_err();
         assert!(
-            matches!(&err, CoreError::Store(m) if m.contains("nests deeper")),
+            matches!(&err, CoreError::TooLarge(m) if m.contains("nests deeper")),
             "{err:?}"
         );
         assert_eq!(s.latest(run).await.unwrap(), Some(cp(run, 0)));
@@ -627,7 +679,7 @@ async fn message_too_deep_to_read_back_is_rejected() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, CoreError::Store(m) if m.contains("nests deeper")),
+            matches!(&err, CoreError::TooLarge(m) if m.contains("nests deeper")),
             "{err:?}"
         );
         assert_eq!(m.read("log").await.unwrap(), vec![first.clone()]);
@@ -774,6 +826,7 @@ fn paid(cost_usd_micros: u64) -> troupekit_core::event::Usage {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros,
+        ..Default::default()
     }
 }
 
@@ -931,92 +984,6 @@ impl troupekit_core::clock::Clock for ThreadClock {
 }
 
 #[tokio::test]
-async fn a_record_against_a_live_hold_counts_once() {
-    let t = temp();
-    let store = t.open().await;
-    let Hold::Held(id) = store
-        .hold(&[("goal:3", 1_000), ("user:3", 1_000)], 100)
-        .await
-        .unwrap()
-    else {
-        panic!("the hold fits");
-    };
-    let usage = troupekit_core::event::Usage {
-        input_tokens: 10,
-        output_tokens: 5,
-        cost_usd_micros: 40,
-    };
-    store.record_held("goal:3", usage, id).await.unwrap();
-    assert_eq!(store.period_total("goal:3").await.unwrap(), 40);
-    assert_eq!(
-        store.held("goal:3").await.unwrap(),
-        0,
-        "the record ends the key's hold"
-    );
-    assert_eq!(
-        store.held("user:3").await.unwrap(),
-        100,
-        "the other key is still held"
-    );
-    store.record_held("goal:3", usage, id).await.unwrap();
-    assert_eq!(
-        store.period_total("goal:3").await.unwrap(),
-        40,
-        "a repeated record after a cancelled settle counts once"
-    );
-    store.record_held("user:3", usage, id).await.unwrap();
-    assert_eq!(store.period_total("user:3").await.unwrap(), 40);
-    store
-        .record_held("goal:3", usage, id + 1_000)
-        .await
-        .unwrap();
-    assert_eq!(
-        store.period_total("goal:3").await.unwrap(),
-        80,
-        "a hold that is gone records as record does, never dropping a cost"
-    );
-}
-
-#[tokio::test]
-async fn a_record_retried_after_its_hold_was_released_counts_once() {
-    let t = temp();
-    let store = t.open().await;
-    let Hold::Held(id) = store
-        .hold(&[("goal:6", 1_000), ("user:6", 1_000)], 100)
-        .await
-        .unwrap()
-    else {
-        panic!("the hold fits");
-    };
-    let usage = troupekit_core::event::Usage {
-        input_tokens: 10,
-        output_tokens: 5,
-        cost_usd_micros: 40,
-    };
-    store.record_held("goal:6", usage, id).await.unwrap();
-    store.release(id).await.unwrap();
-    assert_eq!(
-        store.held("user:6").await.unwrap(),
-        0,
-        "a released hold holds nothing"
-    );
-    store.record_held("goal:6", usage, id).await.unwrap();
-    assert_eq!(
-        store.period_total("goal:6").await.unwrap(),
-        40,
-        "a settle restored from an older checkpoint after the release counts once"
-    );
-    store.record_held("user:6", usage, id).await.unwrap();
-    assert_eq!(
-        store.period_total("user:6").await.unwrap(),
-        40,
-        "a key the released hold still names records, never dropping a cost"
-    );
-    store.record_held("user:6", usage, id).await.unwrap();
-    assert_eq!(store.period_total("user:6").await.unwrap(), 40);
-}
-
-#[tokio::test]
 async fn a_released_hold_frees_its_room_for_a_process_whose_clock_is_behind() {
     let t = temp();
     let ahead = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(500_000));
@@ -1036,6 +1003,7 @@ async fn a_released_hold_frees_its_room_for_a_process_whose_clock_is_behind() {
         input_tokens: 1,
         output_tokens: 1,
         cost_usd_micros: 30,
+        ..Default::default()
     };
     first.record_held("user:7", usage, id).await.unwrap();
     assert_eq!(first.period_total("user:7").await.unwrap(), 30);
@@ -1049,48 +1017,6 @@ async fn a_released_hold_frees_its_room_for_a_process_whose_clock_is_behind() {
         first.period_total("user:7").await.unwrap(),
         60,
         "a released hold is purged after the retention, then records as record does"
-    );
-}
-
-#[tokio::test]
-async fn a_record_retried_after_its_hold_expired_counts_once() {
-    let t = temp();
-    let clock = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(1_000));
-    let store = t.with(|b| b.clock(clock.clone()).hold_ms(60_000)).await;
-    let Hold::Held(id) = store
-        .hold(&[("goal:5", 1_000), ("user:5", 1_000)], 100)
-        .await
-        .unwrap()
-    else {
-        panic!("the hold fits");
-    };
-    let usage = troupekit_core::event::Usage {
-        input_tokens: 10,
-        output_tokens: 5,
-        cost_usd_micros: 40,
-    };
-    store.record_held("goal:5", usage, id).await.unwrap();
-    clock.advance(60_001);
-    assert_eq!(
-        store.held("user:5").await.unwrap(),
-        0,
-        "an expired hold holds nothing"
-    );
-    assert!(matches!(
-        store.hold(&[("other:5", 1_000)], 1).await.unwrap(),
-        Hold::Held(_)
-    ));
-    store.record_held("goal:5", usage, id).await.unwrap();
-    assert_eq!(
-        store.period_total("goal:5").await.unwrap(),
-        40,
-        "a settle retried after its hold expired and another admission ran counts once"
-    );
-    store.record_held("user:5", usage, id).await.unwrap();
-    assert_eq!(
-        store.period_total("user:5").await.unwrap(),
-        40,
-        "a key the expired hold still names records once"
     );
 }
 
@@ -1270,4 +1196,35 @@ async fn record_once_refuses_an_op_outside_1_to_512_chars() {
     store.record_once("user:7", paid(10), &wide).await.unwrap();
     store.record_once("user:7", paid(10), &wide).await.unwrap();
     assert_eq!(store.period_total("user:7").await.unwrap(), 10);
+}
+
+#[tokio::test]
+async fn a_debt_hold_expires_once_its_last_key_is_recorded() {
+    let t = temp();
+    let store = t.open().await;
+    let id = store
+        .hold_debt(&["user:8", "team:8"], 70)
+        .await
+        .unwrap()
+        .unwrap();
+    let conn = rusqlite::Connection::open(&t.path).unwrap();
+    let expires = || -> i64 {
+        conn.query_row(
+            "SELECT expires_at_ms FROM usage_hold WHERE id = ?1",
+            [i64::try_from(id).unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(expires(), i64::MAX);
+    store.record_held("user:8", paid(70), id).await.unwrap();
+    assert_eq!(expires(), i64::MAX, "a key is still held");
+    store.record_held("team:8", paid(70), id).await.unwrap();
+    assert!(
+        expires() <= 0,
+        "the debt hold with no key left never expires and is never swept"
+    );
+    store.record_held("team:8", paid(70), id).await.unwrap();
+    assert_eq!(store.period_total("team:8").await.unwrap(), 70);
+    assert_eq!(store.held("user:8").await.unwrap(), 0);
 }

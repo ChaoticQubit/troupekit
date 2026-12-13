@@ -12,9 +12,8 @@
 //!
 //! # Feature flags
 //!
-//! - `onnx` (off by default): the `onnx` module with `OnnxEmbedder`, a
-//!   local `intfloat/multilingual-e5-small` embedder run through ONNX
-//!   Runtime.
+//! None. Bring a real model by implementing [`embed::Embedder`];
+//! [`embed::HashingEmbedder`] is the deterministic one for tests.
 //!
 //! # Examples
 //!
@@ -72,8 +71,6 @@ pub mod hybrid;
 pub mod ingest;
 pub mod load;
 pub mod memory;
-#[cfg(feature = "onnx")]
-pub mod onnx;
 pub mod retrieve;
 pub mod summary;
 pub mod text;

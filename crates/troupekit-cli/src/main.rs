@@ -179,9 +179,12 @@ async fn run(call: &IngestArgs) -> Result<IngestReport, String> {
     let store = SqliteStore::open(&call.db)
         .await
         .map_err(|e| format!("cannot open {}: {e}", call.db.display()))?;
-    let settings = VectorSettings::new(embedder.dims())
+    let mut settings = VectorSettings::new(embedder.dims())
         .with_kind(kind)
         .with_quantization(quantization);
+    if let Some(id) = embedder.id() {
+        settings = settings.with_embedder(id);
+    }
     let vectors = store
         .vectors(&call.index, settings)
         .await

@@ -80,12 +80,12 @@ async fn start(troupe: &Troupe) -> RunId {
 
 ## Work until done
 
-A worker opens the same file, builds a runner with a 200 ms lease and ticks until the job is done. The short lease matters: when a worker dies, its job becomes free again once the lease runs out.
+A worker opens the same file, builds a runner with a 1-second lease, the shortest a runner accepts, and ticks until the job is done. The short lease matters: when a worker dies, its job becomes free again once the lease runs out.
 
 ```rust
 async fn work(path: &Path, id: RunId, gate: bool) {
     let troupe = Troupe::builder().sqlite(path).build().await.expect("open");
-    let runner = troupe.runner(io(&troupe, gate)).with_lease_ms(200);
+    let runner = troupe.runner(io(&troupe, gate)).with_lease_ms(1_000);
     let store = SqliteStore::open(path).await.expect("open");
     let start = Instant::now();
     while store.job(id).await.expect("job") != Some(JobState::Done) {

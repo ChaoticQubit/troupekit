@@ -41,6 +41,7 @@ fn reply() -> CompletionResponse {
             input_tokens: 1000,
             output_tokens: 2000,
             cost_usd_micros: 0,
+            ..Default::default()
         },
         stop: StopReason::EndTurn,
     }
@@ -337,6 +338,8 @@ async fn meter_fills_in_the_cost() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let (inner, _) = fake("a", vec![Step::Reply, Step::Reply]);
     let model = MeteredModel::new(inner, price);
@@ -385,6 +388,7 @@ fn spent(tokens: u64) -> FailedCall {
             input_tokens: tokens,
             output_tokens: tokens,
             cost_usd_micros: 0,
+            ..Default::default()
         },
     }
 }
@@ -465,6 +469,26 @@ async fn plain_calls_return_the_replys_own_usage() {
 }
 
 #[tokio::test]
+async fn split_keeps_every_nested_failed_try_apart_from_the_reply() {
+    let (plain, _) = retrying(billed(vec![Ok(reply())]), policy());
+    let (got, kept) = plain.complete_split(&req()).await.unwrap();
+    assert_eq!((got, kept), (reply(), Usage::default()));
+    let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let (outer, _) = retrying(Box::new(inner), policy());
+    let (got, kept) = outer.complete_split(&req()).await.unwrap();
+    assert_eq!((got, kept), (reply(), spent(5).usage));
+    let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let model = FallbackModel::new(billed(vec![Err(spent(2))]), vec![Box::new(inner)]);
+    let (got, kept) = model
+        .stream_split(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap();
+    let mut want = spent(2).usage;
+    want += spent(5).usage;
+    assert_eq!((got, kept), (reply(), want));
+}
+
+#[tokio::test]
 async fn fallback_bills_every_failed_model() {
     let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
     let mut want = reply().usage;
@@ -515,6 +539,8 @@ async fn meter_prices_a_failed_call_and_keeps_its_error() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
     let failed = model.complete_billed(&req()).await.unwrap_err();
@@ -567,6 +593,7 @@ fn bound(req: &CompletionRequest) -> Usage {
         input_tokens: req.max_input_tokens(),
         output_tokens: u64::from(req.max_tokens),
         cost_usd_micros: 0,
+        ..Default::default()
     }
 }
 
@@ -630,6 +657,8 @@ async fn meter_bills_every_allowed_search_on_a_failed_call() {
         verified: true,
         long_context: None,
         search_usd_micros: 10_000,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let r = search_req(3);
     let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
@@ -663,6 +692,8 @@ async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vend
         verified: true,
         long_context: None,
         search_usd_micros: 10_000,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let script = vec![Err(spent(10)), Err(err(ProviderErrorKind::Server).into())];
     let model = MeteredModel::new(billed(script), price);

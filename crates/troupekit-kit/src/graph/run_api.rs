@@ -1,7 +1,7 @@
-use super::{BuiltGraph, Graph, GraphReport, input_state};
+use super::{BuiltGraph, Busy, Graph, GraphReport, input_state, start};
 use crate::built::{
-    Cancel, Claim, MAX_STEPS_PER_WINDOW, Progress, Queue, RunStream, StreamIo, StreamSettings,
-    detached,
+    Cancel, Claim, Held, MAX_STEPS_PER_WINDOW, Progress, Queue, RunStream, StreamIo,
+    StreamSettings, detached, kept_store, leased, settle_if_lost,
 };
 use crate::error::KitError;
 use crate::trace::{close_root, in_trace, open_root};
@@ -11,11 +11,10 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit_agent::{AgentError, AgentIo, EventSink, Persona};
 use troupekit_core::ids::RunId;
-use troupekit_core::inmem::InMemCheckpoints;
-use troupekit_core::store::CheckpointStore;
-use troupekit_graph::{Conditions, GraphIo};
+use troupekit_core::store::{CheckpointStore, LeaseKeeper};
+use troupekit_graph::{Conditions, Flow, GraphError, GraphIo};
 use troupekit_graph::{GraphOutcome, GraphRun, GraphStatus};
-use troupekit_trace::Trace;
+use troupekit_trace::{Trace, TraceSpec};
 
 impl Graph {
     /// Sends every event of the graph and of its agent nodes to `sink`.
@@ -59,8 +58,9 @@ impl BuiltGraph {
         let inner = &self.inner;
         let store = self.durable("start")?;
         let state = input_state(&input.into());
-        let run = GraphRun::new(
-            inner.workflow.clone(),
+        let run = start(
+            &inner.workflow,
+            inner.flow.as_ref(),
             state,
             inner.limits.clone(),
             &inner.io,
@@ -89,6 +89,7 @@ impl BuiltGraph {
         let deadline_ms = self
             .inner
             .io
+            .base
             .agent
             .clock()
             .now_ms()
@@ -97,49 +98,85 @@ impl BuiltGraph {
         let Some(claim) = Claim::try_take(run_id) else {
             return Ok(Progress::Pending { run_id });
         };
-        let run = self.load(run_id).await?;
+        let busy = self.busy(run_id)?;
         let graph = self.clone();
         detached(claim, move |stop| async move {
-            graph.window(run, store, deadline_ms, &stop).await
+            let Some(held) = graph.try_hold(run_id).await? else {
+                return Ok(Progress::Pending { run_id });
+            };
+            let keeper = held.as_ref().map(Held::keeper);
+            leased(run_id, held, async move {
+                let run = graph.load(run_id).await?;
+                graph
+                    .window(run, store, deadline_ms, &stop, busy, keeper)
+                    .await
+            })
+            .await
         })
         .await
     }
 
     /// Steps `run` until it ends, the io clock reaches `deadline_ms`,
     /// `MAX_STEPS_PER_WINDOW` steps ran or `cancel` is set after a step,
-    /// saving after each step to `store`. Returns the progress or the
-    /// error.
+    /// saving after each step. Input: the restored run, its store, the
+    /// deadline, the stop flag and the guard taken before the run was
+    /// loaded. Output: the progress or the error.
     async fn window(
         &self,
         mut run: GraphRun,
         store: Arc<dyn CheckpointStore>,
         deadline_ms: i64,
         cancel: &Cancel,
+        busy: Busy,
+        keeper: Option<LeaseKeeper>,
     ) -> Result<Progress, KitError> {
         let inner = &self.inner;
         let run_id = run.run_id();
-        let clock = inner.io.agent.clock();
+        let io = inner.io.kept(keeper.clone());
+        let keeper = keeper.as_ref();
+        assert_eq!(busy.run_id, run_id, "a run is stepped under its own guard");
+        let clock = inner.io.base.agent.clock();
         let settled = !matches!(
             run.status(),
             GraphStatus::Queued | GraphStatus::Checkpointed
         );
+        run.set_stop(cancel.stop());
         let mut steps = 0u32;
         while steps < MAX_STEPS_PER_WINDOW && (settled || clock.now_ms() < deadline_ms) {
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }
             let before = run.steps();
-            let outcome = run.step(&inner.io).await;
-            if run.steps() != before {
-                assert_eq!(run.steps(), before + 1);
-                store
-                    .save(run.checkpoint())
-                    .await
-                    .map_err(|e| KitError::in_run(run_id, e.into()))?;
-            }
+            let stepped = match run.step_durable(&io, store.as_ref()).await {
+                Ok(outcome) if run.steps() == before => Ok(outcome),
+                Ok(outcome) => {
+                    assert_eq!(run.steps(), before + 1);
+                    self.keep_held(&run, keeper).await.map(|()| outcome)
+                }
+                Err(e) => Err(e.into()),
+            };
+            let outcome = match stepped {
+                Ok(outcome) => outcome,
+                Err(e) => {
+                    let owed = run.owed_entries();
+                    let ledger = inner.io.agent().ledger();
+                    let e = settle_if_lost(run_id, ledger, owed, e).await;
+                    return Err(KitError::in_run(run_id, e));
+                }
+            };
             steps += 1;
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
+            }
+            let max_retries = inner.workflow.max_retries;
+            if let Some(at_ms) = super::owed_retry_at(&run, &outcome, max_retries, clock)? {
+                if at_ms >= deadline_ms {
+                    return Ok(Progress::Pending { run_id });
+                }
+                if super::wait_until(clock, at_ms, super::RETRY_WAIT_CHUNK_MS, cancel).await {
+                    return Err(KitError::Cancelled { run_id });
+                }
+                continue;
             }
             match outcome {
                 GraphOutcome::Continue => {}
@@ -156,9 +193,17 @@ impl BuiltGraph {
                     return Err(KitError::failed(run_id, reason, run.host_failed()));
                 }
                 GraphOutcome::Done(state) => {
-                    let output = state
-                        .get(&inner.last)
-                        .expect("a finished chain run wrote its last node");
+                    let Some(output) = inner.lasts.iter().find_map(|l| state.get(l)) else {
+                        assert!(
+                            inner.flow.is_some(),
+                            "a finished chain run wrote its last node"
+                        );
+                        return Err(KitError::Failed {
+                            run_id,
+                            reason: "the run ended before its last node: an approval was declined"
+                                .into(),
+                        });
+                    };
                     return Ok(Progress::Done(text_of(output)));
                 }
             }
@@ -202,9 +247,10 @@ impl BuiltGraph {
         let io = StreamGraphIo {
             graph: self.clone(),
             agent: StreamIo {
-                base: inner.io.agent.clone(),
+                base: inner.io.base.agent.clone(),
                 queue: queue.clone(),
             },
+            store: inner.io.checkpoints(),
         };
         let traced = inner.trace.clone();
         let mut span = open_root(
@@ -215,17 +261,20 @@ impl BuiltGraph {
         );
         let state = input_state(&input.into());
         let setup = async {
-            let run =
-                GraphRun::new(inner.workflow.clone(), state, inner.limits.clone(), &io).await?;
+            let run = start(
+                &inner.workflow,
+                inner.flow.as_ref(),
+                state,
+                inner.limits.clone(),
+                &io,
+            )
+            .await?;
             let claim = Claim::wait(run.run_id()).await;
-            let store: Arc<dyn CheckpointStore> = match &inner.store {
-                Some(store) => store.clone(),
-                None => Arc::new(InMemCheckpoints::default()),
-            };
-            store.save(run.checkpoint()).await?;
-            Ok::<_, KitError>((run, store, claim))
+            let busy = self.busy(run.run_id())?;
+            self.keep(&run).await?;
+            Ok::<_, KitError>((run, busy, claim))
         };
-        let (mut run, store, claim) = match in_trace(traced.clone(), span.instrument(setup)).await {
+        let (mut run, busy, claim) = match in_trace(traced.clone(), span.instrument(setup)).await {
             Ok(ready) => ready,
             Err(err) => {
                 span.fail("run did not start");
@@ -239,40 +288,25 @@ impl BuiltGraph {
         let stop = cancel.clone();
         let task = in_trace(traced, async move {
             let _claim = claim;
-            let work = graph.finish(&io, &mut run, store.as_ref(), &stop);
+            let lessor = graph.clone();
+            let work = Box::pin(lessor.with_lease(run_id, move |keeper| async move {
+                let mut io = io;
+                io.store = io.store.map(|store| kept_store(store, keeper.clone()));
+                graph.finish(&io, &mut run, &stop, busy, keeper).await
+            }));
             close_root(span, work).await
         });
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))
     }
 
-    async fn load(&self, run_id: RunId) -> Result<GraphRun, KitError> {
-        let inner = &self.inner;
-        let store = self.durable("resume_for")?;
-        let Some(checkpoint) = store.latest(run_id).await? else {
-            return Err(KitError::config(
-                &inner.owner,
-                format!("no checkpoint for run {run_id}"),
-            ));
-        };
-        let mut run = GraphRun::from_checkpoint(&checkpoint)?;
-        if run.workflow() != &inner.workflow {
-            return Err(KitError::config(
-                &inner.owner,
-                format!(
-                    "run {run_id} was started by a different workflow; resume it with the graph that started it"
-                ),
-            ));
-        }
-        run.tighten(&self.inner.limits);
-        assert_eq!(run.run_id(), run_id);
-        Ok(run)
-    }
-
-    fn durable(&self, what: &str) -> Result<Arc<dyn CheckpointStore>, KitError> {
-        match &self.inner.store {
-            Some(store) => Ok(store.clone()),
-            None => Err(KitError::config(
+    /// Returns the store of a graph with durable storage, `Storage::sqlite`
+    /// or `Storage::custom`, for `what`. Memory storage returns `Config`.
+    /// Read only.
+    pub(super) fn durable(&self, what: &str) -> Result<Arc<dyn CheckpointStore>, KitError> {
+        match self.inner.durable {
+            true => Ok(self.inner.store.clone()),
+            false => Err(KitError::config(
                 &self.inner.owner,
                 format!("{what} needs Storage::sqlite(..) or Storage::custom(..) checkpoints"),
             )),
@@ -290,6 +324,7 @@ fn text_of(output: &Value) -> String {
 struct StreamGraphIo {
     graph: BuiltGraph,
     agent: StreamIo<Arc<dyn AgentIo>>,
+    store: Option<Arc<dyn CheckpointStore>>,
 }
 
 #[async_trait]
@@ -304,5 +339,25 @@ impl GraphIo for StreamGraphIo {
 
     fn conditions(&self) -> &Conditions {
         self.graph.inner.io.conditions()
+    }
+
+    async fn persona_trace(&self, name: &str) -> Option<TraceSpec> {
+        self.graph.inner.io.persona_trace(name).await
+    }
+
+    fn agent_arc(&self) -> Option<Arc<dyn AgentIo>> {
+        self.graph.inner.io.agent_arc()
+    }
+
+    fn checkpoints(&self) -> Option<Arc<dyn CheckpointStore>> {
+        self.store.clone()
+    }
+
+    fn allow_model(&self, node: &str, persona: &Persona, selector: &str) -> Result<(), String> {
+        self.graph.inner.io.allow_model(node, persona, selector)
+    }
+
+    async fn flow(&self, name: &str) -> Result<Flow, GraphError> {
+        self.graph.inner.io.flow(name).await
     }
 }

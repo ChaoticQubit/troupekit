@@ -24,30 +24,32 @@ use troupekit_providers::{
 };
 use troupekit_tools::{HostedTool, ToolContext, ToolOutput, ToolRegistry, hosted, typed_tool};
 
-const PRICE: Price = Price {
+pub(crate) const PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,
     output_usd_micros_per_mtok: 2_000_000,
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
-type Reply = Result<CompletionResponse, ProviderError>;
+pub(crate) type Reply = Result<CompletionResponse, ProviderError>;
 
-struct FakeModel {
+pub(crate) struct FakeModel {
     replies: Mutex<VecDeque<Reply>>,
     seen: Mutex<Vec<CompletionRequest>>,
 }
 
 impl FakeModel {
-    fn new(replies: Vec<Reply>) -> Arc<Self> {
+    pub(crate) fn new(replies: Vec<Reply>) -> Arc<Self> {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
             seen: Mutex::new(Vec::new()),
         })
     }
 
-    fn seen(&self) -> Vec<CompletionRequest> {
+    pub(crate) fn seen(&self) -> Vec<CompletionRequest> {
         self.seen.lock().unwrap().clone()
     }
 
@@ -86,15 +88,16 @@ impl Model for FakeModel {
     }
 }
 
-fn usage(input: u64, output: u64) -> Usage {
+pub(crate) fn usage(input: u64, output: u64) -> Usage {
     Usage {
         input_tokens: input,
         output_tokens: output,
         cost_usd_micros: 0,
+        ..Default::default()
     }
 }
 
-fn text(s: &str) -> Reply {
+pub(crate) fn text(s: &str) -> Reply {
     Ok(CompletionResponse {
         message: Message::text(Role::Assistant, s),
         usage: usage(10, 5),
@@ -102,7 +105,7 @@ fn text(s: &str) -> Reply {
     })
 }
 
-fn calls(list: &[(&str, &str)]) -> Reply {
+pub(crate) fn calls(list: &[(&str, &str)]) -> Reply {
     let parts = list
         .iter()
         .map(|(id, name)| ContentPart::ToolCall {
@@ -118,19 +121,20 @@ fn calls(list: &[(&str, &str)]) -> Reply {
     })
 }
 
-fn persona(extra: &str) -> Persona {
+pub(crate) fn persona(extra: &str) -> Persona {
     let text = format!(
         "name = 'coach'\ndisplay_name = 'Coach'\nrole = 'Plans.'\ngoal = 'A plan.'\ninstructions = 'Plan it.'\nmodel = 'fake/m'\n{extra}"
     );
     Persona::parse("test/coach.toml", &text).unwrap()
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-struct Q {
+#[derive(Deserialize, troupekit_tools::JsonSchema)]
+#[schema(crate = "::troupekit_tools")]
+pub(crate) struct Q {
     q: String,
 }
 
-fn counted(name: &str, count: Arc<AtomicUsize>) -> Arc<dyn troupekit_tools::Tool> {
+pub(crate) fn counted(name: &str, count: Arc<AtomicUsize>) -> Arc<dyn troupekit_tools::Tool> {
     Arc::new(typed_tool(
         name,
         "test tool",
@@ -144,15 +148,15 @@ fn counted(name: &str, count: Arc<AtomicUsize>) -> Arc<dyn troupekit_tools::Tool
     ))
 }
 
-struct Setup {
-    io: SimpleIo,
-    model: Arc<FakeModel>,
-    sink: Arc<VecSink>,
-    ledger: Arc<InMemoryLedger>,
-    count: Arc<AtomicUsize>,
+pub(crate) struct Setup {
+    pub(crate) io: SimpleIo,
+    pub(crate) model: Arc<FakeModel>,
+    pub(crate) sink: Arc<VecSink>,
+    pub(crate) ledger: Arc<InMemoryLedger>,
+    pub(crate) count: Arc<AtomicUsize>,
 }
 
-fn setup(replies: Vec<Reply>, price: Price) -> Setup {
+pub(crate) fn setup(replies: Vec<Reply>, price: Price) -> Setup {
     let count = Arc::new(AtomicUsize::new(0));
     let mut tools = ToolRegistry::new();
     tools.register(counted("echo", count.clone())).unwrap();
@@ -179,15 +183,15 @@ fn setup(replies: Vec<Reply>, price: Price) -> Setup {
     }
 }
 
-fn ask() -> Vec<Message> {
+pub(crate) fn ask() -> Vec<Message> {
     vec![Message::text(Role::User, "Plan my week")]
 }
 
-async fn run_to_end(run: &mut AgentRun, io: &dyn AgentIo) -> StepOutcome {
+pub(crate) async fn run_to_end(run: &mut AgentRun, io: &dyn AgentIo) -> StepOutcome {
     drive(run, io, &InMemCheckpoints::default()).await.unwrap()
 }
 
-async fn step_to_end(run: &mut AgentRun, io: &dyn AgentIo) -> StepOutcome {
+pub(crate) async fn step_to_end(run: &mut AgentRun, io: &dyn AgentIo) -> StepOutcome {
     loop {
         let out = run.step(io).await;
         if out != StepOutcome::Continue {
@@ -277,7 +281,8 @@ async fn answers_without_tools_and_streams_events() {
         Usage {
             input_tokens: 10,
             output_tokens: 5,
-            cost_usd_micros: cost
+            cost_usd_micros: cost,
+            ..Default::default()
         }
     );
     let req = &s.model.seen()[0];
@@ -621,6 +626,56 @@ async fn non_json_is_a_validation_failure() {
 }
 
 #[tokio::test]
+async fn a_tool_under_period_caps_only_is_capped_at_the_period_room() {
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let mut s = setup(vec![calls(&[("c1", "cap")]), text("done")], PRICE);
+    let seen = caps.clone();
+    s.io.tools
+        .register(Arc::new(typed_tool(
+            "cap",
+            "records its cap",
+            move |_: Q, ctx: ToolContext| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(ctx.max_usd_micros);
+                    Ok(ToolOutput::text("ok"))
+                }
+            },
+        )))
+        .unwrap();
+    s.ledger
+        .record(
+            "team",
+            Usage {
+                cost_usd_micros: 400_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "team".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona("tools = ['cap']"), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        run_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(_)
+    ));
+    let caps = caps.lock().unwrap().clone();
+    assert_eq!(caps.len(), 1);
+    assert!(
+        matches!(caps[0], Some(cap) if cap > 0 && cap <= 600_000),
+        "a tool spends within what the period has left: {caps:?}"
+    );
+}
+
+#[tokio::test]
 async fn judge_eval_runs_and_counts_usage() {
     let judge = Ok(CompletionResponse {
         message: Message::text(Role::Assistant, "{\"score\": 8, \"reason\": \"short\"}"),
@@ -654,7 +709,8 @@ async fn judge_eval_runs_and_counts_usage() {
         Usage {
             input_tokens: 13,
             output_tokens: 7,
-            cost_usd_micros: total
+            cost_usd_micros: total,
+            ..Default::default()
         }
     );
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), total);
@@ -810,6 +866,111 @@ async fn no_run_pauses_while_another_run_records_its_cost() {
         "a run paused on room the settled call left"
     );
     assert_eq!(ledger.inner.usage("goal:settle").cost_usd_micros, 2 * cost);
+}
+
+/// A hold-less ledger whose first bill, by `record_once` or `record`,
+/// lands in `inner`, signals `recorded` and then never returns, as a
+/// write cut by a dropped step does. With `dedupe` it keeps each op once
+/// as the stores do; without it `record_once` is the trait default.
+struct CutBill {
+    inner: InMemoryLedger,
+    dedupe: bool,
+    parked: std::sync::atomic::AtomicBool,
+    recorded: tokio::sync::Notify,
+}
+
+impl CutBill {
+    fn new(dedupe: bool) -> Arc<CutBill> {
+        Arc::new(CutBill {
+            inner: InMemoryLedger::default(),
+            dedupe,
+            parked: std::sync::atomic::AtomicBool::new(false),
+            recorded: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn park(&self) {
+        if !self.parked.swap(true, Ordering::SeqCst) {
+            self.recorded.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[async_trait]
+impl UsageLedger for CutBill {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await?;
+        self.park().await;
+        Ok(())
+    }
+
+    async fn record_once(
+        &self,
+        key: &str,
+        usage: Usage,
+        op: &str,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if !self.dedupe {
+            return self.record(key, usage).await;
+        }
+        self.inner.record_once(key, usage, op).await?;
+        self.park().await;
+        Ok(())
+    }
+}
+
+/// Steps one call's run, cuts the step inside its bill after the ledger
+/// took it, steps the same run on without a restore, and returns the
+/// ledger's total under the cap key next to the run's own usage. The cut
+/// step's reply is lost, so the next step pays for a second call.
+async fn cut_in_the_bill_then_step_on(ledger: Arc<CutBill>) -> (u64, u64) {
+    let mut s = setup(vec![text("hi"), text("hi")], PRICE);
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:cut".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    tokio::select! {
+        out = run.step(&s.io) => panic!("the step ended inside its bill: {out:?}"),
+        () = ledger.recorded.notified() => {}
+    }
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    assert!(!run.owes());
+    (
+        ledger.inner.usage("goal:cut").cost_usd_micros,
+        run.usage().cost_usd_micros,
+    )
+}
+
+#[tokio::test]
+async fn a_step_cut_inside_its_bill_and_stepped_again_records_the_bill_once() {
+    let (ledger, run) = cut_in_the_bill_then_step_on(CutBill::new(true)).await;
+    assert_eq!(run, 2 * PRICE.cost_usd_micros(&usage(10, 5)));
+    assert_eq!(ledger, run, "the cut bill was counted again");
+}
+
+#[tokio::test]
+async fn a_ledger_without_record_once_counts_a_cut_bill_twice() {
+    let (ledger, run) = cut_in_the_bill_then_step_on(CutBill::new(false)).await;
+    assert_eq!(ledger, run + PRICE.cost_usd_micros(&usage(10, 5)));
 }
 
 #[tokio::test]
@@ -1098,6 +1259,8 @@ async fn max_tokens_fits_a_tight_call_budget() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let s = setup(vec![text("hi")], opus);
     let mut run = AgentRun::new(
@@ -1263,7 +1426,8 @@ async fn a_failed_call_that_reported_usage_is_billed() {
         Usage {
             input_tokens: 20,
             output_tokens: 10,
-            cost_usd_micros: 2 * one
+            cost_usd_micros: 2 * one,
+            ..Default::default()
         }
     );
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
@@ -1363,6 +1527,8 @@ async fn a_retried_metered_call_is_billed_the_sum_of_its_priced_tries() {
             above_input_tokens: 15,
             input_usd_micros_per_mtok: 4_000_000,
             output_usd_micros_per_mtok: 8_000_000,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
         }),
         ..PRICE
     };
@@ -1377,6 +1543,7 @@ async fn a_retried_metered_call_is_billed_the_sum_of_its_priced_tries() {
             input_tokens: 2 * tokens.input_tokens,
             output_tokens: 2 * tokens.output_tokens,
             cost_usd_micros: 0,
+            ..Default::default()
         };
         assert_ne!(
             price.cost_usd_micros(&summed),
@@ -1532,6 +1699,21 @@ async fn unknown_tool_or_eval_fails_at_new() {
             "{extra}: {err}"
         );
     }
+    let unchecked = Persona {
+        output: Some(serde_json::json!({
+            "type": "object",
+            "properties": {"n": {"type": "string", "pattern": "^a"}}
+        })),
+        ..persona("")
+    };
+    let err = AgentRun::new(&unchecked, ask(), Limits::default(), &s.io)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, AgentError::Setup(ref m) if m.contains("output schema") && m.contains("pattern")),
+        "{err}"
+    );
     let unloaded = Persona {
         instructions: String::new(),
         ..persona("")
@@ -2138,6 +2320,7 @@ async fn run_usage_saturates_instead_of_wrapping() {
             input_tokens: u64::MAX,
             output_tokens: u64::MAX,
             cost_usd_micros: u64::MAX,
+            ..Default::default()
         }
     );
 }
@@ -2518,7 +2701,11 @@ async fn a_failed_record_keeps_the_hold_and_the_cost_until_recorded() {
         "the hold stays while the cost is unrecorded"
     );
     let saved = run.checkpoint();
-    assert_eq!(saved.state["unrecorded"], json!([["u9", run.usage(), 1]]));
+    assert_eq!(
+        saved.state["unrecorded"],
+        json!([["u9", run.usage(), 1, 1_000]]),
+        "the owed cost is saved with its hold id and the fixed clock's spend time"
+    );
     assert!(AgentRun::from_checkpoint(&saved).is_ok());
     let out = step_to_end(&mut run, &s.io).await;
     assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
@@ -2795,9 +2982,9 @@ async fn a_store_held_cost_is_recorded_and_its_hold_ended_in_one_write_per_key()
 
 /// A ledger that refuses every record while `down` is set.
 #[derive(Default)]
-struct DownLedger {
-    inner: troupekit_agent::InMemoryLedger,
-    down: std::sync::atomic::AtomicBool,
+pub(crate) struct DownLedger {
+    pub(crate) inner: troupekit_agent::InMemoryLedger,
+    pub(crate) down: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
@@ -2863,10 +3050,52 @@ async fn a_step_that_only_retries_the_record_saves_as_the_next_step() {
     assert!(ledger.period_total("goal:7").await.unwrap() > 0);
 }
 
+/// A fork of a run that owes spend never owes it too: the parent records
+/// the cost once, and the fork's settle records nothing.
+#[tokio::test]
+async fn a_fork_never_owes_its_parents_unrecorded_spend() {
+    let mut s = setup(vec![text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(DownLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:8".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    let _ = run.step(&s.io).await;
+    assert!(run.owes(), "the model call's cost is owed");
+    let cost = run.usage().cost_usd_micros;
+    assert!(cost > 0);
+    let mut child = run.fork();
+    assert!(!child.owes(), "the fork does not owe the parent's spend");
+    let mut restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap().fork();
+    assert!(
+        !restored.owes(),
+        "a fork of the saved run does not owe it either"
+    );
+    ledger.down.store(false, Ordering::SeqCst);
+    run.settle_owed(&s.io).await.unwrap();
+    child.settle_owed(&s.io).await.unwrap();
+    restored.settle_owed(&s.io).await.unwrap();
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("goal:8").await.unwrap(),
+        cost,
+        "charged once"
+    );
+}
+
 /// A ledger over `InMemoryLedger` whose writes can be refused: every write
 /// while `down` is set, plain `record` while `plain_down` is set, and the
 /// `fail_once_at`-th `record_once` call, counted from 1; the `hang_at`-th
-/// writes and never returns. `record_once` keeps the inner dedupe.
+/// writes and never returns, and so does the next write of either kind
+/// while `hang_next` is set. `record_once` keeps the inner dedupe.
 #[derive(Default)]
 struct OpLedger {
     inner: InMemoryLedger,
@@ -2875,6 +3104,7 @@ struct OpLedger {
     fail_once_at: AtomicUsize,
     hang_at: AtomicUsize,
     once_calls: AtomicUsize,
+    hang_next: std::sync::atomic::AtomicBool,
 }
 
 impl OpLedger {
@@ -2901,7 +3131,11 @@ impl UsageLedger for OpLedger {
         if self.down.load(Ordering::SeqCst) || self.plain_down.load(Ordering::SeqCst) {
             return Err(Self::refused());
         }
-        self.inner.record(key, usage).await
+        self.inner.record(key, usage).await?;
+        if self.hang_next.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
     }
 
     async fn record_once(
@@ -2915,11 +3149,24 @@ impl UsageLedger for OpLedger {
             return Err(Self::refused());
         }
         self.inner.record_once(key, usage, op).await?;
-        if call == self.hang_at.load(Ordering::SeqCst) {
+        if call == self.hang_at.load(Ordering::SeqCst)
+            || self.hang_next.swap(false, Ordering::SeqCst)
+        {
             std::future::pending::<()>().await;
         }
         Ok(())
     }
+}
+
+/// `run` restored from its checkpoint with each owed entry cut to the four
+/// items an earlier 0.5 build saved, so its hold-less entries carry no
+/// call op and settle under the op of their slot. Output: the copy.
+fn without_ops(run: &AgentRun) -> AgentRun {
+    let mut saved = run.checkpoint();
+    for e in saved.state["unrecorded"].as_array_mut().unwrap() {
+        e.as_array_mut().unwrap().truncate(4);
+    }
+    AgentRun::from_checkpoint(&saved).unwrap()
 }
 
 /// Limits with a scope cap on `scope` and, when given, a user cap on
@@ -3084,6 +3331,7 @@ async fn a_step_cut_inside_its_settle_records_the_rest_once() {
     .await
     .unwrap();
     assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let mut run = without_ops(&run);
     ledger.down.store(false, Ordering::SeqCst);
     ledger.once_calls.store(0, Ordering::SeqCst);
     ledger.hang_at.store(2, Ordering::SeqCst);
@@ -3099,6 +3347,81 @@ async fn a_step_cut_inside_its_settle_records_the_rest_once() {
         cost,
         "an entry left by a cut step was recorded under another entry's op"
     );
+}
+
+/// A ledger over `InMemoryLedger` whose first `record` writes, signals
+/// `recorded` and waits for `resume` before it returns.
+#[derive(Default)]
+struct ParkedRecord {
+    inner: InMemoryLedger,
+    parked: std::sync::atomic::AtomicBool,
+    recorded: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl UsageLedger for ParkedRecord {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await?;
+        if !self.parked.swap(true, Ordering::SeqCst) {
+            self.recorded.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn no_admission_runs_while_a_run_records_its_bill() {
+    let mut s = setup(vec![text("first"), text("second")], PRICE);
+    let ledger = Arc::new(ParkedRecord::default());
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:turn".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut first = AgentRun::new(&persona(""), ask(), limits.clone(), &s.io)
+        .await
+        .unwrap();
+    let mut second = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    let io = &s.io;
+    let probe = async {
+        ledger.recorded.notified().await;
+        let early = tokio::time::timeout(Duration::from_millis(200), second.step(io)).await;
+        ledger.resume.notify_one();
+        early.is_err()
+    };
+    let (out, waited) = tokio::join!(first.step(io), probe);
+    assert!(
+        waited,
+        "another run was admitted while this run recorded its bill outside the admission turn"
+    );
+    assert_eq!(
+        out,
+        StepOutcome::Continue,
+        "the reply goes to its check step"
+    );
+    assert!(!first.owes());
+    let out = step_to_end(&mut first, io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    let out = step_to_end(&mut second, io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    let cost = first.usage().cost_usd_micros + second.usage().cost_usd_micros;
+    assert!(cost > 0);
+    assert_eq!(ledger.inner.period_total("goal:turn").await.unwrap(), cost);
 }
 
 #[tokio::test]
@@ -3117,6 +3440,7 @@ async fn a_settle_owed_cut_inside_its_settle_records_the_rest_once() {
     .unwrap();
     assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
     assert!(run.owes());
+    let mut run = without_ops(&run);
     ledger.down.store(false, Ordering::SeqCst);
     ledger.once_calls.store(0, Ordering::SeqCst);
     ledger.hang_at.store(2, Ordering::SeqCst);
@@ -3133,5 +3457,30 @@ async fn a_settle_owed_cut_inside_its_settle_records_the_rest_once() {
         ledger.total("u6"),
         cost,
         "an entry left by a cut settle_owed was recorded again under the next step's op"
+    );
+}
+
+#[tokio::test]
+async fn a_run_saved_after_a_step_cut_inside_its_bill_records_the_bill_once() {
+    let mut s = setup(vec![text("Monday: plan."), text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(OpLedger::default());
+    s.io.ledger = ledger.clone();
+    let mut run = AgentRun::new(&persona(""), ask(), period_caps("goal:7", None), &s.io)
+        .await
+        .unwrap();
+    ledger.hang_next.store(true, Ordering::SeqCst);
+    let cut = tokio::time::timeout(Duration::from_millis(200), run.step(&s.io)).await;
+    assert!(cut.is_err(), "the step was cut inside its bill's record");
+    let cost = run.usage().cost_usd_micros;
+    assert!(cost > 0);
+    assert_eq!(ledger.total("goal:7"), cost, "the cut record was written");
+    assert!(run.owes(), "the cut record is still owed in memory");
+    let mut restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
+    let out = step_to_end(&mut restored, &s.io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    assert_eq!(
+        ledger.total("goal:7"),
+        restored.usage().cost_usd_micros,
+        "the bill a cut step had recorded was recorded again from the saved run"
     );
 }

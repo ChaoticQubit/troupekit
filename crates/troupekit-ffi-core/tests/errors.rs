@@ -191,3 +191,31 @@ async fn error_message_never_holds_the_key() {
     assert!(!err.message.contains(secret), "{err}");
     assert!(!format!("{err:?}").contains(secret));
 }
+
+#[test]
+fn lease_lost_maps_to_store_with_its_run() {
+    let run_id = RunId::new();
+    let entry = troupekit_tools::OwedEntry::new(
+        "user-1",
+        troupekit_core::event::Usage {
+            cost_usd_micros: 700,
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    let unsettled = vec![troupekit_graph::settle::Unsettled {
+        entry,
+        reason: "ledger full".into(),
+    }];
+    let err = FfiError::from(KitError::LeaseLost {
+        run_id,
+        unsettled,
+        source: CoreError::Store("saved by another holder".into()),
+    });
+    assert_eq!(err.code, ErrorCode::Store, "{err}");
+    assert_eq!(err.run_id, Some(run_id.to_string()));
+    assert!(err.message.contains("lost its lease"), "{err}");
+    assert!(err.message.contains("user-1 700 micro-USD"), "{err}");
+    assert!(err.message.contains("ledger full"), "{err}");
+}

@@ -9,6 +9,7 @@ use crate::host_transport::{origin, wrap_transport};
 use crate::records::{KnowledgeConfig, MemoryConfig};
 use crate::records::{Progress, RunResult};
 use crate::runtime::{check_input, spawn};
+use crate::store::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -66,7 +67,7 @@ impl AgentBuilder {
         })
     }
 
-    fn update(
+    pub(crate) fn update(
         self: &Arc<Self>,
         change: impl FnOnce(Agent) -> Result<Agent, FfiError>,
     ) -> Arc<Self> {
@@ -220,6 +221,77 @@ impl AgentBuilder {
         self.update(|agent| {
             check_input("sqlite", &path)?;
             sqlite_storage(agent, path)
+        })
+    }
+
+    /// Caps spend in one shared period: opens the SQLite file at `path` as
+    /// the usage ledger and refuses a model call that would take the total
+    /// recorded under `key` past `max_usd_micros` (millionths of a US
+    /// dollar). Every agent, process and builder on the same file and key
+    /// shares the one total. The persona's `call_usd` and `run_usd` still
+    /// apply, the stricter of each.
+    ///
+    /// The file is opened here, so a bad path fails `build`. A run that
+    /// would cross the cap pauses with `Paused` and a budget pause.
+    ///
+    /// # Errors
+    ///
+    /// `build` returns `InvalidArgument` for an empty or over-cap `path`
+    /// or `key` and for a zero `max_usd_micros` or `hold_ms`, `Store` when the file
+    /// cannot be opened, and `Unsupported` without the `sqlite` feature.
+    ///
+    /// `hold_ms` is how long a model call's hold on the cap lasts when the
+    /// call never finishes; `None` keeps the store's default of one hour.
+    /// Set it above the longest run, or a stalled call's room is admitted
+    /// again before it ends.
+    pub fn spend_ledger(
+        self: &Arc<Self>,
+        path: String,
+        key: String,
+        max_usd_micros: u64,
+        hold_ms: Option<u64>,
+    ) -> Arc<Self> {
+        self.update(|agent| {
+            check_spend_input("path", &path)?;
+            check_spend_input("key", &key)?;
+            if max_usd_micros == 0 {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "spend_ledger max_usd_micros must be above zero",
+                ));
+            }
+            if hold_ms.is_some_and(|ms| ms == 0 || i64::try_from(ms).is_err()) {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "spend_ledger hold_ms must be 1 to i64::MAX",
+                ));
+            }
+            spend_ledger(agent, &path, key, max_usd_micros, hold_ms)
+        })
+    }
+
+    /// Sets how long this agent's lease on a run lasts, in ms, on storage
+    /// with a job queue, such as `sqlite`. A killed process holds its run
+    /// until the lease ends. `MIN_LEASE_MS` (1_000) to `i64::MAX`; another
+    /// value fails `build` with `Config`. Default: the kit's. Output: the builder.
+    pub fn lease_ms(self: &Arc<Self>, lease_ms: u64) -> Arc<Self> {
+        self.update(|agent| Ok(agent.lease_ms(crate::runtime::lease_ms(lease_ms)?)))
+    }
+
+    /// Keeps checkpoints in the SQLite file at `path` like `sqlite`, with
+    /// `options`, and encrypted under `key` when one is given. A key on a
+    /// build without the `sqlcipher` feature fails `build` with
+    /// `Unsupported`; knowledge or memory on their own files stay plain.
+    /// Output: the same builder, for chaining.
+    pub fn sqlite_with(
+        self: &Arc<Self>,
+        path: String,
+        options: SqliteOptions,
+        key: Option<Arc<StoreKey>>,
+    ) -> Arc<Self> {
+        self.update(|agent| {
+            check_input("sqlite", &path)?;
+            crate::store::storage(&path, options, key.as_deref()).map(|s| agent.checkpoints(s))
         })
     }
 
@@ -463,7 +535,7 @@ fn with_transport(agent: Agent, host: Arc<dyn HostTransport>) -> Result<Agent, F
 /// restarts.
 #[derive(Debug)]
 pub struct AgentHandle {
-    agent: BuiltAgent,
+    pub(crate) agent: BuiltAgent,
 }
 
 impl AgentHandle {
@@ -620,5 +692,69 @@ fn sqlite_storage(_agent: Agent, _path: String) -> Result<Agent, FfiError> {
     Err(FfiError::new(
         ErrorCode::Unsupported,
         "sqlite needs troupekit built with the sqlite feature",
+    ))
+}
+
+fn check_spend_input(what: &str, text: &str) -> Result<(), FfiError> {
+    if text.trim().is_empty() {
+        return Err(FfiError::new(
+            ErrorCode::InvalidArgument,
+            format!("spend_ledger {what} is empty"),
+        ));
+    }
+    check_input(&format!("spend_ledger {what}"), text)
+}
+
+#[cfg(feature = "sqlite")]
+fn spend_ledger(
+    agent: Agent,
+    path: &str,
+    key: String,
+    max_usd_micros: u64,
+    hold_ms: Option<u64>,
+) -> Result<Agent, FfiError> {
+    use troupekit_agent::{Limits, PeriodLimit};
+    let runtime = crate::runtime::handle()?;
+    let target = path.to_owned();
+    let opened = std::thread::Builder::new()
+        .name("troupekit-spend-ledger-open".to_owned())
+        .spawn(move || {
+            let mut builder = troupekit_store_sqlite::SqliteStore::builder(target);
+            if let Some(ms) = hold_ms {
+                builder = builder.hold_ms(ms);
+            }
+            runtime.block_on(builder.open())
+        })
+        .map_err(|e| {
+            FfiError::new(
+                ErrorCode::Internal,
+                format!("spend_ledger open thread not started: {e}"),
+            )
+        })?
+        .join()
+        .map_err(|_| FfiError::new(ErrorCode::Panic, "spend_ledger open panicked"))?;
+    let store =
+        opened.map_err(|e| FfiError::new(ErrorCode::Store, format!("spend_ledger {path}: {e}")))?;
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key,
+            max_usd_micros,
+        }),
+        ..Limits::default()
+    };
+    Ok(agent.ledger(Arc::new(store)).limits(limits))
+}
+
+#[cfg(not(feature = "sqlite"))]
+fn spend_ledger(
+    _agent: Agent,
+    _path: &str,
+    _key: String,
+    _max_usd_micros: u64,
+    _hold_ms: Option<u64>,
+) -> Result<Agent, FfiError> {
+    Err(FfiError::new(
+        ErrorCode::Unsupported,
+        "spend_ledger needs troupekit built with the sqlite feature",
     ))
 }

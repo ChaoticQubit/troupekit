@@ -183,8 +183,11 @@ impl RetryModel {
         let mut failures = 0;
         let mut spent = Usage::default();
         loop {
-            let failed = match self.inner.complete_billed(req).await {
-                Ok(reply) => return Ok((reply, spent)),
+            let failed = match self.inner.complete_split(req).await {
+                Ok((reply, more)) => {
+                    spent += more;
+                    return Ok((reply, spent));
+                }
                 Err(failed) => failed,
             };
             spent += failed.usage;
@@ -214,13 +217,16 @@ impl RetryModel {
             let mut emitted = false;
             let result = self
                 .inner
-                .stream_billed(req, &mut |d: &Delta| {
+                .stream_split(req, &mut |d: &Delta| {
                     emitted = true;
                     on_delta(d);
                 })
                 .await;
             let failed = match result {
-                Ok(reply) => return Ok((reply, spent)),
+                Ok((reply, more)) => {
+                    spent += more;
+                    return Ok((reply, spent));
+                }
                 Err(failed) => failed,
             };
             spent += failed.usage;
@@ -247,6 +253,10 @@ impl Model for RetryModel {
 
     fn prices_replies(&self) -> bool {
         self.inner.prices_replies()
+    }
+
+    fn failures_carry_usage(&self) -> bool {
+        self.inner.failures_carry_usage()
     }
 
     fn meter_price(&self) -> Option<Price> {
@@ -295,6 +305,21 @@ impl Model for RetryModel {
         self.stream_tries(req, on_delta)
             .await
             .map(|(reply, spent)| with_spent(reply, spent))
+    }
+
+    async fn complete_split(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.complete_tries(req).await
+    }
+
+    async fn stream_split(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.stream_tries(req, on_delta).await
     }
 }
 
@@ -357,8 +382,11 @@ impl FallbackModel {
         let mut spent = Usage::default();
         let mut last = None;
         for model in &self.models {
-            match model.complete_billed(req).await {
-                Ok(reply) => return Ok((reply, spent)),
+            match model.complete_split(req).await {
+                Ok((reply, more)) => {
+                    spent += more;
+                    return Ok((reply, spent));
+                }
                 Err(failed) => {
                     spent += failed.usage;
                     last = Some(failed.error);
@@ -386,13 +414,16 @@ impl FallbackModel {
         for model in &self.models {
             let mut emitted = false;
             let result = model
-                .stream_billed(req, &mut |d: &Delta| {
+                .stream_split(req, &mut |d: &Delta| {
                     emitted = true;
                     on_delta(d);
                 })
                 .await;
             match result {
-                Ok(reply) => return Ok((reply, spent)),
+                Ok((reply, more)) => {
+                    spent += more;
+                    return Ok((reply, spent));
+                }
                 Err(failed) => {
                     spent += failed.usage;
                     if emitted {
@@ -414,6 +445,10 @@ impl Model for FallbackModel {
 
     fn prices_replies(&self) -> bool {
         self.models.iter().all(|m| m.prices_replies())
+    }
+
+    fn failures_carry_usage(&self) -> bool {
+        self.models.iter().any(|m| m.failures_carry_usage())
     }
 
     fn meter_price(&self) -> Option<Price> {
@@ -466,6 +501,21 @@ impl Model for FallbackModel {
             .await
             .map(|(reply, spent)| with_spent(reply, spent))
     }
+
+    async fn complete_split(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.complete_tries(req).await
+    }
+
+    async fn stream_split(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.stream_tries(req, on_delta).await
+    }
 }
 
 /// Fills in `usage.cost_usd_micros` from catalog prices on every reply.
@@ -517,6 +567,10 @@ impl Model for MeteredModel {
 
     fn prices_replies(&self) -> bool {
         true
+    }
+
+    fn failures_carry_usage(&self) -> bool {
+        self.inner.failures_carry_usage()
     }
 
     fn meter_price(&self) -> Option<Price> {

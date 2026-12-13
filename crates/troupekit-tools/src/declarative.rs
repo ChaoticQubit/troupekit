@@ -365,6 +365,10 @@ impl Tool for HttpTool {
     fn uses_network(&self) -> bool {
         true
     }
+
+    fn needs_held_room(&self) -> bool {
+        false
+    }
 }
 
 /// Appends `value` to `url` as one path segment: every byte other than an

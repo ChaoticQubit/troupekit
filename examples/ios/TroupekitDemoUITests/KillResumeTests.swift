@@ -34,6 +34,22 @@ final class KillResumeTests: XCTestCase {
         XCTAssertEqual(XCTWaiter().wait(for: [expectation], timeout: timeout), .completed, "\(element) never matched \(predicate)")
     }
 
+    /// Polls the element's label until it contains `text` and returns that same read, so a later
+    /// snapshot cannot replace the value that matched. Input: the element and the text. Output: the label.
+    @MainActor
+    private func label(of element: XCUIElement, containing text: String) -> String {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let label = element.label
+            if label.contains(text) {
+                return label
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+        XCTFail("\(element) never contained \(text)")
+        return ""
+    }
+
     @MainActor
     func test_ios_kill_mid_run_resumes() {
         var app = launch(reset: true)
@@ -77,12 +93,11 @@ final class KillResumeTests: XCTestCase {
 
     @MainActor
     func test_ios_stream_shows_deltas() {
-        let app = launch(reset: true)
+        let app = launch(reset: true, extra: ["-scriptedDeltaGapSeconds", "5"])
         ask(app, "How do I reset my password?")
         let streaming = app.staticTexts["streaming"]
         XCTAssertTrue(streaming.waitForExistence(timeout: timeout))
-        waitFor(streaming, label: "label CONTAINS 'Open Settings'")
-        let partial = streaming.label
+        let partial = label(of: streaming, containing: "Open Settings")
         let answers = app.staticTexts.matching(identifier: "answer")
         waitFor(answers.firstMatch, label: "label CONTAINS 'account-password-reset.md'")
         XCTAssertTrue(answers.firstMatch.label.hasPrefix(partial), "\(partial) is not a prefix of the answer")

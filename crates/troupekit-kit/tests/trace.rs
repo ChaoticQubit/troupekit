@@ -327,6 +327,43 @@ async fn streamed_graph_run_writes_its_spans() {
 }
 
 #[tokio::test]
+async fn graph_answer_is_traced() {
+    let sink = Arc::new(MemorySink::default());
+    let built = Graph::new("gate")
+        .agent("first", echo("first"))
+        .approval("ok", "Ship it?")
+        .agent("second", echo("second"))
+        .edge("first", "ok")
+        .edge("ok", "second")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    let id = match built.run_with("hi").await.unwrap_err() {
+        troupekit::KitError::Paused { run_id, .. } => run_id,
+        other => panic!("expected a pause, got {other}"),
+    };
+    let before = names(&records(&sink.lines()), "start");
+    let steps_before = before.iter().filter(|n| *n == "graph.step").count();
+    assert_eq!(before.iter().filter(|n| *n == "graph.run").count(), 1);
+    built
+        .answer(id, "ok", serde_json::json!(true))
+        .await
+        .unwrap();
+    let after = names(&records(&sink.lines()), "start");
+    assert_eq!(
+        after.iter().filter(|n| *n == "graph.run").count(),
+        2,
+        "answer opens its own root span"
+    );
+    assert!(
+        after.iter().filter(|n| *n == "graph.step").count() > steps_before,
+        "the steps after the answer are traced"
+    );
+}
+
+#[tokio::test]
 async fn graph_refuses_a_persona_that_turns_on_its_own_tracing() {
     let traced = Agent::from_toml(
         "name = \"echo\"\ndisplay_name = \"Echo\"\nrole = \"Echoes.\"\ngoal = \"Echo.\"\n\

@@ -237,6 +237,10 @@ impl Model for Unreachable {
         "route/unreachable-cloud"
     }
 
+    fn failures_carry_usage(&self) -> bool {
+        false
+    }
+
     async fn complete(
         &self,
         _req: &CompletionRequest,

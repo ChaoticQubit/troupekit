@@ -1,9 +1,11 @@
+use crate::cancel::{CancelToken, neutral as neutral_token};
 use crate::error::TroupekitError;
 use crate::host::{
     HostModel, HostTool, HostTransport, ModelBridge, ToolBridge, TraceBridge, TraceListener,
     TransportBridge,
 };
-use crate::records::{Progress, RunResult};
+use crate::records::{Checkpoint, Progress, RunResult, TeamMode};
+use crate::store::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use std::sync::Arc;
 use troupekit_ffi_core as neutral;
@@ -118,6 +120,41 @@ impl AgentBuilder {
         Self::wrap(self.0.sqlite(path))
     }
 
+    /// Caps spend in one shared period: opens the SQLite file at `path` as
+    /// the usage ledger and refuses a model call that would take the total
+    /// under `key` past `max_usd_micros` (millionths of a US dollar). Agents
+    /// on the same file and key share one total. The persona's `call_usd`
+    /// and `run_usd` still apply. Empty `path` or `key`, or a zero cap,
+    /// fails `build` with `InvalidArgument`. `hold_ms` is how long a call's
+    /// hold on the cap lasts if it never finishes; a zero value fails
+    /// `build` too, and the default is the store's one hour.
+    #[uniffi::method(default(hold_ms = None))]
+    pub fn spend_ledger(
+        &self,
+        path: String,
+        key: String,
+        max_usd_micros: u64,
+        hold_ms: Option<u64>,
+    ) -> Arc<Self> {
+        Self::wrap(self.0.spend_ledger(path, key, max_usd_micros, hold_ms))
+    }
+
+    pub fn lease_ms(&self, lease_ms: u64) -> Arc<Self> {
+        Self::wrap(self.0.lease_ms(lease_ms))
+    }
+
+    #[uniffi::method(default(key = None))]
+    pub fn sqlite_with(
+        &self,
+        path: String,
+        options: SqliteOptions,
+        key: Option<Arc<StoreKey>>,
+    ) -> Arc<Self> {
+        let options = options.into();
+        let key = key.map(|key| key.0.clone());
+        Self::wrap(self.0.sqlite_with(path, options, key))
+    }
+
     /// Sets the vendor API key. It is held as a secret and never appears
     /// in a handle, record, debug text or error.
     pub fn api_key(&self, key: String) -> Arc<Self> {
@@ -214,6 +251,26 @@ impl AgentBuilder {
         Self::wrap(self.0.auto_laws(on))
     }
 
+    pub fn agent_tool(&self, member: Arc<AgentBuilder>) -> Arc<Self> {
+        Self::wrap(self.0.agent_tool(member.0.clone()))
+    }
+
+    pub fn delegates(&self, coworkers: Vec<Arc<AgentBuilder>>) -> Arc<Self> {
+        Self::wrap(self.0.delegates(inner(&coworkers)))
+    }
+
+    pub fn members(&self, members: Vec<Arc<AgentBuilder>>, mode: TeamMode) -> Arc<Self> {
+        Self::wrap(self.0.members(inner(&members), mode.into()))
+    }
+
+    pub fn manages(&self, members: Vec<Arc<AgentBuilder>>) -> Arc<Self> {
+        Self::wrap(self.0.manages(inner(&members)))
+    }
+
+    pub fn handoffs(&self, agents: Vec<Arc<AgentBuilder>>) -> Arc<Self> {
+        Self::wrap(self.0.handoffs(inner(&agents)))
+    }
+
     /// Checks every setting, tool and model and returns a ready agent.
     ///
     /// # Errors
@@ -250,6 +307,12 @@ impl AgentBuilder {
 }
 
 /// A built agent: runs, starts, resumes and streams, as the kit's `BuiltAgent`.
+/// The neutral builders behind `builders`, in order, so a member list
+/// forwards unchanged. Output: the neutral builders.
+fn inner(builders: &[Arc<AgentBuilder>]) -> Vec<Arc<neutral::AgentBuilder>> {
+    builders.iter().map(|b| b.0.clone()).collect()
+}
+
 /// Wraps the neutral `AgentHandle`; every method forwards unchanged.
 /// Safe to share between threads and to run concurrently.
 #[derive(Debug, uniffi::Object)]
@@ -263,8 +326,13 @@ impl AgentHandle {
     ///
     /// The errors of the neutral `AgentHandle.run`, as a
     /// `TroupekitError` failure with the code as a number.
-    pub async fn run(&self, input: String) -> Result<String, TroupekitError> {
-        Ok(self.0.run(input).await?)
+    #[uniffi::method(default(cancel = None))]
+    pub async fn run(
+        &self,
+        input: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<String, TroupekitError> {
+        Ok(neutral::until_cancelled(neutral_token(&cancel), self.0.run(input)).await?)
     }
 
     /// Runs the agent on `input` to the end and returns the whole result.
@@ -273,8 +341,17 @@ impl AgentHandle {
     ///
     /// The errors of the neutral `AgentHandle.run_outcome`, as a
     /// `TroupekitError` failure with the code as a number.
-    pub async fn run_outcome(&self, input: String) -> Result<RunResult, TroupekitError> {
-        Ok(self.0.run_outcome(input).await?.into())
+    #[uniffi::method(default(cancel = None))]
+    pub async fn run_outcome(
+        &self,
+        input: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<RunResult, TroupekitError> {
+        Ok(
+            neutral::until_cancelled(neutral_token(&cancel), self.0.run_outcome(input))
+                .await?
+                .into(),
+        )
     }
 
     /// Starts a run on `input` with no model call and returns its run id.
@@ -293,8 +370,13 @@ impl AgentHandle {
     ///
     /// The errors of the neutral `AgentHandle.resume`, as a
     /// `TroupekitError` failure with the code as a number.
-    pub async fn resume(&self, run_id: String) -> Result<String, TroupekitError> {
-        Ok(self.0.resume(run_id).await?)
+    #[uniffi::method(default(cancel = None))]
+    pub async fn resume(
+        &self,
+        run_id: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<String, TroupekitError> {
+        Ok(neutral::until_cancelled(neutral_token(&cancel), self.0.resume(run_id)).await?)
     }
 
     /// Continues run `run_id` for about `budget_ms` milliseconds.
@@ -303,12 +385,48 @@ impl AgentHandle {
     ///
     /// The errors of the neutral `AgentHandle.resume_for`, as a
     /// `TroupekitError` failure with the code as a number.
+    #[uniffi::method(default(cancel = None))]
     pub async fn resume_for(
         &self,
         run_id: String,
         budget_ms: u64,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<Progress, TroupekitError> {
-        Ok(self.0.resume_for(run_id, budget_ms).await?.into())
+        Ok(
+            neutral::until_cancelled(neutral_token(&cancel), self.0.resume_for(run_id, budget_ms))
+                .await?
+                .into(),
+        )
+    }
+
+    pub async fn history(&self, run_id: String) -> Result<Vec<Checkpoint>, TroupekitError> {
+        Ok(self
+            .0
+            .history(run_id)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn fork(&self, run_id: String, step: u64) -> Result<String, TroupekitError> {
+        Ok(self.0.fork(run_id, step).await?)
+    }
+
+    #[uniffi::method(default(cancel = None))]
+    pub async fn continue_from(
+        &self,
+        run_id: String,
+        message_index: u64,
+        input: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<RunResult, TroupekitError> {
+        Ok(neutral::until_cancelled(
+            neutral_token(&cancel),
+            self.0.continue_from(run_id, message_index, input),
+        )
+        .await?
+        .into())
     }
 
     /// Starts a run on `input` and returns its event stream.

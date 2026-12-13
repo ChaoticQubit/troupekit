@@ -9,10 +9,10 @@ import dev.troupekit.TokenSink
 /**
  * Debug build: the scripted model the end-to-end tests run on.
  * The release build has the same object returning null, so it never ships.
- * Output: a new model per call.
+ * Input: the pause between answer deltas, in milliseconds. Output: a new model per call.
  */
 object ScriptedParts {
-    fun model(): HostModel? = ScriptedModel()
+    fun model(gapMs: Long): HostModel? = ScriptedModel(gapMs = gapMs)
 }
 
 /**

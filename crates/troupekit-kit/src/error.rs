@@ -1,6 +1,6 @@
 use troupekit_agent::{AgentError, PersonaError};
 use troupekit_core::error::CoreError;
-use troupekit_core::event::PauseReason;
+use troupekit_core::event::{PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_graph::{GraphError, WorkflowError};
 use troupekit_providers::CatalogError;
@@ -78,13 +78,43 @@ pub enum KitError {
         attempts: u32,
         last_error: String,
     },
-    /// An execution failure, such as a checkpoint save, tied to the run
-    /// it happened in so the caller can resume or inspect it.
+    /// Run `run_id` lost its lease or save to another holder before its
+    /// step was saved, so the saved run is the other holder's. What it
+    /// owed was recorded in the ledger, by hold or op where it had one;
+    /// `unsettled` names each entry the ledger refused.
+    #[error("{}: {source}", troupekit_graph::settle::lost_text(*.run_id, .unsettled))]
+    LeaseLost {
+        run_id: RunId,
+        unsettled: Vec<troupekit_graph::settle::Unsettled>,
+        source: CoreError,
+    },
     #[error("run {run_id}: {source}")]
     InRun {
         run_id: RunId,
         source: Box<KitError>,
     },
+    /// A build's knowledge ingest paid for embeds the ledger would not
+    /// record. `owed` names each period key and the usage it misses;
+    /// `debt_holds` pairs each paid key with the debt hold that keeps it
+    /// counted. Settle each with `record_held(key, usage, hold)`; release
+    /// is cleanup. Never re-run a settle that succeeded. A retried one is
+    /// safe while the store keeps the released hold (30 days on SQLite and
+    /// Postgres); after that `record_held` records as `record` does.
+    #[error("the ingest spent {} that the ledger did not record ({} debt holds keep it counted): {source}", owed_text(.owed), .debt_holds.len())]
+    SpendNotRecorded {
+        owed: Vec<(String, Usage)>,
+        debt_holds: Vec<(String, u64)>,
+        source: CoreError,
+    },
+}
+
+/// Names each owed key with its USD micros, for `SpendNotRecorded`.
+fn owed_text(owed: &[(String, Usage)]) -> String {
+    let each: Vec<String> = owed
+        .iter()
+        .map(|(key, usage)| format!("{} USD micros under `{key}`", usage.cost_usd_micros))
+        .collect();
+    each.join(", ")
 }
 
 impl KitError {
@@ -129,6 +159,7 @@ impl KitError {
             | KitError::Paused { run_id, .. }
             | KitError::Cancelled { run_id }
             | KitError::Retries { run_id, .. }
+            | KitError::LeaseLost { run_id, .. }
             | KitError::InRun { run_id, .. } => Some(*run_id),
             _ => None,
         }

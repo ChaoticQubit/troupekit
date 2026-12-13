@@ -20,9 +20,9 @@ embed = ["dep:troupekit-context"]
 
 [dependencies]
 troupekit-core.workspace = true
-troupekit-providers = { path = "../troupekit-providers", version = "0.4.6", default-features = false }
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.6" }
-troupekit-context = { path = "../troupekit-context", version = "0.4.6", optional = true }
+troupekit-providers = { path = "../troupekit-providers", version = "0.4.1", default-features = false }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.1" }
+troupekit-context = { path = "../troupekit-context", version = "0.4.1", optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
@@ -45,6 +45,10 @@ path = "tests/model_dir.rs"
 [[example]]
 name = "local_bench"
 required-features = ["llama"]
+
+[[example]]
+name = "embed_fixture"
+required-features = ["llama", "embed"]
 
 [package.metadata.docs.rs]
 features = ["llama", "embed"]

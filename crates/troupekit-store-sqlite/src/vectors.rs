@@ -23,6 +23,7 @@ const MAX_META_VALUE_BYTES_DEFAULT: usize = 4096;
 const MAX_BATCH_DEFAULT: usize = 10_000;
 const MAX_QUERY_TERMS_DEFAULT: usize = 32;
 const MAX_QUERY_CHARS_DEFAULT: usize = 2_000;
+const MAX_EMBEDDER_BYTES: usize = 256;
 const KIND_BRUTE: &str = "brute_force";
 const KIND_HNSW: &str = "hnsw";
 const SCOPE_KEY: &str = "scope";
@@ -47,6 +48,7 @@ pub struct VectorSettings {
     max_batch: usize,
     max_query_terms: usize,
     max_query_chars: usize,
+    embedder: Option<String>,
 }
 
 impl VectorSettings {
@@ -66,7 +68,22 @@ impl VectorSettings {
             max_batch: MAX_BATCH_DEFAULT,
             max_query_terms: MAX_QUERY_TERMS_DEFAULT,
             max_query_chars: MAX_QUERY_CHARS_DEFAULT,
+            embedder: None,
         }
+    }
+
+    /// Names the embedder that writes and queries this index, usually
+    /// `Embedder::id()`. The first open with an id records it; an open
+    /// with another id fails with `CoreError::Store`, so vectors of two
+    /// models never mix. 1 to 256 bytes. Default: unnamed, not checked.
+    pub fn with_embedder(mut self, id: impl Into<String>) -> Self {
+        self.embedder = Some(id.into());
+        self
+    }
+
+    /// Returns the embedder id set with `with_embedder`, or None.
+    pub fn embedder(&self) -> Option<&str> {
+        self.embedder.as_deref()
     }
 
     /// Sets the index kind. A kind or HNSW params other than the stored
@@ -370,30 +387,37 @@ impl SqliteStore {
             .call(move |conn| {
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
                 fts_secure_delete(&tx, secure_delete)?;
-                let row: Option<(i64, String, String)> = tx
+                let row: Option<(i64, String, String, Option<String>)> = tx
                     .query_row(
-                        "SELECT dims, kind, params_json FROM vector_index WHERE name = ?1",
+                        "SELECT dims, kind, params_json, embedder FROM vector_index WHERE name = ?1",
                         [&name],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .optional()
                     .map_err(db)?;
                 let kind_changed = match row {
                     None => {
                         tx.execute(
-                            "INSERT INTO vector_index (name, dims, kind, params_json, generation, created_at_ms) \
-                             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-                            params![name, settings.dims as i64, wanted_kind, wanted_params, now_ms],
+                            "INSERT INTO vector_index (name, dims, kind, params_json, generation, created_at_ms, embedder) \
+                             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+                            params![name, settings.dims as i64, wanted_kind, wanted_params, now_ms, settings.embedder],
                         )
                         .map_err(db)?;
                         false
                     }
-                    Some((dims, kind, params)) => {
+                    Some((dims, kind, params, stored)) => {
                         if usize::try_from(dims).ok() != Some(settings.dims) {
                             return Err(CoreError::DimensionMismatch {
                                 expected: usize::try_from(dims).unwrap_or(0),
                                 actual: settings.dims,
                             });
+                        }
+                        if check_embedder(&name, stored.as_deref(), settings.embedder.as_deref())? {
+                            tx.execute(
+                                "UPDATE vector_index SET embedder = ?2 WHERE name = ?1 AND embedder IS NULL",
+                                params![name, settings.embedder],
+                            )
+                            .map_err(db)?;
                         }
                         kind != wanted_kind || params != wanted_params
                     }
@@ -879,6 +903,58 @@ impl VectorStore for SqliteVectors {
                 Err(CoreError::Store(format!(
                     "index changed under {SNAPSHOT_TRIES} searches in a row; try again"
                 )))
+            })
+            .await
+    }
+
+    async fn delete(&self, ids: &[String]) -> Result<u64, CoreError> {
+        let settings = read_cached(&self.state).settings.clone();
+        if ids.len() > settings.max_batch {
+            return Err(CoreError::Store(format!(
+                "delete of {} ids, above max_batch {}",
+                ids.len(),
+                settings.max_batch
+            )));
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let state = Arc::clone(&self.state);
+        let ids = ids.to_vec();
+        self.store
+            .call(move |conn| {
+                let tx = conn
+                    .transaction_with_behavior(TransactionBehavior::Immediate)
+                    .map_err(db)?;
+                let mut cached = write_cached(&state);
+                reload_if_needed(&tx, &state, &mut cached)?;
+                cached.stale = true;
+                let mut removed = 0u64;
+                for id in &ids {
+                    let old: Option<(i64, String)> = tx
+                        .prepare_cached(
+                            "SELECT key, text FROM chunk WHERE index_name = ?1 AND id = ?2",
+                        )
+                        .map_err(db)?
+                        .query_row(params![state.name, id], |row| {
+                            Ok((row.get(0)?, row.get(1)?))
+                        })
+                        .optional()
+                        .map_err(db)?;
+                    if let Some((key, text)) = old {
+                        delete_row(&tx, key, &text)?;
+                        cached.index.remove(to_id(key)?);
+                        removed += 1;
+                    }
+                }
+                assert!(removed <= ids.len() as u64);
+                let changes = cached.index.take_changes();
+                write_pages(&tx, &state.name, changes)?;
+                let generation = bump_generation(&tx, &state.name)?;
+                tx.commit().map_err(db)?;
+                cached.generation = generation;
+                cached.stale = false;
+                Ok(removed)
             })
             .await
     }
@@ -1607,7 +1683,34 @@ fn check_settings(settings: &VectorSettings) -> Result<(), CoreError> {
             return Err(CoreError::Store(format!("{field} must be at least 1")));
         }
     }
+    if let Some(id) = &settings.embedder
+        && (id.is_empty() || id.len() > MAX_EMBEDDER_BYTES)
+    {
+        return Err(CoreError::Store(format!(
+            "embedder id must be 1 to {MAX_EMBEDDER_BYTES} bytes, got {}",
+            id.len()
+        )));
+    }
     Ok(())
+}
+
+/// Compares the embedder recorded for index `name` with the one opening
+/// it. Input: the name, the stored id and the wanted id. Output: whether
+/// the wanted id must be recorded, or `CoreError::Store` telling the
+/// caller to re-ingest when both are set and differ.
+fn check_embedder(
+    name: &str,
+    stored: Option<&str>,
+    wanted: Option<&str>,
+) -> Result<bool, CoreError> {
+    match (stored, wanted) {
+        (Some(stored), Some(wanted)) if stored != wanted => Err(CoreError::Store(format!(
+            "vector index `{name}` was built with embedder `{stored}`, not `{wanted}`: \
+             re-ingest the documents into a new index name, or delete the index and ingest again"
+        ))),
+        (None, Some(_)) => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 /// Checks a scope and source used as meta values: not empty and within

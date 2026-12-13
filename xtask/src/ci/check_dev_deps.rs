@@ -59,14 +59,15 @@ fn published(meta: &Value) -> Vec<&Value> {
     packages.iter().filter(|p| p["publish"].is_null()).collect()
 }
 
-/// Path dependencies of `package` on other published crates, leaving out a
-/// dependency on the package itself. Input: the package and the published
-/// names. Output: (name, is dev) pairs.
+/// Path dependencies of `package` on other published crates. A crate's
+/// dev-dependency on itself, which turns on its own features for its
+/// tests, is left out: cargo drops it from the published manifest.
+/// Input: the package and the published names. Output: (name, is dev) pairs.
 fn path_deps<'a>(package: &'a Value, names: &[&str]) -> Vec<(&'a str, bool)> {
+    let own = package["name"].as_str().unwrap_or("");
     let deps = package["dependencies"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
-    let own = package["name"].as_str().unwrap_or("");
     deps.iter()
         .filter(|d| !d["path"].is_null())
         .filter_map(|d| d["name"].as_str().map(|n| (n, d["kind"] == "dev")))
@@ -75,8 +76,8 @@ fn path_deps<'a>(package: &'a Value, names: &[&str]) -> Vec<(&'a str, bool)> {
 }
 
 /// Path dependencies without a version, of any kind, from published
-/// packages on other published crates; cargo strips them from the published
-/// manifest. A dependency on the package itself is never missing. Input: cargo metadata JSON. Output: "crate -> dep (kind)" rows.
+/// packages on published crates; cargo strips them from the published
+/// manifest. Input: cargo metadata JSON. Output: "crate -> dep (kind)" rows.
 fn bare_path(meta: &Value) -> Vec<String> {
     let packages = published(meta);
     let names: Vec<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
@@ -88,11 +89,8 @@ fn bare_path(meta: &Value) -> Vec<String> {
             .map_or(&[][..], Vec::as_slice);
         for dep in deps {
             let target = dep["name"].as_str().unwrap_or("");
-            if !dep["path"].is_null()
-                && dep["req"] == "*"
-                && target != name
-                && names.contains(&target)
-            {
+            let own = target == name;
+            if !own && !dep["path"].is_null() && dep["req"] == "*" && names.contains(&target) {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
                 bad.push(format!("{name} -> {target} ({kind})"));
             }
@@ -255,11 +253,9 @@ mod tests {
     }
 
     #[test]
-    fn a_crate_that_dev_depends_on_itself_gets_a_level() {
-        let graph = meta(&[("core", &[]), ("a", &[("core", ""), ("a", "dev")])]);
-        let level = levels(&graph).unwrap();
-        assert_eq!(level["core"], 0);
-        assert_eq!(level["a"], 0);
+    fn a_dev_dependency_on_itself_is_not_a_cycle() {
+        let graph = meta(&[("a", &[("a", "dev")])]);
+        assert_eq!(levels(&graph).unwrap()["a"], 0);
     }
 
     #[test]

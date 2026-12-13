@@ -160,6 +160,7 @@ async fn resume_applies_the_stricter_current_limits() {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros: 1_000,
+        ..Default::default()
     };
     ledger.record("user-1", spent).await.unwrap();
     let capped = troupekit_agent::Limits {

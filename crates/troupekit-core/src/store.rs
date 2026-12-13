@@ -55,6 +55,17 @@ pub trait CheckpointStore: Send + Sync {
         Ok(self.latest(run_id).await?.into_iter().collect())
     }
 
+    /// Returns the kept checkpoint of `run_id` at step `step`, or `None`
+    /// when that step is not kept. The default searches `history`; a store
+    /// that keeps many steps reads the one step instead.
+    async fn at(&self, run_id: RunId, step: u64) -> Result<Option<Checkpoint>, CoreError> {
+        Ok(self
+            .history(run_id)
+            .await?
+            .into_iter()
+            .find(|cp| cp.step == step))
+    }
+
     /// Deletes all but the `keep_last` highest steps of `run_id` and returns
     /// how many it deleted.
     ///
@@ -74,29 +85,154 @@ pub trait CheckpointStore: Send + Sync {
         }
         Ok(0)
     }
+
+    /// Durably keeps the write of one finished branch of step `step` of
+    /// `run_id`. Returns true when the write is durable. The default keeps
+    /// whole steps only and returns false, so the engine knows the branch
+    /// will run again after a crash.
+    async fn save_branch(
+        &self,
+        run_id: RunId,
+        step: u64,
+        write: BranchWrite,
+    ) -> Result<bool, CoreError> {
+        let _ = (run_id, step, write);
+        Ok(false)
+    }
+
+    /// Returns the kept branch writes of step `step` of `run_id`, lowest
+    /// branch index first. The default keeps none and returns an empty
+    /// list, so a resumed run runs every branch of the step again.
+    async fn branch_writes(&self, run_id: RunId, step: u64) -> Result<Vec<BranchWrite>, CoreError> {
+        let _ = (run_id, step);
+        Ok(Vec::new())
+    }
+
+    /// Deletes the kept branch writes of `run_id` at steps below `below` and
+    /// returns how many it deleted. `save` and `prune` never delete a write,
+    /// since a checkpoint can still carry an earlier step's writes; the caller
+    /// passes the lowest step its saved run still reads. The default keeps none.
+    async fn drop_branch_writes(&self, run_id: RunId, below: u64) -> Result<u64, CoreError> {
+        let _ = (run_id, below);
+        Ok(0)
+    }
+
+    /// Records that `link.child` was forked from `link.parent`.
+    /// Returns true when the link is kept. The default keeps no lineage
+    /// and returns false.
+    async fn link_fork(&self, link: ForkLink) -> Result<bool, CoreError> {
+        let _ = link;
+        Ok(false)
+    }
+
+    /// Returns the kept fork links whose parent is `parent`.
+    /// Children of children are not listed; walk them one level at a time.
+    /// The default keeps none and returns an empty list.
+    async fn forks(&self, parent: RunId) -> Result<Vec<ForkLink>, CoreError> {
+        let _ = parent;
+        Ok(Vec::new())
+    }
+}
+
+/// The result of one finished parallel branch within one step: the branch
+/// index, the node it worked on and its serialized post-work state.
+/// A store that keeps branch writes lets a resumed run apply finished
+/// branches instead of running them again.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BranchWrite {
+    branch: u32,
+    node: String,
+    write: Value,
+}
+
+impl BranchWrite {
+    /// Builds the write of branch index `branch` that worked on `node`
+    /// with post-work state `write`.
+    /// Returns the write.
+    pub fn new(branch: u32, node: impl Into<String>, write: Value) -> Self {
+        Self {
+            branch,
+            node: node.into(),
+            write,
+        }
+    }
+
+    /// Returns the branch index within its step.
+    /// Indices follow the run's branch order at the start of the step.
+    /// A resumed run applies the write to the branch at this index.
+    pub fn branch(&self) -> u32 {
+        self.branch
+    }
+
+    /// Returns the id of the node the branch worked on.
+    /// A resumed run refuses the write when the branch at its index sits
+    /// at another node.
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    /// Returns the branch's serialized post-work state.
+    /// Its shape belongs to the engine that wrote it.
+    /// The store keeps it as opaque JSON.
+    pub fn write(&self) -> &Value {
+        &self.write
+    }
+}
+
+/// A lineage link: run `child` was forked from step `parent_step` of run
+/// `parent`. The child holds a copy of that checkpoint, so pruning the
+/// parent never breaks the child.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForkLink {
+    child: RunId,
+    parent: RunId,
+    parent_step: u64,
+}
+
+impl ForkLink {
+    /// Builds the link from run `child` to step `parent_step` of `parent`.
+    /// Returns the link.
+    pub fn new(child: RunId, parent: RunId, parent_step: u64) -> Self {
+        Self {
+            child,
+            parent,
+            parent_step,
+        }
+    }
+
+    /// Returns the forked run.
+    /// It starts at step 0 with a copy of the parent checkpoint.
+    /// Its id differs from the parent's.
+    pub fn child(&self) -> RunId {
+        self.child
+    }
+
+    /// Returns the run the fork was taken from.
+    /// That run's checkpoints are never written by the fork.
+    /// Lineage walks from child to parent.
+    pub fn parent(&self) -> RunId {
+        self.parent
+    }
+
+    /// Returns the parent step the fork copied.
+    /// It names one checkpoint of the parent run.
+    /// The fork's own steps restart at 0.
+    pub fn parent_step(&self) -> u64 {
+        self.parent_step
+    }
 }
 
 /// Append-only message logs keyed by name.
 #[async_trait]
 pub trait MemoryLog: Send + Sync {
-    /// Appends `entries` to `log` when it still has `expected_len` entries
-    /// and returns the new length.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::Conflict`] when the log does not hold
-    /// `expected_len` entries; any other error is a backend failure.
     async fn append(
         &self,
         log: &str,
         expected_len: u64,
         entries: Vec<Message>,
     ) -> Result<u64, CoreError>;
-    /// Returns every entry of `log` in append order.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the backend fails.
     async fn read(&self, log: &str) -> Result<Vec<Message>, CoreError>;
 }
 
@@ -141,7 +277,10 @@ impl Filter {
 }
 
 /// Object-safe vector index of a fixed dimension, so a store can be chosen
-/// at runtime.
+/// at runtime. `upsert` and `search` return `CoreError::DimensionMismatch`
+/// for vectors whose length is not `dims`. `delete` removes the records
+/// with the given ids, skips unknown ids and returns how many it removed;
+/// the default removes nothing, so a store without it keeps every record.
 #[async_trait]
 pub trait VectorStore: Send + Sync {
     /// Returns the vector length this index accepts.
@@ -154,33 +293,22 @@ pub trait VectorStore: Send + Sync {
     /// length is not [`dims`](VectorStore::dims); any other error is a
     /// backend failure.
     async fn upsert(&self, records: Vec<VectorRecord>) -> Result<(), CoreError>;
-    /// Returns at most `k` records matching `filter`, closest to `query`
-    /// first.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CoreError::DimensionMismatch`] when `query`'s length is not
-    /// [`dims`](VectorStore::dims); any other error is a backend failure.
     async fn search(
         &self,
         query: &[f32],
         k: usize,
         filter: &Filter,
     ) -> Result<Vec<Scored>, CoreError>;
+    async fn delete(&self, ids: &[String]) -> Result<u64, CoreError> {
+        let _ = ids;
+        Ok(0)
+    }
 }
 
 /// Object-safe keyword search over stored text, so a store can be chosen
 /// at runtime.
 #[async_trait]
 pub trait KeywordStore: Send + Sync {
-    /// Ranks records by BM25, higher scores first, keeps only records whose
-    /// meta matches `filter` and returns at most `k` hits.
-    ///
-    /// Query text is plain words, never a query language.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the backend fails.
     async fn search_text(
         &self,
         query: &str,
@@ -321,6 +449,176 @@ pub trait JobQueue: Send + Sync {
     /// [`CoreError::NotFound`] when the run has no job; any other error is a
     /// backend failure.
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError>;
+    /// Ends `lease` as `reschedule` does but keeps the job's attempt count,
+    /// so the next claim's `attempts` counts this try too: a host retrying
+    /// paid work that could not be saved bounds it across workers and
+    /// restarts. Returns `Conflict` for a stale or ended lease.
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError>;
+    /// Leases the job of `run_id` now for `lease_ms`, due or not, so a
+    /// change made between steps holds the run as a worker does. Returns
+    /// the lease and the state it replaced (`None` for a run never
+    /// enqueued), or `None` while an unexpired lease holds the job. An
+    /// expired lease `claim` took on a run no worker queued reports what
+    /// that lease replaced: the failure of a failed job or `Done` for a
+    /// done job, which the new lease keeps, else `None`, so a holder that
+    /// died never erases it. Ending a lease on a done job with `complete`
+    /// leaves the job done.
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError>;
+    /// Reports whether `renew` works on this queue. A host fails a job it
+    /// cannot keep leased instead of stepping it. Override it to return
+    /// true together with `renew`. Read only.
+    fn renews(&self) -> bool {
+        false
+    }
+
+    /// Extends `lease` to end `lease_ms` from now, keeping its token, so
+    /// a step longer than one lease keeps the run. Returns `Conflict` for
+    /// a stale or ended lease, or `NotFound` once a private lease ended.
+    /// The default returns `Store` naming the queue type, which hosts and
+    /// kit graphs refuse at start.
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        let _ = (lease, lease_ms);
+        Err(CoreError::Store(format!(
+            "job queue {} does not renew leases",
+            std::any::type_name::<Self>()
+        )))
+    }
+
+    /// Returns the ms the live lease on run `run_id`'s job has left, on
+    /// this queue's own clock, for a caller that `claim` refused; a renew
+    /// resets it. `None` when no lease is live. The default `None` is for
+    /// a queue that cannot tell. Read only.
+    async fn lease_left_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+        let _ = run_id;
+        Ok(None)
+    }
+}
+
+/// The shortest job lease, in ms, a kit graph, kit agent or host worker
+/// takes: renewed every third of its length, a shorter lease leaves a
+/// renew no time for its round trip. Fixed at 1_000.
+pub const MIN_LEASE_MS: u64 = 1_000;
+
+/// Checks that `lease_ms` is at least `MIN_LEASE_MS`, comparing without a
+/// lossy cast. Output: `Ok`, or the text naming `lease_ms` and the floor,
+/// for the caller's own error.
+pub fn check_lease_ms(lease_ms: i64) -> Result<(), String> {
+    let floor = i64::try_from(MIN_LEASE_MS).expect("the lease floor fits an i64");
+    if lease_ms >= floor {
+        return Ok(());
+    }
+    Err(format!(
+        "lease_ms {lease_ms} is under the {MIN_LEASE_MS} ms floor (MIN_LEASE_MS); \
+         set at least {MIN_LEASE_MS}"
+    ))
+}
+
+/// Keeps a lease alive while its holder steps the run: `start` renews it
+/// once, so a queue that cannot renew is refused before any step, then a
+/// task renews it every third of `lease_ms`. `check` renews it before a
+/// save. Clones share one keeper; dropping the last stops the renewals,
+/// also on a panic.
+#[derive(Clone)]
+pub struct LeaseKeeper {
+    kept: std::sync::Arc<Kept>,
+}
+
+struct Kept {
+    queue: std::sync::Arc<dyn JobQueue>,
+    lease: Lease,
+    lease_ms: i64,
+    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    beat: tokio::task::AbortHandle,
+}
+
+impl Drop for Kept {
+    /// Stops the renewal task. Output: none.
+    fn drop(&mut self) {
+        self.beat.abort();
+    }
+}
+
+impl LeaseKeeper {
+    /// Renews `lease` on `queue` for `lease_ms` now and starts renewing it
+    /// every third of `lease_ms`. Input: the queue, its lease and the
+    /// lease length. Output: the keeper, or the first renew's error.
+    pub async fn start(
+        queue: std::sync::Arc<dyn JobQueue>,
+        lease: Lease,
+        lease_ms: i64,
+    ) -> Result<LeaseKeeper, CoreError> {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        queue.renew(&lease, lease_ms).await?;
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let every = Duration::from_millis(u64::try_from(lease_ms / 3).unwrap_or(0).max(1));
+        let beat = tokio::spawn({
+            let queue = queue.clone();
+            let lease = lease.clone();
+            let lost = lost.clone();
+            async move {
+                loop {
+                    tokio::time::sleep(every).await;
+                    if queue.renew(&lease, lease_ms).await.is_err() {
+                        lost.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return;
+                    }
+                }
+            }
+        })
+        .abort_handle();
+        Ok(LeaseKeeper {
+            kept: std::sync::Arc::new(Kept {
+                queue,
+                lease,
+                lease_ms,
+                lost,
+                beat,
+            }),
+        })
+    }
+
+    /// Renews the lease now, before its holder saves a step. Output: `Ok`
+    /// while the lease is held, or `Conflict` once any renew failed, so
+    /// the step is not saved over a run another holder may step.
+    pub async fn check(&self) -> Result<(), CoreError> {
+        let kept = &self.kept;
+        let lost = || CoreError::Conflict {
+            expected: 0,
+            actual: kept.lease.token,
+        };
+        if kept.lost.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(lost());
+        }
+        if kept.queue.renew(&kept.lease, kept.lease_ms).await.is_err() {
+            kept.lost.store(true, std::sync::atomic::Ordering::SeqCst);
+            return Err(lost());
+        }
+        Ok(())
+    }
+
+    /// Stops the renewals, before the holder ends the lease. Output: none.
+    pub fn stop(&self) {
+        self.kept.beat.abort();
+    }
+
+    /// Returns the kept lease. Read only.
+    pub fn lease(&self) -> &Lease {
+        &self.kept.lease
+    }
+}
+
+/// A spend limit for one period, such as a goal's or a user's month.
+/// `key` names the ledger total (for example `goal:42`); the ledger decides
+/// what the period is. Amounts are millionths of a US dollar.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeriodLimit {
+    pub key: String,
+    pub max_usd_micros: u64,
 }
 
 /// What [`UsageLedger::hold`] did with an amount.
@@ -367,17 +665,14 @@ pub fn check_record_op(op: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
-/// Spend totals per key for the current period, kept by the host, for
-/// example one row per goal and month.
-///
-/// [`period_total`](UsageLedger::period_total) returns millionths of a US
-/// dollar spent so far; [`record`](UsageLedger::record) adds one call's
-/// usage. A ledger shared by several processes overrides
-/// [`hold`](UsageLedger::hold), [`held`](UsageLedger::held),
-/// [`release`](UsageLedger::release) and
-/// [`record_held`](UsageLedger::record_held), so a call's worst case is held
-/// where every process sees it and its cost replaces the hold on each key
-/// in one write.
+/// Spend totals per key for the current period, kept by the host (for
+/// example one row per goal and month). `period_total` returns millionths
+/// of a US dollar spent so far; `record` adds one call's usage. A record
+/// that would take any total of a key above `i64::MAX` returns
+/// `CoreError::Store` and changes nothing: spend is never clamped. A
+/// ledger shared by several processes overrides `hold`, `held`, `release`
+/// and `record_held`, so a call's worst case is held where every process
+/// sees it and its cost replaces the hold on each key in one write.
 #[async_trait]
 pub trait UsageLedger: Send + Sync {
     /// Returns the spend recorded under `key` for the current period, in
@@ -393,6 +688,16 @@ pub trait UsageLedger: Send + Sync {
     ///
     /// Returns an error when the backend fails.
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
+
+    /// Returns an id no other ledger value of this process ever had, or
+    /// `None`.
+    ///
+    /// A host that keeps in-process holds past a ledger's life, as a panic
+    /// does, keys them by this id; with `None` it falls back to the ledger's
+    /// address, which a later ledger can reuse. Defaults to `None`.
+    fn instance_id(&self) -> Option<u64> {
+        None
+    }
 
     /// Returns how long one capped admission may wait on this ledger.
     ///
@@ -438,21 +743,41 @@ pub trait UsageLedger: Send + Sync {
         Ok(0)
     }
 
-    /// Ends the hold `id` that [`hold`](UsageLedger::hold) returned, so it
-    /// no longer counts against any cap.
-    ///
-    /// A ledger that implements [`record_held`](UsageLedger::record_held)
-    /// keeps what the hold already recorded, so a later `record_held` for a
-    /// key the hold recorded still does nothing. An unknown or expired id is
-    /// a no-op. Default: a no-op.
-    ///
-    /// # Errors
-    ///
-    /// The default never fails. An override returns an error when its
-    /// backend fails.
+    /// Ends the hold `id` that `hold` or `hold_debt` returned, so it no
+    /// longer counts against any cap. A ledger that implements
+    /// `record_held` keeps what the hold already recorded, so a later
+    /// `record_held` for a key the hold recorded still does nothing. An
+    /// unknown or expired id is a no-op. Default: a no-op.
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         let _ = id;
         Ok(())
+    }
+
+    /// Ends the hold `id` as `release` does, only when it is live and every
+    /// key it still holds passes `scope`, in one step with the key check.
+    ///
+    /// The keys checked are the keys left on the hold: a key a
+    /// `record_held` already took off it is not checked. Returns whether
+    /// the hold ended. An unknown, expired or released id, a hold with no
+    /// key left, a debt hold taken by `hold_debt`, or a hold with any key
+    /// outside `scope`, is a no-op that returns `Ok(false)`: a debt ends
+    /// only by `record_held` or `record_once`. `scope` must depend on the
+    /// key alone.
+    ///
+    /// # Errors
+    ///
+    /// The default always returns an error, because a ledger that keeps no
+    /// record of a hold's keys cannot check them, and it never falls back
+    /// to `release`. An override returns an error when its backend fails.
+    async fn release_within(
+        &self,
+        id: u64,
+        scope: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<bool, CoreError> {
+        let _ = (id, scope);
+        Err(CoreError::Store(
+            "this ledger cannot check the keys of a hold".into(),
+        ))
     }
 
     /// Records `usage` under `key` for the call hold `hold` covers, at
@@ -474,23 +799,221 @@ pub trait UsageLedger: Send + Sync {
         self.record(key, usage).await
     }
 
-    /// Records `usage` under `key` for the operation `op` names, at most
-    /// once per `(op, key)`.
-    ///
-    /// A repeat, such as a record retried after a failed checkpoint save
-    /// restored older state, adds nothing. A ledger keeps an op for at least
-    /// 30 days and at least its longest hold. Default: falls back to
-    /// [`record`](UsageLedger::record), so a ledger that does not override
-    /// it gets no record-once protection and a repeat adds again.
-    ///
-    /// # Errors
-    ///
-    /// An override returns [`CoreError::InvalidMessage`] from
-    /// [`check_record_op`] for an op outside 1 to [`RECORD_OP_MAX_CHARS`]
-    /// characters, and an error when its backend fails. The default returns
-    /// the error of `record` and does not check `op`.
+    /// Records `usage` under `key` for operation `op` at most once per
+    /// `(op, key)`, keeping the op 30 days and at least its longest hold.
+    /// The default falls back to `record`, so a repeat adds again: a ledger
+    /// shared by several processes must override it, or an op settled by
+    /// two of them counts twice and a run stops early, never late. A ledger
+    /// whose `record` can commit and then return an error must override it
+    /// too, or the retry of a write that landed counts it twice.
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
-        let _ = op;
+        check_record_op(op)?;
         self.record(key, usage).await
+    }
+
+    /// Holds `amount`, above zero, once under each distinct key with no
+    /// expiry and no cap check, for spend already paid that `record` could
+    /// not write, so the caps keep counting it until `record_held(key,
+    /// usage, id)` records and ends it on each key, or `release(id)`. A
+    /// settle that succeeded is never re-run: a retry counts once only
+    /// while the store keeps the released hold (30 days on SQLite).
+    /// Output: the hold id, or `None` for a ledger with no durable holds
+    /// (the default).
+    async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        let _ = (keys, amount);
+        Ok(None)
+    }
+
+    /// True only if `record_held` counts a key at most once per hold id
+    /// while the ledger keeps the hold, live, ended or released, for at
+    /// least 30 days after it ends. The default false means a member's
+    /// handed debt is recorded only by its caller.
+    fn records_held_once(&self) -> bool {
+        false
+    }
+}
+
+/// Names one ledger object by its address, so a caller run and a member
+/// run can tell whether they write the same ledger. Only equality means
+/// anything, and only while both ledgers live; two zero-sized ledgers of
+/// one type compare equal. Build it with `LedgerId::of`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LedgerId(usize);
+
+impl LedgerId {
+    /// Returns the id of `ledger`, the address of the object behind it.
+    /// The same object behind any wrapper that forwards the reference
+    /// gives the same id.
+    pub fn of(ledger: &dyn UsageLedger) -> LedgerId {
+        LedgerId(std::ptr::from_ref(ledger).cast::<()>() as usize)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[derive(Default)]
+    struct LatestOnly(Mutex<Option<Checkpoint>>);
+
+    #[async_trait]
+    impl CheckpointStore for LatestOnly {
+        async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
+            *self.0.lock().unwrap() = Some(cp);
+            Ok(())
+        }
+
+        async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|cp| cp.run_id == run_id))
+        }
+    }
+
+    #[derive(Default)]
+    struct Book(Mutex<u64>);
+
+    #[async_trait]
+    impl UsageLedger for Book {
+        async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+            Ok(*self.0.lock().unwrap())
+        }
+
+        async fn record(&self, _key: &str, usage: Usage) -> Result<(), CoreError> {
+            *self.0.lock().unwrap() += usage.cost_usd_micros;
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn ledger_id_tells_one_ledger_from_another() {
+        let shared: std::sync::Arc<dyn UsageLedger> = std::sync::Arc::new(Book::default());
+        let again = shared.clone();
+        let other = Book::default();
+        assert_eq!(LedgerId::of(shared.as_ref()), LedgerId::of(again.as_ref()));
+        assert_ne!(LedgerId::of(shared.as_ref()), LedgerId::of(&other));
+    }
+
+    #[tokio::test]
+    async fn store_without_branch_writes_reports_not_durable() {
+        let store = LatestOnly::default();
+        let run = RunId::new();
+        let write = BranchWrite::new(1, "left", serde_json::json!({"at": "leave"}));
+        assert_eq!(write.branch(), 1);
+        assert_eq!(write.node(), "left");
+        assert!(!store.save_branch(run, 3, write).await.unwrap());
+        assert!(store.branch_writes(run, 3).await.unwrap().is_empty());
+        let parent = RunId::new();
+        let link = ForkLink::new(run, parent, 7);
+        assert_eq!(
+            (link.child(), link.parent(), link.parent_step()),
+            (run, parent, 7)
+        );
+        assert!(!store.link_fork(link).await.unwrap());
+        assert!(store.forks(parent).await.unwrap().is_empty());
+    }
+}
+
+/// Where a recorded reply came from: the model, or the local response
+/// cache without a model call. Serializes in snake case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplySource {
+    Model,
+    LocalCache,
+}
+
+/// One recorded model call of a run. `request` and `response` are the
+/// provider-neutral request and reply as JSON, already redacted, so any
+/// store keeps them without knowing their types. `seq` orders the calls
+/// of one step; times are milliseconds since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct InteractionRow {
+    pub run_id: RunId,
+    pub step: u64,
+    pub seq: u64,
+    pub persona: String,
+    pub model: String,
+    pub source: ReplySource,
+    pub request: Value,
+    pub response: Value,
+    pub usage: Usage,
+    pub started_ms: i64,
+    pub finished_ms: i64,
+}
+
+/// One recorded tool call of a run: its arguments and its result, already
+/// redacted. Times are milliseconds since the Unix epoch.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolRow {
+    pub run_id: RunId,
+    pub step: u64,
+    pub call_id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub result: String,
+    pub is_error: bool,
+    pub started_ms: i64,
+    pub finished_ms: i64,
+}
+
+/// The record of every model and tool call of a run. `record_call` keeps the
+/// first row for a run, step and seq and `record_tool` the first for a
+/// run, step and call id; both return false for a later duplicate, so a
+/// resumed step that records again changes nothing. Reads list rows in
+/// step order, then seq or call id order; `delete_run` returns the rows
+/// it removed.
+#[async_trait]
+pub trait InteractionStore: Send + Sync {
+    async fn record_call(&self, row: InteractionRow) -> Result<bool, CoreError>;
+    async fn record_tool(&self, row: ToolRow) -> Result<bool, CoreError>;
+    async fn interactions(&self, run_id: RunId) -> Result<Vec<InteractionRow>, CoreError>;
+    async fn tool_calls(&self, run_id: RunId) -> Result<Vec<ToolRow>, CoreError>;
+    async fn delete_run(&self, run_id: RunId) -> Result<u64, CoreError>;
+}
+
+/// One stored reply of the local response cache. `key` is the canonical
+/// request bytes and `hash` an index over them; a lookup compares `key`
+/// byte for byte, so two keys with one hash never share a reply.
+/// `expires_ms` is when the entry stops answering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CacheEntry {
+    pub scope: String,
+    pub hash: u64,
+    pub key: Vec<u8>,
+    pub reply: Value,
+    pub expires_ms: i64,
+}
+
+/// Local response cache, partitioned by `scope`. `cached` returns the reply
+/// stored under exactly `key` in `scope` while `now_ms` is before its
+/// expiry; `cache` replaces any entry with the same scope and key;
+/// `prune_cache` deletes every entry expired at `now_ms` and returns how many.
+/// `take_expired` deletes at most `limit` entries expired at `now_ms`
+/// whose key starts with `prefix`, oldest expiry first, and returns their
+/// keys; the default deletes and returns none.
+#[async_trait]
+pub trait ResponseCache: Send + Sync {
+    async fn cached(
+        &self,
+        scope: &str,
+        hash: u64,
+        key: &[u8],
+        now_ms: i64,
+    ) -> Result<Option<Value>, CoreError>;
+    async fn cache(&self, entry: CacheEntry) -> Result<(), CoreError>;
+    async fn prune_cache(&self, now_ms: i64) -> Result<u64, CoreError>;
+    async fn take_expired(
+        &self,
+        now_ms: i64,
+        prefix: &[u8],
+        limit: usize,
+    ) -> Result<Vec<Vec<u8>>, CoreError> {
+        let _ = (now_ms, prefix, limit);
+        Ok(Vec::new())
     }
 }

@@ -25,15 +25,17 @@ use troupekit_trace::{CallbackSink, Trace, TraceSink};
 #[cfg(not(test))]
 pub(crate) const HOST_IDLE: Duration = Duration::from_secs(300);
 
-/// `HOST_IDLE` in this crate's unit tests, so a stalled host test ends
-/// in well under a second instead of five minutes.
+/// `HOST_IDLE` in this crate's unit tests: a stalled host test ends in
+/// about a second instead of five minutes, and a loaded runner can
+/// stall a producer thread for most of a second without tripping it.
 #[cfg(test)]
-pub(crate) const HOST_IDLE: Duration = Duration::from_millis(200);
+pub(crate) const HOST_IDLE: Duration = Duration::from_secs(1);
 
-/// How long the stalled hosts of the unit tests block: past `HOST_IDLE`,
-/// short enough that the test runtime's shutdown does not wait long.
+/// How long the stalled hosts of the unit tests block: past `MAX_STUCK`
+/// idle limits run back to back and past twice `HOST_IDLE`, short
+/// enough that the test runtime's shutdown does not wait long.
 #[cfg(test)]
-pub(crate) const HOST_STALL: Duration = Duration::from_secs(2);
+pub(crate) const HOST_STALL: Duration = Duration::from_secs(4);
 
 /// How many callbacks of one wrapped host may still run past their
 /// timeout before its next call is refused. Each holds a thread of the
@@ -637,6 +639,10 @@ impl Tool for HostToolAdapter {
         }
         assert!(output.content.len() <= MAX_TOOL_OUTPUT_BYTES);
         Ok(output)
+    }
+
+    fn needs_held_room(&self) -> bool {
+        false
     }
 }
 

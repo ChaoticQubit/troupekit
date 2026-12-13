@@ -1,4 +1,7 @@
-use super::{BuiltAgent, Cancel, Claim, Input, detached, note_retry, outcome, retry_left};
+use super::{
+    BuiltAgent, Cancel, Claim, Held, Input, detached, kept_store, leased, note_retry, outcome,
+    retry_left,
+};
 use crate::error::KitError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -40,7 +43,13 @@ impl BuiltAgent {
         let store = self.durable("start")?;
         let messages = self.messages(input.into()).await?;
         let inner = &self.inner;
-        let run = AgentRun::new(&inner.persona, messages, inner.limits.clone(), &inner.io).await?;
+        let run = AgentRun::new(
+            &inner.persona,
+            messages,
+            inner.limits.clone(),
+            inner.io.as_ref(),
+        )
+        .await?;
         store.save(run.checkpoint()).await?;
         Ok(run.run_id())
     }
@@ -64,13 +73,38 @@ impl BuiltAgent {
         let Some(claim) = Claim::try_take(run_id) else {
             return Ok(Progress::Pending { run_id });
         };
+        let deadline = Instant::now().checked_add(budget);
+        let agent = self.clone();
+        detached(claim, move |stop| async move {
+            let Some(held) = agent.try_lease(run_id).await? else {
+                return Ok(Progress::Pending { run_id });
+            };
+            let store = kept_store(store, held.as_ref().map(Held::keeper));
+            leased(run_id, held, async move {
+                agent.window_held(run_id, store, deadline, &stop).await
+            })
+            .await
+        })
+        .await
+    }
+
+    /// Restores run `run_id` from `store` under its claim and lease, under
+    /// the stricter of its saved and current limits, settles a spent run
+    /// and steps it for one window. Output: the window's progress, or
+    /// `Config` for an unknown run or another agent's run.
+    async fn window_held(
+        &self,
+        run_id: RunId,
+        store: Arc<dyn CheckpointStore>,
+        deadline: Option<Instant>,
+        cancel: &Cancel,
+    ) -> Result<Progress, KitError> {
         let Some(checkpoint) = store.latest(run_id).await? else {
             return Err(KitError::config(
                 &self.inner.persona.name,
                 format!("no checkpoint for run {run_id}"),
             ));
         };
-        let deadline = Instant::now().checked_add(budget);
         let mut run = AgentRun::from_checkpoint(&checkpoint)?;
         let name = self.inner.persona.name.as_str();
         if run.persona() != name {
@@ -96,7 +130,9 @@ impl BuiltAgent {
         };
         match settled {
             Some(RunState::Done { output }) => {
-                return Ok(Progress::Done(outcome(&run, output).text));
+                return Ok(Progress::Done(
+                    outcome(&run, output, &self.inner.member_tools).text,
+                ));
             }
             Some(RunState::Failed { error }) => {
                 return Err(KitError::failed(run_id, error, run.host_failed()));
@@ -107,11 +143,7 @@ impl BuiltAgent {
             _ => {}
         }
         self.refuse_exhausted(&run)?;
-        let agent = self.clone();
-        detached(claim, move |stop| async move {
-            agent.window(run, store, deadline, &stop).await
-        })
-        .await
+        self.window(run, store, deadline, cancel).await
     }
 
     /// Steps `run` until it ends, `deadline` passes, `MAX_STEPS_PER_WINDOW`
@@ -129,7 +161,7 @@ impl BuiltAgent {
             Some(deadline) => Instant::now() + extra >= deadline,
             None => false,
         };
-        let io: &dyn AgentIo = &self.inner.io;
+        let io: &dyn AgentIo = self.inner.io.as_ref();
         let saved_wait = retry_left(&run, io.clock().now_ms());
         if !saved_wait.is_zero() {
             if spent(saved_wait) {
@@ -139,6 +171,7 @@ impl BuiltAgent {
                 return Err(KitError::Cancelled { run_id });
             }
         }
+        run.set_stop(cancel.stop());
         let mut steps = 0u32;
         while steps < MAX_STEPS_PER_WINDOW && !spent(Duration::ZERO) {
             if cancel.is_set() {
@@ -146,17 +179,20 @@ impl BuiltAgent {
             }
             let step = run.step(io).await;
             let wait = note_retry(&mut run, &step, io.clock().now_ms());
-            store
-                .save(run.checkpoint())
-                .await
-                .map_err(|e| KitError::in_run(run_id, e.into()))?;
+            if let Err(e) = store.save(run.checkpoint()).await {
+                return Err(self.lost(&run, e.into()).await);
+            }
             steps += 1;
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }
             match step {
                 StepOutcome::Continue => {}
-                StepOutcome::Done(output) => return Ok(Progress::Done(outcome(&run, output).text)),
+                StepOutcome::Done(output) => {
+                    return Ok(Progress::Done(
+                        outcome(&run, output, &self.inner.member_tools).text,
+                    ));
+                }
                 StepOutcome::Retry { error, .. } => {
                     assert!(run.retries() > 0);
                     let attempts = run.retries() - 1;
@@ -186,7 +222,14 @@ impl BuiltAgent {
         Ok(Progress::Pending { run_id })
     }
 
-    fn durable(&self, what: &str) -> Result<Arc<dyn CheckpointStore>, KitError> {
+    /// Returns the durable store for `what`. Refuses a team agent, whose
+    /// runs are graph runs, and an agent without `Storage::sqlite(..)` or
+    /// `Storage::custom(..)` checkpoints. Read only.
+    pub(crate) fn durable(&self, what: &str) -> Result<Arc<dyn CheckpointStore>, KitError> {
+        if self.is_team() {
+            let m = format!("{what} is not built yet for a team agent");
+            return Err(KitError::config(&self.inner.persona.name, m));
+        }
         match &self.inner.store {
             Some(store) => Ok(store.clone()),
             None => Err(KitError::config(

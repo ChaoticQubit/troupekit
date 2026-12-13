@@ -1,6 +1,6 @@
+use crate::schema::JsonSchema;
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use async_trait::async_trait;
-use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::future::Future;
@@ -8,14 +8,24 @@ use std::marker::PhantomData;
 use troupekit_core::tool::ToolSpec;
 
 /// A tool whose arguments are the serde struct `A` and whose body is the
-/// async closure `F`.
-///
-/// Build it with [`typed_tool`]; the argument schema comes from `A`'s
-/// [`schemars::JsonSchema`] derive, so it never drifts from the type.
+/// async closure `F`. Build it with `typed_tool`; the argument schema comes
+/// from `A`'s `JsonSchema` derive, so it never drifts from the type.
 pub struct TypedTool<A, F> {
     spec: ToolSpec,
     f: F,
     args: PhantomData<fn() -> A>,
+    held_room: bool,
+}
+
+impl<A, F> TypedTool<A, F> {
+    /// Marks this tool as one that runs a member agent, or anything else
+    /// that admits its own spend against the caller's period room, so its
+    /// call holds no room share of its own and the member is not paused
+    /// on room the call itself took. Output: the tool.
+    pub fn without_held_room(mut self) -> TypedTool<A, F> {
+        self.held_room = false;
+        self
+    }
 }
 
 /// Builds a tool called `name` from the argument type `A` and closure `f`.
@@ -28,12 +38,12 @@ pub struct TypedTool<A, F> {
 /// # Examples
 ///
 /// ```
-/// use schemars::JsonSchema;
 /// use serde::Deserialize;
 /// use std::sync::Arc;
-/// use troupekit_tools::{ToolContext, ToolOutput, ToolRegistry, typed_tool};
+/// use troupekit_tools::{JsonSchema, ToolContext, ToolOutput, ToolRegistry, typed_tool};
 ///
 /// #[derive(Deserialize, JsonSchema)]
+/// #[schema(crate = "::troupekit_tools")]
 /// struct Args {
 ///     city: String,
 /// }
@@ -57,12 +67,11 @@ where
     F: Fn(A, ToolContext) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<ToolOutput, ToolError>> + Send + 'static,
 {
-    let mut schema = serde_json::to_value(schemars::schema_for!(A))
-        .expect("a derived schema serializes to JSON");
-    if let Value::Object(map) = &mut schema {
-        map.remove("$schema");
-        map.remove("title");
-    }
+    let schema = A::json_schema();
+    assert!(
+        schema.is_object(),
+        "tool arguments are a struct, so an object schema"
+    );
     TypedTool {
         spec: ToolSpec {
             name: name.into(),
@@ -72,6 +81,7 @@ where
         },
         f,
         args: PhantomData,
+        held_room: true,
     }
 }
 
@@ -91,6 +101,10 @@ where
             serde_json::from_value(args).map_err(|e| ToolError::InvalidArgs(e.to_string()))?;
         (self.f)(parsed, ctx.clone()).await
     }
+
+    fn needs_held_room(&self) -> bool {
+        self.held_room
+    }
 }
 
 #[cfg(test)]
@@ -103,7 +117,8 @@ mod tests {
     use std::sync::Arc;
     use troupekit_core::ids::RunId;
 
-    #[derive(Deserialize, schemars::JsonSchema)]
+    #[derive(Deserialize, crate::JsonSchema)]
+    #[schema(crate = "crate")]
     struct Args {
         city: String,
         days: Option<u8>,
@@ -174,10 +189,7 @@ mod tests {
             tokio::task::yield_now().await;
             Ok(ToolOutput::text(format!("{:?}", ctx.run_id.is_some())))
         });
-        let ctx = ToolContext {
-            run_id: Some(RunId::new()),
-            idempotency_key: None,
-        };
+        let ctx = ToolContext::for_call(RunId::new(), 0, 0);
         assert_eq!(
             tool.call(json!({"city":"x"}), &ctx).await.unwrap().content,
             "true"

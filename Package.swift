@@ -29,6 +29,11 @@ let package = Package(
             path: "bindings/swift/Tests/TroupekitTests"
         ),
         .testTarget(
+            name: "TroupekitRealTests",
+            dependencies: ["Troupekit"],
+            path: "bindings/swift/TestsReal/TroupekitRealTests"
+        ),
+        .testTarget(
             name: "TroupekitAppleTests",
             dependencies: ["TroupekitApple"],
             path: "bindings/swift/TestsApple/TroupekitAppleTests"
