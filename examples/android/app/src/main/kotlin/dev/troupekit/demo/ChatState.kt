@@ -89,6 +89,12 @@ class ChatState(private val store: RunIdStore) {
         onChange()
     }
 
+    /** Shows a wait status in the progress label while a resume is refused for a held lease. Input: the text. Output: none. */
+    fun waiting(status: String) {
+        progress = status
+        onChange()
+    }
+
     /** Appends one streamed delta. Input: the text. Output: none; text past the bound is dropped. */
     fun apply(delta: String) {
         val room = MAX_STREAMING_CHARS - streaming.length
