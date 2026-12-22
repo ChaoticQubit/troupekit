@@ -10,7 +10,7 @@ use troupekit_agent::persona::{toml_error, trace_keys, valid_name};
 use troupekit_agent::{compile_output, validate};
 use troupekit_trace::TraceSpec;
 
-const MAX_NODES: usize = 256;
+pub(crate) const MAX_NODES: usize = 256;
 const MAX_STEPS_RANGE: std::ops::RangeInclusive<i64> = 1..=10_000;
 const MAX_RETRIES_RANGE: std::ops::RangeInclusive<i64> = 0..=50;
 const DEFAULT_MAX_STEPS: u32 = 200;
@@ -191,10 +191,7 @@ impl Workflow {
     /// Returns a [`WorkflowError`] naming the file, the field and the first
     /// problem found.
     pub fn parse(file: &str, text: &str) -> Result<Workflow, WorkflowError> {
-        let raw: WorkflowFile = toml::from_str(text).map_err(|e| {
-            let p = toml_error(file, text, &e);
-            WorkflowError::new(&p.file, &p.field, p.message)
-        })?;
+        let raw: WorkflowFile = toml::from_str(text).map_err(|e| from_toml(file, text, &e))?;
         let err = |field: &str, msg: String| WorkflowError::new(file, field, msg);
         let Header {
             max_steps,
@@ -485,10 +482,7 @@ impl Workflow {
 /// Returns a [`WorkflowError`] when the TOML does not parse into a
 /// workflow file or a trace key is invalid.
 pub fn trace_spec(file: &str, text: &str) -> Result<Option<TraceSpec>, WorkflowError> {
-    let raw: WorkflowFile = toml::from_str(text).map_err(|e| {
-        let p = toml_error(file, text, &e);
-        WorkflowError::new(&p.file, &p.field, p.message)
-    })?;
+    let raw: WorkflowFile = toml::from_str(text).map_err(|e| from_toml(file, text, &e))?;
     trace_keys(
         raw.trace.as_ref(),
         raw.trace_content,
@@ -497,20 +491,30 @@ pub fn trace_spec(file: &str, text: &str) -> Result<Option<TraceSpec>, WorkflowE
     .map_err(|(field, m)| WorkflowError::new(file, field, m))
 }
 
-fn ranged(
+/// Returns `default` for no value, or `v` when `range` holds it, else
+/// `field` and the bounds it breaks.
+pub(crate) fn ranged(
     v: Option<i64>,
     range: std::ops::RangeInclusive<i64>,
     default: u32,
-) -> Result<u32, String> {
+    field: &str,
+) -> Result<u32, (String, String)> {
     match v {
         None => Ok(default),
         Some(n) if range.contains(&n) => Ok(u32::try_from(n).expect("range fits in u32")),
-        Some(n) => Err(format!(
-            "{n} must be between {} and {}",
-            range.start(),
-            range.end()
+        Some(n) => Err((
+            field.to_string(),
+            format!("{n} must be between {} and {}", range.start(), range.end()),
         )),
     }
+}
+
+/// Turns a TOML decode error into a `WorkflowError` naming the field, the
+/// same way workflow files report theirs.
+/// Returns the error.
+pub(crate) fn from_toml(file: &str, text: &str, e: &toml::de::Error) -> WorkflowError {
+    let p = toml_error(file, text, e);
+    WorkflowError::new(&p.file, &p.field, p.message)
 }
 
 fn state_schemas(table: &toml::Table) -> Result<BTreeMap<String, Value>, String> {
@@ -550,10 +554,13 @@ pub(crate) fn header(
             "must be 1 to 64 of [a-z0-9-], not starting with `-`".into(),
         ));
     }
-    let max_steps =
-        ranged(max_steps, MAX_STEPS_RANGE, DEFAULT_MAX_STEPS).map_err(|m| err("max_steps", m))?;
-    let max_retries = ranged(max_retries, MAX_RETRIES_RANGE, DEFAULT_MAX_RETRIES)
-        .map_err(|m| err("max_retries", m))?;
+    let max_steps = ranged(max_steps, MAX_STEPS_RANGE, DEFAULT_MAX_STEPS, "max_steps")?;
+    let max_retries = ranged(
+        max_retries,
+        MAX_RETRIES_RANGE,
+        DEFAULT_MAX_RETRIES,
+        "max_retries",
+    )?;
     trace_keys(trace, trace_content, trace_file).map_err(|(field, m)| err(field, m))?;
     let state = state_schemas(state).map_err(|m| err("state", m))?;
     Ok(Header {

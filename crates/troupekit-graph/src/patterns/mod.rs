@@ -1,8 +1,9 @@
 use crate::error::WorkflowError;
 use crate::flow::Flow;
+use crate::workflow::from_toml;
 use std::collections::BTreeSet;
 use toml::{Table, Value};
-use troupekit_agent::persona::{toml_error, valid_name};
+use troupekit_agent::persona::valid_name;
 
 pub mod crew;
 pub mod handoff;
@@ -52,14 +53,6 @@ pub fn compile(file: &str, text: &str) -> Result<Table, WorkflowError> {
             format!("a pattern file holds one pattern; found `{first}` and `{second}`"),
         )),
     }
-}
-
-/// Turns a TOML decode error into a `WorkflowError` naming the field, the
-/// same way workflow files report theirs.
-/// Returns the error.
-pub(crate) fn from_toml(file: &str, text: &str, e: &toml::de::Error) -> WorkflowError {
-    let p = toml_error(file, text, e);
-    WorkflowError::new(&p.file, &p.field, p.message)
 }
 
 /// The longest node id `Flow::parse` accepts.

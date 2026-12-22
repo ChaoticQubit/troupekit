@@ -1,6 +1,6 @@
 use crate::error::WorkflowError;
 use crate::flow::{BudgetSplit, Flow, FlowKind, JoinMode, Reducer};
-use crate::workflow::{self, Ask, Edge, Node, NodeKind, Workflow};
+use crate::workflow::{self, Ask, Edge, MAX_NODES, Node, NodeKind, Workflow, ranged};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -163,10 +163,10 @@ pub(crate) fn check(file: &str, raw: FlowFile) -> Result<Flow, Rejected> {
         &raw.state,
     )
     .map_err(err)?;
-    if raw.nodes.is_empty() || raw.nodes.len() > 256 {
+    if raw.nodes.is_empty() || raw.nodes.len() > MAX_NODES {
         return Err(err((
             "nodes".into(),
-            "a workflow has 1 to 256 nodes".into(),
+            format!("a workflow has 1 to {MAX_NODES} nodes"),
         )));
     }
     let mut specs: Vec<Spec> = Vec::with_capacity(raw.nodes.len());
@@ -226,8 +226,8 @@ pub(crate) fn recheck(
     untracked: &[String],
     nested: bool,
 ) -> Result<(), String> {
-    if workflow.nodes.is_empty() || workflow.nodes.len() > 256 {
-        return Err("a flow has 1 to 256 nodes".into());
+    if workflow.nodes.is_empty() || workflow.nodes.len() > MAX_NODES {
+        return Err(format!("a flow has 1 to {MAX_NODES} nodes"));
     }
     if kinds.len() != workflow.nodes.len()
         || workflow.nodes.iter().any(|n| !kinds.contains_key(&n.id))
@@ -317,22 +317,6 @@ fn list_field(list: Vec<String>, field: &str) -> Result<Vec<String>, Problem> {
         }
     }
     Ok(list)
-}
-
-fn ranged(
-    v: Option<i64>,
-    range: std::ops::RangeInclusive<i64>,
-    default: u32,
-    field: &str,
-) -> Result<u32, Problem> {
-    match v {
-        None => Ok(default),
-        Some(n) if range.contains(&n) => Ok(u32::try_from(n).expect("range fits in u32")),
-        Some(n) => Err((
-            field.to_string(),
-            format!("{n} must be between {} and {}", range.start(), range.end()),
-        )),
-    }
 }
 
 /// An agent node's reply fields (name to type) and its `sets` (reply
