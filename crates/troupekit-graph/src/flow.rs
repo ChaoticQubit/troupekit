@@ -1,12 +1,11 @@
 use crate::error::WorkflowError;
 use crate::flow_check::{self, FlowFile};
-use crate::workflow::{Ask, NodeKind, Workflow};
+use crate::workflow::{Ask, NodeKind, Workflow, from_toml};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 use troupekit_agent::dsl::Call;
-use troupekit_agent::persona::toml_error;
 
 /// Checkpoint format of a graph run that uses a 0.5 flow feature or 0.5
 /// run state. Holds the format 1 keys plus the new private keys. A run
@@ -395,8 +394,7 @@ impl Flow {
         let raw: FlowFile = match toml::from_str(text) {
             Ok(raw) => raw,
             Err(e) => {
-                let p = toml_error(file, text, &e);
-                let flow = WorkflowError::new(&p.file, &p.field, p.message);
+                let flow = from_toml(file, text, &e);
                 return Err(match Workflow::parse(file, text) {
                     Err(w) if w.field == flow.field => w,
                     _ => flow,

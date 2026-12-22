@@ -1,16 +1,16 @@
 //! Workflow files: parsing, validation and the node and edge types.
 
 use crate::error::WorkflowError;
+use crate::flow_check;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use troupekit_agent::dsl::{Call, is_ident, parse_call};
+use troupekit_agent::dsl::{Call, is_ident};
 use troupekit_agent::persona::{toml_error, trace_keys, valid_name};
 use troupekit_agent::{compile_output, validate};
-use troupekit_tools::valid_tool_name;
 use troupekit_trace::TraceSpec;
 
-const MAX_NODES: usize = 256;
+pub(crate) const MAX_NODES: usize = 256;
 const MAX_STEPS_RANGE: std::ops::RangeInclusive<i64> = 1..=10_000;
 const MAX_RETRIES_RANGE: std::ops::RangeInclusive<i64> = 0..=50;
 const DEFAULT_MAX_STEPS: u32 = 200;
@@ -169,16 +169,16 @@ struct WorkflowFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NodeFile {
-    id: String,
-    kind: String,
-    persona: Option<String>,
-    prompt: Option<String>,
-    tool: Option<String>,
-    ask: Option<String>,
-    condition: Option<String>,
-    reads: Option<Vec<String>>,
-    writes: Option<String>,
+pub(crate) struct NodeFile {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) persona: Option<String>,
+    pub(crate) prompt: Option<String>,
+    pub(crate) tool: Option<String>,
+    pub(crate) ask: Option<String>,
+    pub(crate) condition: Option<String>,
+    pub(crate) reads: Option<Vec<String>>,
+    pub(crate) writes: Option<String>,
 }
 
 impl Workflow {
@@ -191,28 +191,22 @@ impl Workflow {
     /// Returns a [`WorkflowError`] naming the file, the field and the first
     /// problem found.
     pub fn parse(file: &str, text: &str) -> Result<Workflow, WorkflowError> {
-        let raw: WorkflowFile = toml::from_str(text).map_err(|e| {
-            let p = toml_error(file, text, &e);
-            WorkflowError::new(&p.file, &p.field, p.message)
-        })?;
+        let raw: WorkflowFile = toml::from_str(text).map_err(|e| from_toml(file, text, &e))?;
         let err = |field: &str, msg: String| WorkflowError::new(file, field, msg);
-        if !valid_name(&raw.name) {
-            return Err(err(
-                "name",
-                "must be 1 to 64 of [a-z0-9-], not starting with `-`".into(),
-            ));
-        }
-        let max_steps = ranged(raw.max_steps, MAX_STEPS_RANGE, DEFAULT_MAX_STEPS)
-            .map_err(|m| err("max_steps", m))?;
-        let max_retries = ranged(raw.max_retries, MAX_RETRIES_RANGE, DEFAULT_MAX_RETRIES)
-            .map_err(|m| err("max_retries", m))?;
-        trace_keys(
+        let Header {
+            max_steps,
+            max_retries,
+            state,
+        } = header(
+            &raw.name,
+            raw.max_steps,
+            raw.max_retries,
             raw.trace.as_ref(),
             raw.trace_content,
             raw.trace_file.as_deref(),
+            &raw.state,
         )
-        .map_err(|(field, m)| err(field, m))?;
-        let state = state_schemas(&raw.state).map_err(|m| err("state", m))?;
+        .map_err(|(field, m)| err(&field, m))?;
         if raw.nodes.is_empty() || raw.nodes.len() > MAX_NODES {
             return Err(err(
                 "nodes",
@@ -488,10 +482,7 @@ impl Workflow {
 /// Returns a [`WorkflowError`] when the TOML does not parse into a
 /// workflow file or a trace key is invalid.
 pub fn trace_spec(file: &str, text: &str) -> Result<Option<TraceSpec>, WorkflowError> {
-    let raw: WorkflowFile = toml::from_str(text).map_err(|e| {
-        let p = toml_error(file, text, &e);
-        WorkflowError::new(&p.file, &p.field, p.message)
-    })?;
+    let raw: WorkflowFile = toml::from_str(text).map_err(|e| from_toml(file, text, &e))?;
     trace_keys(
         raw.trace.as_ref(),
         raw.trace_content,
@@ -500,20 +491,30 @@ pub fn trace_spec(file: &str, text: &str) -> Result<Option<TraceSpec>, WorkflowE
     .map_err(|(field, m)| WorkflowError::new(file, field, m))
 }
 
-fn ranged(
+/// Returns `default` for no value, or `v` when `range` holds it, else
+/// `field` and the bounds it breaks.
+pub(crate) fn ranged(
     v: Option<i64>,
     range: std::ops::RangeInclusive<i64>,
     default: u32,
-) -> Result<u32, String> {
+    field: &str,
+) -> Result<u32, (String, String)> {
     match v {
         None => Ok(default),
         Some(n) if range.contains(&n) => Ok(u32::try_from(n).expect("range fits in u32")),
-        Some(n) => Err(format!(
-            "{n} must be between {} and {}",
-            range.start(),
-            range.end()
+        Some(n) => Err((
+            field.to_string(),
+            format!("{n} must be between {} and {}", range.start(), range.end()),
         )),
     }
+}
+
+/// Turns a TOML decode error into a `WorkflowError` naming the field, the
+/// same way workflow files report theirs.
+/// Returns the error.
+pub(crate) fn from_toml(file: &str, text: &str, e: &toml::de::Error) -> WorkflowError {
+    let p = toml_error(file, text, e);
+    WorkflowError::new(&p.file, &p.field, p.message)
 }
 
 fn state_schemas(table: &toml::Table) -> Result<BTreeMap<String, Value>, String> {
@@ -528,127 +529,55 @@ fn state_schemas(table: &toml::Table) -> Result<BTreeMap<String, Value>, String>
     Ok(props.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
-fn node(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Node, (String, String)> {
-    let e = |f: &str, m: String| (f.to_string(), m);
-    let set = [
-        ("persona", n.persona.is_some()),
-        ("prompt", n.prompt.is_some()),
-        ("tool", n.tool.is_some()),
-        ("ask", n.ask.is_some()),
-        ("condition", n.condition.is_some()),
-        ("reads", n.reads.is_some()),
-        ("writes", n.writes.is_some()),
-    ];
-    let allowed: &[&str] = match n.kind.as_str() {
-        "agent" => &["persona", "prompt", "reads", "writes"],
-        "tool" => &["tool", "reads", "writes"],
-        "human" => &["ask", "prompt", "reads", "writes"],
-        "router" => &["condition"],
-        "join" | "end" => &[],
-        other => {
-            return Err(e(
-                "kind",
-                format!("unknown kind `{other}`; use agent, tool, human, router, join or end"),
-            ));
-        }
-    };
-    if let Some((f, _)) = set.iter().find(|(f, s)| *s && !allowed.contains(f)) {
-        return Err(e(f, format!("is not a field of a {} node", n.kind)));
+/// The checked values of the header keys both file formats share.
+pub(crate) struct Header {
+    pub(crate) max_steps: u32,
+    pub(crate) max_retries: u32,
+    pub(crate) state: BTreeMap<String, Value>,
+}
+
+/// Checks the header keys both file formats share. Returns their values,
+/// or the field and what is wrong.
+pub(crate) fn header(
+    name: &str,
+    max_steps: Option<i64>,
+    max_retries: Option<i64>,
+    trace: Option<&toml::Value>,
+    trace_content: Option<bool>,
+    trace_file: Option<&str>,
+    state: &toml::Table,
+) -> Result<Header, (String, String)> {
+    let err = |field: &str, message: String| (field.to_string(), message);
+    if !valid_name(name) {
+        return Err(err(
+            "name",
+            "must be 1 to 64 of [a-z0-9-], not starting with `-`".into(),
+        ));
     }
-    if n.prompt.as_ref().is_some_and(|p| p.trim().is_empty()) {
-        return Err(e("prompt", "must not be blank".into()));
-    }
-    let reads = n.reads.unwrap_or_default();
-    for (i, r) in reads.iter().enumerate() {
-        if !state.contains_key(r) {
-            return Err(e("reads", format!("`{r}` is not declared in [state]")));
-        }
-        if reads[..i].contains(r) {
-            return Err(e("reads", format!("`{r}` repeats")));
-        }
-    }
-    if let Some(w) = n.writes.as_ref().filter(|w| !state.contains_key(*w)) {
-        return Err(e("writes", format!("`{w}` is not declared in [state]")));
-    }
-    let need = |v: Option<String>, f: &str| {
-        v.ok_or_else(|| e(f, format!("a {} node needs `{f}`", n.kind)))
-    };
-    let kind = match n.kind.as_str() {
-        "agent" => {
-            let persona = need(n.persona, "persona")?;
-            if !valid_name(&persona) {
-                return Err(e(
-                    "persona",
-                    format!("`{persona}` must be 1 to 64 of [a-z0-9-], not starting with `-`"),
-                ));
-            }
-            if n.prompt.is_none() && reads.is_empty() {
-                return Err(e("prompt", "an agent node needs a prompt or reads".into()));
-            }
-            NodeKind::Agent {
-                persona,
-                prompt: n.prompt,
-            }
-        }
-        "tool" => {
-            let tool = need(n.tool, "tool")?;
-            if !valid_tool_name(&tool) {
-                return Err(e("tool", format!("`{tool}` is not a valid tool name")));
-            }
-            NodeKind::Tool { tool }
-        }
-        "human" => {
-            let ask = match need(n.ask, "ask")?.as_str() {
-                "approval" => Ask::Approval,
-                "question" => Ask::Question,
-                other => {
-                    return Err(e(
-                        "ask",
-                        format!("`{other}` must be `approval` or `question`"),
-                    ));
-                }
-            };
-            let w = n
-                .writes
-                .as_ref()
-                .ok_or_else(|| e("writes", "a human node needs `writes`".into()))?;
-            if ask == Ask::Approval && state[w] != serde_json::json!({"type": "boolean"}) {
-                return Err(e(
-                    "writes",
-                    format!("an approval writes a bool; `{w}` is not"),
-                ));
-            }
-            NodeKind::Human {
-                ask,
-                prompt: n.prompt,
-            }
-        }
-        "router" => {
-            let condition =
-                parse_call(&need(n.condition, "condition")?).map_err(|m| e("condition", m))?;
-            if condition.name == "flag" {
-                let bool_key = condition
-                    .args
-                    .first()
-                    .and_then(Value::as_str)
-                    .filter(|k| state.get(*k) == Some(&serde_json::json!({"type": "boolean"})));
-                if condition.args.len() != 1 || bool_key.is_none() {
-                    return Err(e(
-                        "condition",
-                        "flag takes one bool key declared in [state]".into(),
-                    ));
-                }
-            }
-            NodeKind::Router { condition }
-        }
-        "join" => NodeKind::Join,
-        "end" => NodeKind::End,
-        _ => unreachable!("kind checked above"),
-    };
-    Ok(Node {
-        id: n.id,
-        kind,
-        reads,
-        writes: n.writes,
+    let max_steps = ranged(max_steps, MAX_STEPS_RANGE, DEFAULT_MAX_STEPS, "max_steps")?;
+    let max_retries = ranged(
+        max_retries,
+        MAX_RETRIES_RANGE,
+        DEFAULT_MAX_RETRIES,
+        "max_retries",
+    )?;
+    trace_keys(trace, trace_content, trace_file).map_err(|(field, m)| err(field, m))?;
+    let state = state_schemas(state).map_err(|m| err("state", m))?;
+    Ok(Header {
+        max_steps,
+        max_retries,
+        state,
     })
+}
+
+fn node(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Node, (String, String)> {
+    let known = ["agent", "tool", "human", "router", "join", "end"];
+    if !known.contains(&n.kind.as_str()) {
+        let message = format!(
+            "unknown kind `{}`; use agent, tool, human, router, join or end",
+            n.kind
+        );
+        return Err(("kind".into(), message));
+    }
+    flow_check::workflow_node(n, state)
 }

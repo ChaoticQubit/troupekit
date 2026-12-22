@@ -1,4 +1,6 @@
-use super::{END, FlowTable, agent, check_persona, from_toml, node_id, strings};
+use super::{
+    END, FlowTable, agent, check_persona, from_toml, human, join, node_id, strings, switch,
+};
 use crate::error::WorkflowError;
 use serde::Deserialize;
 use toml::{Table, Value};
@@ -280,19 +282,9 @@ fn approval(t: &mut FlowTable, field: &str, member: &str) -> Result<(), Workflow
         format!("{id}_approved"),
     );
     t.state(field, &key, Value::String("bool".into()))?;
-    let mut human = Table::new();
-    human.insert("id".into(), Value::String(gate.clone()));
-    human.insert("kind".into(), Value::String("human".into()));
-    human.insert("ask".into(), Value::String("approval".into()));
     let prompt = format!("Approve handing the request to `{member}`?");
-    human.insert("prompt".into(), Value::String(prompt));
-    human.insert("writes".into(), Value::String(key.clone()));
-    t.node(field, human)?;
-    let mut switch = Table::new();
-    switch.insert("id".into(), Value::String(check.clone()));
-    switch.insert("kind".into(), Value::String("switch".into()));
-    switch.insert("on".into(), Value::String(key));
-    t.node(field, switch)?;
+    t.node(field, human(&gate, "approval", &prompt, &[], &key))?;
+    t.node(field, switch(&check, &key))?;
     t.edge(&gate, &check);
     t.routed(&check, &id, "true");
     t.routed(&check, END, "false");
@@ -364,11 +356,7 @@ fn tasks(file: &str, team: &Team) -> Result<Table, WorkflowError> {
             continue;
         };
         let check = format!("check_pass_{}", k + 1);
-        let mut switch = Table::new();
-        switch.insert("id".into(), Value::String(check.clone()));
-        switch.insert("kind".into(), Value::String("switch".into()));
-        switch.insert("on".into(), Value::String("done".into()));
-        t.node("team.mode", switch)?;
+        t.node("team.mode", switch(&check, "done"))?;
         t.edge(id, &check);
         t.routed(&check, END, "true");
         t.routed(&check, next, "false");
@@ -421,10 +409,7 @@ fn fan_out(file: &str, team: &Team) -> Result<Table, WorkflowError> {
         t.edge("brief", &id);
         t.edge(&id, "gather");
     }
-    let mut join = Table::new();
-    join.insert("id".into(), Value::String("gather".into()));
-    join.insert("kind".into(), Value::String("join".into()));
-    t.node("team", join)?;
+    t.node("team", join("gather"))?;
     if broadcast {
         t.edge("gather", END);
     } else {

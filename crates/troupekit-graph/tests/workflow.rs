@@ -501,3 +501,154 @@ fn workflow_trace_keys_parse() {
     );
     assert_eq!(field_of(&with("trace_content = true\n")), "trace_content");
 }
+
+/// Every bad node and header case both parsers check, with the whole error.
+/// `untracked = []` changes nothing but sends the file to the flow checker.
+#[test]
+fn both_parsers_give_the_same_whole_error() {
+    let tail = format!("{}{}", nodes(&[END]), edges(&[("a", "e")]));
+    let a = |body: &str| format!("{HEAD}[[nodes]]\nid = 'a'\n{body}\n{tail}");
+    let top = |name: &str, rest: &str| {
+        let name = if name.is_empty() { "name = 'w'" } else { name };
+        format!("{name}\nstart = 'a'\n{rest}\n")
+    };
+    let cases: Vec<(String, &str)> = vec![
+        (
+            a("kind = 'tool'\ntool = 't'\npersona = 'p'"),
+            "nodes.a.persona: is not a field of a tool node",
+        ),
+        (
+            a("kind = 'tool'\ntool = 't'\ncondition = 'flag(ok)'\npersona = 'p'"),
+            "nodes.a.persona: is not a field of a tool node",
+        ),
+        (
+            a("kind = 'loop'"),
+            "nodes.a.kind: unknown kind `loop`; use agent, tool, human, router, join or end",
+        ),
+        (
+            a("kind = 'loop'\npersona = 'p'\nprompt = ' '"),
+            "nodes.a.kind: unknown kind `loop`; use agent, tool, human, router, join or end",
+        ),
+        (
+            a("kind = 'agent'\npersona = 'p'\nprompt = ' '\nreads = ['zz']"),
+            "nodes.a.prompt: must not be blank",
+        ),
+        (
+            a("kind = 'tool'\ntool = 't'\nreads = ['zz']\nwrites = 'zz'"),
+            "nodes.a.reads: `zz` is not declared in [state]",
+        ),
+        (
+            a("kind = 'tool'\ntool = 't'\nreads = ['x', 'x']"),
+            "nodes.a.reads: `x` repeats",
+        ),
+        (
+            a("kind = 'tool'\nwrites = 'zz'"),
+            "nodes.a.writes: `zz` is not declared in [state]",
+        ),
+        (
+            a("kind = 'agent'\nprompt = 'go'"),
+            "nodes.a.persona: a agent node needs `persona`",
+        ),
+        (
+            a("kind = 'agent'\npersona = 'Bad'"),
+            "nodes.a.persona: `Bad` must be 1 to 64 of [a-z0-9-], not starting with `-`",
+        ),
+        (
+            a("kind = 'agent'\npersona = 'p'"),
+            "nodes.a.prompt: an agent node needs a prompt or reads",
+        ),
+        (a("kind = 'tool'"), "nodes.a.tool: a tool node needs `tool`"),
+        (
+            a("kind = 'tool'\ntool = 'bad tool'"),
+            "nodes.a.tool: `bad tool` is not a valid tool name",
+        ),
+        (a("kind = 'human'"), "nodes.a.ask: a human node needs `ask`"),
+        (
+            a("kind = 'human'\nask = 'maybe'"),
+            "nodes.a.ask: `maybe` must be `approval` or `question`",
+        ),
+        (
+            a("kind = 'human'\nask = 'question'"),
+            "nodes.a.writes: a human node needs `writes`",
+        ),
+        (
+            a("kind = 'human'\nask = 'approval'\nwrites = 'x'"),
+            "nodes.a.writes: an approval writes a bool; `x` is not",
+        ),
+        (
+            a("kind = 'router'"),
+            "nodes.a.condition: a router node needs `condition`",
+        ),
+        (
+            a("kind = 'router'\ncondition = '('"),
+            "nodes.a.condition: call name `` must match [a-z_][a-z0-9_]*",
+        ),
+        (
+            a("kind = 'router'\ncondition = 'flag(x)'"),
+            "nodes.a.condition: flag takes one bool key declared in [state]",
+        ),
+        (
+            format!("{HEAD}{}{tail}", nodes(&["id = 'A'\nkind = 'loop'"])),
+            "nodes[0].id: `A` must be 1 to 64 of [a-z_][a-z0-9_]*",
+        ),
+        (
+            format!(
+                "{HEAD}{}{tail}",
+                nodes(&[TOOL_A, "id = 'a'\nkind = 'loop'"])
+            ),
+            "nodes[1].id: duplicate node `a`",
+        ),
+        (HEAD.to_string(), "nodes: a workflow has 1 to 256 nodes"),
+        (
+            top("name = 'Bad'", "max_steps = 0"),
+            "name: must be 1 to 64 of [a-z0-9-], not starting with `-`",
+        ),
+        (
+            top("", "max_steps = 0\nmax_retries = 51"),
+            "max_steps: 0 must be between 1 and 10000",
+        ),
+        (
+            top("", "max_retries = 51\ntrace = 'nope'"),
+            "max_retries: 51 must be between 0 and 50",
+        ),
+        (
+            top("", "trace_content = true"),
+            "trace_content: needs `trace`",
+        ),
+        (top("", "trace_file = 'f'"), "trace_file: needs `trace`"),
+        (
+            top("", "trace = 'nope'\n[state]\nk = 'nope'"),
+            "trace: unknown trace category `nope`",
+        ),
+        (
+            top("", "[state]\nb = 'nope'\na = '{c: nope}'"),
+            "state: a: unknown type `nope`",
+        ),
+        (
+            top("", "[state]\nk = 'nope'"),
+            "state: k: unknown type `nope`",
+        ),
+    ];
+    for (text, want) in &cases {
+        let flow = format!("untracked = []\n{text}");
+        let flow_want = want.replace("router, join", "router, switch, map, flow, join");
+        for (got, want) in [
+            (Workflow::parse("test/w.toml", text), *want),
+            (
+                Flow::parse("test/w.toml", &flow).map(|f| f.workflow().clone()),
+                flow_want.as_str(),
+            ),
+        ] {
+            let got = got.unwrap_err().to_string();
+            assert_eq!(got, format!("test/w.toml: {want}"), "{text}");
+        }
+    }
+    let text = a("kind = 'tool'\ntool = 't'\ncolour = 1");
+    let got = Workflow::parse("test/w.toml", &text).unwrap_err();
+    assert_eq!(got.field, "colour");
+    assert_eq!(
+        got.message,
+        "unknown field `colour`, expected one of `id`, `kind`, `persona`, `prompt`, `tool`, \
+         `ask`, `condition`, `reads`, `writes`"
+    );
+}

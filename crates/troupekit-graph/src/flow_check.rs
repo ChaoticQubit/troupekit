@@ -1,6 +1,6 @@
 use crate::error::WorkflowError;
 use crate::flow::{BudgetSplit, Flow, FlowKind, JoinMode, Reducer};
-use crate::workflow::{Ask, Edge, Node, NodeKind, Workflow};
+use crate::workflow::{self, Ask, Edge, MAX_NODES, Node, NodeKind, Workflow, ranged};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -10,10 +10,6 @@ use troupekit_agent::persona::valid_name;
 use troupekit_tools::valid_tool_name;
 
 const MAX_FAN_OUT_DEPTH: usize = 4;
-
-fn check_header(wf: &Workflow) {
-    assert_eq!(wf.nodes.len(), 1, "the header workflow holds one node");
-}
 
 fn check_walk(walked: usize, limit: usize) {
     assert!(
@@ -63,7 +59,7 @@ struct BudgetFile {
     split: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeFile {
     id: String,
@@ -153,15 +149,24 @@ pub(crate) fn check(file: &str, raw: FlowFile) -> Result<Flow, Rejected> {
         error: WorkflowError::new(file, &field, message),
         nested: false,
     };
-    let header = header(file, &raw).map_err(|error| Rejected {
-        error,
-        nested: false,
-    })?;
-    let state = &header.state;
-    if raw.nodes.is_empty() || raw.nodes.len() > 256 {
+    let workflow::Header {
+        max_steps,
+        max_retries,
+        state,
+    } = workflow::header(
+        &raw.name,
+        raw.max_steps,
+        raw.max_retries,
+        raw.trace.as_ref(),
+        raw.trace_content,
+        raw.trace_file.as_deref(),
+        &raw.state,
+    )
+    .map_err(err)?;
+    if raw.nodes.is_empty() || raw.nodes.len() > MAX_NODES {
         return Err(err((
             "nodes".into(),
-            "a workflow has 1 to 256 nodes".into(),
+            format!("a workflow has 1 to {MAX_NODES} nodes"),
         )));
     }
     let mut specs: Vec<Spec> = Vec::with_capacity(raw.nodes.len());
@@ -179,26 +184,26 @@ pub(crate) fn check(file: &str, raw: FlowFile) -> Result<Flow, Rejected> {
             )));
         }
         let id = n.id.clone();
-        specs.push(spec(n, state).map_err(|(f, m)| err((format!("nodes.{id}.{f}"), m)))?);
+        specs.push(spec(n, &state).map_err(|(f, m)| err((format!("nodes.{id}.{f}"), m)))?);
     }
     let max_gotos = match raw.max_gotos {
         None => None,
         Some(n) => Some(ranged(Some(n), MAX_GOTOS_RANGE, 0, "max_gotos").map_err(err)?),
     };
-    let reducers = reducers(raw.reducers.unwrap_or_default(), state).map_err(err)?;
-    let untracked = untracked(raw.untracked.unwrap_or_default(), state).map_err(err)?;
+    let reducers = reducers(raw.reducers.unwrap_or_default(), &state).map_err(err)?;
+    let untracked = untracked(raw.untracked.unwrap_or_default(), &state).map_err(err)?;
     let budget_split = budget(raw.budget).map_err(err)?;
-    let graph = Graph::new(&specs, &raw.edges, &header.start);
-    let nested = graph.check(state, &reducers).map_err(|p| Rejected {
+    let graph = Graph::new(&specs, &raw.edges, &raw.start);
+    let nested = graph.check(&state, &reducers).map_err(|p| Rejected {
         nested: graph.nested_seen.get(),
         ..err(p)
     })?;
     let workflow = Workflow {
-        name: header.name,
-        start: header.start,
-        max_steps: header.max_steps,
-        max_retries: header.max_retries,
-        state: header.state,
+        name: raw.name,
+        start: raw.start,
+        max_steps,
+        max_retries,
+        state,
         nodes: specs.iter().map(outline_node).collect(),
         edges: outline_edges(&specs, raw.edges),
     };
@@ -221,8 +226,8 @@ pub(crate) fn recheck(
     untracked: &[String],
     nested: bool,
 ) -> Result<(), String> {
-    if workflow.nodes.is_empty() || workflow.nodes.len() > 256 {
-        return Err("a flow has 1 to 256 nodes".into());
+    if workflow.nodes.is_empty() || workflow.nodes.len() > MAX_NODES {
+        return Err(format!("a flow has 1 to {MAX_NODES} nodes"));
     }
     if kinds.len() != workflow.nodes.len()
         || workflow.nodes.iter().any(|n| !kinds.contains_key(&n.id))
@@ -289,40 +294,6 @@ pub(crate) fn recheck(
     Ok(())
 }
 
-/// Validates the header (name, caps, trace keys and state types) through
-/// `Workflow::parse` of a one-node workflow, so messages match workflow
-/// files exactly. Returns that workflow, whose start is a placeholder.
-fn header(file: &str, raw: &FlowFile) -> Result<Workflow, WorkflowError> {
-    let mut table = toml::Table::new();
-    table.insert("name".into(), raw.name.clone().into());
-    table.insert("start".into(), "end".into());
-    if let Some(n) = raw.max_steps {
-        table.insert("max_steps".into(), n.into());
-    }
-    if let Some(n) = raw.max_retries {
-        table.insert("max_retries".into(), n.into());
-    }
-    if let Some(t) = &raw.trace {
-        table.insert("trace".into(), t.clone());
-    }
-    if let Some(c) = raw.trace_content {
-        table.insert("trace_content".into(), c.into());
-    }
-    if let Some(p) = &raw.trace_file {
-        table.insert("trace_file".into(), p.clone().into());
-    }
-    table.insert("state".into(), raw.state.clone().into());
-    let mut end = toml::Table::new();
-    end.insert("id".into(), "end".into());
-    end.insert("kind".into(), "end".into());
-    table.insert("nodes".into(), toml::Value::Array(vec![end.into()]));
-    let text = toml::to_string(&table).expect("a toml table serializes");
-    let mut wf = Workflow::parse(file, &text)?;
-    check_header(&wf);
-    wf.start = raw.start.clone();
-    Ok(wf)
-}
-
 fn types(schema: &Value) -> Vec<&str> {
     match &schema["type"] {
         Value::String(t) => vec![t.as_str()],
@@ -346,22 +317,6 @@ fn list_field(list: Vec<String>, field: &str) -> Result<Vec<String>, Problem> {
         }
     }
     Ok(list)
-}
-
-fn ranged(
-    v: Option<i64>,
-    range: std::ops::RangeInclusive<i64>,
-    default: u32,
-    field: &str,
-) -> Result<u32, Problem> {
-    match v {
-        None => Ok(default),
-        Some(n) if range.contains(&n) => Ok(u32::try_from(n).expect("range fits in u32")),
-        Some(n) => Err((
-            field.to_string(),
-            format!("{n} must be between {} and {}", range.start(), range.end()),
-        )),
-    }
 }
 
 /// An agent node's reply fields (name to type) and its `sets` (reply
@@ -418,6 +373,27 @@ fn reply_fields(
         }
     }
     Ok((fields, sets))
+}
+
+/// Checks a workflow file node, whose kind the caller has checked, as a
+/// flow node that sets no flow field. Returns its outline node.
+pub(crate) fn workflow_node(
+    n: workflow::NodeFile,
+    state: &BTreeMap<String, Value>,
+) -> Result<Node, Problem> {
+    let n = NodeFile {
+        id: n.id,
+        kind: n.kind,
+        persona: n.persona,
+        prompt: n.prompt,
+        tool: n.tool,
+        ask: n.ask,
+        condition: n.condition,
+        reads: n.reads,
+        writes: n.writes,
+        ..NodeFile::default()
+    };
+    spec(n, state).map(|s| outline_node(&s))
 }
 
 fn spec(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Spec, Problem> {
@@ -1279,17 +1255,6 @@ impl<'a> Graph<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    #[should_panic(expected = "the header workflow holds one node")]
-    fn header_with_more_nodes_trips() {
-        let wf = Workflow::parse(
-            "test/w.toml",
-            "name = 'w'\nstart = 'a'\n[state]\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n",
-        )
-        .unwrap();
-        check_header(&wf);
-    }
 
     #[test]
     #[should_panic(expected = "choice-free cycles are rejected, so every walk ends")]

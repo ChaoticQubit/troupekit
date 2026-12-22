@@ -1,4 +1,4 @@
-use super::{END, FlowTable, agent, check_persona, from_toml, strings, when_bool};
+use super::{END, FlowTable, agent, check_persona, from_toml, human, strings, switch, when_bool};
 use crate::error::WorkflowError;
 use serde::Deserialize;
 use toml::{Table, Value};
@@ -331,10 +331,7 @@ fn exit(task: &Task) -> String {
 }
 
 fn close_join(t: &mut FlowTable, wiring: &mut Wiring, join: &str) -> Result<(), WorkflowError> {
-    let mut node = Table::new();
-    node.insert("id".into(), Value::String(join.into()));
-    node.insert("kind".into(), Value::String("join".into()));
-    t.node("crew.tasks", node)?;
+    t.node("crew.tasks", super::join(join))?;
     wiring.connect(t, join);
     wiring.pending.push((join.to_string(), None));
     assert_eq!(wiring.pending.len(), 1, "a join leads on by one edge");
@@ -354,11 +351,7 @@ fn add_task(t: &mut FlowTable, field: &str, tasks: &[Task], i: usize) -> Result<
     }
     if let Some(on) = &task.when {
         let id = format!("when_{}", task.id);
-        let mut switch = Table::new();
-        switch.insert("id".into(), Value::String(id.clone()));
-        switch.insert("kind".into(), Value::String("switch".into()));
-        switch.insert("on".into(), Value::String(on.clone()));
-        t.node(&format!("{field}.when"), switch)?;
+        t.node(&format!("{field}.when"), switch(&id, on))?;
         t.routed(&id, &task.id, "true");
     }
     let key = key_of(tasks, i);
@@ -377,15 +370,9 @@ fn add_task(t: &mut FlowTable, field: &str, tasks: &[Task], i: usize) -> Result<
             &feedback,
             Value::String("string".into()),
         )?;
-        let mut human = Table::new();
-        human.insert("id".into(), Value::String(id.clone()));
-        human.insert("kind".into(), Value::String("human".into()));
-        human.insert("ask".into(), Value::String("question".into()));
         let ask = format!("Review the result of task `{}`.", task.id);
-        human.insert("prompt".into(), Value::String(ask));
-        human.insert("reads".into(), strings(&[key]));
-        human.insert("writes".into(), Value::String(feedback));
-        t.node(&format!("{field}.human_input"), human)?;
+        let review = human(&id, "question", &ask, &[key], &feedback);
+        t.node(&format!("{field}.human_input"), review)?;
         t.edge(&task.id, &id);
     }
     assert!(
