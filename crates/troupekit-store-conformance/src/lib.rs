@@ -197,6 +197,10 @@ fn cases() -> Vec<Case> {
 /// prints each skipped case by name. A failing case does not stop the
 /// others. Input: the factory and the filter. Output: the report; call
 /// `Report::assert_clean` on it.
+#[expect(
+    clippy::print_stdout,
+    reason = "the test report names each skipped case on stdout"
+)]
 pub async fn run(factory: &dyn StoreFactory, filter: Cases) -> Report {
     let caps = factory.caps();
     let mut report = Report::default();

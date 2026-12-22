@@ -122,6 +122,9 @@ jobs:
       - name: clippy
         shell: bash
         run: cargo xtask no-warnings cargo clippy --workspace --all-targets --keep-going --locked -- -D warnings
+      - name: library code does not print
+        shell: bash
+        run: cargo xtask no-warnings cargo clippy --workspace --exclude xtask --lib --keep-going --locked -- -D warnings -D clippy::print_stdout -D clippy::print_stderr -D clippy::dbg_macro
 
   deny:
     needs: changes
