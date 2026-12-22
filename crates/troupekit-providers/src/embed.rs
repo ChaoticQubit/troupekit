@@ -143,17 +143,8 @@ impl HttpEmbedder {
             ),
         };
         let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
-        match (self.endpoint.auth, self.key.as_ref()) {
-            (AuthStyle::Bearer, Some(k)) => {
-                headers.push(("authorization".into(), format!("Bearer {}", k.expose())))
-            }
-            (AuthStyle::XApiKey, Some(k)) => {
-                headers.push(("x-api-key".into(), k.expose().to_owned()))
-            }
-            (AuthStyle::XGoogApiKey, Some(k)) => {
-                headers.push(("x-goog-api-key".into(), k.expose().to_owned()))
-            }
-            _ => {}
+        if let Some((name, value)) = self.endpoint.auth_header(self.key.as_ref()) {
+            headers.push((name.to_owned(), value));
         }
         let bytes = serde_json::to_vec(&body).expect("a JSON value always serializes");
         HttpRequest::post(url, headers, bytes)

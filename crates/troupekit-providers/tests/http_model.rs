@@ -1805,3 +1805,26 @@ async fn a_declared_error_body_with_output_of_any_protocol_is_billed_the_bound()
     let failed = model.complete_billed(&req).await.unwrap_err();
     assert_eq!(failed.usage, Usage::default());
 }
+
+#[test]
+fn a_keyless_endpoint_sends_no_auth_header_even_with_a_key() {
+    let req = CompletionRequest::user("hi", 10);
+    let r = endpoint(Protocol::OpenAiCompatible, AuthStyle::NoKey)
+        .request("m", test_key().as_ref(), &req, false)
+        .unwrap();
+    for name in ["authorization", "x-api-key", "x-goog-api-key"] {
+        assert!(r.header(name).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn an_encode_error_wins_over_a_missing_key() {
+    let mut req = CompletionRequest::user("hi", 10);
+    let keyed = endpoint(Protocol::OpenAi, AuthStyle::Bearer);
+    let missing = keyed.request("m", None, &req, false).unwrap_err();
+    assert_eq!(missing.kind, ProviderErrorKind::Auth);
+    assert_eq!(missing.message, "this endpoint needs an API key");
+    req.messages.clear();
+    let unencodable = keyed.request("m", None, &req, false).unwrap_err();
+    assert_eq!(unencodable.kind, ProviderErrorKind::BadRequest);
+}
