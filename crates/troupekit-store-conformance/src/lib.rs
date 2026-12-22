@@ -193,25 +193,24 @@ fn cases() -> Vec<Case> {
     all
 }
 
-/// Runs the admitted cases against `factory`, each on a fresh store, and
-/// prints each skipped case by name. A failing case does not stop the
-/// others. Input: the factory and the filter. Output: the report; call
-/// `Report::assert_clean` on it.
 #[expect(
     clippy::print_stdout,
     reason = "the test report names each skipped case on stdout"
 )]
+fn print_skipped(backend: &str, case: &str, needs: &[Cap]) {
+    println!("{backend}: skipped {case} (needs {needs:?})");
+}
+
+/// Runs the admitted cases against `factory`, each on a fresh store, and
+/// prints each skipped case by name. A failing case does not stop the
+/// others. Input: the factory and the filter. Output: the report; call
+/// `Report::assert_clean` on it.
 pub async fn run(factory: &dyn StoreFactory, filter: Cases) -> Report {
     let caps = factory.caps();
     let mut report = Report::default();
     for case in cases().into_iter().filter(|c| filter.admits(c.name)) {
         if !case.needs.iter().all(|cap| caps.contains(cap)) {
-            println!(
-                "{}: skipped {} (needs {:?})",
-                factory.name(),
-                case.name,
-                case.needs
-            );
+            print_skipped(factory.name(), case.name, case.needs);
             report.skipped.push(case.name);
             continue;
         }
