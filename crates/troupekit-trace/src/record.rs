@@ -1,5 +1,6 @@
 use crate::category::Trace;
 use crate::json::{push_f64, push_i64, push_key, push_str, push_u64};
+use crate::level::Level;
 use crate::redact::{self, Clean, FIELDS_MAX, Policy};
 use crate::span::Open;
 use crate::tracer::{Ctx, Inner, Shared};
@@ -32,6 +33,11 @@ fn push_num(out: &mut String, key: &str, value: u64) {
     push_u64(out, value);
 }
 
+fn push_level(out: &mut String, level: Level) {
+    push_key(out, "level", false);
+    push_str(out, level.as_str());
+}
+
 /// Returns the `header` record line of a new tracer.
 pub(crate) fn header(inner: &Inner) -> String {
     let mut out = String::with_capacity(256);
@@ -61,6 +67,7 @@ pub(crate) fn start(
     scope: &Ctx,
     span: u64,
     cat: Trace,
+    level: Level,
     name: &str,
     fields: Vec<(&'static str, Value)>,
 ) -> String {
@@ -72,6 +79,7 @@ pub(crate) fn start(
         &mut out,
         scope,
         cat,
+        level,
         name,
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)),
     );
@@ -82,6 +90,7 @@ pub(crate) fn start(
 pub(crate) fn event(
     scope: &Ctx,
     cat: Trace,
+    level: Level,
     name: &str,
     fields: Vec<(&'static str, Value)>,
 ) -> String {
@@ -92,6 +101,7 @@ pub(crate) fn event(
         &mut out,
         scope,
         cat,
+        level,
         name,
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)),
     );
@@ -102,6 +112,7 @@ fn point_tail(
     out: &mut String,
     scope: &Ctx,
     cat: Trace,
+    level: Level,
     name: &str,
     fields: impl Iterator<Item = (String, Value)>,
 ) {
@@ -110,6 +121,7 @@ fn point_tail(
     push_str(out, cat.as_str());
     push_key(out, "name", false);
     push_str(out, &scrub(&scope.inner, name));
+    push_level(out, level);
     push_num(out, "ts_us", now_us());
     push_fields(out, &scope.inner, fields);
     out.push('}');
@@ -126,6 +138,8 @@ pub(crate) fn end(open: &Open) -> String {
     push_num(&mut out, "dur_us", dur_us);
     push_key(&mut out, "ok", false);
     out.push_str(if open.err.is_none() { "true" } else { "false" });
+    let failed = open.err.is_some();
+    push_level(&mut out, if failed { Level::Error } else { open.level });
     if let Some(err) = &open.err {
         push_key(&mut out, "err", false);
         push_str(&mut out, &scrub(&ctx.inner, err));

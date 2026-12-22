@@ -1,5 +1,6 @@
 use crate::category::{Trace, TraceSet};
 use crate::error::TraceError;
+use crate::level::Level;
 use crate::record;
 use crate::redact;
 use crate::sink::TraceSink;
@@ -389,12 +390,19 @@ pub(crate) fn scope_contains(t: Trace) -> bool {
         .unwrap_or(false)
 }
 
-/// Writes a point event of category `cat` in the current scope.
-/// Called by `trace!` after `enabled`; not meant to be called directly.
+/// Writes a point event of category `cat` at [`Level::Info`] in the current
+/// scope. For callers that check `enabled` themselves.
 #[doc(hidden)]
 pub fn point(cat: Trace, name: &'static str, fields: Vec<(&'static str, Value)>) {
+    point_at(cat, Level::Info, name, fields);
+}
+
+/// Writes a point event of category `cat` at `level` in the current scope.
+/// Called by `trace!` after `enabled`; not meant to be called directly.
+#[doc(hidden)]
+pub fn point_at(cat: Trace, level: Level, name: &'static str, fields: Vec<(&'static str, Value)>) {
     let Some(ctx) = current() else { return };
-    let line = record::event(&ctx, cat, name, fields);
+    let line = record::event(&ctx, cat, level, name, fields);
     ctx.emit(&line);
 }
 
