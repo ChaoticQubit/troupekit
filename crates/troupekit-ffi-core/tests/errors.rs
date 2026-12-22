@@ -219,3 +219,21 @@ fn lease_lost_maps_to_store_with_its_run() {
     assert!(err.message.contains("user-1 700 micro-USD"), "{err}");
     assert!(err.message.contains("ledger full"), "{err}");
 }
+
+#[cfg(not(feature = "sqlite"))]
+#[tokio::test]
+async fn sqlite_without_the_feature_is_unsupported() {
+    let text = "sqlite needs troupekit built with the sqlite feature";
+    let agent = AgentBuilder::new("calc".into()).sqlite("runs.db".into());
+    let err = agent.build().await.unwrap_err();
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        (ErrorCode::Unsupported, text)
+    );
+    let graph = troupekit_ffi_core::GraphBuilder::new("flow".into()).sqlite("runs.db".into());
+    let err = graph.build().await.unwrap_err();
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        (ErrorCode::Unsupported, text)
+    );
+}
