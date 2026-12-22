@@ -1,6 +1,7 @@
+use crate::stores::immediate;
 use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use troupekit_core::error::CoreError;
@@ -302,7 +303,7 @@ impl std::fmt::Debug for SqliteVectors {
 /// never lowered: a handle asking for off on a file that has it on is
 /// refused with `CoreError::Store`, so one store cannot weaken deletes for
 /// another.
-fn fts_secure_delete(tx: &rusqlite::Transaction<'_>, wanted: bool) -> Result<(), CoreError> {
+fn fts_secure_delete(tx: &Transaction<'_>, wanted: bool) -> Result<(), CoreError> {
     let stored: Option<i64> = tx
         .query_row(
             "SELECT v FROM chunk_fts_config WHERE k = 'secure-delete'",
@@ -385,7 +386,7 @@ impl SqliteStore {
         let secure_delete = self.inner.secure_delete;
         let state = self
             .call(move |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+                let tx = immediate(conn)?;
                 fts_secure_delete(&tx, secure_delete)?;
                 let row: Option<(i64, String, String, Option<String>)> = tx
                     .query_row(
@@ -601,38 +602,32 @@ impl SqliteVectors {
         let now_ms = self.store.inner.clock.now_ms();
         self.store
             .call(move |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-                let mut cached = write_cached(&state);
-                reload_if_needed(&tx, &state, &mut cached)?;
-                cached.stale = true;
-                delete_source_rows(&tx, &state, &mut cached, &scope, &source)?;
-                {
-                    let mut owned = tx.prepare_cached("SELECT 1 FROM chunk WHERE index_name = ?1 AND id = ?2").map_err(db)?;
-                    for record in &records {
-                        if owned.exists(params![state.name, record.id]).map_err(db)? {
-                            return Err(CoreError::Store(format!("record id {} belongs to another source", cut_utf8(&record.id, 64))));
+                write_index(conn, &state, |tx, cached| {
+                    delete_source_rows(tx, &state, cached, &scope, &source)?;
+                    {
+                        let mut owned = tx.prepare_cached("SELECT 1 FROM chunk WHERE index_name = ?1 AND id = ?2").map_err(db)?;
+                        for record in &records {
+                            if owned.exists(params![state.name, record.id]).map_err(db)? {
+                                return Err(CoreError::Store(format!("record id {} belongs to another source", cut_utf8(&record.id, 64))));
+                            }
                         }
                     }
-                }
-                let keys = write_rows(&tx, &state.name, &records)?;
-                for (key, record) in keys.iter().zip(&records) {
-                    cached.index.insert(*key, &record.vector).map_err(index_err)?;
-                }
-                let changes = cached.index.take_changes();
-                write_pages(&tx, &state.name, changes)?;
-                tx.execute(
-                    "INSERT INTO ingest_source (index_name, scope, source, content_hash, chunks, status, error, at_ms) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'done', NULL, ?6) \
-                     ON CONFLICT (index_name, scope, source) DO UPDATE SET \
-                     content_hash = excluded.content_hash, chunks = excluded.chunks, status = 'done', error = NULL, at_ms = excluded.at_ms",
-                    params![state.name, scope, source, content_hash, records.len() as i64, now_ms],
-                )
-                .map_err(db)?;
-                let generation = bump_generation(&tx, &state.name)?;
-                tx.commit().map_err(db)?;
-                cached.generation = generation;
-                cached.stale = false;
-                Ok(records.len())
+                    let keys = write_rows(tx, &state.name, &records)?;
+                    for (key, record) in keys.iter().zip(&records) {
+                        cached.index.insert(*key, &record.vector).map_err(index_err)?;
+                    }
+                    let changes = cached.index.take_changes();
+                    write_pages(tx, &state.name, changes)?;
+                    tx.execute(
+                        "INSERT INTO ingest_source (index_name, scope, source, content_hash, chunks, status, error, at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'done', NULL, ?6) \
+                         ON CONFLICT (index_name, scope, source) DO UPDATE SET \
+                         content_hash = excluded.content_hash, chunks = excluded.chunks, status = 'done', error = NULL, at_ms = excluded.at_ms",
+                        params![state.name, scope, source, content_hash, records.len() as i64, now_ms],
+                    )
+                    .map_err(db)?;
+                    Ok(records.len())
+                })
             })
             .await
     }
@@ -685,23 +680,17 @@ impl SqliteVectors {
         let source = source.to_string();
         self.store
             .call(move |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-                let mut cached = write_cached(&state);
-                reload_if_needed(&tx, &state, &mut cached)?;
-                cached.stale = true;
-                let removed = delete_source_rows(&tx, &state, &mut cached, &scope, &source)?;
-                let changes = cached.index.take_changes();
-                write_pages(&tx, &state.name, changes)?;
-                tx.execute(
-                    "DELETE FROM ingest_source WHERE index_name = ?1 AND scope = ?2 AND source = ?3",
-                    params![state.name, scope, source],
-                )
-                .map_err(db)?;
-                let generation = bump_generation(&tx, &state.name)?;
-                tx.commit().map_err(db)?;
-                cached.generation = generation;
-                cached.stale = false;
-                Ok(removed)
+                write_index(conn, &state, |tx, cached| {
+                    let removed = delete_source_rows(tx, &state, cached, &scope, &source)?;
+                    let changes = cached.index.take_changes();
+                    write_pages(tx, &state.name, changes)?;
+                    tx.execute(
+                        "DELETE FROM ingest_source WHERE index_name = ?1 AND scope = ?2 AND source = ?3",
+                        params![state.name, scope, source],
+                    )
+                    .map_err(db)?;
+                    Ok(removed)
+                })
             })
             .await
     }
@@ -821,26 +810,18 @@ impl VectorStore for SqliteVectors {
         );
         let result = span
             .instrument(self.store.call(move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(db)?;
-                let mut cached = write_cached(&state);
-                reload_if_needed(&tx, &state, &mut cached)?;
-                cached.stale = true;
-                let keys = write_rows(&tx, &state.name, &records)?;
-                for (key, record) in keys.iter().zip(&records) {
-                    cached
-                        .index
-                        .insert(*key, &record.vector)
-                        .map_err(index_err)?;
-                }
-                let changes = cached.index.take_changes();
-                write_pages(&tx, &state.name, changes)?;
-                let generation = bump_generation(&tx, &state.name)?;
-                tx.commit().map_err(db)?;
-                cached.generation = generation;
-                cached.stale = false;
-                Ok(())
+                write_index(conn, &state, |tx, cached| {
+                    let keys = write_rows(tx, &state.name, &records)?;
+                    for (key, record) in keys.iter().zip(&records) {
+                        cached
+                            .index
+                            .insert(*key, &record.vector)
+                            .map_err(index_err)?;
+                    }
+                    let changes = cached.index.take_changes();
+                    write_pages(tx, &state.name, changes)?;
+                    Ok(())
+                })
             }))
             .await;
         if let Err(e) = &result {
@@ -865,19 +846,8 @@ impl VectorStore for SqliteVectors {
         if !query.iter().all(|v| v.is_finite()) {
             return Err(CoreError::Store("query vector must be finite".into()));
         }
-        if k > MAX_K {
-            return Err(CoreError::Store(format!(
-                "k must be at most {MAX_K}, got {k}"
-            )));
-        }
         let settings = read_cached(&self.state).settings.clone();
-        if filter.0.len() > settings.max_meta_pairs {
-            return Err(CoreError::Store(format!(
-                "filter has {} pairs, above max_meta_pairs {}",
-                filter.0.len(),
-                settings.max_meta_pairs
-            )));
-        }
+        check_search(k, filter, &settings)?;
         let state = Arc::clone(&self.state);
         let query = query.to_vec();
         let pairs: Vec<(String, String)> = filter
@@ -923,41 +893,69 @@ impl VectorStore for SqliteVectors {
         let ids = ids.to_vec();
         self.store
             .call(move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(db)?;
-                let mut cached = write_cached(&state);
-                reload_if_needed(&tx, &state, &mut cached)?;
-                cached.stale = true;
-                let mut removed = 0u64;
-                for id in &ids {
-                    let old: Option<(i64, String)> = tx
-                        .prepare_cached(
-                            "SELECT key, text FROM chunk WHERE index_name = ?1 AND id = ?2",
-                        )
-                        .map_err(db)?
-                        .query_row(params![state.name, id], |row| {
-                            Ok((row.get(0)?, row.get(1)?))
-                        })
-                        .optional()
-                        .map_err(db)?;
-                    if let Some((key, text)) = old {
-                        delete_row(&tx, key, &text)?;
-                        cached.index.remove(to_id(key)?);
-                        removed += 1;
+                write_index(conn, &state, |tx, cached| {
+                    let mut removed = 0u64;
+                    for id in &ids {
+                        let old: Option<(i64, String)> = tx
+                            .prepare_cached(
+                                "SELECT key, text FROM chunk WHERE index_name = ?1 AND id = ?2",
+                            )
+                            .map_err(db)?
+                            .query_row(params![state.name, id], |row| {
+                                Ok((row.get(0)?, row.get(1)?))
+                            })
+                            .optional()
+                            .map_err(db)?;
+                        if let Some((key, text)) = old {
+                            delete_row(tx, key, &text)?;
+                            cached.index.remove(to_id(key)?);
+                            removed += 1;
+                        }
                     }
-                }
-                assert!(removed <= ids.len() as u64);
-                let changes = cached.index.take_changes();
-                write_pages(&tx, &state.name, changes)?;
-                let generation = bump_generation(&tx, &state.name)?;
-                tx.commit().map_err(db)?;
-                cached.generation = generation;
-                cached.stale = false;
-                Ok(removed)
+                    assert!(removed <= ids.len() as u64);
+                    let changes = cached.index.take_changes();
+                    write_pages(tx, &state.name, changes)?;
+                    Ok(removed)
+                })
             })
             .await
     }
+}
+
+/// Refuses a `k` above `MAX_K`, then a filter above `max_meta_pairs`.
+fn check_search(k: usize, filter: &Filter, settings: &VectorSettings) -> Result<(), CoreError> {
+    if k > MAX_K {
+        return Err(CoreError::Store(format!(
+            "k must be at most {MAX_K}, got {k}"
+        )));
+    }
+    if filter.0.len() > settings.max_meta_pairs {
+        return Err(CoreError::Store(format!(
+            "filter has {} pairs, above max_meta_pairs {}",
+            filter.0.len(),
+            settings.max_meta_pairs
+        )));
+    }
+    Ok(())
+}
+
+/// Runs one index write in a write transaction and publishes the new
+/// generation after its commit. A failure leaves the cache stale.
+fn write_index<T>(
+    conn: &mut Connection,
+    state: &IndexState,
+    write: impl FnOnce(&Transaction<'_>, &mut Cached) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    let tx = immediate(conn)?;
+    let mut cached = write_cached(state);
+    reload_if_needed(&tx, state, &mut cached)?;
+    cached.stale = true;
+    let out = write(&tx, &mut cached)?;
+    let generation = bump_generation(&tx, &state.name)?;
+    tx.commit().map_err(db)?;
+    cached.generation = generation;
+    cached.stale = false;
+    Ok(out)
 }
 
 /// Deletes every chunk of one source, with its meta and keyword rows,
@@ -999,7 +997,7 @@ fn delete_source_rows(
 /// transaction whose generation matches the cache, so a hit's score and
 /// its text come from the same committed version.
 fn search_snapshot(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Transaction<'_>,
     state: &IndexState,
     cached: &Cached,
     query: &[f32],
@@ -1068,18 +1066,7 @@ impl KeywordStore for SqliteVectors {
                 settings.max_query_chars
             )));
         }
-        if k > MAX_K {
-            return Err(CoreError::Store(format!(
-                "k must be at most {MAX_K}, got {k}"
-            )));
-        }
-        if filter.0.len() > settings.max_meta_pairs {
-            return Err(CoreError::Store(format!(
-                "filter has {} pairs, above max_meta_pairs {}",
-                filter.0.len(),
-                settings.max_meta_pairs
-            )));
-        }
+        check_search(k, filter, &settings)?;
         let (terms, fts) = fts_query(query);
         if terms.len() > settings.max_query_terms {
             return Err(CoreError::Store(format!(
@@ -1181,9 +1168,7 @@ fn refresh(conn: &mut Connection, state: &IndexState) -> Result<(), CoreError> {
             return Ok(());
         }
     }
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(db)?;
+    let tx = immediate(conn)?;
     let mut cached = write_cached(state);
     reload_if_needed(&tx, state, &mut cached)?;
     tx.commit().map_err(db)?;
