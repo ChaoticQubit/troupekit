@@ -83,6 +83,22 @@ pub struct Hit {
     pub recency: f32,
 }
 
+/// Refuses an empty or blank scope list, then a `base` that sets the scope
+/// key itself, which would widen or replace the caller's scope.
+pub(crate) fn check_scopes(scopes: &[&str], base: &Filter) -> Result<(), ContextError> {
+    if scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()) {
+        return Err(ContextError::Invalid(
+            "need at least one non-empty scope".into(),
+        ));
+    }
+    if base.0.contains_key(META_SCOPE) {
+        return Err(ContextError::Invalid(
+            "base filter must not set the scope key".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Searches each of `scopes` under `base` plus its scope key and ranks the merged
 /// candidates by vector, keyword and recency score, highest first, ties by id.
 /// Returns at most `cfg.top_k` hits.
@@ -107,16 +123,7 @@ pub async fn retrieve(
     if query.trim().is_empty() {
         return Err(ContextError::Invalid("query must not be empty".into()));
     }
-    if scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()) {
-        return Err(ContextError::Invalid(
-            "need at least one non-empty scope".into(),
-        ));
-    }
-    if base.0.contains_key(META_SCOPE) {
-        return Err(ContextError::Invalid(
-            "base filter must not set the scope key".into(),
-        ));
-    }
+    check_scopes(scopes, base)?;
     let query_vec = embed_checked(embedder, &[query.to_string()])
         .await?
         .remove(0);
