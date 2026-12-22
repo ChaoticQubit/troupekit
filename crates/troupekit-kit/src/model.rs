@@ -258,7 +258,7 @@ mod prelude_tests {
         format!("Bearer {}", std::env::var(SET_ENV).unwrap())
     }
 
-    async fn chat_authorization(api_key: Option<&str>) -> Option<String> {
+    async fn chat_sends(api_key: Option<&str>, authorization: &str) -> bool {
         let transport = refusing();
         let handle = resolve(choice(
             "openai/gpt-6-luna",
@@ -270,18 +270,13 @@ mod prelude_tests {
         .unwrap();
         let request = CompletionRequest::user("hi", 10);
         assert!(handle.model.complete(&request).await.is_err());
-        transport.sent()[0]
-            .header("authorization")
-            .map(str::to_string)
+        transport.sent()[0].header("authorization") == Some(authorization)
     }
 
     #[tokio::test]
     async fn chat_takes_the_explicit_key_before_the_env_var() {
-        assert_eq!(
-            chat_authorization(Some("fake-key")).await.as_deref(),
-            Some("Bearer fake-key")
-        );
-        assert_eq!(chat_authorization(None).await, Some(bearer_of_env()));
+        assert!(chat_sends(Some("fake-key"), "Bearer fake-key").await);
+        assert!(chat_sends(None, &bearer_of_env()).await);
     }
 
     #[cfg(not(feature = "reqwest"))]
