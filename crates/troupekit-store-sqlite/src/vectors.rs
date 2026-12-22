@@ -603,30 +603,30 @@ impl SqliteVectors {
         self.store
             .call(move |conn| {
                 write_index(conn, &state, |tx, cached| {
-                delete_source_rows(tx, &state, cached, &scope, &source)?;
-                {
-                    let mut owned = tx.prepare_cached("SELECT 1 FROM chunk WHERE index_name = ?1 AND id = ?2").map_err(db)?;
-                    for record in &records {
-                        if owned.exists(params![state.name, record.id]).map_err(db)? {
-                            return Err(CoreError::Store(format!("record id {} belongs to another source", cut_utf8(&record.id, 64))));
+                    delete_source_rows(tx, &state, cached, &scope, &source)?;
+                    {
+                        let mut owned = tx.prepare_cached("SELECT 1 FROM chunk WHERE index_name = ?1 AND id = ?2").map_err(db)?;
+                        for record in &records {
+                            if owned.exists(params![state.name, record.id]).map_err(db)? {
+                                return Err(CoreError::Store(format!("record id {} belongs to another source", cut_utf8(&record.id, 64))));
+                            }
                         }
                     }
-                }
-                let keys = write_rows(tx, &state.name, &records)?;
-                for (key, record) in keys.iter().zip(&records) {
-                    cached.index.insert(*key, &record.vector).map_err(index_err)?;
-                }
-                let changes = cached.index.take_changes();
-                write_pages(tx, &state.name, changes)?;
-                tx.execute(
-                    "INSERT INTO ingest_source (index_name, scope, source, content_hash, chunks, status, error, at_ms) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'done', NULL, ?6) \
-                     ON CONFLICT (index_name, scope, source) DO UPDATE SET \
-                     content_hash = excluded.content_hash, chunks = excluded.chunks, status = 'done', error = NULL, at_ms = excluded.at_ms",
-                    params![state.name, scope, source, content_hash, records.len() as i64, now_ms],
-                )
-                .map_err(db)?;
-                Ok(records.len())
+                    let keys = write_rows(tx, &state.name, &records)?;
+                    for (key, record) in keys.iter().zip(&records) {
+                        cached.index.insert(*key, &record.vector).map_err(index_err)?;
+                    }
+                    let changes = cached.index.take_changes();
+                    write_pages(tx, &state.name, changes)?;
+                    tx.execute(
+                        "INSERT INTO ingest_source (index_name, scope, source, content_hash, chunks, status, error, at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'done', NULL, ?6) \
+                         ON CONFLICT (index_name, scope, source) DO UPDATE SET \
+                         content_hash = excluded.content_hash, chunks = excluded.chunks, status = 'done', error = NULL, at_ms = excluded.at_ms",
+                        params![state.name, scope, source, content_hash, records.len() as i64, now_ms],
+                    )
+                    .map_err(db)?;
+                    Ok(records.len())
                 })
             })
             .await
@@ -681,15 +681,15 @@ impl SqliteVectors {
         self.store
             .call(move |conn| {
                 write_index(conn, &state, |tx, cached| {
-                let removed = delete_source_rows(tx, &state, cached, &scope, &source)?;
-                let changes = cached.index.take_changes();
-                write_pages(tx, &state.name, changes)?;
-                tx.execute(
-                    "DELETE FROM ingest_source WHERE index_name = ?1 AND scope = ?2 AND source = ?3",
-                    params![state.name, scope, source],
-                )
-                .map_err(db)?;
-                Ok(removed)
+                    let removed = delete_source_rows(tx, &state, cached, &scope, &source)?;
+                    let changes = cached.index.take_changes();
+                    write_pages(tx, &state.name, changes)?;
+                    tx.execute(
+                        "DELETE FROM ingest_source WHERE index_name = ?1 AND scope = ?2 AND source = ?3",
+                        params![state.name, scope, source],
+                    )
+                    .map_err(db)?;
+                    Ok(removed)
                 })
             })
             .await
