@@ -205,12 +205,10 @@ async fn submit(
 }
 
 async fn tick(env: &Env, user_cap: u64) -> TickReport {
-    let report = runner(env, user_cap)
+    runner(env, user_cap)
         .tick(TickOptions::default())
         .await
-        .unwrap();
-    eprintln!("report {report:?}");
-    report
+        .unwrap()
 }
 
 async fn assert_budget_pause(env: &Env, id: RunId, report: &TickReport) {
