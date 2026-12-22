@@ -429,6 +429,9 @@ fn warnings_and_errors_stand_out_without_color() {
             .find(|l| l.starts_with(name) && l.ends_with('|'));
         row.unwrap().split('|').nth(1).unwrap().trim().to_owned()
     };
+    for name in ["warned", "failed", "quiet"] {
+        assert!(!bar(name).is_empty(), "{name} has no bar: {out}");
+    }
     assert!(bar("warned").chars().all(|c| c == '!'), "{out}");
     assert!(bar("failed").chars().all(|c| c == 'x'), "{out}");
     assert!(bar("quiet").chars().all(|c| c == '#'), "{out}");
@@ -442,4 +445,15 @@ fn html_carries_and_marks_levels() {
     assert!(page.contains("function tag(node) {"));
     assert!(page.contains("el(\"div\", \"bar\", tag(node) + node.n)"));
     assert!(page.contains("[\"level\", node.lv]"));
+}
+
+#[test]
+fn the_log_files_own_header_is_not_a_session() {
+    let text = concat!(
+        "{\"v\":1,\"t\":\"header\",\"trace\":\"0000000000000000\",\"name\":\"troupekit-log\"}\n",
+        "{\"v\":1,\"t\":\"header\",\"trace\":\"00000000000000cd\",\"name\":\"demo\"}\n",
+    );
+    let tree = read(text, ViewLimits::default());
+    assert_eq!((tree.sessions(), tree.bad_lines()), (1, 0));
+    assert_eq!(tree.name(), Some("demo"));
 }

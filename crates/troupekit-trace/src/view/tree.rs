@@ -9,6 +9,7 @@ const NAME_BYTES_MAX: usize = 128;
 const TEXT_BYTES_MAX: usize = 16 * 1024;
 const FIELDS_PER_RECORD_MAX: usize = 32;
 const NODE_BYTES: u64 = 192;
+const LOG_FILE_TRACE: &str = "0000000000000000";
 const FIELD_BYTES: u64 = 48;
 
 /// A field value read back from a trace file.
@@ -287,6 +288,9 @@ impl SpanTree {
             "header" => {
                 let name = rec.str("name")?;
                 let trace = rec.str("trace")?;
+                if trace == LOG_FILE_TRACE {
+                    return Ok(());
+                }
                 if self.trace_id.as_deref() != Some(cut_to(trace, NAME_BYTES_MAX)) {
                     self.sessions += 1;
                 }
