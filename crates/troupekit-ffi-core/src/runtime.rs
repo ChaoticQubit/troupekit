@@ -108,11 +108,7 @@ where
     T: Send + 'static,
     F: Future<Output = Result<T, FfiError>> + Send + 'static,
 {
-    let runtime = match RUNTIME.get_or_init(start) {
-        Ok(runtime) => runtime,
-        Err(message) => return Err(FfiError::new(ErrorCode::Internal, message.clone())),
-    };
-    let task = runtime.spawn(task);
+    let task = handle()?.spawn(task);
     let _abort = AbortOnDrop(task.abort_handle());
     match task.await {
         Ok(result) => result,
