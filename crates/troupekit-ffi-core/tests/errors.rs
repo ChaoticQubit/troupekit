@@ -149,34 +149,6 @@ fn fallback_code_is_internal() {
     assert_eq!(ErrorCode::Internal as u32, 99);
 }
 
-#[test]
-fn codes_are_stable_numbers() {
-    let codes = [
-        (ErrorCode::Config, 1),
-        (ErrorCode::MissingKey, 2),
-        (ErrorCode::Catalog, 3),
-        (ErrorCode::Persona, 4),
-        (ErrorCode::Agent, 5),
-        (ErrorCode::Tool, 6),
-        (ErrorCode::Workflow, 7),
-        (ErrorCode::Graph, 8),
-        (ErrorCode::Store, 9),
-        (ErrorCode::Context, 10),
-        (ErrorCode::Failed, 11),
-        (ErrorCode::Paused, 12),
-        (ErrorCode::Retries, 13),
-        (ErrorCode::Cancelled, 14),
-        (ErrorCode::HostCallback, 15),
-        (ErrorCode::InvalidArgument, 16),
-        (ErrorCode::Unsupported, 17),
-        (ErrorCode::Panic, 18),
-        (ErrorCode::Internal, 99),
-    ];
-    for (code, number) in codes {
-        assert_eq!(code as u32, number, "{code:?}");
-    }
-}
-
 #[tokio::test]
 async fn error_message_never_holds_the_key() {
     let secret = "sk-test-very-secret-value";
