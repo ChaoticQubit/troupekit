@@ -397,7 +397,7 @@ impl Graph {
                     "sets its own {what}; set it on the outer graph"
                 )));
             }
-            if let Some(pattern) = child.pattern.clone() {
+            let (mut table, returns, shape) = if let Some(pattern) = child.pattern.clone() {
                 if pattern.human {
                     return Err(fail(
                         "has a human node; answers do not reach into a subgraph yet".into(),
@@ -417,46 +417,40 @@ impl Graph {
                     return Err(fail(m));
                 }
                 child.path = path.clone();
-                let mut table = pattern.flow_table(owner, &path, child.retry_budget())?;
-                if feed != INPUT {
-                    feed_input(&mut table, &child.tool_prefix(), &feed).map_err(fail)?;
-                }
-                let file = toml::to_string(&table)
-                    .map_err(|e| fail(format!("flow does not serialize: {e}")))?;
-                let flow = Flow::parse(owner, &file)?;
-                assert!(
-                    flows.insert(path.clone(), flow).is_none(),
-                    "subgraph paths are unique"
-                );
+                let table = pattern.flow_table(owner, &path, child.retry_budget())?;
                 let ids: Vec<String> = child.nodes.iter().map(|(id, _)| id.clone()).collect();
-                sub.flow = path;
-                sub.returns = pattern.answer.to_string();
-                sub.feed = feed;
-                sub.topo = Some(Topology::agents_only(ids));
-                continue;
-            }
-            if child.parts.iter().any(|p| matches!(p, Part::Human { .. })) {
-                return Err(fail(
-                    "has a human node; answers do not reach into a subgraph yet".into(),
-                ));
-            }
-            child.path = path.clone();
-            child.link_chain();
-            let shape = child.topology().map_err(fail)?;
-            let last = match &shape.lasts[..] {
-                [one] if shape.writes.get(one) == Some(one) && !shape.nullable.contains(one) => {
-                    one.clone()
+                (
+                    table,
+                    pattern.answer.to_string(),
+                    Topology::agents_only(ids),
+                )
+            } else {
+                if child.parts.iter().any(|p| matches!(p, Part::Human { .. })) {
+                    return Err(fail(
+                        "has a human node; answers do not reach into a subgraph yet".into(),
+                    ));
                 }
-                _ => {
-                    return Err(fail(format!(
-                        "ends at {}; it needs one last agent, step or subgraph node, whose output it answers",
-                        shape.lasts.join(", ")
-                    )));
-                }
+                child.path = path.clone();
+                child.link_chain();
+                let shape = child.topology().map_err(fail)?;
+                let last = match &shape.lasts[..] {
+                    [one]
+                        if shape.writes.get(one) == Some(one) && !shape.nullable.contains(one) =>
+                    {
+                        one.clone()
+                    }
+                    _ => {
+                        return Err(fail(format!(
+                            "ends at {}; it needs one last agent, step or subgraph node, whose output it answers",
+                            shape.lasts.join(", ")
+                        )));
+                    }
+                };
+                child.embed_subs(owner, &shape, flows)?;
+                let mut table = child.flow_table(&shape)?;
+                table.insert("name".into(), text(&path));
+                (table, last, shape)
             };
-            child.embed_subs(owner, &shape, flows)?;
-            let mut table = child.flow_table(&shape)?;
-            table.insert("name".into(), text(&path));
             if feed != INPUT {
                 feed_input(&mut table, &child.tool_prefix(), &feed).map_err(fail)?;
             }
@@ -468,7 +462,7 @@ impl Graph {
                 "subgraph paths are unique"
             );
             sub.flow = path;
-            sub.returns = last;
+            sub.returns = returns;
             sub.feed = feed;
             sub.topo = Some(shape);
         }
@@ -1098,7 +1092,7 @@ impl Graph {
         Ok(table)
     }
 
-    fn node_table(&self, id: &str, node: &mut toml::Table, names: &Names) {
+    pub(crate) fn node_table(&self, id: &str, node: &mut toml::Table, names: &Names) {
         match self.node(id) {
             Node::Agent(_) => {
                 node.insert("kind".into(), Toml::String("agent".into()));
@@ -1138,7 +1132,7 @@ fn expand(from: &str, pass: &BTreeMap<&str, Vec<String>>, keys: &mut Vec<String>
     }
 }
 
-fn text(s: &str) -> Toml {
+pub(crate) fn text(s: &str) -> Toml {
     Toml::String(s.to_string())
 }
 
@@ -1146,7 +1140,7 @@ fn keys(list: &[String]) -> Toml {
     Toml::Array(list.iter().map(|k| text(k)).collect())
 }
 
-fn edge(from: &str, to: &str, when: Option<&str>) -> Toml {
+pub(crate) fn edge(from: &str, to: &str, when: Option<&str>) -> Toml {
     let mut edge = toml::Table::new();
     edge.insert("from".into(), text(from));
     edge.insert("to".into(), text(to));

@@ -32,7 +32,7 @@ pub(crate) struct RouteConfig {
     pub(crate) local_model: Option<Arc<dyn troupekit_local::LocalModel>>,
 }
 
-fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+pub(crate) fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -348,5 +348,20 @@ impl Graph {
     pub fn private(mut self, on: bool) -> Self {
         self.private = on;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_arc_holds_only_for_one_allocation_or_two_absent() {
+        let (one, other) = (Some(Arc::new(1)), Some(Arc::new(1)));
+        assert!(same_arc(&one, &one.clone()));
+        assert!(same_arc::<i32>(&None, &None));
+        assert!(!same_arc(&one, &other));
+        assert!(!same_arc(&one, &None));
+        assert!(!same_arc(&None, &one));
     }
 }

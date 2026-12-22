@@ -1,12 +1,11 @@
 use super::{BuiltGraph, Busy, Graph, GraphReport, input_state, start};
 use crate::built::{
     Cancel, Claim, Held, MAX_STEPS_PER_WINDOW, Progress, Queue, RunStream, StreamIo,
-    StreamSettings, detached, kept_store, leased, settle_if_lost,
+    StreamSettings, detached, kept_store, leased, settle_if_lost, text_of,
 };
 use crate::error::KitError;
 use crate::trace::{close_root, in_trace, open_root};
 use async_trait::async_trait;
-use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 use troupekit_agent::{AgentError, AgentIo, EventSink, Persona};
@@ -311,13 +310,6 @@ impl BuiltGraph {
                 format!("{what} needs Storage::sqlite(..) or Storage::custom(..) checkpoints"),
             )),
         }
-    }
-}
-
-fn text_of(output: &Value) -> String {
-    match output {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
     }
 }
 

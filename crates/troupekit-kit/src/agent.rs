@@ -2,6 +2,7 @@ use crate::built::{BuiltAgent, Discard, Input, RunOutcome};
 use crate::error::KitError;
 use crate::laws::Laws;
 use crate::model::{ModelChoice, builtin_catalog, resolve};
+use crate::route::same_arc;
 use crate::storage::Storage;
 use crate::tool::AsTool;
 use std::fmt;
@@ -772,17 +773,10 @@ impl Agent {
     }
 
     pub(crate) fn same_model(&self, other: &Agent) -> bool {
-        fn same<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
-            match (a, b) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
-        }
         self.model == other.model
-            && same(&self.model_client, &other.model_client)
+            && same_arc(&self.model_client, &other.model_client)
             && self.price == other.price
-            && same(&self.transport, &other.transport)
+            && same_arc(&self.transport, &other.transport)
             && self.api_key == other.api_key
             && self.api_key_env == other.api_key_env
             && self.catalog == other.catalog

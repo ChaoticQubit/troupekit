@@ -1,9 +1,10 @@
 use crate::agent::Agent;
 use crate::built::{
-    BuiltAgent, Cancel, Input, RunOutcome, describe, member_settings, settle_if_lost,
+    BuiltAgent, Cancel, Input, RunOutcome, describe, member_settings, settle_if_lost, text_of,
 };
 use crate::error::KitError;
-use crate::graph::{KitIo, cap_failed, keep_run, owed_retry_at};
+use crate::graph::{KitIo, cap_failed, input_state, keep_run, owed_retry_at};
+use crate::patterns::{file, strings};
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -504,17 +505,12 @@ fn persona_names(agents: &[Agent]) -> Result<Vec<String>, KitError> {
 }
 
 fn handoff_text(name: &str, agents: &[String]) -> Result<String, KitError> {
-    let names: Vec<Toml> = agents.iter().map(|a| Toml::String(a.clone())).collect();
-    assert_eq!(names.len(), agents.len());
     let mut allow = toml::Table::new();
-    allow.insert(name.into(), Toml::Array(names));
+    allow.insert(name.into(), strings(agents));
     let mut handoff = toml::Table::new();
     handoff.insert("start".into(), Toml::String(name.into()));
     handoff.insert("allow".into(), Toml::Table(allow));
-    let mut table = toml::Table::new();
-    table.insert("name".into(), Toml::String(name.into()));
-    table.insert("handoff".into(), Toml::Table(handoff));
-    toml::to_string(&table)
+    toml::to_string(&file(name, "handoff", handoff))
         .map_err(|e| KitError::config(name, format!("handoffs do not serialize: {e}")))
 }
 
@@ -522,12 +518,8 @@ fn team_text(name: &str, mode: TeamMode, members: &[String]) -> Result<String, K
     let mut team = toml::Table::new();
     team.insert("mode".into(), Toml::String(mode.as_str().into()));
     team.insert("leader".into(), Toml::String(name.into()));
-    let names = members.iter().map(|m| Toml::String(m.clone())).collect();
-    team.insert("members".into(), Toml::Array(names));
-    let mut table = toml::Table::new();
-    table.insert("name".into(), Toml::String(name.into()));
-    table.insert("team".into(), Toml::Table(team));
-    toml::to_string(&table)
+    team.insert("members".into(), strings(members));
+    toml::to_string(&file(name, "team", team))
         .map_err(|e| KitError::config(name, format!("team does not serialize: {e}")))
 }
 
@@ -595,12 +587,6 @@ fn share(registry: &mut ToolRegistry, tool: Arc<dyn Tool>) -> Result<(), String>
         )),
         None => registry.register(tool).map_err(|e| e.to_string()),
     }
-}
-
-fn input_state(text: &str) -> Map<String, Value> {
-    let mut state = Map::new();
-    state.insert("input".into(), Value::String(text.to_string()));
-    state
 }
 
 impl TeamFlow {
@@ -761,10 +747,7 @@ fn team_outcome(
 ) -> RunOutcome {
     let output = state.remove(key).unwrap_or(Value::Null);
     assert!(!state.contains_key(key));
-    let text = match &output {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
+    let text = text_of(&output);
     let messages = vec![
         Message::text(Role::User, input),
         Message::text(Role::Assistant, text.clone()),
