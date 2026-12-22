@@ -195,19 +195,6 @@ fn write_split(
 }
 
 impl StreamDecoder {
-    /// Decodes one event's parsed `data` and returns its deltas.
-    ///
-    /// Usage arrives in `message_start` and `message_delta`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the mapped error for an `error` event, or a
-    /// [`ProviderError`] of kind `Decode` for a block event without a valid
-    /// index.
-    pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
-        self.decode(data)
-    }
-
     /// Merges one usage object into the stream's running maxima and returns
     /// the usage delta of the merged counts, with the write split decided
     /// by [`write_split`].
@@ -241,7 +228,16 @@ impl StreamDecoder {
         self.output_started
     }
 
-    fn decode(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
+    /// Decodes one event's parsed `data` and returns its deltas.
+    ///
+    /// Usage arrives in `message_start` and `message_delta`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the mapped error for an `error` event, or a
+    /// [`ProviderError`] of kind `Decode` for a block event without a valid
+    /// index.
+    pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
         self.output_started |= !tokenless(data);
         Ok(match str_at(data, "/type").unwrap_or("") {
             "message_start" => vec![self.usage(&data["message"]["usage"])],

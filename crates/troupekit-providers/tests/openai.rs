@@ -3,7 +3,7 @@ use crate::common;
 use common::*;
 use serde_json::json;
 use troupekit_core::error::ProviderErrorKind;
-use troupekit_core::message::{ContentPart, Message, Role};
+use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
 use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
 use troupekit_providers::wire::{
     Decoder, MaxTokensField, Protocol, Quirks, ReasoningEffort, SchemaMode, decode_body, encode,
@@ -395,4 +395,27 @@ fn the_prompt_cache_key_is_fnv_1a_of_scope_and_model() {
     };
     let body = encode(Protocol::OpenAi, &quirks, "b", &req, false).unwrap();
     assert_eq!(body["prompt_cache_key"], "e5d29919042666b2");
+}
+
+#[test]
+fn a_url_image_becomes_an_image_url_part() {
+    let mut req = CompletionRequest::user("describe it", 10);
+    req.messages[0].parts.push(ContentPart::Image {
+        media_type: "image/jpeg".into(),
+        source: MediaSource::Url {
+            url: "https://x.test/a.jpg".into(),
+        },
+    });
+    let body = encode(
+        Protocol::OpenAi,
+        &openai_quirks(),
+        "gpt-6.2-sol",
+        &req,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        body["messages"][0]["content"][1],
+        json!({"type": "image_url", "image_url": {"url": "https://x.test/a.jpg"}})
+    );
 }

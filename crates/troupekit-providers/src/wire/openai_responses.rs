@@ -6,7 +6,7 @@ use crate::status::{bad_request, decode_error};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
-use troupekit_core::message::{ContentPart, MediaSource, Message, Role};
+use troupekit_core::message::{ContentPart, Message, Role};
 
 /// Encodes `req` as an OpenAI Responses API body for `model`, shaped by
 /// the vendor `quirks`.
@@ -74,13 +74,7 @@ pub fn encode(
             SchemaMode::Unsupported => {}
         }
     }
-    if let (true, true, Some(scope)) = (
-        quirks.prompt_cache_key,
-        req.cache.unwrap_or_default().uses_provider(),
-        req.cache_scope.as_deref(),
-    ) {
-        body["prompt_cache_key"] = json!(openai::prompt_cache_key(scope, model));
-    }
+    openai::set_prompt_cache_key(&mut body, quirks, model, req);
     if stream {
         body["stream"] = json!(true);
     }
@@ -93,10 +87,7 @@ fn user_message(m: &Message) -> Result<Value, ProviderError> {
         parts.push(match part {
             ContentPart::Text { text } => json!({"type": "input_text", "text": text}),
             ContentPart::Image { media_type, source } => {
-                let url = match source {
-                    MediaSource::Url { url } => url.clone(),
-                    MediaSource::Base64 { data } => format!("data:{media_type};base64,{data}"),
-                };
+                let url = openai::image_url(media_type, source);
                 json!({"type": "input_image", "image_url": url})
             }
             _ => {

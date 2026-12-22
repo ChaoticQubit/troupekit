@@ -74,13 +74,7 @@ pub fn encode(
             SchemaMode::Unsupported => {}
         }
     }
-    if let (true, true, Some(scope)) = (
-        quirks.prompt_cache_key,
-        req.cache.unwrap_or_default().uses_provider(),
-        req.cache_scope.as_deref(),
-    ) {
-        body["prompt_cache_key"] = json!(prompt_cache_key(scope, model));
-    }
+    set_prompt_cache_key(&mut body, quirks, model, req);
     if stream {
         body["stream"] = json!(true);
         if quirks.stream_usage {
@@ -246,6 +240,14 @@ fn tokenless(data: &Value) -> bool {
     })
 }
 
+/// Returns the URL an image part is sent as: its own, or a data URL.
+pub(super) fn image_url(media_type: &str, source: &MediaSource) -> String {
+    match source {
+        MediaSource::Url { url } => url.clone(),
+        MediaSource::Base64 { data } => format!("data:{media_type};base64,{data}"),
+    }
+}
+
 fn user_content(m: &Message) -> Result<Value, ProviderError> {
     if m.parts
         .iter()
@@ -258,10 +260,7 @@ fn user_content(m: &Message) -> Result<Value, ProviderError> {
         items.push(match part {
             ContentPart::Text { text } => json!({"type": "text", "text": text}),
             ContentPart::Image { media_type, source } => {
-                let url = match source {
-                    MediaSource::Url { url } => url.clone(),
-                    MediaSource::Base64 { data } => format!("data:{media_type};base64,{data}"),
-                };
+                let url = image_url(media_type, source);
                 json!({"type": "image_url", "image_url": {"url": url}})
             }
             _ => {
@@ -311,11 +310,28 @@ pub(crate) fn arguments(raw: &Value) -> String {
     }
 }
 
+/// Sets `prompt_cache_key` when the vendor takes one, the request lets the
+/// provider cache and it names a scope.
+pub(super) fn set_prompt_cache_key(
+    body: &mut Value,
+    quirks: &Quirks,
+    model: &str,
+    req: &CompletionRequest,
+) {
+    if let (true, true, Some(scope)) = (
+        quirks.prompt_cache_key,
+        req.cache.unwrap_or_default().uses_provider(),
+        req.cache_scope.as_deref(),
+    ) {
+        body["prompt_cache_key"] = json!(prompt_cache_key(scope, model));
+    }
+}
+
 /// The OpenAI `prompt_cache_key` for one agent and model: the 64-bit
 /// FNV-1a hash of the cache scope, a zero byte and the model id, as 16 hex
 /// digits. It holds no user text and no run id, so every run of the agent
 /// shares one cache routing key. Input: the scope and model. Output: the key.
-pub(crate) fn prompt_cache_key(scope: &str, model: &str) -> String {
+fn prompt_cache_key(scope: &str, model: &str) -> String {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in scope.bytes().chain([0]).chain(model.bytes()) {
         hash ^= u64::from(byte);

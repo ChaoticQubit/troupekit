@@ -816,10 +816,7 @@ impl Catalog {
         transport: Arc<dyn Transport>,
     ) -> Result<Box<dyn Model>, CatalogError> {
         let (vendor, model, price) = self.resolve(selector)?;
-        let key = match vendor.auth {
-            AuthStyle::NoKey => None,
-            _ => Some(key.ok_or_else(|| CatalogError::MissingKey(vendor.id.clone()))?),
-        };
+        let key = required_key(vendor, key)?;
         let endpoint = vendor.endpoint_for(&model);
         let http = HttpModel::new(selector, model, endpoint, key, transport)
             .map_err(|e| CatalogError::BadSelector(e.message))?
@@ -879,13 +876,7 @@ impl Catalog {
         key: Option<Secret>,
         transport: Arc<dyn Transport>,
     ) -> Result<crate::embed::HttpEmbedder, CatalogError> {
-        let (vendor_id, model_id) = selector
-            .split_once('/')
-            .filter(|(v, m)| !v.is_empty() && !m.is_empty())
-            .ok_or_else(|| CatalogError::BadSelector(selector.to_owned()))?;
-        let vendor = self
-            .vendor(vendor_id)
-            .ok_or_else(|| CatalogError::UnknownVendor(vendor_id.to_owned()))?;
+        let (vendor, vendor_id, model_id) = self.split_selector(selector)?;
         if vendor.protocol == Protocol::Anthropic {
             return Err(CatalogError::BadSelector(format!(
                 "{selector}: vendor has no embeddings endpoint"
@@ -896,10 +887,7 @@ impl Catalog {
             .iter()
             .find(|e| e.vendor == vendor_id && e.id == model_id)
             .ok_or_else(|| CatalogError::UnknownModel(selector.to_owned()))?;
-        let key = match vendor.auth {
-            AuthStyle::NoKey => None,
-            _ => Some(key.ok_or_else(|| CatalogError::MissingKey(vendor.id.clone()))?),
-        };
+        let key = required_key(vendor, key)?;
         Ok(crate::embed::HttpEmbedder::new(
             selector.to_owned(),
             spec.id.clone(),
@@ -949,10 +937,12 @@ impl Catalog {
         self.embedder_with(selector, key, Arc::new(transport))
     }
 
-    pub(crate) fn resolve(
+    /// Splits `vendor/model` and looks up the vendor, returning it with
+    /// both ids.
+    fn split_selector<'s>(
         &self,
-        selector: &str,
-    ) -> Result<(&VendorSpec, String, Price), CatalogError> {
+        selector: &'s str,
+    ) -> Result<(&VendorSpec, &'s str, &'s str), CatalogError> {
         let (vendor_id, model_id) = selector
             .split_once('/')
             .filter(|(v, m)| !v.is_empty() && !m.is_empty())
@@ -960,6 +950,14 @@ impl Catalog {
         let vendor = self
             .vendor(vendor_id)
             .ok_or_else(|| CatalogError::UnknownVendor(vendor_id.to_owned()))?;
+        Ok((vendor, vendor_id, model_id))
+    }
+
+    pub(crate) fn resolve(
+        &self,
+        selector: &str,
+    ) -> Result<(&VendorSpec, String, Price), CatalogError> {
+        let (vendor, _, model_id) = self.split_selector(selector)?;
         if let Some(model) = vendor.models.iter().find(|m| m.id == model_id) {
             let price = Price {
                 search_usd_micros: vendor.search_usd_micros,
@@ -1136,6 +1134,14 @@ impl Catalog {
         }
         Ok(())
     }
+}
+
+/// Returns the key `vendor` is called with: none when it takes none.
+fn required_key(vendor: &VendorSpec, key: Option<Secret>) -> Result<Option<Secret>, CatalogError> {
+    Ok(match vendor.auth {
+        AuthStyle::NoKey => None,
+        _ => Some(key.ok_or_else(|| CatalogError::MissingKey(vendor.id.clone()))?),
+    })
 }
 
 fn invalid(message: String) -> Result<(), CatalogError> {
