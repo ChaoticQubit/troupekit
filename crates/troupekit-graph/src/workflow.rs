@@ -196,23 +196,20 @@ impl Workflow {
             WorkflowError::new(&p.file, &p.field, p.message)
         })?;
         let err = |field: &str, msg: String| WorkflowError::new(file, field, msg);
-        if !valid_name(&raw.name) {
-            return Err(err(
-                "name",
-                "must be 1 to 64 of [a-z0-9-], not starting with `-`".into(),
-            ));
-        }
-        let max_steps = ranged(raw.max_steps, MAX_STEPS_RANGE, DEFAULT_MAX_STEPS)
-            .map_err(|m| err("max_steps", m))?;
-        let max_retries = ranged(raw.max_retries, MAX_RETRIES_RANGE, DEFAULT_MAX_RETRIES)
-            .map_err(|m| err("max_retries", m))?;
-        trace_keys(
+        let Header {
+            max_steps,
+            max_retries,
+            state,
+        } = header(
+            &raw.name,
+            raw.max_steps,
+            raw.max_retries,
             raw.trace.as_ref(),
             raw.trace_content,
             raw.trace_file.as_deref(),
+            &raw.state,
         )
-        .map_err(|(field, m)| err(field, m))?;
-        let state = state_schemas(&raw.state).map_err(|m| err("state", m))?;
+        .map_err(|(field, m)| err(&field, m))?;
         if raw.nodes.is_empty() || raw.nodes.len() > MAX_NODES {
             return Err(err(
                 "nodes",
@@ -526,6 +523,44 @@ fn state_schemas(table: &toml::Table) -> Result<BTreeMap<String, Value>, String>
         .expect("compiled output is an object schema");
     assert_eq!(props.len(), table.len(), "one schema per state key");
     Ok(props.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+}
+
+/// The checked values of the header keys both file formats share.
+pub(crate) struct Header {
+    pub(crate) max_steps: u32,
+    pub(crate) max_retries: u32,
+    pub(crate) state: BTreeMap<String, Value>,
+}
+
+/// Checks the header keys both file formats share. Returns their values,
+/// or the field and what is wrong.
+pub(crate) fn header(
+    name: &str,
+    max_steps: Option<i64>,
+    max_retries: Option<i64>,
+    trace: Option<&toml::Value>,
+    trace_content: Option<bool>,
+    trace_file: Option<&str>,
+    state: &toml::Table,
+) -> Result<Header, (String, String)> {
+    let err = |field: &str, message: String| (field.to_string(), message);
+    if !valid_name(name) {
+        return Err(err(
+            "name",
+            "must be 1 to 64 of [a-z0-9-], not starting with `-`".into(),
+        ));
+    }
+    let max_steps =
+        ranged(max_steps, MAX_STEPS_RANGE, DEFAULT_MAX_STEPS).map_err(|m| err("max_steps", m))?;
+    let max_retries = ranged(max_retries, MAX_RETRIES_RANGE, DEFAULT_MAX_RETRIES)
+        .map_err(|m| err("max_retries", m))?;
+    trace_keys(trace, trace_content, trace_file).map_err(|(field, m)| err(field, m))?;
+    let state = state_schemas(state).map_err(|m| err("state", m))?;
+    Ok(Header {
+        max_steps,
+        max_retries,
+        state,
+    })
 }
 
 fn node(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Node, (String, String)> {
