@@ -228,6 +228,7 @@ mod prelude_tests {
     use troupekit_providers::transport::{Scripted, ScriptedTransport};
 
     const SET_ENV: &str = "CARGO_PKG_NAME";
+    #[cfg(any(feature = "knowledge", not(feature = "reqwest")))]
     const UNSET_ENV: &str = "TROUPEKIT_KIT_TEST_NEVER_SET";
 
     fn choice<'a>(
