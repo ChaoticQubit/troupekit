@@ -1651,7 +1651,7 @@ fn feeder(order: &[String], i: usize) -> &str {
     if i == 0 { INPUT } else { &order[i - 1] }
 }
 
-fn input_state(text: &str) -> Map<String, Value> {
+pub(crate) fn input_state(text: &str) -> Map<String, Value> {
     let mut state = Map::new();
     state.insert(INPUT.into(), Value::String(text.to_string()));
     state

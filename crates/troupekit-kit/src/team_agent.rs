@@ -1,9 +1,9 @@
 use crate::agent::Agent;
 use crate::built::{
-    BuiltAgent, Cancel, Input, RunOutcome, describe, member_settings, settle_if_lost,
+    BuiltAgent, Cancel, Input, RunOutcome, describe, member_settings, settle_if_lost, text_of,
 };
 use crate::error::KitError;
-use crate::graph::{KitIo, cap_failed, keep_run, owed_retry_at};
+use crate::graph::{KitIo, cap_failed, input_state, keep_run, owed_retry_at};
 use crate::patterns::{file, strings};
 use async_trait::async_trait;
 use serde_json::{Map, Value};
@@ -589,12 +589,6 @@ fn share(registry: &mut ToolRegistry, tool: Arc<dyn Tool>) -> Result<(), String>
     }
 }
 
-fn input_state(text: &str) -> Map<String, Value> {
-    let mut state = Map::new();
-    state.insert("input".into(), Value::String(text.to_string()));
-    state
-}
-
 impl TeamFlow {
     /// Returns the team's io with its members' store behind `keeper`, the
     /// lease of the team run they step under. Output: the io for one run.
@@ -753,10 +747,7 @@ fn team_outcome(
 ) -> RunOutcome {
     let output = state.remove(key).unwrap_or(Value::Null);
     assert!(!state.contains_key(key));
-    let text = match &output {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    };
+    let text = text_of(&output);
     let messages = vec![
         Message::text(Role::User, input),
         Message::text(Role::Assistant, text.clone()),

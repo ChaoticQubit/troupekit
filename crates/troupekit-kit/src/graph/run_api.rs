@@ -1,12 +1,11 @@
 use super::{BuiltGraph, Busy, Graph, GraphReport, input_state, start};
 use crate::built::{
     Cancel, Claim, Held, MAX_STEPS_PER_WINDOW, Progress, Queue, RunStream, StreamIo,
-    StreamSettings, detached, kept_store, leased, settle_if_lost,
+    StreamSettings, detached, kept_store, leased, settle_if_lost, text_of,
 };
 use crate::error::KitError;
 use crate::trace::{close_root, in_trace, open_root};
 use async_trait::async_trait;
-use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
 use troupekit_agent::{AgentError, AgentIo, EventSink, Persona};
@@ -314,13 +313,6 @@ impl BuiltGraph {
     }
 }
 
-fn text_of(output: &Value) -> String {
-    match output {
-        Value::String(text) => text.clone(),
-        other => other.to_string(),
-    }
-}
-
 struct StreamGraphIo {
     graph: BuiltGraph,
     agent: StreamIo<Arc<dyn AgentIo>>,
@@ -359,16 +351,5 @@ impl GraphIo for StreamGraphIo {
 
     async fn flow(&self, name: &str) -> Result<Flow, GraphError> {
         self.graph.inner.io.flow(name).await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn text_of_keeps_a_string_and_writes_other_values_as_json() {
-        assert_eq!(text_of(&serde_json::json!("plain")), "plain");
-        assert_eq!(text_of(&serde_json::json!({"a": 1})), r#"{"a":1}"#);
     }
 }

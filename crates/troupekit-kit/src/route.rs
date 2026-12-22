@@ -32,7 +32,7 @@ pub(crate) struct RouteConfig {
     pub(crate) local_model: Option<Arc<dyn troupekit_local::LocalModel>>,
 }
 
-fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
+pub(crate) fn same_arc<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
     match (a, b) {
         (None, None) => true,
         (Some(a), Some(b)) => Arc::ptr_eq(a, b),

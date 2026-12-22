@@ -763,11 +763,16 @@ impl RunOutcome {
     }
 }
 
-fn outcome(run: &AgentRun, output: Value, member_tools: &[String]) -> RunOutcome {
-    let text = match &output {
+/// Returns the text of `output`: a string as it is, else its JSON.
+pub(crate) fn text_of(output: &Value) -> String {
+    match output {
         Value::String(text) => text.clone(),
         other => other.to_string(),
-    };
+    }
+}
+
+fn outcome(run: &AgentRun, output: Value, member_tools: &[String]) -> RunOutcome {
+    let text = text_of(&output);
     RunOutcome {
         text,
         output,
@@ -988,6 +993,12 @@ mod tests {
         ];
         assert_eq!(member_runs(&messages, &tools), [member, again]);
         assert!(member_runs(&messages, &[]).is_empty());
+    }
+
+    #[test]
+    fn text_of_keeps_a_string_and_writes_other_values_as_json() {
+        assert_eq!(text_of(&json!("plain")), "plain");
+        assert_eq!(text_of(&json!({"a": 1})), r#"{"a":1}"#);
     }
 
     #[test]
