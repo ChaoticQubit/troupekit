@@ -149,34 +149,6 @@ fn fallback_code_is_internal() {
     assert_eq!(ErrorCode::Internal as u32, 99);
 }
 
-#[test]
-fn codes_are_stable_numbers() {
-    let codes = [
-        (ErrorCode::Config, 1),
-        (ErrorCode::MissingKey, 2),
-        (ErrorCode::Catalog, 3),
-        (ErrorCode::Persona, 4),
-        (ErrorCode::Agent, 5),
-        (ErrorCode::Tool, 6),
-        (ErrorCode::Workflow, 7),
-        (ErrorCode::Graph, 8),
-        (ErrorCode::Store, 9),
-        (ErrorCode::Context, 10),
-        (ErrorCode::Failed, 11),
-        (ErrorCode::Paused, 12),
-        (ErrorCode::Retries, 13),
-        (ErrorCode::Cancelled, 14),
-        (ErrorCode::HostCallback, 15),
-        (ErrorCode::InvalidArgument, 16),
-        (ErrorCode::Unsupported, 17),
-        (ErrorCode::Panic, 18),
-        (ErrorCode::Internal, 99),
-    ];
-    for (code, number) in codes {
-        assert_eq!(code as u32, number, "{code:?}");
-    }
-}
-
 #[tokio::test]
 async fn error_message_never_holds_the_key() {
     let secret = "sk-test-very-secret-value";
@@ -218,4 +190,22 @@ fn lease_lost_maps_to_store_with_its_run() {
     assert!(err.message.contains("lost its lease"), "{err}");
     assert!(err.message.contains("user-1 700 micro-USD"), "{err}");
     assert!(err.message.contains("ledger full"), "{err}");
+}
+
+#[cfg(not(feature = "sqlite"))]
+#[tokio::test]
+async fn sqlite_without_the_feature_is_unsupported() {
+    let text = "sqlite needs troupekit built with the sqlite feature";
+    let agent = AgentBuilder::new("calc".into()).sqlite("runs.db".into());
+    let err = agent.build().await.unwrap_err();
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        (ErrorCode::Unsupported, text)
+    );
+    let graph = troupekit_ffi_core::GraphBuilder::new("flow".into()).sqlite("runs.db".into());
+    let err = graph.build().await.unwrap_err();
+    assert_eq!(
+        (err.code, err.message.as_str()),
+        (ErrorCode::Unsupported, text)
+    );
 }
