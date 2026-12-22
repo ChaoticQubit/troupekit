@@ -846,19 +846,8 @@ impl VectorStore for SqliteVectors {
         if !query.iter().all(|v| v.is_finite()) {
             return Err(CoreError::Store("query vector must be finite".into()));
         }
-        if k > MAX_K {
-            return Err(CoreError::Store(format!(
-                "k must be at most {MAX_K}, got {k}"
-            )));
-        }
         let settings = read_cached(&self.state).settings.clone();
-        if filter.0.len() > settings.max_meta_pairs {
-            return Err(CoreError::Store(format!(
-                "filter has {} pairs, above max_meta_pairs {}",
-                filter.0.len(),
-                settings.max_meta_pairs
-            )));
-        }
+        check_search(k, filter, &settings)?;
         let state = Arc::clone(&self.state);
         let query = query.to_vec();
         let pairs: Vec<(String, String)> = filter
@@ -931,6 +920,23 @@ impl VectorStore for SqliteVectors {
             })
             .await
     }
+}
+
+/// Refuses a `k` above `MAX_K`, then a filter above `max_meta_pairs`.
+fn check_search(k: usize, filter: &Filter, settings: &VectorSettings) -> Result<(), CoreError> {
+    if k > MAX_K {
+        return Err(CoreError::Store(format!(
+            "k must be at most {MAX_K}, got {k}"
+        )));
+    }
+    if filter.0.len() > settings.max_meta_pairs {
+        return Err(CoreError::Store(format!(
+            "filter has {} pairs, above max_meta_pairs {}",
+            filter.0.len(),
+            settings.max_meta_pairs
+        )));
+    }
+    Ok(())
 }
 
 /// Runs one index write in a write transaction and publishes the new
@@ -1060,18 +1066,7 @@ impl KeywordStore for SqliteVectors {
                 settings.max_query_chars
             )));
         }
-        if k > MAX_K {
-            return Err(CoreError::Store(format!(
-                "k must be at most {MAX_K}, got {k}"
-            )));
-        }
-        if filter.0.len() > settings.max_meta_pairs {
-            return Err(CoreError::Store(format!(
-                "filter has {} pairs, above max_meta_pairs {}",
-                filter.0.len(),
-                settings.max_meta_pairs
-            )));
-        }
+        check_search(k, filter, &settings)?;
         let (terms, fts) = fts_query(query);
         if terms.len() > settings.max_query_terms {
             return Err(CoreError::Store(format!(
