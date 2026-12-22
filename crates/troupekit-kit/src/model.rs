@@ -26,7 +26,7 @@ pub(crate) struct ModelChoice<'a> {
     pub transport: Option<Arc<dyn Transport>>,
 }
 
-pub(crate) fn resolve(choice: ModelChoice<'_>) -> Result<ModelHandle, KitError> {
+pub(crate) fn resolve(mut choice: ModelChoice<'_>) -> Result<ModelHandle, KitError> {
     let agent = choice.agent;
     let selector = choice.selector;
     if let Some(price) = &choice.price {
@@ -34,7 +34,7 @@ pub(crate) fn resolve(choice: ModelChoice<'_>) -> Result<ModelHandle, KitError> 
             .check_order()
             .map_err(|problem| KitError::config(agent, format!("price: {problem}")))?;
     }
-    if let Some(model) = choice.client {
+    if let Some(model) = choice.client.take() {
         let price = choice
             .price
             .or_else(|| choice.catalog.price(selector).ok())
@@ -55,18 +55,11 @@ pub(crate) fn resolve(choice: ModelChoice<'_>) -> Result<ModelHandle, KitError> 
     let vendor_id = selector.split_once('/').map_or(selector, |(v, _)| v);
     let vendor = choice.catalog.vendor(vendor_id);
     assert!(vendor.is_some(), "a priced selector names a catalog vendor");
-    let key = match vendor.map(|v| v.auth) {
-        Some(AuthStyle::NoKey) => None,
-        _ => Some(key_for(vendor_id, choice.api_key, choice.api_key_env)?),
-    };
-    let transport = match choice.transport {
-        Some(t) => t,
-        None => default_transport(agent)?,
-    };
-    let model = choice
-        .catalog
+    let catalog = choice.catalog;
+    let (key, transport) = key_and_transport(choice, vendor_id, vendor.map(|v| v.auth))?;
+    let model = catalog
         .connect_with(selector, key, transport)
-        .map_err(|source| catalog_error(agent, choice.catalog, source))?;
+        .map_err(|source| catalog_error(agent, catalog, source))?;
     let model = if price == catalog_price {
         model
     } else {
@@ -110,20 +103,31 @@ pub(crate) fn default_embedder(
         vendor.is_some(),
         "a catalog embedding row names a catalog vendor"
     );
-    let key = match vendor.map(|v| v.auth) {
+    let catalog = choice.catalog;
+    let (key, transport) = key_and_transport(choice, vendor_id, vendor.map(|v| v.auth))?;
+    let selector = format!("{}/{}", spec.vendor, spec.id);
+    let embedder = catalog
+        .embedder_with(&selector, key, transport)
+        .map_err(|source| catalog_error(agent, catalog, source))?;
+    Ok(Arc::new(embedder))
+}
+
+/// Returns the key to send, none for a keyless vendor, and the transport,
+/// failing on a missing key before a missing transport.
+fn key_and_transport(
+    choice: ModelChoice<'_>,
+    vendor_id: &str,
+    auth: Option<AuthStyle>,
+) -> Result<(Option<Secret>, Arc<dyn Transport>), KitError> {
+    let key = match auth {
         Some(AuthStyle::NoKey) => None,
         _ => Some(key_for(vendor_id, choice.api_key, choice.api_key_env)?),
     };
     let transport = match choice.transport {
         Some(t) => t,
-        None => default_transport(agent)?,
+        None => default_transport(choice.agent)?,
     };
-    let selector = format!("{}/{}", spec.vendor, spec.id);
-    let embedder = choice
-        .catalog
-        .embedder_with(&selector, key, transport)
-        .map_err(|source| catalog_error(agent, choice.catalog, source))?;
-    Ok(Arc::new(embedder))
+    Ok((key, transport))
 }
 
 pub(crate) fn trace_secret(
