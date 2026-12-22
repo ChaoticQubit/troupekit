@@ -41,6 +41,7 @@
 mod category;
 mod error;
 mod json;
+mod level;
 mod record;
 mod redact;
 mod sink;
@@ -53,43 +54,73 @@ pub mod view;
 
 pub use category::{Trace, TraceSet};
 pub use error::TraceError;
+pub use level::Level;
 pub use redact::url_for_trace;
 pub use sink::{CallbackSink, JsonlOptions, JsonlSink, MemorySink, TraceSink, default_trace_path};
 pub use span::Span;
 pub use spec::TraceSpec;
 pub use switch::{enabled, live_categories};
-pub use tracer::{Ctx, Instrumented, Tracer, TracerBuilder, current, point};
+pub use tracer::{Ctx, Instrumented, Tracer, TracerBuilder, current, point, point_at};
 pub use value::{Value, content};
 
 /// Writes one point event: `trace!(Trace::Laws, "law.check", held = true)`.
 ///
-/// Field expressions run only when the category is on in the current scope.
-/// Keys are identifiers; values are anything that converts into [`Value`].
+/// The level is [`Level::Info`] unless `level:` comes first, before the
+/// category. Field expressions and the level run only when the category is
+/// on in the current scope. Keys are identifiers; values are anything that
+/// converts into [`Value`].
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_trace::{Level, Trace, trace};
+///
+/// trace!(Trace::Laws, "law.check", held = true);
+/// trace!(level: Level::Warn, Trace::Laws, "law.blocked", law = "no_secrets");
+/// ```
 #[macro_export]
 macro_rules! trace {
-    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {{
+    (level: $level:expr, $cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {{
         let cat: $crate::Trace = $cat;
         if $crate::enabled(cat) {
-            $crate::point(
+            $crate::point_at(
                 cat,
+                $level,
                 $name,
                 ::std::vec![$((::core::stringify!($key), $crate::Value::from($value))),*],
             );
         }
     }};
+    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {
+        $crate::trace!(level: $crate::Level::Info, $cat, $name $(, $key = $value)*)
+    };
 }
 
 /// Opens a span: `let span = trace_span!(Trace::Models, "model.call", model = id);`.
 ///
-/// Field expressions run only when the category is on in the current scope;
-/// otherwise the macro returns a disabled [`Span`].
+/// The level is [`Level::Info`] unless `level:` comes first, before the
+/// category; a span marked failed with [`Span::fail`] ends at
+/// [`Level::Error`]. Field expressions and the level run only when the
+/// category is on in the current scope; otherwise the macro returns a
+/// disabled [`Span`].
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_trace::{Level, Trace, trace_span};
+///
+/// let call = trace_span!(Trace::Models, "model.call", model = "m");
+/// let detail = trace_span!(level: Level::Debug, Trace::Models, "model.encode");
+/// assert!(!call.is_enabled() && !detail.is_enabled());
+/// ```
 #[macro_export]
 macro_rules! trace_span {
-    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {{
+    (level: $level:expr, $cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {{
         let cat: $crate::Trace = $cat;
         if $crate::enabled(cat) {
             $crate::Span::open(
                 cat,
+                $level,
                 $name,
                 ::std::vec![$((::core::stringify!($key), $crate::Value::from($value))),*],
             )
@@ -97,4 +128,7 @@ macro_rules! trace_span {
             $crate::Span::none()
         }
     }};
+    ($cat:expr, $name:expr $(, $key:ident = $value:expr)* $(,)?) => {
+        $crate::trace_span!(level: $crate::Level::Info, $cat, $name $(, $key = $value)*)
+    };
 }

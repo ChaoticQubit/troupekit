@@ -1,4 +1,5 @@
 use crate::category::Trace;
+use crate::level::Level;
 use crate::record;
 use crate::redact::FIELDS_MAX;
 use crate::tracer::{Ctx, current};
@@ -22,6 +23,7 @@ pub struct Span {
 pub(crate) struct Open {
     pub(crate) ctx: Ctx,
     pub(crate) parent: u64,
+    pub(crate) level: Level,
     pub(crate) started: Instant,
     pub(crate) fields: Vec<(String, Value)>,
     pub(crate) err: Option<String>,
@@ -31,18 +33,24 @@ impl Span {
     /// Opens a span of category `cat` under the current span.
     /// Called by `trace_span!` after `enabled`; not meant to be called directly.
     #[doc(hidden)]
-    pub fn open(cat: Trace, name: &'static str, fields: Vec<(&'static str, Value)>) -> Span {
+    pub fn open(
+        cat: Trace,
+        level: Level,
+        name: &'static str,
+        fields: Vec<(&'static str, Value)>,
+    ) -> Span {
         let Some(scope) = current() else {
             return Span::none();
         };
         let id = scope.alloc_span();
-        let line = record::start(&scope, id, cat, name, fields);
+        let line = record::start(&scope, id, cat, level, name, fields);
         scope.emit(&line);
         let ctx = scope.child(id);
         assert_eq!(ctx.span_id(), id);
         let open = Open {
             ctx,
             parent: scope.span_id(),
+            level,
             started: Instant::now(),
             fields: Vec::new(),
             err: None,
@@ -84,7 +92,8 @@ impl Span {
         assert!(open.fields.len() <= FIELDS_MAX);
     }
 
-    /// Marks the span failed with `msg`; the `end` record has `ok: false`.
+    /// Marks the span failed with `msg`; the `end` record has `ok: false`
+    /// and level [`Level::Error`].
     pub fn fail(&mut self, msg: impl Into<String>) {
         if let Some(open) = self.open.as_mut() {
             open.err = Some(msg.into());
