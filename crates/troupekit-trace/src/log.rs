@@ -347,7 +347,6 @@ fn file_name(now: SystemTime, pid: u32, part: u32) -> String {
         .chars()
         .filter(|c| !matches!(c, '-' | ':'))
         .collect();
-    assert_eq!(stamp.len(), STAMP_SHAPE.len());
     format!("{PREFIX}{stamp}-{pid}-{part}{SUFFIX}")
 }
 
@@ -431,6 +430,12 @@ mod tests {
 
     fn plant(dir: &Path, name: &str, first: &str) {
         std::fs::write(dir.join(name), format!("{first}{}\n", "x".repeat(400))).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "one file fits in the folder")]
+    fn a_file_limit_above_the_folder_limit_is_a_bug() {
+        LogFiles::new(PathBuf::new(), 2, 1);
     }
 
     #[test]

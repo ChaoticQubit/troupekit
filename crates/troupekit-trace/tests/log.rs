@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use troupekit_trace::view::{ViewLimits, read_jsonl};
 use troupekit_trace::{
-    Level, LogLevel, MemorySink, Trace, TraceSet, Tracer, content, trace, trace_span,
+    JsonlSink, Level, LogLevel, MemorySink, Trace, TraceSet, Tracer, content, trace, trace_span,
 };
 
 const CASE: &str = "TROUPEKIT_TEST_LOG_CASE";
@@ -147,12 +147,14 @@ fn child() {
             });
         }
         "prompt" => {
-            let sink = Arc::new(MemorySink::default());
+            let dir = PathBuf::from(std::env::var_os("TROUPEKIT_LOG_DIR").unwrap());
+            let trace_file = dir.join("trace-file.txt");
+            let sink = Arc::new(JsonlSink::create(&trace_file).unwrap());
             let tracer = Tracer::builder()
                 .name("prompt")
                 .scrub(SECRET)
                 .content(true)
-                .sink(sink.clone())
+                .sink(sink)
                 .log(LogLevel::Debug)
                 .build()
                 .unwrap();
@@ -164,7 +166,7 @@ fn child() {
                 span.record("reply", content(PROMPT));
             });
             drop(tracer);
-            let kept = sink.lines().join("\n");
+            let kept = fs::read_to_string(trace_file).unwrap();
             assert_eq!(kept.matches(PROMPT).count(), 3, "{kept}");
         }
         "quiet" => {
