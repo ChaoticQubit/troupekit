@@ -43,13 +43,7 @@ pub struct SchemaStruct {
 pub fn parse_schema(item: &[Tok]) -> Result<SchemaStruct, Error> {
     let first = item.first().map_or(SpanId(0), Tok::span);
     let (attrs, rest) = split_attrs(item);
-    let mut pos = 0;
-    if rest.first().is_some_and(|t| t.is_ident("pub")) {
-        pos += 1;
-        if let Some(Tok::Group(Delim::Paren, _, _)) = rest.get(pos) {
-            pos += 1;
-        }
-    }
+    let pos = after_visibility(rest);
     let shape = |t: Option<&Tok>| {
         Error::new(
             t.map_or(first, Tok::span),
@@ -128,6 +122,15 @@ pub fn expand_schema(s: &SchemaStruct) -> Vec<Piece> {
         ],
     ));
     out
+}
+
+/// Returns the position after a leading `pub` or `pub(..)`, 0 without one.
+fn after_visibility(toks: &[Tok]) -> usize {
+    match toks {
+        [first, Tok::Group(Delim::Paren, _, _), ..] if first.is_ident("pub") => 2,
+        [first, ..] if first.is_ident("pub") => 1,
+        _ => 0,
+    }
 }
 
 fn split_attrs(item: &[Tok]) -> (Vec<Vec<Tok>>, &[Tok]) {
@@ -213,13 +216,7 @@ fn fields(body: &[Tok]) -> Result<Vec<Field>, Error> {
 
 fn field(entry: &[Tok]) -> Result<Field, Error> {
     let (attrs, rest) = split_attrs(entry);
-    let mut pos = 0;
-    if rest.first().is_some_and(|t| t.is_ident("pub")) {
-        pos += 1;
-        if let Some(Tok::Group(Delim::Paren, _, _)) = rest.get(pos) {
-            pos += 1;
-        }
-    }
+    let pos = after_visibility(rest);
     let (Some(Tok::Ident(ident, span)), Some(colon)) = (rest.get(pos), rest.get(pos + 1)) else {
         let at = rest.get(pos).or(entry.first()).map_or(SpanId(0), Tok::span);
         return Err(Error::new(

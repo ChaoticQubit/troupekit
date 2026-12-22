@@ -172,7 +172,7 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
             }
             "crate" => krate = crate_path(arg, WHAT)?,
             "instructions" => instructions = Some(arg.string(WHAT)?),
-            "model" | "role" | "goal" | "display_name" => {
+            "model" | "role" | "goal" | "display_name" | "tier" => {
                 arg.string(WHAT)?;
                 calls.push(Call {
                     method: method(&arg.key),
@@ -198,8 +198,7 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
             "evals" => {
                 let message = "evals = takes a list of string literals";
                 for entry in list(arg, message)? {
-                    if !matches!(entry.as_slice(), [Tok::Lit(l, _)] if l.starts_with('"') || l.starts_with('r'))
-                    {
+                    if !is_string(&entry) {
                         return Err(Error::new(entry[0].span(), message));
                     }
                     calls.push(Call {
@@ -228,20 +227,6 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
                     });
                 }
             }
-            "auto_laws" => {
-                if !matches!(arg.value.as_slice(), [t] if t.is_ident("true") || t.is_ident("false"))
-                {
-                    return Err(Error::new(
-                        arg.value_span(),
-                        "auto_laws = takes true or false",
-                    ));
-                }
-                calls.push(Call {
-                    method: "auto_laws",
-                    value: spans(),
-                    shape: Shape::Plain,
-                });
-            }
             "trace" => {
                 trace_at = Some((calls.len(), arg));
                 calls.push(Call {
@@ -250,7 +235,7 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
                     shape: Shape::Plain,
                 });
             }
-            "trace_content" | "private" | "download" => {
+            "auto_laws" | "trace_content" | "private" | "download" => {
                 if !is_bool(&arg.value) {
                     return Err(Error::new(
                         arg.value_span(),
@@ -289,14 +274,6 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
                 value: spans(),
                 shape: Shape::Plain,
             }),
-            "tier" => {
-                arg.string(WHAT)?;
-                calls.push(Call {
-                    method: "tier",
-                    value: spans(),
-                    shape: Shape::Plain,
-                });
-            }
             "members" => {
                 let message = "members = takes a list like [billing, tech]";
                 let paths = list(arg, message)?;
@@ -315,11 +292,11 @@ pub fn parse_agent(attr: &[Tok], item: &[Tok]) -> Result<AgentFn, Error> {
                     });
                 }
             }
-            "team" => team = Some((team_mode(arg)?, arg.key_span)),
+            "team" => team = Some((mode_of(arg, &TEAM_MODES, TEAM_MESSAGE)?, arg.key_span)),
             "cache" => calls.push(Call {
                 method: "cache_mode",
                 value: Vec::new(),
-                shape: Shape::Cache(cache_mode(arg)?),
+                shape: Shape::Cache(mode_of(arg, &CACHE_MODES, CACHE_MESSAGE)?),
             }),
             "agents" | "delegates" | "handoffs" | "manages" => {
                 let (method, shape) = match arg.key.as_str() {
@@ -503,31 +480,16 @@ fn agent_paths(
     Ok(calls)
 }
 
-/// Reads the `team` value, a string literal naming one team mode, and
-/// returns its `TeamMode` variant name. Returns the team error for any
-/// other value.
-fn team_mode(arg: &Arg) -> Result<&'static str, Error> {
-    let fail = || Error::new(arg.value_span(), TEAM_MESSAGE);
-    let text = arg.string("team").map_err(|_| fail())?;
-    let Some((_, variant)) = TEAM_MODES.iter().find(|(name, _)| *name == text) else {
-        return Err(fail());
-    };
-    assert!(
-        variant
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_uppercase())
-    );
-    Ok(variant)
-}
-
-/// Reads the `cache` value, a string literal naming one cache mode, and
-/// returns its `CacheMode` variant name. Returns the cache error, which
-/// names all four modes, for any other value.
-fn cache_mode(arg: &Arg) -> Result<&'static str, Error> {
-    let fail = || Error::new(arg.value_span(), CACHE_MESSAGE);
-    let text = arg.string("cache").map_err(|_| fail())?;
-    let Some((_, variant)) = CACHE_MODES.iter().find(|(name, _)| *name == text) else {
+/// Reads a string literal naming one mode of `modes` and returns that
+/// mode's variant name. Returns `message` for any other value.
+fn mode_of(
+    arg: &Arg,
+    modes: &[(&str, &'static str)],
+    message: &str,
+) -> Result<&'static str, Error> {
+    let fail = || Error::new(arg.value_span(), message);
+    let text = arg.string(&arg.key).map_err(|_| fail())?;
+    let Some((_, variant)) = modes.iter().find(|(name, _)| *name == text) else {
         return Err(fail());
     };
     assert!(
