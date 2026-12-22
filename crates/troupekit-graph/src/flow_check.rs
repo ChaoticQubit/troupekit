@@ -1,6 +1,6 @@
 use crate::error::WorkflowError;
 use crate::flow::{BudgetSplit, Flow, FlowKind, JoinMode, Reducer};
-use crate::workflow::{Ask, Edge, Node, NodeKind, Workflow};
+use crate::workflow::{self, Ask, Edge, Node, NodeKind, Workflow};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::cell::Cell;
@@ -63,7 +63,7 @@ struct BudgetFile {
     split: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NodeFile {
     id: String,
@@ -418,6 +418,27 @@ fn reply_fields(
         }
     }
     Ok((fields, sets))
+}
+
+/// Checks a workflow file node, whose kind the caller has checked, as a
+/// flow node that sets no flow field. Returns its outline node.
+pub(crate) fn workflow_node(
+    n: workflow::NodeFile,
+    state: &BTreeMap<String, Value>,
+) -> Result<Node, Problem> {
+    let n = NodeFile {
+        id: n.id,
+        kind: n.kind,
+        persona: n.persona,
+        prompt: n.prompt,
+        tool: n.tool,
+        ask: n.ask,
+        condition: n.condition,
+        reads: n.reads,
+        writes: n.writes,
+        ..NodeFile::default()
+    };
+    spec(n, state).map(|s| outline_node(&s))
 }
 
 fn spec(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Spec, Problem> {

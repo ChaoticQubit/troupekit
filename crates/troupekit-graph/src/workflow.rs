@@ -1,13 +1,13 @@
 //! Workflow files: parsing, validation and the node and edge types.
 
 use crate::error::WorkflowError;
+use crate::flow_check;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use troupekit_agent::dsl::{Call, is_ident, parse_call};
+use troupekit_agent::dsl::{Call, is_ident};
 use troupekit_agent::persona::{toml_error, trace_keys, valid_name};
 use troupekit_agent::{compile_output, validate};
-use troupekit_tools::valid_tool_name;
 use troupekit_trace::TraceSpec;
 
 const MAX_NODES: usize = 256;
@@ -169,16 +169,16 @@ struct WorkflowFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct NodeFile {
-    id: String,
-    kind: String,
-    persona: Option<String>,
-    prompt: Option<String>,
-    tool: Option<String>,
-    ask: Option<String>,
-    condition: Option<String>,
-    reads: Option<Vec<String>>,
-    writes: Option<String>,
+pub(crate) struct NodeFile {
+    pub(crate) id: String,
+    pub(crate) kind: String,
+    pub(crate) persona: Option<String>,
+    pub(crate) prompt: Option<String>,
+    pub(crate) tool: Option<String>,
+    pub(crate) ask: Option<String>,
+    pub(crate) condition: Option<String>,
+    pub(crate) reads: Option<Vec<String>>,
+    pub(crate) writes: Option<String>,
 }
 
 impl Workflow {
@@ -529,126 +529,13 @@ fn state_schemas(table: &toml::Table) -> Result<BTreeMap<String, Value>, String>
 }
 
 fn node(n: NodeFile, state: &BTreeMap<String, Value>) -> Result<Node, (String, String)> {
-    let e = |f: &str, m: String| (f.to_string(), m);
-    let set = [
-        ("persona", n.persona.is_some()),
-        ("prompt", n.prompt.is_some()),
-        ("tool", n.tool.is_some()),
-        ("ask", n.ask.is_some()),
-        ("condition", n.condition.is_some()),
-        ("reads", n.reads.is_some()),
-        ("writes", n.writes.is_some()),
-    ];
-    let allowed: &[&str] = match n.kind.as_str() {
-        "agent" => &["persona", "prompt", "reads", "writes"],
-        "tool" => &["tool", "reads", "writes"],
-        "human" => &["ask", "prompt", "reads", "writes"],
-        "router" => &["condition"],
-        "join" | "end" => &[],
-        other => {
-            return Err(e(
-                "kind",
-                format!("unknown kind `{other}`; use agent, tool, human, router, join or end"),
-            ));
-        }
-    };
-    if let Some((f, _)) = set.iter().find(|(f, s)| *s && !allowed.contains(f)) {
-        return Err(e(f, format!("is not a field of a {} node", n.kind)));
+    let known = ["agent", "tool", "human", "router", "join", "end"];
+    if !known.contains(&n.kind.as_str()) {
+        let message = format!(
+            "unknown kind `{}`; use agent, tool, human, router, join or end",
+            n.kind
+        );
+        return Err(("kind".into(), message));
     }
-    if n.prompt.as_ref().is_some_and(|p| p.trim().is_empty()) {
-        return Err(e("prompt", "must not be blank".into()));
-    }
-    let reads = n.reads.unwrap_or_default();
-    for (i, r) in reads.iter().enumerate() {
-        if !state.contains_key(r) {
-            return Err(e("reads", format!("`{r}` is not declared in [state]")));
-        }
-        if reads[..i].contains(r) {
-            return Err(e("reads", format!("`{r}` repeats")));
-        }
-    }
-    if let Some(w) = n.writes.as_ref().filter(|w| !state.contains_key(*w)) {
-        return Err(e("writes", format!("`{w}` is not declared in [state]")));
-    }
-    let need = |v: Option<String>, f: &str| {
-        v.ok_or_else(|| e(f, format!("a {} node needs `{f}`", n.kind)))
-    };
-    let kind = match n.kind.as_str() {
-        "agent" => {
-            let persona = need(n.persona, "persona")?;
-            if !valid_name(&persona) {
-                return Err(e(
-                    "persona",
-                    format!("`{persona}` must be 1 to 64 of [a-z0-9-], not starting with `-`"),
-                ));
-            }
-            if n.prompt.is_none() && reads.is_empty() {
-                return Err(e("prompt", "an agent node needs a prompt or reads".into()));
-            }
-            NodeKind::Agent {
-                persona,
-                prompt: n.prompt,
-            }
-        }
-        "tool" => {
-            let tool = need(n.tool, "tool")?;
-            if !valid_tool_name(&tool) {
-                return Err(e("tool", format!("`{tool}` is not a valid tool name")));
-            }
-            NodeKind::Tool { tool }
-        }
-        "human" => {
-            let ask = match need(n.ask, "ask")?.as_str() {
-                "approval" => Ask::Approval,
-                "question" => Ask::Question,
-                other => {
-                    return Err(e(
-                        "ask",
-                        format!("`{other}` must be `approval` or `question`"),
-                    ));
-                }
-            };
-            let w = n
-                .writes
-                .as_ref()
-                .ok_or_else(|| e("writes", "a human node needs `writes`".into()))?;
-            if ask == Ask::Approval && state[w] != serde_json::json!({"type": "boolean"}) {
-                return Err(e(
-                    "writes",
-                    format!("an approval writes a bool; `{w}` is not"),
-                ));
-            }
-            NodeKind::Human {
-                ask,
-                prompt: n.prompt,
-            }
-        }
-        "router" => {
-            let condition =
-                parse_call(&need(n.condition, "condition")?).map_err(|m| e("condition", m))?;
-            if condition.name == "flag" {
-                let bool_key = condition
-                    .args
-                    .first()
-                    .and_then(Value::as_str)
-                    .filter(|k| state.get(*k) == Some(&serde_json::json!({"type": "boolean"})));
-                if condition.args.len() != 1 || bool_key.is_none() {
-                    return Err(e(
-                        "condition",
-                        "flag takes one bool key declared in [state]".into(),
-                    ));
-                }
-            }
-            NodeKind::Router { condition }
-        }
-        "join" => NodeKind::Join,
-        "end" => NodeKind::End,
-        _ => unreachable!("kind checked above"),
-    };
-    Ok(Node {
-        id: n.id,
-        kind,
-        reads,
-        writes: n.writes,
-    })
+    flow_check::workflow_node(n, state)
 }
