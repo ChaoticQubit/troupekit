@@ -275,26 +275,31 @@ impl Endpoint {
         if self.protocol == Protocol::Anthropic {
             headers.push(("anthropic-version".into(), anthropic::API_VERSION.into()));
         }
-        let auth = match (self.auth, key) {
-            (AuthStyle::NoKey, _) => None,
-            (_, None) => {
-                return Err(ProviderError::new(
-                    ProviderErrorKind::Auth,
-                    "this endpoint needs an API key",
-                ));
-            }
-            (AuthStyle::Bearer, Some(k)) => {
-                Some(("authorization", format!("Bearer {}", k.expose())))
-            }
-            (AuthStyle::XApiKey, Some(k)) => Some(("x-api-key", k.expose().to_owned())),
-            (AuthStyle::XGoogApiKey, Some(k)) => Some(("x-goog-api-key", k.expose().to_owned())),
-        };
-        if let Some((name, value)) = auth {
+        if self.auth != AuthStyle::NoKey && key.is_none() {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Auth,
+                "this endpoint needs an API key",
+            ));
+        }
+        if let Some((name, value)) = self.auth_header(key) {
             headers.push((name.to_owned(), value));
         }
         let body = serde_json::to_vec(&body)
             .map_err(|e| bad_request(format!("request does not serialize: {e}")))?;
         Ok(HttpRequest::post(url, headers, body))
+    }
+
+    /// Returns the header that carries `key` in this endpoint's auth style,
+    /// or `None` for a keyless endpoint or a missing key.
+    pub(crate) fn auth_header(&self, key: Option<&Secret>) -> Option<(&'static str, String)> {
+        match (self.auth, key) {
+            (AuthStyle::NoKey, _) | (_, None) => None,
+            (AuthStyle::Bearer, Some(k)) => {
+                Some(("authorization", format!("Bearer {}", k.expose())))
+            }
+            (AuthStyle::XApiKey, Some(k)) => Some(("x-api-key", k.expose().to_owned())),
+            (AuthStyle::XGoogApiKey, Some(k)) => Some(("x-goog-api-key", k.expose().to_owned())),
+        }
     }
 }
 
