@@ -4,6 +4,7 @@ use crate::built::{
 };
 use crate::error::KitError;
 use crate::graph::{KitIo, cap_failed, keep_run, owed_retry_at};
+use crate::patterns::{file, strings};
 use async_trait::async_trait;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -504,17 +505,12 @@ fn persona_names(agents: &[Agent]) -> Result<Vec<String>, KitError> {
 }
 
 fn handoff_text(name: &str, agents: &[String]) -> Result<String, KitError> {
-    let names: Vec<Toml> = agents.iter().map(|a| Toml::String(a.clone())).collect();
-    assert_eq!(names.len(), agents.len());
     let mut allow = toml::Table::new();
-    allow.insert(name.into(), Toml::Array(names));
+    allow.insert(name.into(), strings(agents));
     let mut handoff = toml::Table::new();
     handoff.insert("start".into(), Toml::String(name.into()));
     handoff.insert("allow".into(), Toml::Table(allow));
-    let mut table = toml::Table::new();
-    table.insert("name".into(), Toml::String(name.into()));
-    table.insert("handoff".into(), Toml::Table(handoff));
-    toml::to_string(&table)
+    toml::to_string(&file(name, "handoff", handoff))
         .map_err(|e| KitError::config(name, format!("handoffs do not serialize: {e}")))
 }
 
@@ -522,12 +518,8 @@ fn team_text(name: &str, mode: TeamMode, members: &[String]) -> Result<String, K
     let mut team = toml::Table::new();
     team.insert("mode".into(), Toml::String(mode.as_str().into()));
     team.insert("leader".into(), Toml::String(name.into()));
-    let names = members.iter().map(|m| Toml::String(m.clone())).collect();
-    team.insert("members".into(), Toml::Array(names));
-    let mut table = toml::Table::new();
-    table.insert("name".into(), Toml::String(name.into()));
-    table.insert("team".into(), Toml::Table(team));
-    toml::to_string(&table)
+    team.insert("members".into(), strings(members));
+    toml::to_string(&file(name, "team", team))
         .map_err(|e| KitError::config(name, format!("team does not serialize: {e}")))
 }
 
