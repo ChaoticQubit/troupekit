@@ -547,4 +547,41 @@ mod tests {
             Err(ContextError::Invalid(_))
         ));
     }
+
+    #[tokio::test]
+    async fn retrieve_reports_the_first_failing_check() {
+        let env = Env::new();
+        let good = RetrievalConfig::default();
+        let bad = RetrievalConfig {
+            top_k: 0,
+            ..good.clone()
+        };
+        let none = Filter::default();
+        let sets_scope = Filter(BTreeMap::from([(
+            META_SCOPE.to_string(),
+            "goal:9".to_string(),
+        )]));
+        let scope_message = "need at least one non-empty scope";
+        let cases: [(&str, &[&str], &Filter, &RetrievalConfig, &str); 6] = [
+            (" ", &[], &sets_scope, &bad, "need 0 < top_k <= candidates"),
+            (" ", &[], &sets_scope, &good, "query must not be empty"),
+            ("q", &[], &sets_scope, &good, scope_message),
+            ("q", &["goal:1", " "], &sets_scope, &good, scope_message),
+            ("q", &[""], &none, &good, scope_message),
+            (
+                "q",
+                &["goal:1"],
+                &sets_scope,
+                &good,
+                "base filter must not set the scope key",
+            ),
+        ];
+        for (query, scopes, base, cfg, expected) in cases {
+            let result = env.run(query, scopes, base, cfg).await;
+            assert!(
+                matches!(&result, Err(ContextError::Invalid(m)) if m == expected),
+                "{query:?} {scopes:?} {expected}"
+            );
+        }
+    }
 }

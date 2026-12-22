@@ -452,3 +452,33 @@ async fn a_request_that_never_left_bills_nothing() {
         assert_eq!(billed_for_transport_failure(kind).await, (0, 0), "{kind:?}");
     }
 }
+
+#[tokio::test]
+async fn embedding_auth_header_follows_the_vendor_auth_style() {
+    let cases = [
+        ("bearer", Some(("authorization", "Bearer test-key"))),
+        ("x-api-key", Some(("x-api-key", "test-key"))),
+        ("x-goog-api-key", Some(("x-goog-api-key", "test-key"))),
+        ("none", None),
+    ];
+    for (auth, expected) in cases {
+        let catalog = SMALL.replace("auth = \"bearer\"", &format!("auth = \"{auth}\""));
+        let transport = Arc::new(ScriptedTransport::new(vec![openai_reply(&[(
+            0,
+            vec![1.0, 0.0],
+        )])]));
+        let e = Catalog::load(&catalog)
+            .unwrap()
+            .embedder_with("v/e", key("test-key"), transport.clone())
+            .unwrap();
+        e.embed(&texts(1)).await.unwrap();
+        for name in ["authorization", "x-api-key", "x-goog-api-key"] {
+            let want = expected.filter(|(n, _)| *n == name).map(|(_, v)| v);
+            assert_eq!(
+                header(&transport, 0, name).as_deref(),
+                want,
+                "{auth} {name}"
+            );
+        }
+    }
+}

@@ -216,3 +216,155 @@ mod tests {
         assert_eq!(default_key_env("lm-studio"), "LM_STUDIO_API_KEY");
     }
 }
+
+#[cfg(test)]
+mod prelude_tests {
+    use super::*;
+    use troupekit_providers::request::CompletionRequest;
+    use troupekit_providers::transport::{Scripted, ScriptedTransport};
+
+    const SET_ENV: &str = "CARGO_PKG_NAME";
+    const UNSET_ENV: &str = "TROUPEKIT_KIT_TEST_NEVER_SET";
+
+    fn choice<'a>(
+        selector: &'a str,
+        catalog: &'a Catalog,
+        api_key: Option<&str>,
+        api_key_env: Option<&'a str>,
+        transport: Option<Arc<dyn Transport>>,
+    ) -> ModelChoice<'a> {
+        ModelChoice {
+            agent: "a",
+            selector,
+            catalog,
+            client: None,
+            price: None,
+            api_key: api_key.map(|k| Secret::new(k.to_string()).unwrap()),
+            api_key_env,
+            transport,
+        }
+    }
+
+    fn refusing() -> Arc<ScriptedTransport> {
+        Arc::new(ScriptedTransport::new(vec![Scripted::body(401, "no")]))
+    }
+
+    fn bearer_of_env() -> String {
+        format!("Bearer {}", std::env::var(SET_ENV).unwrap())
+    }
+
+    async fn chat_authorization(api_key: Option<&str>) -> Option<String> {
+        let transport = refusing();
+        let handle = resolve(choice(
+            "openai/gpt-6-luna",
+            builtin_catalog(),
+            api_key,
+            Some(SET_ENV),
+            Some(transport.clone()),
+        ))
+        .unwrap();
+        let request = CompletionRequest::user("hi", 10);
+        assert!(handle.model.complete(&request).await.is_err());
+        transport.sent()[0]
+            .header("authorization")
+            .map(str::to_string)
+    }
+
+    #[tokio::test]
+    async fn chat_takes_the_explicit_key_before_the_env_var() {
+        assert_eq!(
+            chat_authorization(Some("fake-key")).await.as_deref(),
+            Some("Bearer fake-key")
+        );
+        assert_eq!(chat_authorization(None).await, Some(bearer_of_env()));
+    }
+
+    #[cfg(not(feature = "reqwest"))]
+    #[test]
+    fn a_missing_key_wins_over_a_missing_transport() {
+        let chat = resolve(choice(
+            "openai/gpt-6-luna",
+            builtin_catalog(),
+            None,
+            Some(UNSET_ENV),
+            None,
+        ));
+        assert!(matches!(chat, Err(KitError::MissingKey { .. })));
+        #[cfg(feature = "knowledge")]
+        {
+            let embedder = default_embedder(choice(
+                "openai/gpt-6-luna",
+                builtin_catalog(),
+                None,
+                Some(UNSET_ENV),
+                None,
+            ));
+            assert!(matches!(embedder, Err(KitError::MissingKey { .. })));
+        }
+    }
+
+    #[cfg(feature = "knowledge")]
+    fn embedding_catalog(auth: &str) -> Catalog {
+        Catalog::load(&format!(
+            "[[vendor]]\nid = \"kv\"\nname = \"KV\"\nprotocol = \"openai_compatible\"\nbase_url = \"https://kv.test/v1\"\nauth = \"{auth}\"\n\n[[embedding]]\nvendor = \"kv\"\nid = \"e\"\ndims = 2\nmax_batch = 2\ninput_usd_micros_per_mtok = 0\nprice_verified = false\n"
+        ))
+        .unwrap()
+    }
+
+    #[cfg(feature = "knowledge")]
+    async fn embed_authorization(auth: &str, api_key: Option<&str>, env: &str) -> Option<String> {
+        let catalog = embedding_catalog(auth);
+        let transport = refusing();
+        let embedder = default_embedder(choice(
+            "kv/chat",
+            &catalog,
+            api_key,
+            Some(env),
+            Some(transport.clone()),
+        ))
+        .unwrap();
+        assert!(embedder.embed(&["hi".to_string()]).await.is_err());
+        transport.sent()[0]
+            .header("authorization")
+            .map(str::to_string)
+    }
+
+    #[cfg(feature = "knowledge")]
+    #[tokio::test]
+    async fn embedder_takes_the_explicit_key_before_the_env_var() {
+        assert_eq!(
+            embed_authorization("bearer", Some("fake-key"), SET_ENV)
+                .await
+                .as_deref(),
+            Some("Bearer fake-key")
+        );
+        assert_eq!(
+            embed_authorization("bearer", None, SET_ENV).await,
+            Some(bearer_of_env())
+        );
+    }
+
+    #[cfg(feature = "knowledge")]
+    #[tokio::test]
+    async fn a_keyless_embedder_vendor_sends_no_key() {
+        assert_eq!(
+            embed_authorization("none", Some("fake-key"), UNSET_ENV).await,
+            None
+        );
+        assert_eq!(embed_authorization("none", None, UNSET_ENV).await, None);
+    }
+
+    #[cfg(feature = "knowledge")]
+    #[test]
+    fn an_embedder_without_a_key_names_the_env_var() {
+        let catalog = embedding_catalog("bearer");
+        for (env, named) in [(Some(UNSET_ENV), UNSET_ENV), (None, "KV_API_KEY")] {
+            let result = default_embedder(choice("kv/chat", &catalog, None, env, None));
+            assert!(
+                matches!(result, Err(KitError::MissingKey { ref vendor, ref env })
+                    if vendor == "kv" && env == named),
+                "{named}"
+            );
+        }
+    }
+}

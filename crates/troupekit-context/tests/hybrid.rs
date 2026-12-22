@@ -354,3 +354,45 @@ async fn hybrid_search_emits_knowledge_span_without_query_text() {
         assert_eq!(leaked, keep, "query text appears only with content on");
     }
 }
+
+#[tokio::test]
+async fn hybrid_search_reports_the_first_failing_check() {
+    let k = kit().await;
+    let cfg = HybridConfig::default();
+    let short = cfg.clone().with_max_query_chars(3);
+    let tight = cfg.clone().with_max_filter_pairs(1);
+    let sets_scope = Filter(BTreeMap::from([("scope".to_string(), "other".to_string())]));
+    let scope_message = "need at least one non-empty scope";
+    let key_message = "base filter must not set the scope key";
+    let cases: [(&str, &[&str], &Filter, &HybridConfig, &str); 7] = [
+        (" ", &[], &sets_scope, &cfg, "query must not be empty"),
+        (
+            "refund",
+            &[],
+            &sets_scope,
+            &short,
+            "query is above max_query_chars 3",
+        ),
+        ("refund", &[], &sets_scope, &cfg, scope_message),
+        ("refund", &["docs", " "], &sets_scope, &cfg, scope_message),
+        ("refund", &[""], &tenant("a"), &tight, scope_message),
+        ("refund", &["docs"], &sets_scope, &cfg, key_message),
+        ("refund", &["docs"], &sets_scope, &tight, key_message),
+    ];
+    for (query, scopes, base, cfg, expected) in cases {
+        let result = hybrid_search(
+            &k.vectors,
+            &k.vectors,
+            &k.embedder,
+            query,
+            scopes,
+            base,
+            cfg,
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(ContextError::Invalid(m)) if m == expected),
+            "{query:?} {scopes:?} {expected}"
+        );
+    }
+}
