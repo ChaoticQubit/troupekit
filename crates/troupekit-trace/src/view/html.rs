@@ -94,6 +94,8 @@ fn push_node(out: &mut String, node: &Node) {
     push_str(out, node.category().as_str());
     push_key(out, "n", false);
     push_str(out, node.name());
+    push_key(out, "lv", false);
+    push_str(out, node.level().as_str());
     push_key(out, "s", false);
     push_u64(out, node.start_us());
     push_key(out, "e", false);

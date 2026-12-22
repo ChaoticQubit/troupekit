@@ -2,9 +2,10 @@ use crate::support::lock;
 use std::io::Cursor;
 use std::sync::Arc;
 use troupekit_trace::view::{
-    FieldValue, NodeKind, SpanTree, TermOptions, ViewLimits, read_jsonl, render_terminal,
+    FieldValue, NodeKind, SpanTree, TermOptions, ViewLimits, read_jsonl, render_html,
+    render_terminal,
 };
-use troupekit_trace::{MemorySink, Trace, TraceSet, Tracer, content, trace, trace_span};
+use troupekit_trace::{Level, MemorySink, Trace, TraceSet, Tracer, content, trace, trace_span};
 
 fn read(text: &str, limits: ViewLimits) -> SpanTree {
     read_jsonl(Cursor::new(text.as_bytes()), limits).unwrap()
@@ -351,4 +352,94 @@ fn timeline_labels_are_measured_in_columns() {
         rows[0].find('|').unwrap(),
         "\u{51e6}\u{7406}".len() + 20 + 1
     );
+}
+
+const PRE_LEVELS: &str = include_str!("data/pre_levels.jsonl");
+
+fn level_of(tree: &SpanTree, name: &str) -> Level {
+    let node = tree.nodes().iter().find(|n| n.name() == name);
+    node.unwrap_or_else(|| panic!("no node {name}")).level()
+}
+
+#[test]
+fn a_file_from_before_levels_reads_as_info_or_error() {
+    assert!(!PRE_LEVELS.contains("\"level\""));
+    let tree = read(PRE_LEVELS, ViewLimits::default());
+    assert_eq!(tree.bad_lines(), 0);
+    assert_eq!(tree.nodes().len(), 3);
+    assert_eq!(level_of(&tree, "agent.run"), Level::Info);
+    assert_eq!(level_of(&tree, "law.check"), Level::Info);
+    assert_eq!(level_of(&tree, "model.call"), Level::Error);
+    let out = render_terminal(&tree, &plain(60));
+    assert!(out.contains("\nagent.run [agents] ok "), "{out}");
+    assert!(out.contains("\n  ERROR model.call [models] err "), "{out}");
+}
+
+fn leveled() -> String {
+    let start = |span: u64, name: &str, level: &str| {
+        format!(
+            "{{\"v\":1,\"t\":\"start\",\"trace\":\"00000000000000ab\",\"span\":{span},\"parent\":0,\"cat\":\"tools\",\"name\":\"{name}\",\"level\":{level},\"ts_us\":{span}}}\n"
+        )
+    };
+    let end = |span: u64, ok: bool, level: &str| {
+        format!(
+            "{{\"v\":1,\"t\":\"end\",\"trace\":\"00000000000000ab\",\"span\":{span},\"ts_us\":9,\"dur_us\":1,\"ok\":{ok},\"level\":{level}}}\n"
+        )
+    };
+    [
+        start(1, "warned", "\"warn\""),
+        end(1, true, "\"warn\""),
+        start(2, "failed", "\"info\""),
+        end(2, false, "\"info\""),
+        start(3, "later", "\"fatal\""),
+        start(4, "number", "7"),
+        start(5, "quiet", "\"debug\""),
+        end(5, true, "\"loud\""),
+        start(6, "waiting", "\"warn\""),
+    ]
+    .concat()
+}
+
+#[test]
+fn levels_are_read_and_unknown_ones_are_not_bad_lines() {
+    let tree = read(&leveled(), ViewLimits::default());
+    assert_eq!(tree.bad_lines(), 0);
+    for (name, level) in [
+        ("warned", Level::Warn),
+        ("failed", Level::Error),
+        ("later", Level::Info),
+        ("number", Level::Info),
+        ("quiet", Level::Debug),
+        ("waiting", Level::Warn),
+    ] {
+        assert_eq!(level_of(&tree, name), level, "{name}");
+    }
+}
+
+#[test]
+fn warnings_and_errors_stand_out_without_color() {
+    let tree = read(&leveled(), ViewLimits::default());
+    let out = render_terminal(&tree, &plain(40));
+    assert!(out.contains("\nWARN warned [tools] ok "), "{out}");
+    assert!(out.contains("\nERROR failed [tools] err "), "{out}");
+    assert!(out.contains("\nquiet [tools] ok "), "{out}");
+    let bar = |name: &str| {
+        let row = out
+            .lines()
+            .find(|l| l.starts_with(name) && l.ends_with('|'));
+        row.unwrap().split('|').nth(1).unwrap().trim().to_owned()
+    };
+    assert!(bar("warned").chars().all(|c| c == '!'), "{out}");
+    assert!(bar("failed").chars().all(|c| c == 'x'), "{out}");
+    assert!(bar("quiet").chars().all(|c| c == '#'), "{out}");
+}
+
+#[test]
+fn html_carries_and_marks_levels() {
+    let page = render_html(&read(&leveled(), ViewLimits::default()));
+    assert!(page.contains("\"n\":\"warned\",\"lv\":\"warn\""), "data");
+    assert!(page.contains("\"n\":\"failed\",\"lv\":\"error\""), "data");
+    assert!(page.contains("function tag(node) {"));
+    assert!(page.contains("el(\"div\", \"bar\", tag(node) + node.n)"));
+    assert!(page.contains("[\"level\", node.lv]"));
 }

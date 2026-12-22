@@ -1,5 +1,6 @@
 use super::parse::Json;
 use crate::category::Trace;
+use crate::level::Level;
 use crate::value::cut_to;
 use std::collections::HashMap;
 
@@ -51,6 +52,7 @@ pub enum NodeKind {
 pub struct Node {
     kind: NodeKind,
     category: Trace,
+    level: Level,
     name: String,
     span: u64,
     parent: u64,
@@ -72,6 +74,14 @@ impl Node {
     /// Returns the category.
     pub fn category(&self) -> Trace {
         self.category
+    }
+
+    /// Returns the level.
+    ///
+    /// A span that ended without success is [`Level::Error`]. A record with
+    /// no level, or with one this release does not know, is [`Level::Info`].
+    pub fn level(&self) -> Level {
+        self.level
     }
 
     /// Returns the span or event name.
@@ -316,6 +326,7 @@ impl SpanTree {
         self.nodes.push(Node {
             kind,
             category,
+            level: rec.level().unwrap_or_default(),
             name,
             span,
             parent,
@@ -364,6 +375,11 @@ impl SpanTree {
         node.end_us = Some(end_us);
         node.dur_us = Some(dur_us);
         node.ok = Some(ok);
+        node.level = if ok {
+            rec.level().unwrap_or(node.level)
+        } else {
+            Level::Error
+        };
         node.err = err;
         node.fields.extend(fields);
         self.widen(end_us);
@@ -428,6 +444,10 @@ impl Record<'_> {
             Some(Json::UInt(n)) => Ok(*n),
             _ => Err(()),
         }
+    }
+
+    fn level(&self) -> Option<Level> {
+        self.str("level").ok()?.parse().ok()
     }
 
     fn bool(&self, key: &str) -> Result<bool, ()> {

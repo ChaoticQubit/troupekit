@@ -1,5 +1,6 @@
 use super::tree::{FieldValue, Node, NodeKind, SpanTree};
 use crate::category::TraceSet;
+use crate::level::Level;
 use std::fmt::Write;
 
 const LABEL_CHARS: usize = 24;
@@ -64,6 +65,8 @@ impl TermOptions {
 /// Renders a span tree as text: a header line, a `partial` line when the
 /// writer or the reader stopped early, the tree with category, status,
 /// duration and fields, a blank line, then one timeline row per span.
+/// A warning row starts with `WARN` and draws its bar with `!`; an error
+/// row starts with `ERROR` and draws its bar with `x`.
 /// A file with several sessions gets a combined header. Control
 /// characters in traced text print as `\xNN`.
 pub fn render_terminal(tree: &SpanTree, options: &TermOptions) -> String {
@@ -142,6 +145,10 @@ fn visible_rows(tree: &SpanTree, only: TraceSet) -> Vec<(usize, usize)> {
 
 fn tree_row(node: &Node, depth: usize, color: bool) -> String {
     let mut row = indent(depth);
+    if let Some((tag, code, _)) = alert(node.level()) {
+        paint(&mut row, tag, code, color);
+        row.push(' ');
+    }
     let _ = write!(row, "{} [{}] ", escape(node.name()), node.category());
     let (word, code) = status(node);
     paint(&mut row, word, code, color);
@@ -180,12 +187,11 @@ fn timeline_row(tree: &SpanTree, node: &Node, depth: usize, options: &TermOption
     assert!(columns <= LABEL_CHARS);
     let pad = " ".repeat(LABEL_CHARS - columns);
     let mut row = format!("{label}{pad} |{}", " ".repeat(begin));
-    paint(
-        &mut row,
-        &"#".repeat(end - begin),
-        status(node).1,
-        options.color,
-    );
+    let (mark, code) = match alert(node.level()) {
+        Some((_, code, mark)) => (mark, code),
+        None => ("#", status(node).1),
+    };
+    paint(&mut row, &mark.repeat(end - begin), code, options.color);
     let _ = write!(row, "{}|", " ".repeat(bar_chars - end));
     row
 }
@@ -211,6 +217,15 @@ fn char_width(ch: char) -> usize {
         | 0x1F900..=0x1F9FF
         | 0x20000..=0x3FFFD => 2,
         _ => 1,
+    }
+}
+
+/// Returns the tag, color and bar mark of a level that must stand out.
+fn alert(level: Level) -> Option<(&'static str, &'static str, &'static str)> {
+    match level {
+        Level::Warn => Some(("WARN", YELLOW, "!")),
+        Level::Error => Some(("ERROR", RED, "x")),
+        Level::Debug | Level::Info => None,
     }
 }
 
