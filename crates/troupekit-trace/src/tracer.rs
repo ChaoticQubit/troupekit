@@ -1,8 +1,9 @@
 use crate::category::{Trace, TraceSet};
 use crate::error::TraceError;
 use crate::level::Level;
-use crate::record;
-use crate::redact;
+use crate::log::{self, LogLevel};
+use crate::record::{self, Pass};
+use crate::redact::{self, Clean, Policy};
 use crate::sink::TraceSink;
 use crate::switch;
 use crate::value::{Value, cut_to};
@@ -10,7 +11,7 @@ use std::cell::{Cell, RefCell};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -25,7 +26,9 @@ thread_local! {
 pub(crate) struct Shared {
     pub(crate) trace_id: u64,
     pub(crate) name: String,
-    pub(crate) sink: Arc<dyn TraceSink>,
+    sink: Option<Arc<dyn TraceSink>>,
+    pub(crate) started_us: u64,
+    logged: AtomicBool,
     next_span: AtomicU64,
     pub(crate) dropped: AtomicU64,
     pub(crate) truncated: AtomicU64,
@@ -43,8 +46,13 @@ impl Shared {
 impl Drop for Shared {
     fn drop(&mut self) {
         let line = record::footer(self);
-        write_line(&*self.sink, &line);
-        flush_sink(&*self.sink);
+        if let Some(sink) = &self.sink {
+            write_line(&**sink, &line);
+            flush_sink(&**sink);
+        }
+        if self.logged.load(Ordering::Relaxed) {
+            log::write(&line);
+        }
     }
 }
 
@@ -54,6 +62,8 @@ pub(crate) struct Inner {
     pub(crate) content: bool,
     content_set: bool,
     pub(crate) scrub: Vec<String>,
+    sink: Option<Arc<dyn TraceSink>>,
+    log_min: Option<Level>,
 }
 
 impl Inner {
@@ -62,6 +72,8 @@ impl Inner {
         categories: TraceSet,
         content: Option<bool>,
         scrub: Vec<String>,
+        sink: Option<Arc<dyn TraceSink>>,
+        log_min: Option<Level>,
     ) -> Inner {
         switch::acquire(categories);
         let content_set = content.is_some();
@@ -71,6 +83,8 @@ impl Inner {
             content: content.unwrap_or(false),
             content_set,
             scrub,
+            sink,
+            log_min,
         }
     }
 }
@@ -81,7 +95,8 @@ impl Drop for Inner {
     }
 }
 
-/// A live trace: categories, content flag, scrubbed secrets and one sink.
+/// A live trace: categories, content flag, scrubbed secrets, and a sink,
+/// the process-wide log, or both.
 ///
 /// Built with [`Tracer::builder`]. While any clone is alive its categories
 /// are switched on, but points record only inside [`Tracer::enter`] or
@@ -128,6 +143,7 @@ pub struct TracerBuilder {
     categories: TraceSet,
     content: Option<bool>,
     sink: Option<Arc<dyn TraceSink>>,
+    log: Option<LogLevel>,
     scrub: Vec<String>,
     name: String,
 }
@@ -135,13 +151,15 @@ pub struct TracerBuilder {
 impl Tracer {
     /// Starts a tracer with the default settings and a fresh trace id.
     ///
-    /// [`TracerBuilder::sink`] must be set before [`TracerBuilder::build`].
+    /// [`TracerBuilder::sink`] or [`TracerBuilder::log`] must be set before
+    /// [`TracerBuilder::build`].
     pub fn builder() -> TracerBuilder {
         TracerBuilder {
             trace_id: new_trace_id(),
             categories: TraceSet::all(),
             content: None,
             sink: None,
+            log: None,
             scrub: Vec::new(),
             name: "trace".to_owned(),
         }
@@ -196,9 +214,40 @@ impl TracerBuilder {
         self
     }
 
-    /// Sets the sink that receives every record line. Required.
+    /// Sets the sink that receives every record line. Required unless
+    /// [`TracerBuilder::log`] is called.
     pub fn sink(mut self, sink: Arc<dyn TraceSink>) -> TracerBuilder {
         self.sink = Some(sink);
+        self
+    }
+
+    /// Feeds the process-wide log with the records at `level` or above,
+    /// alone or besides the sink. [`LogLevel::Off`] feeds it nothing.
+    ///
+    /// The log is one per process, shared by every tracer: JSON lines in
+    /// `./logs`, or the folder in `TROUPEKIT_LOG_DIR`, opened on the first
+    /// record. A file holds at most 16 MiB and the oldest files are deleted
+    /// to keep the log's own files near 128 MiB. It always withholds
+    /// content, also with [`TracerBuilder::content`], and removes the
+    /// secrets of [`TracerBuilder::scrub`]. Warnings and errors also go to
+    /// stderr, one line each. A log that cannot be written is reported once
+    /// on stderr and never fails the caller.
+    ///
+    /// A tracer with no sink that is entered inside another keeps the outer
+    /// trace; one with a sink entered inside a log-only tracer still writes
+    /// its records to that sink, under the outer trace id.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_trace::{LogLevel, Tracer};
+    ///
+    /// let tracer = Tracer::builder().log(LogLevel::Off).build()?;
+    /// assert!(tracer.categories().iter().next().is_none());
+    /// # Ok::<(), troupekit_trace::TraceError>(())
+    /// ```
+    pub fn log(mut self, level: LogLevel) -> TracerBuilder {
+        self.log = Some(level);
         self
     }
 
@@ -225,16 +274,26 @@ impl TracerBuilder {
         self.trace_id
     }
 
-    /// Builds the tracer and writes the header record to its sink.
+    /// Builds the tracer and writes the header record to its sink. The log
+    /// gets the header with the first record it keeps.
     ///
     /// # Errors
     ///
-    /// Returns [`TraceError::MissingSink`] when no sink was set,
+    /// Returns [`TraceError::MissingSink`] when neither a sink nor a log was
+    /// set,
     /// [`TraceError::TooManySecrets`] for more than 1024 secrets, and
     /// [`TraceError::InsideSink`] when called from a sink write or flush,
     /// where the header could not be written.
     pub fn build(self) -> Result<Tracer, TraceError> {
-        let sink = self.sink.ok_or(TraceError::MissingSink)?;
+        if self.sink.is_none() && self.log.is_none() {
+            return Err(TraceError::MissingSink);
+        }
+        let log_min = self.log.and_then(LogLevel::min);
+        let categories = if self.sink.is_none() && log_min.is_none() {
+            TraceSet::none()
+        } else {
+            self.categories
+        };
         if self.scrub.len() > SECRETS_MAX {
             return Err(TraceError::TooManySecrets(self.scrub.len()));
         }
@@ -247,18 +306,28 @@ impl TracerBuilder {
         let shared = Arc::new(Shared {
             trace_id: self.trace_id,
             name,
-            sink,
+            sink: self.sink.clone(),
+            started_us: record::now_us(),
+            logged: AtomicBool::new(false),
             next_span: AtomicU64::new(1),
             dropped: AtomicU64::new(0),
             truncated: AtomicU64::new(0),
         });
         let inner = Arc::new(Inner::new(
             shared,
-            self.categories,
+            categories,
             self.content,
             self.scrub,
+            self.sink,
+            log_min,
         ));
-        write_line(&*inner.shared.sink, &record::header(&inner));
+        if let Some(sink) = &inner.sink {
+            let pass = Pass {
+                content: inner.content,
+                count: true,
+            };
+            write_line(&**sink, &record::header(&inner, pass));
+        }
         Ok(Tracer { inner })
     }
 }
@@ -299,6 +368,8 @@ impl Ctx {
             self.inner.categories.union(categories),
             Some(content.unwrap_or(self.inner.content)),
             self.inner.scrub.clone(),
+            self.inner.sink.clone(),
+            self.inner.log_min,
         );
         Ctx {
             inner: Arc::new(inner),
@@ -319,6 +390,8 @@ impl Ctx {
             self.inner.categories.union(other.categories),
             Some(content),
             scrub,
+            self.inner.sink.clone().or_else(|| other.sink.clone()),
+            self.inner.log_min.into_iter().chain(other.log_min).min(),
         );
         Ctx {
             inner: Arc::new(inner),
@@ -359,12 +432,103 @@ impl Ctx {
         id
     }
 
-    pub(crate) fn emit(&self, line: &str) {
-        write_line(&*self.inner.shared.sink, line);
+    /// Whether the log keeps a record of `level` from this scope.
+    pub(crate) fn logs(&self, level: Level) -> bool {
+        self.inner.log_min.is_some_and(|min| level >= min)
+    }
+
+    /// Whether this scope feeds the log at any level.
+    pub(crate) fn has_log(&self) -> bool {
+        self.inner.log_min.is_some()
+    }
+
+    /// Writes one record of `level` to the sink, the log, or both. `build`
+    /// runs a second time only when the sink keeps content, so the log gets
+    /// a record without it.
+    pub(crate) fn emit<F: Clone>(
+        &self,
+        level: Level,
+        fields: F,
+        build: impl Fn(Pass, F) -> String,
+    ) {
+        let logs = self.logs(level);
+        let Some(sink) = &self.inner.sink else {
+            if logs {
+                let pass = Pass {
+                    content: false,
+                    count: true,
+                };
+                self.log_line(&build(pass, fields));
+            }
+            return;
+        };
+        let pass = Pass {
+            content: self.inner.content,
+            count: true,
+        };
+        if !logs {
+            write_line(&**sink, &build(pass, fields));
+        } else if !pass.content {
+            let line = build(pass, fields);
+            write_line(&**sink, &line);
+            self.log_line(&line);
+        } else {
+            write_line(&**sink, &build(pass, fields.clone()));
+            let pass = Pass {
+                content: false,
+                count: false,
+            };
+            self.log_line(&build(pass, fields));
+        }
+    }
+
+    /// Writes `line` to the log, after this trace's header the first time.
+    pub(crate) fn log_line(&self, line: &str) {
+        if !self.inner.shared.logged.swap(true, Ordering::Relaxed) {
+            let pass = Pass {
+                content: false,
+                count: false,
+            };
+            log::write(&record::header(&self.inner, pass));
+        }
+        log::write(line);
+    }
+
+    /// Shows a kept warning or error on stderr. The reason is `err`, or else
+    /// a plain `reason` or `error` field.
+    pub(crate) fn alert<'a>(
+        &self,
+        level: Level,
+        name: &str,
+        err: Option<&str>,
+        fields: impl Iterator<Item = (&'a str, &'a Value)> + Clone,
+    ) {
+        if level < Level::Warn || !self.logs(level) {
+            return;
+        }
+        let policy = Policy {
+            secrets: &self.inner.scrub,
+            content: false,
+        };
+        let plain = |key: &str| {
+            let (_, value) = fields.clone().find(|(name, _)| *name == key)?;
+            match redact::value(key, value.clone(), &policy).0 {
+                Clean::Str(text) => Some(text),
+                _ => None,
+            }
+        };
+        let reason = match err {
+            Some(err) => Some(redact::scrub_cut(err, &self.inner.scrub).0),
+            None => plain("reason").or_else(|| plain("error")),
+        };
+        let name = redact::scrub(name, &self.inner.scrub);
+        log::alert(level, &name, reason.as_deref());
     }
 
     pub(crate) fn flush(&self) {
-        flush_sink(&*self.inner.shared.sink);
+        if let Some(sink) = &self.inner.sink {
+            flush_sink(&**sink);
+        }
     }
 }
 
@@ -402,8 +566,10 @@ pub fn point(cat: Trace, name: &'static str, fields: Vec<(&'static str, Value)>)
 #[doc(hidden)]
 pub fn point_at(cat: Trace, level: Level, name: &'static str, fields: Vec<(&'static str, Value)>) {
     let Some(ctx) = current() else { return };
-    let line = record::event(&ctx, cat, level, name, fields);
-    ctx.emit(&line);
+    ctx.alert(level, name, None, fields.iter().map(|(k, v)| (*k, v)));
+    ctx.emit(level, fields, |pass, fields| {
+        record::event(&ctx, pass, cat, level, name, fields)
+    });
 }
 
 fn write_line(sink: &dyn TraceSink, line: &str) {

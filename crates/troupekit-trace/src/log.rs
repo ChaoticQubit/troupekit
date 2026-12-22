@@ -1,0 +1,522 @@
+use crate::error::TraceError;
+use crate::level::Level;
+use crate::sink::{create_private_dirs, locked};
+use crate::view::escape;
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Mutex, Once, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
+const DIR_BYTES_MAX: u64 = 128 * 1024 * 1024;
+const NAME_TRIES_MAX: u32 = 16;
+const REASON_BYTES_MAX: usize = 512;
+const PREFIX: &str = "troupekit-";
+const SUFFIX: &str = ".jsonl";
+const STAMP_SHAPE: &[u8] = b"00000000T000000.000000Z";
+const FIRST_LINE: &str =
+    "{\"v\":1,\"t\":\"header\",\"trace\":\"0000000000000000\",\"name\":\"troupekit-log\",";
+
+/// The least severe [`Level`] the process-wide log keeps, or nothing.
+///
+/// Given to [`TracerBuilder::log`](crate::TracerBuilder::log). The default
+/// is [`LogLevel::Info`]. [`FromStr`] reads `off`, `error`, `warn`, `info`
+/// or `debug`, ignoring case and surrounding spaces.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_trace::LogLevel;
+///
+/// assert_eq!("warn".parse::<LogLevel>()?, LogLevel::Warn);
+/// assert_eq!(LogLevel::default(), LogLevel::Info);
+/// # Ok::<(), troupekit_trace::TraceError>(())
+/// ```
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LogLevel {
+    /// Nothing is logged.
+    Off,
+    /// Only failures.
+    Error,
+    /// Failures and warnings.
+    Warn,
+    /// Everything but debugging detail.
+    #[default]
+    Info,
+    /// Everything.
+    Debug,
+}
+
+impl LogLevel {
+    /// Reads `TROUPEKIT_LOG`.
+    ///
+    /// Returns `None` when it is unset or empty, and also when it holds any
+    /// other word than the five levels, so the caller's default applies.
+    /// The first such wrong value of the process writes one warning to
+    /// stderr.
+    pub fn from_env() -> Option<LogLevel> {
+        static WARNED: Once = Once::new();
+        let value = std::env::var_os("TROUPEKIT_LOG").filter(|value| !value.is_empty())?;
+        let text = value.to_string_lossy();
+        let level = text.parse().ok();
+        if level.is_none() {
+            WARNED.call_once(|| {
+                say(&format!(
+                    "troupekit: TROUPEKIT_LOG is `{}`, not off, error, warn, info or debug; \
+                     using the default",
+                    escape(&text)
+                ));
+            });
+        }
+        level
+    }
+
+    pub(crate) fn min(self) -> Option<Level> {
+        match self {
+            LogLevel::Off => None,
+            LogLevel::Error => Some(Level::Error),
+            LogLevel::Warn => Some(Level::Warn),
+            LogLevel::Info => Some(Level::Info),
+            LogLevel::Debug => Some(Level::Debug),
+        }
+    }
+}
+
+impl FromStr for LogLevel {
+    type Err = TraceError;
+
+    fn from_str(text: &str) -> Result<LogLevel, TraceError> {
+        let word = text.trim();
+        if word.eq_ignore_ascii_case("off") {
+            return Ok(LogLevel::Off);
+        }
+        Ok(match word.to_ascii_lowercase().parse::<Level>()? {
+            Level::Debug => LogLevel::Debug,
+            Level::Info => LogLevel::Info,
+            Level::Warn => LogLevel::Warn,
+            Level::Error => LogLevel::Error,
+        })
+    }
+}
+
+/// Appends one record line to the process-wide log. The folder is chosen and
+/// the file opened on the first call.
+pub(crate) fn write(line: &str) {
+    static FILES: OnceLock<Mutex<LogFiles>> = OnceLock::new();
+    let files = FILES.get_or_init(|| {
+        let dir = std::env::var_os("TROUPEKIT_LOG_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map_or_else(|| PathBuf::from("logs"), PathBuf::from);
+        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        Mutex::new(LogFiles::new(dir, FILE_BYTES_MAX, DIR_BYTES_MAX))
+    });
+    let failure = locked(files).write(line);
+    if let Some(failure) = failure {
+        say(&failure);
+    }
+}
+
+/// Writes a warning or an error to stderr as one line.
+pub(crate) fn alert(level: Level, name: &str, reason: Option<&str>) {
+    let mut line = format!(
+        "{} {} {}",
+        rfc3339(SystemTime::now()),
+        level.as_str(),
+        escape(name)
+    );
+    if let Some(reason) = reason {
+        let kept = crate::value::cut_to(reason, REASON_BYTES_MAX);
+        line.push_str(": ");
+        line.push_str(&escape(kept));
+        if kept.len() < reason.len() {
+            line.push_str("...");
+        }
+    }
+    say(&line);
+}
+
+fn say(line: &str) {
+    let _ = io::stderr()
+        .lock()
+        .write_all(format!("{line}\n").as_bytes());
+}
+
+struct LogFiles {
+    dir: PathBuf,
+    file_max: u64,
+    dir_max: u64,
+    current: Option<(File, u64)>,
+    part: u32,
+    failed: bool,
+}
+
+impl LogFiles {
+    fn new(dir: PathBuf, file_max: u64, dir_max: u64) -> LogFiles {
+        assert!(file_max <= dir_max, "one file fits in the folder");
+        LogFiles {
+            dir,
+            file_max,
+            dir_max,
+            current: None,
+            part: 0,
+            failed: false,
+        }
+    }
+
+    /// Appends `line`. Returns the message to show when the log stops.
+    fn write(&mut self, line: &str) -> Option<String> {
+        if self.failed {
+            return None;
+        }
+        let error = self.append(line).err()?;
+        self.failed = true;
+        self.current = None;
+        Some(format!(
+            "troupekit: log file unavailable in {}: {}; only warnings and errors go to stderr",
+            escape(&self.dir.display().to_string()),
+            escape(&error.to_string())
+        ))
+    }
+
+    fn append(&mut self, line: &str) -> io::Result<()> {
+        let bytes = format!("{line}\n").into_bytes();
+        let size = bytes.len() as u64;
+        let full = self
+            .current
+            .as_ref()
+            .is_none_or(|(_, written)| written + size > self.file_max);
+        if full {
+            self.current = None;
+            self.current = Some(self.open_next()?);
+        }
+        let (file, written) = self.current.as_mut().expect("a file was just opened");
+        file.write_all(&bytes)?;
+        *written += size;
+        Ok(())
+    }
+
+    /// Makes room, then creates, locks and heads the next file.
+    fn open_next(&mut self) -> io::Result<(File, u64)> {
+        make_dir(&self.dir)?;
+        prune(&self.dir, self.dir_max - self.file_max);
+        let mut tries = 0;
+        let mut file = loop {
+            let name = file_name(SystemTime::now(), std::process::id(), self.part);
+            self.part = self.part.wrapping_add(1);
+            tries += 1;
+            match create_locked(&self.dir.join(name)) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < NAME_TRIES_MAX => {}
+                result => break result?,
+            }
+        };
+        let started_us = since_epoch(SystemTime::now()).as_micros();
+        let header = format!(
+            "{FIRST_LINE}\"started_us\":{started_us},\"categories\":[],\"content\":false,\
+             \"troupekit\":\"{}\"}}\n",
+            env!("CARGO_PKG_VERSION")
+        );
+        file.write_all(header.as_bytes())?;
+        Ok((file, header.len() as u64))
+    }
+}
+
+/// Creates `dir` when missing. Only the call that creates it adds the
+/// `.gitignore`.
+fn make_dir(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent().filter(|p| !p.as_os_str().is_empty()) {
+        create_private_dirs(parent)?;
+    }
+    #[cfg(unix)]
+    let created =
+        std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(dir);
+    #[cfg(not(unix))]
+    let created = std::fs::create_dir(dir);
+    match created {
+        Ok(()) => {
+            if let Ok(mut ignore) = create_locked(&dir.join(".gitignore")) {
+                let _ = ignore.write_all(b"*\n");
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.is_dir() => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Creates a new private file and holds it against [`remove_idle`] for as
+/// long as it stays open. A symlink at `path` is refused.
+fn create_locked(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    #[cfg(windows)]
+    std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 1);
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    let _ = file.try_lock();
+    Ok(file)
+}
+
+/// Deletes the oldest idle log files until the log's files hold at most
+/// `keep` bytes. Files the log did not make are neither counted nor touched.
+fn prune(dir: &Path, keep: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(PathBuf, Metadata)> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| entry.file_name().to_str().is_some_and(is_log_name))
+        .filter_map(|entry| {
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).ok()?;
+            meta.is_file().then_some((path, meta))
+        })
+        .collect();
+    let mut total: u64 = files.iter().map(|(_, meta)| meta.len()).sum();
+    if total <= keep {
+        return;
+    }
+    files.retain(|(path, meta)| is_own(path, meta));
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    total = files.iter().map(|(_, meta)| meta.len()).sum();
+    for (path, meta) in files {
+        if total <= keep {
+            break;
+        }
+        if remove_idle(&path, &meta) {
+            total -= meta.len();
+        }
+    }
+}
+
+/// Opens the file `meta` describes, refusing one that was swapped since.
+fn open_same(path: &Path, meta: &Metadata) -> Option<File> {
+    let file = File::open(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let now = file.metadata().ok()?;
+        if (now.dev(), now.ino()) != (meta.dev(), meta.ino()) {
+            return None;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = meta;
+    Some(file)
+}
+
+fn is_own(path: &Path, meta: &Metadata) -> bool {
+    let mut first = Vec::new();
+    open_same(path, meta).is_some_and(|file| {
+        file.take(FIRST_LINE.len() as u64)
+            .read_to_end(&mut first)
+            .is_ok()
+            && first == FIRST_LINE.as_bytes()
+    })
+}
+
+/// Removes the file unless a process still writes it. On Unix the writer's
+/// lock says so, on Windows the refused delete does. Elsewhere nothing is
+/// removed.
+fn remove_idle(path: &Path, meta: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        let Some(file) = open_same(path, meta) else {
+            return false;
+        };
+        file.try_lock().is_ok() && std::fs::remove_file(path).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        let _ = meta;
+        std::fs::remove_file(path).is_ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (path, meta);
+        false
+    }
+}
+
+fn file_name(now: SystemTime, pid: u32, part: u32) -> String {
+    let stamp: String = rfc3339(now)
+        .chars()
+        .filter(|c| !matches!(c, '-' | ':'))
+        .collect();
+    assert_eq!(stamp.len(), STAMP_SHAPE.len());
+    format!("{PREFIX}{stamp}-{pid}-{part}{SUFFIX}")
+}
+
+fn is_log_name(name: &str) -> bool {
+    let Some(rest) = name
+        .strip_prefix(PREFIX)
+        .and_then(|rest| rest.strip_suffix(SUFFIX))
+    else {
+        return false;
+    };
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let mut parts = rest.split('-');
+    let (Some(stamp), Some(pid), Some(part), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let shaped = stamp.len() == STAMP_SHAPE.len()
+        && stamp.bytes().zip(STAMP_SHAPE).all(|(b, &want)| {
+            if want == b'0' {
+                b.is_ascii_digit()
+            } else {
+                b == want
+            }
+        });
+    shaped && number(pid) && number(part)
+}
+
+fn since_epoch(now: SystemTime) -> std::time::Duration {
+    now.duration_since(UNIX_EPOCH).unwrap_or_default()
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.ffffffZ` in UTC, by the days-to-civil-date method.
+fn rfc3339(now: SystemTime) -> String {
+    let since = since_epoch(now);
+    let seconds = since.as_secs();
+    let days = seconds / 86_400 + 719_468;
+    let era = days / 146_097;
+    let day_of_era = days % 146_097;
+    let year_of_era =
+        (day_of_era - day_of_era / 1460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let shifted_month = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * shifted_month + 2) / 5 + 1;
+    let month = (shifted_month + 2) % 12 + 1;
+    let year = year_of_era + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:06}Z",
+        seconds / 3600 % 24,
+        seconds / 60 % 60,
+        seconds % 60,
+        since.subsec_micros()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn scratch(label: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("troupekit-log-unit-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn old(n: u32) -> String {
+        file_name(UNIX_EPOCH + Duration::from_secs(u64::from(n)), 1, 0)
+    }
+
+    fn plant(dir: &Path, name: &str, first: &str) {
+        std::fs::write(dir.join(name), format!("{first}{}\n", "x".repeat(400))).unwrap();
+    }
+
+    #[test]
+    fn dates_and_names() {
+        let at = |seconds| UNIX_EPOCH + Duration::new(seconds, 123_000);
+        assert_eq!(rfc3339(at(0)), "1970-01-01T00:00:00.000123Z");
+        assert_eq!(rfc3339(at(951_827_696)), "2000-02-29T12:34:56.000123Z");
+        assert_eq!(rfc3339(at(1_798_761_599)), "2026-12-31T23:59:59.000123Z");
+        let name = file_name(at(951_827_696), 42, 3);
+        assert_eq!(name, "troupekit-20000229T123456.000123Z-42-3.jsonl");
+        assert!(is_log_name(&name));
+        for other in [
+            "troupekit-notes.jsonl",
+            "troupekit-20000229T123456.000123Z-42.jsonl",
+            "troupekit-20000229T123456.000123Z-42-3-1.jsonl",
+            "troupekit-20000229X123456.000123Z-42-3.jsonl",
+            "troupekit-20000229T123456.000123Z-a-3.jsonl",
+        ] {
+            assert!(!is_log_name(other), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_full_file_rolls_and_the_folder_stays_under_its_limit() {
+        let dir = scratch("roll");
+        let mut files = LogFiles::new(dir.clone(), 1000, 3000);
+        for _ in 0..100 {
+            assert_eq!(files.write(&"y".repeat(100)), None);
+            let sizes: Vec<u64> = names(&dir)
+                .iter()
+                .map(|n| std::fs::metadata(dir.join(n)).unwrap().len())
+                .collect();
+            assert!(sizes.iter().all(|&s| s <= 1000), "{sizes:?}");
+            assert!(sizes.iter().sum::<u64>() <= 3000, "{sizes:?}");
+        }
+        assert_eq!(names(&dir).len(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_files_the_log_made_are_counted_or_deleted() {
+        let dir = scratch("foreign");
+        plant(&dir, "notes.txt", FIRST_LINE);
+        plant(&dir, "troupekit-mine.jsonl", FIRST_LINE);
+        plant(&dir, &old(1), "{\"v\":1,\"t\":\"header\",\"trace\":\"ab\",");
+        plant(&dir, &old(2), "");
+        std::fs::write(dir.join(old(3)), "").unwrap();
+        std::fs::create_dir(dir.join(old(4))).unwrap();
+        plant(&dir, &old(5), FIRST_LINE);
+        let before = names(&dir);
+        prune(&dir, 0);
+        let gone: Vec<String> = before
+            .into_iter()
+            .filter(|n| !names(&dir).contains(n))
+            .collect();
+        assert_eq!(gone, [old(5)]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_is_never_followed_or_removed() {
+        let dir = scratch("link");
+        let outside = scratch("link-outside");
+        plant(&outside, "target", FIRST_LINE);
+        std::os::unix::fs::symlink(outside.join("target"), dir.join(old(1))).unwrap();
+        prune(&dir, 0);
+        assert_eq!(names(&dir), [old(1)]);
+        assert_eq!(names(&outside), ["target"]);
+        assert!(create_locked(&dir.join(old(1))).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+        std::fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_still_open_for_writing_is_kept() {
+        let dir = scratch("live");
+        let mut live = LogFiles::new(dir.clone(), 1000, 3000);
+        assert_eq!(live.write("first"), None);
+        let held = names(&dir);
+        prune(&dir, 0);
+        assert_eq!(names(&dir), held);
+        drop(live);
+        prune(&dir, 0);
+        assert!(names(&dir).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

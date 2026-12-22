@@ -17,7 +17,7 @@ pub enum TraceError {
     TooManyNames(usize),
     /// More than 1024 secrets to scrub were given; holds the count.
     TooManySecrets(usize),
-    /// A tracer was built with no sink.
+    /// A tracer was built with neither a sink nor a log.
     MissingSink,
     /// A tracer was built from inside a sink write or flush.
     InsideSink,
@@ -40,7 +40,7 @@ impl fmt::Display for TraceError {
             TraceError::UnknownLevel(name) => write!(f, "unknown trace level `{name}`"),
             TraceError::TooManyNames(n) => write!(f, "{n} trace names, at most 64"),
             TraceError::TooManySecrets(n) => write!(f, "{n} scrubbed secrets, at most 1024"),
-            TraceError::MissingSink => f.write_str("a tracer needs a sink"),
+            TraceError::MissingSink => f.write_str("a tracer needs a sink or a log"),
             TraceError::InsideSink => {
                 f.write_str("a tracer cannot be built inside a sink write or flush")
             }

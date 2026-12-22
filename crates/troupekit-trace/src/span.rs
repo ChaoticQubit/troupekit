@@ -1,6 +1,6 @@
 use crate::category::Trace;
 use crate::level::Level;
-use crate::record;
+use crate::record::{self, Pass};
 use crate::redact::FIELDS_MAX;
 use crate::tracer::{Ctx, current};
 use crate::value::Value;
@@ -25,6 +25,11 @@ pub(crate) struct Open {
     pub(crate) parent: u64,
     pub(crate) level: Level,
     pub(crate) started: Instant,
+    cat: Trace,
+    name: &'static str,
+    started_us: u64,
+    /// Start fields of a span the log skipped, kept in case it fails.
+    held: Vec<(&'static str, Value)>,
     pub(crate) fields: Vec<(String, Value)>,
     pub(crate) err: Option<String>,
 }
@@ -43,8 +48,15 @@ impl Span {
             return Span::none();
         };
         let id = scope.alloc_span();
-        let line = record::start(&scope, id, cat, level, name, fields);
-        scope.emit(&line);
+        let held = if scope.has_log() && !scope.logs(level) {
+            fields.clone()
+        } else {
+            Vec::new()
+        };
+        let started_us = record::now_us();
+        scope.emit(level, fields, |pass, fields| {
+            record::start((&scope, pass), id, started_us, cat, level, name, fields)
+        });
         let ctx = scope.child(id);
         assert_eq!(ctx.span_id(), id);
         let open = Open {
@@ -52,6 +64,10 @@ impl Span {
             parent: scope.span_id(),
             level,
             started: Instant::now(),
+            cat,
+            name,
+            started_us,
+            held,
             fields: Vec::new(),
             err: None,
         };
@@ -125,11 +141,48 @@ impl Span {
     }
 }
 
+impl Open {
+    /// Writes the start the log skipped, so a failure has a span to end.
+    fn log_start(&mut self) {
+        let scope = self.ctx.child(self.parent);
+        let fields = std::mem::take(&mut self.held);
+        let pass = Pass {
+            content: false,
+            count: false,
+        };
+        scope.log_line(&record::start(
+            (&scope, pass),
+            self.ctx.span_id(),
+            self.started_us,
+            self.cat,
+            self.level,
+            self.name,
+            fields,
+        ));
+    }
+}
+
 impl Drop for Span {
     fn drop(&mut self) {
-        let Some(open) = self.open.take() else { return };
-        let line = record::end(&open);
-        open.ctx.emit(&line);
+        let Some(mut open) = self.open.take() else {
+            return;
+        };
+        let level = if open.err.is_some() {
+            Level::Error
+        } else {
+            open.level
+        };
+        if open.ctx.logs(level) && !open.ctx.logs(open.level) {
+            open.log_start();
+        }
+        let fields = open.fields.iter().map(|(k, v)| (k.as_str(), v));
+        open.ctx
+            .alert(level, open.name, open.err.as_deref(), fields);
+        let ts_us = record::now_us();
+        let dur_us = u64::try_from(open.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        open.ctx.emit(level, (), |pass, ()| {
+            record::end(&open, pass, ts_us, dur_us)
+        });
         if open.parent == 0 {
             open.ctx.flush();
         }

@@ -1,0 +1,465 @@
+use crate::support::scratch_dir;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use troupekit_trace::view::{ViewLimits, read_jsonl};
+use troupekit_trace::{
+    Level, LogLevel, MemorySink, Trace, TraceSet, Tracer, content, trace, trace_span,
+};
+
+const CASE: &str = "TROUPEKIT_TEST_LOG_CASE";
+const PEER: &str = "TROUPEKIT_TEST_LOG_PEER";
+const SECRET: &str = "sk-planted-0123456789";
+const PROMPT: &str = "planted prompt about the merger";
+
+fn command(case: &str, dir: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", "log::child", "--nocapture", "--test-threads=1"])
+        .env(CASE, case)
+        .env("TROUPEKIT_LOG_DIR", dir)
+        .env_remove("TROUPEKIT_LOG")
+        .env_remove(PEER)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command
+}
+
+fn run(case: &str, dir: &Path) -> String {
+    stderr_of(command(case, dir).output().unwrap())
+}
+
+fn stderr_of(output: Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(output.status.success(), "child failed: {stderr}");
+    stderr
+}
+
+fn log_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn log_text(dir: &Path) -> String {
+    log_files(dir)
+        .iter()
+        .map(|path| fs::read_to_string(path).unwrap())
+        .collect()
+}
+
+fn logger(name: &str, level: LogLevel) -> Tracer {
+    Tracer::builder()
+        .name(name)
+        .scrub(SECRET)
+        .log(level)
+        .build()
+        .unwrap()
+}
+
+fn wait_for(path: &Path) {
+    let started = Instant::now();
+    while !path.exists() {
+        assert!(started.elapsed() < Duration::from_secs(60), "no {path:?}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+fn flood(tracer: &Tracer, events: u64) {
+    tracer.enter(|| {
+        for n in 0..events {
+            trace!(Trace::Tools, "tool.result", n = n);
+        }
+    });
+}
+
+#[test]
+fn child() {
+    let Ok(case) = std::env::var(CASE) else {
+        return;
+    };
+    match case.as_str() {
+        "one" => {
+            let tracer = logger("demo", LogLevel::Info);
+            tracer.enter(|| {
+                let _span = trace_span!(Trace::Tools, "tool.call", tool = "search");
+                trace!(Trace::Tools, "tool.result", ok = true);
+            });
+        }
+        "peer" => {
+            let dir = PathBuf::from(std::env::var_os("TROUPEKIT_LOG_DIR").unwrap());
+            let peer = std::env::var(PEER).unwrap();
+            let tracer = logger(&peer, LogLevel::Info);
+            flood(&tracer, 1);
+            fs::write(dir.join(format!("ready-{peer}")), "").unwrap();
+            wait_for(&dir.join("ready-a"));
+            wait_for(&dir.join("ready-b"));
+            flood(&tracer, 2000);
+        }
+        "threads" => {
+            std::thread::scope(|scope| {
+                for name in ["left", "right"] {
+                    scope.spawn(move || flood(&logger(name, LogLevel::Info), 2000));
+                }
+            });
+        }
+        "big" => {
+            let tracer = logger("big", LogLevel::Info);
+            let text = "x".repeat(15 * 1024);
+            tracer.enter(|| {
+                for _ in 0..1200 {
+                    trace!(Trace::Tools, "tool.result", text = text.as_str());
+                }
+            });
+        }
+        "hold" => {
+            let dir = PathBuf::from(std::env::var_os("TROUPEKIT_LOG_DIR").unwrap());
+            let tracer = logger("holder", LogLevel::Info);
+            flood(&tracer, 1);
+            fs::write(dir.join("held"), "").unwrap();
+            wait_for(&dir.join("release"));
+        }
+        "alarms" => {
+            let tracer = logger("alarms", LogLevel::Info);
+            tracer.enter(|| {
+                trace!(Trace::Tools, "tool.result", ok = true);
+                trace!(level: Level::Warn, Trace::Tools, "tool.retry",
+                    reason = "busy\nforged line\u{1b}[31m"
+                );
+                trace!(level: Level::Error, Trace::Tools, "tool.lost");
+                let mut span = trace_span!(Trace::Models, "model.call");
+                span.fail(format!("refused key {SECRET}"));
+            });
+        }
+        "secret" => {
+            let tracer = logger(&format!("run {SECRET}"), LogLevel::Debug);
+            tracer.enter(|| {
+                trace!(level: Level::Warn, Trace::Tools, "tool.retry", reason = SECRET);
+                let mut span = trace_span!(Trace::Models, "model.call", key = SECRET);
+                span.record("note", format!("used {SECRET}"));
+                span.fail(format!("refused {SECRET}"));
+            });
+        }
+        "prompt" => {
+            let sink = Arc::new(MemorySink::default());
+            let tracer = Tracer::builder()
+                .name("prompt")
+                .scrub(SECRET)
+                .content(true)
+                .sink(sink.clone())
+                .log(LogLevel::Debug)
+                .build()
+                .unwrap();
+            tracer.enter(|| {
+                let mut span = trace_span!(Trace::Models, "model.call", ask = content(PROMPT));
+                trace!(level: Level::Warn, Trace::Models, "model.retry",
+                    error = content(PROMPT)
+                );
+                span.record("reply", content(PROMPT));
+            });
+            drop(tracer);
+            let kept = sink.lines().join("\n");
+            assert_eq!(kept.matches(PROMPT).count(), 3, "{kept}");
+        }
+        "quiet" => {
+            let tracer = logger("quiet", LogLevel::Warn);
+            tracer.enter(|| {
+                trace!(Trace::Tools, "tool.result", ok = true);
+                let _fine = trace_span!(Trace::Tools, "tool.fine");
+                let mut span = trace_span!(Trace::Models, "model.call", model = "small");
+                span.fail("model call failed");
+            });
+        }
+        "off" => {
+            let tracer = logger("off", LogLevel::Off);
+            assert_eq!(tracer.categories(), TraceSet::none());
+            tracer.enter(|| trace!(level: Level::Error, Trace::Tools, "tool.lost"));
+        }
+        "idle" => drop(logger("idle", LogLevel::Info)),
+        "nested" => {
+            let sink = Arc::new(MemorySink::default());
+            let outer = logger("outer", LogLevel::Info);
+            let inner = Tracer::builder()
+                .name("inner")
+                .sink(sink.clone())
+                .build()
+                .unwrap();
+            outer.enter(|| inner.enter(|| trace!(Trace::Tools, "tool.result")));
+            assert!(sink.lines().iter().any(|l| l.contains("tool.result")));
+        }
+        "env" => {
+            assert_eq!(LogLevel::from_env(), None);
+            assert_eq!(LogLevel::from_env(), None);
+        }
+        "env-off" => assert_eq!(LogLevel::from_env(), Some(LogLevel::Off)),
+        other => panic!("unknown case {other}"),
+    }
+}
+
+#[test]
+fn a_program_leaves_one_private_log_the_viewer_opens() {
+    let base = scratch_dir("log-one");
+    let dir = base.join("logs");
+    assert_eq!(run("one", &dir), "");
+    let files = log_files(&dir);
+    assert_eq!(files.len(), 1);
+    let text = log_text(&dir);
+    assert!(text.starts_with(
+        "{\"v\":1,\"t\":\"header\",\"trace\":\"0000000000000000\",\"name\":\"troupekit-log\","
+    ));
+    assert_eq!(fs::read_to_string(dir.join(".gitignore")).unwrap(), "*\n");
+    let tree = read_jsonl(text.as_bytes(), ViewLimits::default()).unwrap();
+    assert_eq!((tree.bad_lines(), tree.sessions()), (0, 1));
+    assert_eq!(tree.name(), Some("demo"));
+    assert_eq!(tree.nodes().len(), 2);
+    assert!(tree.footer_counts().is_some());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!((mode(&files[0]), mode(&dir)), (0o600, 0o700));
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn the_default_folder_is_logs_in_the_working_folder() {
+    let base = scratch_dir("log-default");
+    let output = command("one", &base)
+        .env_remove("TROUPEKIT_LOG_DIR")
+        .current_dir(&base)
+        .output()
+        .unwrap();
+    stderr_of(output);
+    assert_eq!(log_files(&base.join("logs")).len(), 1);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_folder_the_log_did_not_make_gets_no_gitignore() {
+    let dir = scratch_dir("log-existing");
+    run("one", &dir);
+    assert_eq!(log_files(&dir).len(), 1);
+    assert!(!dir.join(".gitignore").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn two_processes_at_once_keep_their_own_files() {
+    let dir = scratch_dir("log-processes");
+    let children: Vec<_> = ["a", "b"]
+        .into_iter()
+        .map(|peer| command("peer", &dir).env(PEER, peer).spawn().unwrap())
+        .collect();
+    for child in children {
+        stderr_of(child.wait_with_output().unwrap());
+    }
+    let files = log_files(&dir);
+    assert_eq!(files.len(), 2);
+    for path in files {
+        let text = fs::read(path).unwrap();
+        let tree = read_jsonl(text.as_slice(), ViewLimits::default()).unwrap();
+        assert_eq!((tree.bad_lines(), tree.nodes().len()), (0, 2001));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn two_threads_at_once_share_one_file_without_torn_lines() {
+    let dir = scratch_dir("log-threads");
+    run("threads", &dir);
+    assert_eq!(log_files(&dir).len(), 1);
+    let text = log_text(&dir);
+    let tree = read_jsonl(text.as_bytes(), ViewLimits::default()).unwrap();
+    assert_eq!((tree.bad_lines(), tree.nodes().len()), (0, 4000));
+    assert_eq!(tree.sessions(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_file_rolls_at_sixteen_mebibytes() {
+    let dir = scratch_dir("log-big");
+    run("big", &dir);
+    let files = log_files(&dir);
+    assert_eq!(files.len(), 2);
+    for path in files {
+        assert!(fs::metadata(&path).unwrap().len() <= 16 * 1024 * 1024);
+        let text = fs::read(path).unwrap();
+        assert!(text.starts_with(b"{\"v\":1,\"t\":\"header\",\"trace\":\"0000000000000000\""));
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_folder_limit_spares_a_file_another_process_writes() {
+    let dir = scratch_dir("log-limit");
+    let holder = command("hold", &dir).spawn().unwrap();
+    wait_for(&dir.join("held"));
+    let held = log_files(&dir).remove(0);
+    let header = fs::read(&held).unwrap();
+    let header = &header[..=header.iter().position(|&b| b == b'\n').unwrap()];
+    let newer: Vec<PathBuf> = (0..9)
+        .map(|n| {
+            let path = dir.join(format!("troupekit-99990101T000000.000000Z-1-{n}.jsonl"));
+            fs::write(&path, header).unwrap();
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(16 * 1024 * 1024).unwrap();
+            path
+        })
+        .collect();
+    run("one", &dir);
+    assert!(held.exists(), "a live file was deleted");
+    let left = newer.iter().filter(|path| path.exists()).count();
+    assert_eq!(left, 6, "112 MiB stays, so the new file fits under 128 MiB");
+    assert!(!newer[0].exists() && newer[8].exists());
+    fs::write(dir.join("release"), "").unwrap();
+    stderr_of(holder.wait_with_output().unwrap());
+    let extra = dir.join("troupekit-99990101T000000.000000Z-2-0.jsonl");
+    fs::write(&extra, header).unwrap();
+    let file = fs::OpenOptions::new().write(true).open(&extra).unwrap();
+    file.set_len(16 * 1024 * 1024).unwrap();
+    run("one", &dir);
+    assert!(!held.exists(), "a finished file is the oldest");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn warnings_and_errors_are_one_escaped_line_each_on_stderr() {
+    let dir = scratch_dir("log-alarms");
+    let stderr = run("alarms", &dir);
+    let lines: Vec<&str> = stderr.lines().collect();
+    assert_eq!(lines.len(), 3, "{stderr}");
+    assert!(lines[0].ends_with("Z warn tool.retry: busy\\x0aforged line\\x1b[31m"));
+    assert!(lines[1].ends_with("Z error tool.lost"));
+    assert!(lines[2].ends_with("Z error model.call: refused key [redacted]"));
+    assert_eq!(&lines[0][4..5], "-");
+    assert_eq!(&lines[0][10..11], "T");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_planted_secret_reaches_neither_the_log_nor_stderr() {
+    let dir = scratch_dir("log-secret");
+    let stderr = run("secret", &dir);
+    let text = log_text(&dir);
+    assert!(text.contains("[redacted]") && stderr.contains("[redacted]"));
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(!stderr.contains(SECRET), "{stderr}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_prompt_kept_by_the_trace_file_stays_out_of_the_log() {
+    let dir = scratch_dir("log-prompt");
+    let stderr = run("prompt", &dir);
+    let text = log_text(&dir);
+    assert!(!text.contains("planted"), "{text}");
+    assert!(!stderr.contains("planted"), "{stderr}");
+    assert!(text.contains("\"content\":false"));
+    assert!(text.contains("\"ask\":{\"bytes\":31}"), "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_span_below_the_level_still_shows_in_the_viewer() {
+    let dir = scratch_dir("log-quiet");
+    let stderr = run("quiet", &dir);
+    assert!(stderr.contains("error model.call: model call failed"));
+    let text = log_text(&dir);
+    let tree = read_jsonl(text.as_bytes(), ViewLimits::default()).unwrap();
+    assert_eq!((tree.bad_lines(), tree.unmatched_ends()), (0, 0));
+    assert_eq!(tree.nodes().len(), 1, "{text}");
+    let node = &tree.nodes()[0];
+    assert_eq!((node.name(), node.level()), ("model.call", Level::Error));
+    assert!(node.field("model").is_some());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn off_and_a_tracer_with_no_points_make_nothing() {
+    let base = scratch_dir("log-off");
+    for case in ["off", "idle"] {
+        let dir = base.join(case);
+        assert_eq!(run(case, &dir), "");
+        assert!(!dir.exists(), "{case} made the folder");
+    }
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_nested_tracer_keeps_its_own_sink_inside_a_log_only_one() {
+    let dir = scratch_dir("log-nested");
+    run("nested", &dir);
+    assert!(log_text(&dir).contains("tool.result"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_unusable_folder_is_said_once_and_fails_nothing() {
+    let base = scratch_dir("log-unusable");
+    let file = base.join("file");
+    fs::write(&file, "mine").unwrap();
+    let stderr = run("alarms", &file);
+    assert_eq!(
+        stderr.matches("log file unavailable").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 4, "{stderr}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "mine");
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_read_only_folder_is_said_once_and_fails_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir("log-readonly");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let stderr = run("alarms", &dir);
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        stderr.matches("log file unavailable").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("error tool.lost"));
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn the_level_parses_and_a_wrong_value_warns_once() {
+    for (text, level) in [
+        ("off", LogLevel::Off),
+        ("error", LogLevel::Error),
+        ("warn", LogLevel::Warn),
+        ("info", LogLevel::Info),
+        ("debug", LogLevel::Debug),
+        (" OFF ", LogLevel::Off),
+    ] {
+        assert_eq!(text.parse::<LogLevel>().unwrap(), level);
+    }
+    assert!("loud".parse::<LogLevel>().is_err());
+    assert_eq!(LogLevel::default(), LogLevel::Info);
+    let dir = scratch_dir("log-env");
+    let stderr = stderr_of(
+        command("env", &dir)
+            .env("TROUPEKIT_LOG", "lo\nud")
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
+    assert!(stderr.contains("TROUPEKIT_LOG") && stderr.contains("lo\\x0aud"));
+    let off = command("env-off", &dir)
+        .env("TROUPEKIT_LOG", "off")
+        .output();
+    assert_eq!(stderr_of(off.unwrap()), "");
+    fs::remove_dir_all(dir).unwrap();
+}
