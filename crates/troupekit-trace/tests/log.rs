@@ -332,6 +332,48 @@ fn the_folder_limit_spares_a_file_another_process_writes() {
 }
 
 #[test]
+fn the_folder_keeps_two_hundred_of_the_logs_own_files() {
+    let dir = scratch_dir("log-count");
+    let holder = command("hold", &dir).spawn().unwrap();
+    wait_for(&dir.join("held"));
+    let held = log_files(&dir).remove(0);
+    let header = fs::read(&held).unwrap();
+    let header = &header[..=header.iter().position(|&b| b == b'\n').unwrap()];
+    let named = |stamp: u32| dir.join(format!("troupekit-99990101T000000.{stamp:06}Z-1-0.jsonl"));
+    let newer: Vec<PathBuf> = (0..250).map(named).collect();
+    for path in &newer {
+        fs::write(path, header).unwrap();
+    }
+    let foreign = [
+        (dir.join("notes.txt"), header),
+        (dir.join("troupekit-mine.jsonl"), header),
+        (named(900_000), b"{\"v\":1,\"t\":\"header\"}\n".as_slice()),
+        (named(900_001), b"".as_slice()),
+        (named(900_002), &header[..20]),
+    ];
+    for (path, text) in &foreign {
+        fs::write(path, text).unwrap();
+    }
+    run("one", &dir);
+    assert!(held.exists(), "a live file was deleted");
+    for (path, text) in &foreign {
+        assert_eq!(&fs::read(path).unwrap(), text, "{path:?}");
+    }
+    let own = log_files(&dir)
+        .into_iter()
+        .filter(|path| foreign.iter().all(|(other, _)| other != path))
+        .count();
+    assert_eq!(own, 200);
+    assert!(
+        !newer[51].exists() && newer[52].exists(),
+        "the oldest go first"
+    );
+    fs::write(dir.join("release"), "").unwrap();
+    stderr_of(holder.wait_with_output().unwrap());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn warnings_and_errors_are_one_escaped_line_each_on_stderr() {
     let dir = scratch_dir("log-alarms");
     let stderr = run("alarms", &dir);

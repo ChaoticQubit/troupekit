@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 const DIR_BYTES_MAX: u64 = 128 * 1024 * 1024;
+const FILES_MAX: usize = 200;
 const NAME_TRIES_MAX: u32 = 16;
 const REASON_BYTES_MAX: usize = 512;
 const PREFIX: &str = "troupekit-";
@@ -201,7 +202,7 @@ impl LogFiles {
     /// Makes room, then creates, locks and heads the next file.
     fn open_next(&mut self) -> io::Result<(File, u64)> {
         make_dir(&self.dir)?;
-        prune(&self.dir, self.dir_max - self.file_max);
+        prune(&self.dir, self.dir_max - self.file_max, FILES_MAX - 1);
         let mut tries = 0;
         let mut file = loop {
             let name = file_name(SystemTime::now(), std::process::id(), self.part);
@@ -261,9 +262,10 @@ fn create_locked(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Deletes the oldest idle log files until the log's files hold at most
-/// `keep` bytes. Files the log did not make are neither counted nor touched.
-fn prune(dir: &Path, keep: u64) {
+/// Deletes the oldest idle log files until the log's files number at most
+/// `files_keep` and hold at most `bytes_keep` bytes. Files the log did not
+/// make, and files too short to name it, are neither counted nor touched.
+fn prune(dir: &Path, bytes_keep: u64, files_keep: usize) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -273,22 +275,24 @@ fn prune(dir: &Path, keep: u64) {
         .filter_map(|entry| {
             let path = entry.path();
             let meta = std::fs::symlink_metadata(&path).ok()?;
-            meta.is_file().then_some((path, meta))
+            (meta.is_file() && meta.len() >= FIRST_LINE.len() as u64).then_some((path, meta))
         })
         .collect();
     let mut total: u64 = files.iter().map(|(_, meta)| meta.len()).sum();
-    if total <= keep {
+    if total <= bytes_keep && files.len() <= files_keep {
         return;
     }
     files.retain(|(path, meta)| is_own(path, meta));
     files.sort_by(|a, b| a.0.cmp(&b.0));
     total = files.iter().map(|(_, meta)| meta.len()).sum();
+    let mut count = files.len();
     for (path, meta) in files {
-        if total <= keep {
+        if total <= bytes_keep && count <= files_keep {
             break;
         }
         if remove_idle(&path, &meta) {
             total -= meta.len();
+            count -= 1;
         }
     }
 }
@@ -486,7 +490,7 @@ mod tests {
         std::fs::create_dir(dir.join(old(4))).unwrap();
         plant(&dir, &old(5), FIRST_LINE);
         let before = names(&dir);
-        prune(&dir, 0);
+        prune(&dir, 0, FILES_MAX);
         let gone: Vec<String> = before
             .into_iter()
             .filter(|n| !names(&dir).contains(n))
@@ -502,7 +506,7 @@ mod tests {
         let outside = scratch("link-outside");
         plant(&outside, "target", FIRST_LINE);
         std::os::unix::fs::symlink(outside.join("target"), dir.join(old(1))).unwrap();
-        prune(&dir, 0);
+        prune(&dir, 0, FILES_MAX);
         assert_eq!(names(&dir), [old(1)]);
         assert_eq!(names(&outside), ["target"]);
         assert!(create_locked(&dir.join(old(1))).is_err());
@@ -517,10 +521,10 @@ mod tests {
         let mut live = LogFiles::new(dir.clone(), 1000, 3000);
         assert_eq!(live.write("first"), None);
         let held = names(&dir);
-        prune(&dir, 0);
+        prune(&dir, 0, FILES_MAX);
         assert_eq!(names(&dir), held);
         drop(live);
-        prune(&dir, 0);
+        prune(&dir, 0, FILES_MAX);
         assert!(names(&dir).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -226,12 +226,16 @@ impl TracerBuilder {
     ///
     /// The log is one per process, shared by every tracer: JSON lines in
     /// `./logs`, or the folder in `TROUPEKIT_LOG_DIR`, opened on the first
-    /// record. A file holds at most 16 MiB and the oldest files are deleted
-    /// to keep the log's own files near 128 MiB. It always withholds
-    /// content, also with [`TracerBuilder::content`], and removes the
-    /// secrets of [`TracerBuilder::scrub`]. Warnings and errors also go to
-    /// stderr, one line each. A log that cannot be written is reported once
-    /// on stderr and never fails the caller.
+    /// record. A file holds at most 16 MiB. The oldest of the log's own
+    /// files are deleted to keep them near 128 MiB and near 200 files; a
+    /// file a process still writes is not deleted. A file a killed process
+    /// left empty, or cut off before the log's name in its first line, stays
+    /// and counts toward neither limit: it cannot be told from one another
+    /// process has just created. The log always withholds content, also with
+    /// [`TracerBuilder::content`], and removes the secrets of
+    /// [`TracerBuilder::scrub`]. Warnings and errors also go to stderr, one
+    /// line each. A log that cannot be written is reported once on stderr and
+    /// never fails the caller.
     ///
     /// A tracer with no sink that is entered inside another keeps the outer
     /// trace; one with a sink entered inside a log-only tracer still writes
