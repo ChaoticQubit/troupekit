@@ -443,3 +443,14 @@ fn html_carries_and_marks_levels() {
     assert!(page.contains("el(\"div\", \"bar\", tag(node) + node.n)"));
     assert!(page.contains("[\"level\", node.lv]"));
 }
+
+#[test]
+fn the_log_files_own_header_is_not_a_session() {
+    let text = concat!(
+        "{\"v\":1,\"t\":\"header\",\"trace\":\"0000000000000000\",\"name\":\"troupekit-log\"}\n",
+        "{\"v\":1,\"t\":\"header\",\"trace\":\"00000000000000cd\",\"name\":\"demo\"}\n",
+    );
+    let tree = read(text, ViewLimits::default());
+    assert_eq!((tree.sessions(), tree.bad_lines()), (1, 0));
+    assert_eq!(tree.name(), Some("demo"));
+}
