@@ -218,10 +218,7 @@ impl AgentBuilder {
     /// a restart. Without it checkpoints live in memory and `start` and
     /// `resume_for` are refused.
     pub fn sqlite(self: &Arc<Self>, path: String) -> Arc<Self> {
-        self.update(|agent| {
-            check_input("sqlite", &path)?;
-            sqlite_storage(agent, path)
-        })
+        self.sqlite_with(path, SqliteOptions::default(), None)
     }
 
     /// Caps spend in one shared period: opens the SQLite file at `path` as
@@ -680,19 +677,6 @@ pub(crate) fn refuse_law(what: &str, text: &str, is_path: bool) -> FfiError {
         ErrorCode::Unsupported,
         format!("{what}: explicit laws are not enforced by runs yet"),
     )
-}
-
-#[cfg(feature = "sqlite")]
-fn sqlite_storage(agent: Agent, path: String) -> Result<Agent, FfiError> {
-    Ok(agent.checkpoints(troupekit_kit::Storage::sqlite(path)))
-}
-
-#[cfg(not(feature = "sqlite"))]
-fn sqlite_storage(_agent: Agent, _path: String) -> Result<Agent, FfiError> {
-    Err(FfiError::new(
-        ErrorCode::Unsupported,
-        "sqlite needs troupekit built with the sqlite feature",
-    ))
 }
 
 fn check_spend_input(what: &str, text: &str) -> Result<(), FfiError> {

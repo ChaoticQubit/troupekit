@@ -172,10 +172,7 @@ impl GraphBuilder {
     /// Keeps graph checkpoints in the SQLite file at `path`, so runs
     /// survive a restart. Needed by `start` and `resume_for`.
     pub fn sqlite(self: &Arc<Self>, path: String) -> Arc<Self> {
-        self.update(|graph| {
-            check_input("sqlite", &path)?;
-            sqlite_storage(graph, path)
-        })
+        self.sqlite_with(path, SqliteOptions::default(), None)
     }
 
     /// Sets how long this graph's lease on a run lasts, in ms, on storage
@@ -303,19 +300,6 @@ impl GraphBuilder {
 /// Output: the first failed check, or `Ok`.
 fn check_ids(ids: &[String]) -> Result<(), FfiError> {
     ids.iter().try_for_each(|id| check_input("node id", id))
-}
-
-#[cfg(feature = "sqlite")]
-fn sqlite_storage(graph: Graph, path: String) -> Result<Graph, FfiError> {
-    Ok(graph.checkpoints(troupekit_kit::Storage::sqlite(path)))
-}
-
-#[cfg(not(feature = "sqlite"))]
-fn sqlite_storage(_graph: Graph, _path: String) -> Result<Graph, FfiError> {
-    Err(FfiError::new(
-        ErrorCode::Unsupported,
-        "sqlite needs troupekit built with the sqlite feature",
-    ))
 }
 
 /// A built graph, ready to run many times.
