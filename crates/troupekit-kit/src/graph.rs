@@ -3,7 +3,7 @@ use crate::built::{
     Cancel, Claim, Discard, Held, detached, kept_store, lease, leased, settle_if_lost, try_lease,
 };
 use crate::error::KitError;
-use crate::flow::{InputTool, ItemsTool, Part, Sub, Topology, lists_of};
+use crate::flow::{InputTool, ItemsTool, Part, Sub, Topology, edge, lists_of, text};
 use crate::laws::Laws;
 use crate::storage::Storage;
 use crate::tool::AsTool;
@@ -490,42 +490,31 @@ impl Graph {
         outputs: &Outputs,
     ) -> Result<Workflow, KitError> {
         let mut state = toml::Table::new();
-        state.insert(INPUT.into(), Toml::String("string".into()));
+        state.insert(INPUT.into(), text("string"));
         let mut nodes = Vec::with_capacity(order.len() + 1);
         for (i, id) in order.iter().enumerate() {
             let kind = outputs.get(id).map_or("string", String::as_str);
-            state.insert(id.clone(), Toml::String(kind.into()));
+            state.insert(id.clone(), text(kind));
+            assert!(
+                !matches!(self.node(id), Node::Sub(_)),
+                "a graph with a subgraph builds a flow"
+            );
             let mut node = toml::Table::new();
-            node.insert("id".into(), Toml::String(id.clone()));
-            match self.node(id) {
-                Node::Agent(_) => {
-                    node.insert("kind".into(), Toml::String("agent".into()));
-                    let name = names.get(id).expect("every agent node has a persona name");
-                    node.insert("persona".into(), Toml::String(name.clone()));
-                }
-                Node::Step(_) => {
-                    node.insert("kind".into(), Toml::String("tool".into()));
-                    node.insert("tool".into(), Toml::String(step_name(id)));
-                }
-                Node::Sub(_) => unreachable!("a graph with a subgraph builds a flow"),
-            }
-            let reads = vec![Toml::String(feeder(order, i).to_string())];
-            node.insert("reads".into(), Toml::Array(reads));
-            node.insert("writes".into(), Toml::String(id.clone()));
+            node.insert("id".into(), text(id));
+            self.node_table(id, &mut node, names);
+            node.insert("reads".into(), Toml::Array(vec![text(feeder(order, i))]));
+            node.insert("writes".into(), text(id));
             nodes.push(Toml::Table(node));
         }
         let mut end = toml::Table::new();
-        end.insert("id".into(), Toml::String(END.into()));
-        end.insert("kind".into(), Toml::String("end".into()));
+        end.insert("id".into(), text(END));
+        end.insert("kind".into(), text("end"));
         nodes.push(Toml::Table(end));
-        let mut edges = Vec::with_capacity(order.len());
-        for (i, from) in order.iter().enumerate() {
-            let to = order.get(i + 1).map_or(END, String::as_str);
-            let mut edge = toml::Table::new();
-            edge.insert("from".into(), Toml::String(from.clone()));
-            edge.insert("to".into(), Toml::String(to.to_string()));
-            edges.push(Toml::Table(edge));
-        }
+        let edges = order
+            .iter()
+            .enumerate()
+            .map(|(i, from)| edge(from, order.get(i + 1).map_or(END, String::as_str), None))
+            .collect();
         let table = self.file_table(&order[0], state, nodes, edges);
         let text = toml::to_string(&table).map_err(|e| {
             KitError::config(

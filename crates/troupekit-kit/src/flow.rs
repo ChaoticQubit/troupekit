@@ -1098,7 +1098,7 @@ impl Graph {
         Ok(table)
     }
 
-    fn node_table(&self, id: &str, node: &mut toml::Table, names: &Names) {
+    pub(crate) fn node_table(&self, id: &str, node: &mut toml::Table, names: &Names) {
         match self.node(id) {
             Node::Agent(_) => {
                 node.insert("kind".into(), Toml::String("agent".into()));
@@ -1138,7 +1138,7 @@ fn expand(from: &str, pass: &BTreeMap<&str, Vec<String>>, keys: &mut Vec<String>
     }
 }
 
-fn text(s: &str) -> Toml {
+pub(crate) fn text(s: &str) -> Toml {
     Toml::String(s.to_string())
 }
 
@@ -1146,7 +1146,7 @@ fn keys(list: &[String]) -> Toml {
     Toml::Array(list.iter().map(|k| text(k)).collect())
 }
 
-fn edge(from: &str, to: &str, when: Option<&str>) -> Toml {
+pub(crate) fn edge(from: &str, to: &str, when: Option<&str>) -> Toml {
     let mut edge = toml::Table::new();
     edge.insert("from".into(), text(from));
     edge.insert("to".into(), text(to));
