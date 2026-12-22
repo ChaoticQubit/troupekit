@@ -350,3 +350,18 @@ impl Graph {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_arc_holds_only_for_one_allocation_or_two_absent() {
+        let (one, other) = (Some(Arc::new(1)), Some(Arc::new(1)));
+        assert!(same_arc(&one, &one.clone()));
+        assert!(same_arc::<i32>(&None, &None));
+        assert!(!same_arc(&one, &other));
+        assert!(!same_arc(&one, &None));
+        assert!(!same_arc(&None, &one));
+    }
+}

@@ -361,3 +361,14 @@ impl GraphIo for StreamGraphIo {
         self.graph.inner.io.flow(name).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_of_keeps_a_string_and_writes_other_values_as_json() {
+        assert_eq!(text_of(&serde_json::json!("plain")), "plain");
+        assert_eq!(text_of(&serde_json::json!({"a": 1})), r#"{"a":1}"#);
+    }
+}
