@@ -429,6 +429,9 @@ fn warnings_and_errors_stand_out_without_color() {
             .find(|l| l.starts_with(name) && l.ends_with('|'));
         row.unwrap().split('|').nth(1).unwrap().trim().to_owned()
     };
+    for name in ["warned", "failed", "quiet"] {
+        assert!(!bar(name).is_empty(), "{name} has no bar: {out}");
+    }
     assert!(bar("warned").chars().all(|c| c == '!'), "{out}");
     assert!(bar("failed").chars().all(|c| c == 'x'), "{out}");
     assert!(bar("quiet").chars().all(|c| c == '#'), "{out}");
