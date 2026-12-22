@@ -244,10 +244,7 @@ impl FlowTable {
     /// and no out-edges.
     /// Returns an error when a persona already maps to the id `end`.
     pub(crate) fn end(&mut self, field: &str) -> Result<(), WorkflowError> {
-        let mut t = Table::new();
-        t.insert("id".into(), Value::String(END.into()));
-        t.insert("kind".into(), Value::String("end".into()));
-        self.node(field, t)
+        self.node(field, typed(END, "end"))
     }
 
     /// Finishes the flow table in the shape `Flow::parse` reads.
@@ -293,9 +290,7 @@ pub(crate) fn agent(
         prompt.is_some() || !reads.is_empty(),
         "an agent node has a prompt or reads"
     );
-    let mut t = Table::new();
-    t.insert("id".into(), Value::String(id.into()));
-    t.insert("kind".into(), Value::String("agent".into()));
+    let mut t = typed(id, "agent");
     t.insert("persona".into(), Value::String(persona.into()));
     if let Some(p) = prompt {
         t.insert("prompt".into(), Value::String(p.into()));
@@ -306,6 +301,43 @@ pub(crate) fn agent(
     if let Some(w) = writes {
         t.insert("writes".into(), Value::String(w.into()));
     }
+    t
+}
+
+/// Builds a node table holding only `id` and `kind`, which every node has.
+/// Returns the table.
+fn typed(id: &str, kind: &str) -> Table {
+    let mut t = Table::new();
+    t.insert("id".into(), Value::String(id.into()));
+    t.insert("kind".into(), Value::String(kind.into()));
+    t
+}
+
+/// Builds a switch node table that routes on the state key `on`.
+/// Returns the table.
+pub(crate) fn switch(id: &str, on: &str) -> Table {
+    let mut t = typed(id, "switch");
+    t.insert("on".into(), Value::String(on.into()));
+    t
+}
+
+/// Builds a join node table, where fan-out branches meet.
+/// Returns the table.
+pub(crate) fn join(id: &str) -> Table {
+    typed(id, "join")
+}
+
+/// Builds a human node table: `ask` is `approval` or `question`, `reads`
+/// is left out when empty, and the answer goes to the key `writes`.
+/// Returns the table.
+pub(crate) fn human(id: &str, ask: &str, prompt: &str, reads: &[String], writes: &str) -> Table {
+    let mut t = typed(id, "human");
+    t.insert("ask".into(), Value::String(ask.into()));
+    t.insert("prompt".into(), Value::String(prompt.into()));
+    if !reads.is_empty() {
+        t.insert("reads".into(), strings(reads));
+    }
+    t.insert("writes".into(), Value::String(writes.into()));
     t
 }
 

@@ -1,4 +1,6 @@
-use super::{END, FlowTable, agent, check_persona, from_toml, node_id, when_bool};
+use super::{
+    END, FlowTable, agent, check_persona, from_toml, human, join, node_id, switch, when_bool,
+};
 use crate::error::WorkflowError;
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -341,14 +343,6 @@ fn connect(t: &mut FlowTable, pending: &mut Vec<(String, Option<String>)>, to: &
     }
 }
 
-fn switch(id: &str, on: &str) -> Table {
-    let mut s = Table::new();
-    s.insert("id".into(), Value::String(id.into()));
-    s.insert("kind".into(), Value::String("switch".into()));
-    s.insert("on".into(), Value::String(on.into()));
-    s
-}
-
 /// Adds a parallel step: one agent node `<step>_<persona>` per agent, each
 /// writing its own key, fanned out from `source` and joined at a join node
 /// named after the step. Returns the keys the branches wrote.
@@ -371,10 +365,7 @@ fn parallel(
         t.edge(&id, &s.id);
         keys.push(id);
     }
-    let mut join = Table::new();
-    join.insert("id".into(), Value::String(s.id.clone()));
-    join.insert("kind".into(), Value::String("join".into()));
-    t.node(field, join)?;
+    t.node(field, join(&s.id))?;
     pending.push((s.id.clone(), None));
     assert_eq!(keys.len(), agents.len(), "one key per branch");
     Ok(keys)
@@ -394,14 +385,7 @@ fn feedback(
     let labels: Vec<&str> = f.routes.keys().map(String::as_str).collect();
     let ty = format!("enum({})", labels.join(", "));
     t.state(field, &s.id, Value::String(ty))?;
-    let mut human = Table::new();
-    human.insert("id".into(), Value::String(s.id.clone()));
-    human.insert("kind".into(), Value::String("human".into()));
-    human.insert("ask".into(), Value::String("question".into()));
-    human.insert("prompt".into(), Value::String(f.prompt.clone()));
-    human.insert("reads".into(), super::strings(reads));
-    human.insert("writes".into(), Value::String(s.id.clone()));
-    t.node(field, human)?;
+    t.node(field, human(&s.id, "question", &f.prompt, reads, &s.id))?;
     let route = format!("route_{}", s.id);
     t.node(&format!("{field}.feedback"), switch(&route, &s.id))?;
     t.edge(&s.id, &route);
