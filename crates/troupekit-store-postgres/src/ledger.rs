@@ -130,12 +130,24 @@ async fn insert_hold(
     expires_at_ms: i64,
     keys: &[&str],
 ) -> Result<i64, CoreError> {
+    insert_hold_with(tx, s, amount, expires_at_ms, keys, random_hold_id).await
+}
+
+/// [`insert_hold`] with the ids drawn from `next_id`.
+async fn insert_hold_with(
+    tx: &Transaction<'_>,
+    s: &str,
+    amount: i64,
+    expires_at_ms: i64,
+    keys: &[&str],
+    mut next_id: impl FnMut() -> i64 + Send,
+) -> Result<i64, CoreError> {
     let sql = format!(
         "INSERT INTO {s}.usage_hold (id, amount, expires_at_ms) OVERRIDING SYSTEM VALUE \
          VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING RETURNING id"
     );
     for _ in 0..HOLD_ID_TRIES {
-        let id = random_hold_id();
+        let id = next_id();
         let rows = tx
             .query_typed(
                 &sql,
@@ -604,7 +616,69 @@ impl UsageLedger for PgStore {
 
 #[cfg(test)]
 mod tests {
-    use super::lock_order;
+    use super::{PgStore, insert_hold_with, lock_order};
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio_postgres::IsolationLevel;
+    use troupekit_core::secret::Secret;
+
+    /// Opens a store over a new schema of the test server, or `None` with a
+    /// `SKIP` line when no server is set and none is required.
+    async fn fresh(case: &str) -> Option<PgStore> {
+        let Ok(url) = std::env::var("TROUPEKIT_PG_URL") else {
+            assert!(
+                std::env::var_os("TROUPEKIT_PG_REQUIRED").is_none(),
+                "{case}: TROUPEKIT_PG_REQUIRED is set but TROUPEKIT_PG_URL is not"
+            );
+            let line = format!("SKIP {case}: TROUPEKIT_PG_URL is not set\n");
+            std::io::stderr().write_all(line.as_bytes()).unwrap();
+            return None;
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let schema = format!("t_{}_{nanos}", std::process::id());
+        let builder = PgStore::builder().url(Secret::new(url).unwrap());
+        Some(builder.schema(schema).open().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_taken_hold_id_is_drawn_again_and_gets_no_keys() {
+        let Some(store) = fresh("a_taken_hold_id_is_drawn_again_and_gets_no_keys").await else {
+            return;
+        };
+        let s = store.schema();
+        let mut client = store.client().await.unwrap();
+        let level = IsolationLevel::ReadCommitted;
+        let tx = store.begin(&mut client, level, false).await.unwrap();
+        let taken = insert_hold_with(&tx, s, 30, 1_000, &["taken"], || 1).await;
+        assert_eq!(taken.unwrap(), 1);
+        let mut ids = [1, 2].into_iter();
+        let id = insert_hold_with(&tx, s, 7, 2_000, &["a", "b"], || ids.next().unwrap()).await;
+        assert_eq!((id.unwrap(), ids.len()), (2, 0));
+        let sql = format!("SELECT id, amount, expires_at_ms FROM {s}.usage_hold ORDER BY id");
+        let holds: Vec<(i64, i64, i64)> = tx
+            .query(&sql, &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1), r.get(2)))
+            .collect();
+        assert_eq!(holds, [(1, 30, 1_000), (2, 7, 2_000)]);
+        let sql = format!(
+            "SELECT hold, ledger_key FROM {s}.usage_hold_key ORDER BY hold, ledger_key COLLATE \"C\""
+        );
+        let keys: Vec<(i64, String)> = tx
+            .query(&sql, &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r.get(0), r.get(1)))
+            .collect();
+        let expected = [(1, "taken"), (2, "a"), (2, "b")].map(|(h, k)| (h, k.to_owned()));
+        assert_eq!(keys, expected);
+    }
 
     #[test]
     fn keys_lock_in_one_byte_order_without_repeats() {

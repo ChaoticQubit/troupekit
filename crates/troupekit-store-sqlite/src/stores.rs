@@ -1114,8 +1114,19 @@ fn insert_hold(
     expires_at_ms: i64,
     keys: &[impl AsRef<str>],
 ) -> Result<i64, CoreError> {
+    insert_hold_with(tx, amount, expires_at_ms, keys, random_hold_id)
+}
+
+/// [`insert_hold`] with the ids drawn from `next_id`.
+fn insert_hold_with(
+    tx: &Transaction<'_>,
+    amount: i64,
+    expires_at_ms: i64,
+    keys: &[impl AsRef<str>],
+    mut next_id: impl FnMut() -> i64,
+) -> Result<i64, CoreError> {
     for _ in 0..HOLD_ID_TRIES {
-        let id = random_hold_id();
+        let id = next_id();
         let added = tx
             .execute(
                 "INSERT INTO usage_hold (id, amount, expires_at_ms) VALUES (?1, ?2, ?3) \
@@ -1172,4 +1183,45 @@ fn end_hold(conn: &mut Connection, now_ms: i64, id: u64) -> Result<(), CoreError
         .map_err(db)?;
     assert!(ended <= 1, "a hold id names one hold");
     tx.commit().map_err(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_taken_hold_id_is_drawn_again_and_gets_no_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("s.db")).await.unwrap();
+        let (id, draws, holds, keys) = store
+            .call(|conn| {
+                let tx = immediate(conn)?;
+                insert_hold_with(&tx, 30, 1_000, &["taken"], || 1)?;
+                let mut ids = [1, 2].into_iter();
+                let id = insert_hold_with(&tx, 7, 2_000, &["a", "b"], || ids.next().unwrap())?;
+                let holds = tx
+                    .prepare("SELECT id, amount, expires_at_ms FROM usage_hold ORDER BY id")
+                    .map_err(db)?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(db)?
+                    .collect::<Result<Vec<(i64, i64, i64)>, _>>()
+                    .map_err(db)?;
+                let keys = tx
+                    .prepare(
+                        "SELECT hold, ledger_key FROM usage_hold_key ORDER BY hold, ledger_key",
+                    )
+                    .map_err(db)?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(db)?
+                    .collect::<Result<Vec<(i64, String)>, _>>()
+                    .map_err(db)?;
+                Ok((id, ids.len(), holds, keys))
+            })
+            .await
+            .unwrap();
+        assert_eq!((id, draws), (2, 0));
+        assert_eq!(holds, [(1, 30, 1_000), (2, 7, 2_000)]);
+        let expected = [(1, "taken"), (2, "a"), (2, "b")].map(|(h, k)| (h, k.to_owned()));
+        assert_eq!(keys, expected);
+    }
 }
