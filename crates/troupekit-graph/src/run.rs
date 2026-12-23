@@ -2272,6 +2272,13 @@ impl GraphRun {
     /// the next `step_durable` applies. Event `seq` jumps past every earlier
     /// attempt's range; with a store that keeps whole steps only, or with
     /// plain `step`, numbering is 0.1's and a re-run step may repeat.
+    ///
+    /// # Errors
+    ///
+    /// [`GraphError::Checkpoint`] for a checkpoint or a branch write that does
+    /// not decode or fit. It names what the checkpoint, the runs it holds and
+    /// their kept results owe; the kept results of a child run that the cut
+    /// step made are named when `step_durable` refuses them.
     pub async fn restore(
         store: &dyn CheckpointStore,
         run_id: RunId,
@@ -2311,28 +2318,8 @@ impl GraphRun {
             }
             done.extend(kept.into_values());
         }
-        if ranges.len() >= MAX_SEQ_RANGES {
-            return Err(GraphError::Checkpoint(format!(
-                "step {step} was restored {} times",
-                ranges.len()
-            )));
-        }
-        let floor = ranges.iter().copied().fold(run.seq, u64::max);
-        let from = floor.checked_add(SEQ_STRIDE).ok_or_else(|| {
-            GraphError::Checkpoint(format!("event seq {floor} of step {step} is exhausted"))
-        })?;
-        let branch = u32::MAX - u32::try_from(ranges.len()).expect("bounded by MAX_SEQ_RANGES");
-        let base = run.seq;
-        run.seq = from;
-        run.reserve = Some(Reserve {
-            step,
-            branch,
-            range: SeqRange {
-                from,
-                by: Some(RunId::new()),
-            },
-            base,
-        });
+        let reserved = run.reserve_seq(step, &ranges);
+        refused = refused.and(reserved.map_err(GraphError::Checkpoint));
         if !done.is_empty() {
             run.marks = Some(Marks {
                 step,
@@ -2351,6 +2338,31 @@ impl GraphRun {
             return Err(owing(e, &run.step_debt(done, &BTreeMap::new())));
         }
         Ok(run)
+    }
+
+    /// Moves `seq` past `ranges`, those of the earlier attempts of `step`,
+    /// and reserves the next one. Returns why none is left.
+    fn reserve_seq(&mut self, step: u64, ranges: &[u64]) -> Result<(), String> {
+        let taken = ranges.len();
+        if taken >= MAX_SEQ_RANGES {
+            return Err(format!("step {step} was restored {taken} times"));
+        }
+        let base = self.seq;
+        let floor = ranges.iter().copied().fold(base, u64::max);
+        let from = floor
+            .checked_add(SEQ_STRIDE)
+            .ok_or_else(|| format!("event seq {floor} of step {step} is exhausted"))?;
+        self.seq = from;
+        self.reserve = Some(Reserve {
+            step,
+            branch: u32::MAX - u32::try_from(taken).expect("bounded by MAX_SEQ_RANGES"),
+            range: SeqRange {
+                from,
+                by: Some(RunId::new()),
+            },
+            base,
+        });
+        Ok(())
     }
 
     /// Reads kept row `w` of this run into `kept` by branch index, into

@@ -1040,3 +1040,50 @@ async fn an_unreadable_kept_write_of_a_held_child_names_the_debt_beside_it() {
     let why = ("of child step ", 2, 50);
     refused(&io, &store, id, (&model, &gates), why, "held child sibling").await;
 }
+
+#[tokio::test]
+async fn an_unreadable_write_of_a_child_still_names_the_debt_of_its_child() {
+    let (io, model, gates) = setup(beside());
+    let store = Store::default();
+    let how = Cut {
+        parent: true,
+        ..plain(true)
+    };
+    let (id, children) = cut(&io, &store, &[], how).await;
+    for (node, change) in [("m", unread as Edit), ("k", owes)] {
+        let at = find_write(&store, &children, node).await;
+        edit(&store, at, change).await;
+    }
+    let why = ("branch write ", 2, 50);
+    refused(&io, &store, id, (&model, &gates), why, "grandchild").await;
+}
+
+#[tokio::test]
+async fn an_exhausted_event_seq_is_refused_with_the_debt_named() {
+    for unreadable in [false, true] {
+        let (io, model, gates) = setup(paired());
+        let store = Store::default();
+        let how = Cut {
+            lost: &[],
+            parent: true,
+            ..plain(false)
+        };
+        let (id, _) = cut(&io, &store, &[], how).await;
+        let own = find_write(&store, &[id], "b").await;
+        edit(&store, own, owes).await;
+        if unreadable {
+            let at = find_write(&store, &[id], "a").await;
+            edit(&store, at, unread).await;
+        }
+        let row = json!({"from": u64::MAX - 1, "by": null});
+        let last = BranchWrite::new(u32::MAX, "#seq", row);
+        store.save_branch(id, own.1, last).await.unwrap();
+        let text = if unreadable {
+            "branch write "
+        } else {
+            "event seq "
+        };
+        let shape = "exhausted seq";
+        refused(&io, &store, id, (&model, &gates), (text, 2, 50), shape).await;
+    }
+}
