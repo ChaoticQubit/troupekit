@@ -4120,3 +4120,45 @@ fn usage_cost(cost_usd_micros: u64) -> Usage {
         ..Usage::default()
     }
 }
+
+const ODD_PERSONA: &str = "PLANTED coach";
+
+/// A run of persona `coach` restored from a checkpoint saved under `name`.
+async fn restored_as(io: &dyn AgentIo, name: &str) -> AgentRun {
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["persona"] = json!(name);
+    AgentRun::from_checkpoint(&cp).unwrap()
+}
+
+#[tokio::test]
+async fn the_log_names_a_restored_persona_only_when_its_name_is_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_a_restored_persona_only_when_its_name_is_valid";
+        let log = log_at(name, dir.path(), "debug");
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(log.contains("\"persona\":\"coach\""), "{log}");
+        assert_eq!(logged(&log, "coach").len(), 1, "{log}");
+        assert_eq!(logged(&log, "").len(), 1, "{log}");
+        return;
+    };
+    let s = setup(vec![text("done"), text("done")], PRICE);
+    for name in ["coach", ODD_PERSONA] {
+        let mut run = restored_as(&s.io, name).await;
+        assert_eq!(
+            step_to_end(&mut run, &s.io).await,
+            StepOutcome::Done(json!("done"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_a_restored_persona_name() {
+    let s = setup(vec![text("done")], PRICE);
+    let mut run = restored_as(&s.io, ODD_PERSONA).await;
+    let (tracer, sink) = traced(true);
+    tracer.in_scope(step_to_end(&mut run, &s.io)).await;
+    let lines = sink.lines().join("\n");
+    assert!(lines.contains(ODD_PERSONA), "{lines}");
+}

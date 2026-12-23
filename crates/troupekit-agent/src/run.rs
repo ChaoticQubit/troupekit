@@ -5,7 +5,9 @@ use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
-use crate::persona::{CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, open_trace};
+use crate::persona::{
+    CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, open_trace, valid_name,
+};
 use crate::record::{self, Shrink};
 use crate::schema::{parse_json, validate};
 use serde::{Deserialize, Serialize};
@@ -271,6 +273,16 @@ fn stop_value(stop: &StopReason) -> troupekit_trace::Value {
         | StopReason::MaxTokens
         | StopReason::Refusal
         | StopReason::PauseTurn => text.into(),
+    }
+}
+
+/// The `persona` of a record: in clear when the name passes [`valid_name`],
+/// else as content, since a restored checkpoint can hold any text.
+fn persona_value(name: &str) -> troupekit_trace::Value {
+    if valid_name(name) {
+        name.into()
+    } else {
+        content(name)
     }
 }
 
@@ -788,7 +800,7 @@ impl AgentRun {
                 Trace::Agents,
                 "cache.shared_across_users",
                 level = "warn",
-                persona = persona.name.as_str(),
+                persona = persona_value(&persona.name),
                 warning = warning
             );
         }
@@ -826,7 +838,7 @@ impl AgentRun {
                 Some(why) => trace!(
                     Trace::Agents,
                     "cache.local_inactive",
-                    persona = persona.name.as_str(),
+                    persona = persona_value(&persona.name),
                     missing = why
                 ),
                 None if io.response_cache().is_none() => {
@@ -1726,7 +1738,8 @@ impl AgentRun {
     /// Returns the scope a step runs under when it is not the current one.
     /// With no scope current the run's log is entered first.
     fn step_scope(&mut self) -> Option<Ctx> {
-        match self.log.tracer(&self.spec.persona) {
+        let name = Some(self.spec.persona.as_str()).filter(|n| valid_name(n));
+        match self.log.tracer(name.unwrap_or_default()) {
             Some(log) => log.enter(|| self.spec_scope().or_else(troupekit_trace::current)),
             None => self.spec_scope(),
         }
@@ -1793,7 +1806,7 @@ impl AgentRun {
             "agent.step",
             run = self.run_id.to_string(),
             state = name,
-            persona = self.spec.persona.as_str(),
+            persona = persona_value(&self.spec.persona),
         );
         self.emit(
             io,
