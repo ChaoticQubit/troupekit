@@ -954,6 +954,13 @@ fn job_condition(header: &str) -> String {
         .collect()
 }
 
+/// Whether the text reads the `secrets` context. GitHub ignores its case.
+fn reads_secrets(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    let reads = ["secrets.", "secrets[", "(secrets", "secrets }}"];
+    reads.iter().any(|read| text.contains(read))
+}
+
 fn paid_job(name: &str, job: &str) -> Result<(), String> {
     let (condition, scan) = match name {
         "e2e" => (E2E_IF, E2E_SCAN_STEP),
@@ -964,10 +971,10 @@ fn paid_job(name: &str, job: &str) -> Result<(), String> {
             "the {name} job condition changed: another one may start it after a cancel"
         ));
     }
-    if header(job).contains("secrets.") {
+    if reads_secrets(header(job)) {
         return Err(format!("the {name} job gives every step a key"));
     }
-    let keyed = |step: &&str| step.contains("secrets.") && *step != scan;
+    let keyed = |step: &&str| reads_secrets(step) && *step != scan;
     for step in steps_of(job).into_iter().filter(keyed) {
         let title = step.trim().lines().next().unwrap_or("");
         let why = if !has_allowed_conditions(step) {
@@ -992,8 +999,8 @@ fn cancel_workflow(workflow: &str) -> Result<(), String> {
     paid_job("e2e", e2e)?;
     paid_job("swift", swift)?;
     let rest = workflow.replacen(e2e, "", 1).replacen(swift, "", 1);
-    let held = ["environment:", "secrets.", "secrets:"];
-    match rest.lines().find(|l| held.iter().any(|h| l.contains(h))) {
+    let held = |l: &&str| l.contains("environment:") || l.contains("secrets:") || reads_secrets(l);
+    match rest.lines().find(held) {
         Some(line) => Err(format!(
             "`{}` is outside the checked jobs, so it may spend",
             line.trim()
@@ -1752,6 +1759,28 @@ fn a_step_with_a_key_needs_the_trap_whatever_it_runs() {
     ] {
         let to = format!("{}{BEFORE_READER}", keyed(lines));
         stops(what, BEFORE_READER, &to, "trap");
+    }
+}
+
+#[test]
+fn every_way_to_read_a_secret_counts_as_a_key() {
+    for key in [
+        "${{ secrets['ANTHROPIC_API_KEY'] }}",
+        "${{ SECRETS.ANTHROPIC_API_KEY }}",
+        "${{ toJSON(secrets) }}",
+        "${{ secrets }}",
+    ] {
+        let step = format!(
+            "      - name: one more\n        if: always()\n        env:\n          K: {key}\n        run: echo\n"
+        );
+        stops(
+            key,
+            BEFORE_READER,
+            &format!("{step}{BEFORE_READER}"),
+            "allow list",
+        );
+        let outside = format!("env:\n  K: {key}\n");
+        stops(key, "env:\n", &outside, "outside");
     }
 }
 
