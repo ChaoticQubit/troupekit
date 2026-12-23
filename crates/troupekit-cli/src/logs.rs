@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::args::LogsArgs;
 
 use files::{
-    Found, Key, cannot, current_user, follows, key_of, log_files, newest, open_regular, owner_of,
+    Found, Identity, Key, cannot, current_user, follows, key_of, log_files, newest, open_regular,
     successors,
 };
 use text::{Lines, Printer, REASON_CHARS_MAX, clean, trace_of};
@@ -114,12 +114,15 @@ fn open_newest(
             return Ok(None);
         };
         match open_regular(&found.path) {
-            Ok((file, _)) => return Ok(Some((found, file))),
+            Ok((file, metadata)) if Identity::of(&metadata) == found.identity => {
+                return Ok(Some((found, file)));
+            }
+            Ok(_) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(cannot("read", &found.path)(e)),
         }
     }
-    let gone = io::Error::other("its files keep disappearing");
+    let gone = io::Error::other("its files keep disappearing or changing");
     Err(cannot("read", place)(gone))
 }
 
@@ -171,7 +174,7 @@ fn follow(
     let mut lines = Lines::default();
     let mut waiting = VecDeque::new();
     loop {
-        let owner = owner_of(&file.metadata().map_err(cannot("read", &path))?);
+        let owner = Identity::of(&file.metadata().map_err(cannot("read", &path))?).owner;
         let listed = match &key {
             Some(key) if waiting.is_empty() => log_files(dir, |next| follows(next, key))
                 .map(|files| waiting = successors(files.into_iter(), key, owner)),
@@ -182,7 +185,7 @@ fn follow(
             .map_err(cannot("show", &path))?;
         printer.report_skipped();
         listed.map_err(cannot("list", dir))?;
-        match open_next(&mut waiting, key.as_ref(), owner)? {
+        match open_next(&mut waiting, key.as_ref())? {
             Some((next_file, next)) => {
                 announce(&next.path);
                 (file, path, key) = (next_file, next.path, Some(next.key));
@@ -193,20 +196,21 @@ fn follow(
     }
 }
 
-/// Opens the first of `waiting` that still carries on from `key` and belongs
-/// to `owner`. A file that is gone ends the listing, so it is made again.
+/// Opens the first of `waiting` that still carries on from `key`. A file that
+/// is gone or is not the listed one ends the listing, so it is made again.
 fn open_next(
     waiting: &mut VecDeque<Found>,
     key: Option<&Key>,
-    owner: u32,
 ) -> io::Result<Option<(File, Found)>> {
     while let Some(next) = waiting.pop_front() {
         if !key.is_some_and(|key| follows(&next.key, key)) {
             continue;
         }
         match open_regular(&next.path) {
-            Ok((file, metadata)) if owner_of(&metadata) == owner => return Ok(Some((file, next))),
-            Ok(_) => {}
+            Ok((file, metadata)) if Identity::of(&metadata) == next.identity => {
+                return Ok(Some((file, next)));
+            }
+            Ok(_) => waiting.clear(),
             Err(e) if e.kind() == io::ErrorKind::NotFound => waiting.clear(),
             Err(e) => return Err(cannot("read", &next.path)(e)),
         }
@@ -223,7 +227,10 @@ mod tests {
         Found {
             key: key_of(&name).unwrap(),
             path: name.into(),
-            owner,
+            identity: Identity {
+                owner,
+                ..Identity::default()
+            },
         }
     }
 
@@ -254,10 +261,77 @@ mod tests {
         let list = || {
             let mut file = found(1, 0, 501);
             file.path = listings.next().unwrap();
+            if let Ok(metadata) = std::fs::metadata(&file.path) {
+                file.identity = Identity::of(&metadata);
+            }
             Ok(vec![file])
         };
         let opened = open_newest(list, tmp.path(), 501).unwrap();
         assert_eq!(opened.map(|(found, _)| found.path), Some(kept));
+    }
+
+    /// Puts a link to a file outside the folder where `path` is.
+    #[cfg(unix)]
+    fn swap_for_a_link(path: &Path, outside: &Path) {
+        std::fs::remove_file(path).unwrap();
+        std::os::unix::fs::symlink(outside, path).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_newest_file_swapped_after_the_listing_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let log = tmp
+            .path()
+            .join("troupekit-20260101T000000.000000Z-7-0.jsonl");
+        std::fs::write(&log, "").unwrap();
+        let mut listings = 0;
+        let list = || {
+            let files = log_files(tmp.path(), |_| true);
+            listings += 1;
+            if listings == 1 {
+                swap_for_a_link(&log, outside.path());
+            }
+            files
+        };
+        let me = current_user().unwrap();
+        assert!(open_newest(list, tmp.path(), me).unwrap().is_none());
+        assert_eq!(listings, 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_successor_swapped_after_the_listing_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tempfile::NamedTempFile::new().unwrap();
+        let log = tmp
+            .path()
+            .join("troupekit-20260101T000000.000000Z-7-1.jsonl");
+        std::fs::write(&log, "").unwrap();
+        let mut waiting: VecDeque<Found> = log_files(tmp.path(), |_| true).unwrap().into();
+        let key = key_of("troupekit-20260101T000000.000000Z-7-0.jsonl").unwrap();
+        swap_for_a_link(&log, outside.path());
+        assert!(open_next(&mut waiting, Some(&key)).unwrap().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_never_matches_its_listing_ends_in_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let other = tempfile::NamedTempFile::new().unwrap();
+        let name = "troupekit-20260101T000000.000000Z-7-0.jsonl";
+        std::fs::write(tmp.path().join(name), "").unwrap();
+        let mut listings = 0;
+        let list = || {
+            listings += 1;
+            let mut files = log_files(tmp.path(), |_| true)?;
+            files[0].path = other.path().to_path_buf();
+            Ok(files)
+        };
+        let me = current_user().unwrap();
+        assert!(open_newest(list, tmp.path(), me).is_err());
+        assert_eq!(listings, LIST_TRIES_MAX);
     }
 
     #[test]

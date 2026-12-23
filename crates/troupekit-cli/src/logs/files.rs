@@ -12,11 +12,36 @@ const DAY_US: u64 = 86_400 * 1_000_000;
 /// The order of two log files: time stamp, process id, part number.
 pub(super) type Key = (String, u64, u64);
 
-/// A log file seen in a folder, with its owner's user id.
+/// A log file seen in a folder, with the identity it was listed with.
 pub(super) struct Found {
     pub(super) key: Key,
     pub(super) path: PathBuf,
+    pub(super) identity: Identity,
+}
+
+/// A file's owner, device and inode. All are 0 outside Unix.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Identity {
     pub(super) owner: u32,
+    pub(super) device: u64,
+    pub(super) inode: u64,
+}
+
+impl Identity {
+    #[cfg(unix)]
+    pub(super) fn of(metadata: &Metadata) -> Identity {
+        use std::os::unix::fs::MetadataExt;
+        Identity {
+            owner: metadata.uid(),
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(super) fn of(_: &Metadata) -> Identity {
+        Identity::default()
+    }
 }
 
 /// Says what could not be done to `path`, keeping the error's kind.
@@ -49,7 +74,7 @@ pub(super) fn log_files(dir: &Path, keep: impl Fn(&Key) -> bool) -> io::Result<V
             files.push(Found {
                 key,
                 path: entry.path(),
-                owner: owner_of(&metadata),
+                identity: Identity::of(&metadata),
             });
         }
     }
@@ -74,23 +99,13 @@ fn single_link(_: &Metadata) -> bool {
     true
 }
 
-#[cfg(unix)]
-pub(super) fn owner_of(metadata: &Metadata) -> u32 {
-    std::os::unix::fs::MetadataExt::uid(metadata)
-}
-
-#[cfg(not(unix))]
-pub(super) fn owner_of(_: &Metadata) -> u32 {
-    0
-}
-
 /// The user id this process runs as, read from a socket it makes, since std
 /// has no call for it.
 #[cfg(unix)]
 pub(super) fn current_user() -> io::Result<u32> {
     let (end, _) = std::os::unix::net::UnixStream::pair()?;
     let socket = File::from(std::os::fd::OwnedFd::from(end));
-    Ok(owner_of(&socket.metadata()?))
+    Ok(Identity::of(&socket.metadata()?).owner)
 }
 
 #[cfg(not(unix))]
@@ -104,7 +119,7 @@ pub(super) fn current_user() -> io::Result<u32> {
 /// files with the process's own and with 0; the folder's owner plays no part.
 /// Systems other than Unix have no owner check.
 pub(super) fn newest(files: impl Iterator<Item = Found>, me: u32) -> Option<Found> {
-    let trusted = |found: &Found| found.owner == me || found.owner == 0;
+    let trusted = |found: &Found| found.identity.owner == me || found.identity.owner == 0;
     files.max_by(|a, b| (trusted(a), &a.key).cmp(&(trusted(b), &b.key)))
 }
 
@@ -157,7 +172,7 @@ pub(super) fn successors(
     key: &Key,
     owner: u32,
 ) -> VecDeque<Found> {
-    let carries_on = |found: &Found| found.owner == owner && follows(&found.key, key);
+    let carries_on = |found: &Found| found.identity.owner == owner && follows(&found.key, key);
     let mut next: Vec<Found> = files.filter(carries_on).collect();
     next.sort_by(|a, b| a.key.cmp(&b.key));
     next.into()
@@ -201,7 +216,10 @@ mod tests {
         Found {
             key: key_of(&name).unwrap(),
             path: name.into(),
-            owner,
+            identity: Identity {
+                owner,
+                ..Identity::default()
+            },
         }
     }
 
@@ -251,7 +269,7 @@ mod tests {
     #[test]
     fn the_current_user_owns_the_files_it_makes() {
         let file = tempfile::tempfile().unwrap();
-        let owner = owner_of(&file.metadata().unwrap());
+        let owner = Identity::of(&file.metadata().unwrap()).owner;
         assert_eq!(current_user().unwrap(), owner);
     }
 
