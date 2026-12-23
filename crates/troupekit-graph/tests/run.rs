@@ -2335,6 +2335,31 @@ async fn a_trace_file_without_content_withholds_a_restored_workflow_name() {
     assert!(!written.contains("PLANTED"), "{written}");
 }
 
+#[tokio::test]
+async fn a_checkpoint_stores_no_trace_file_of_another_ending() {
+    let (f, _) = linear();
+    let mut run = linear_run(&f).await;
+    let spec = troupekit_trace::TraceSpec::default().with_file("notes.txt");
+    run.set_trace(spec.clone());
+    assert_eq!(run.trace(), Some(spec));
+    let state = run.checkpoint().state;
+    assert!(state["trace"]["file"].is_null(), "{}", state["trace"]);
+}
+
+#[tokio::test]
+async fn a_checkpoint_loads_without_a_trace_file_of_another_ending() {
+    let (f, _) = linear();
+    let mut run = linear_run(&f).await;
+    run.set_trace(troupekit_trace::TraceSpec::default());
+    let mut cp = run.checkpoint();
+    cp.state["trace"]["file"] = "notes.txt".into();
+    let restored = GraphRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(
+        restored.trace(),
+        Some(troupekit_trace::TraceSpec::default())
+    );
+}
+
 const ROUTED: &str = "name = 'routed'\nstart = 'pick'\n[state]\nok = 'bool'\n\
     [[nodes]]\nid = 'pick'\nkind = 'router'\ncondition = 'said(ok)'\n\
     [[nodes]]\nid = 'done'\nkind = 'end'\n\

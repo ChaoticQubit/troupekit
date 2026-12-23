@@ -884,6 +884,23 @@ async fn the_log_withholds_the_text_of_a_failed_or_refused_embed() {
     }
 }
 
+#[tokio::test]
+async fn a_checkpoint_holds_only_a_jsonl_trace_file() {
+    let c = cached(vec![text("done")]);
+    let p = persona("");
+    let mut run = AgentRun::new(&p, crate::run::ask(), Limits::default(), &c.s.io)
+        .await
+        .unwrap();
+    let spec = TraceSpec::default().with_file("notes.txt");
+    run.set_trace(spec.clone());
+    assert_eq!(run.trace(), Some(spec));
+    let mut cp = run.checkpoint();
+    assert!(cp.state["trace"]["file"].is_null(), "{}", cp.state["trace"]);
+    cp.state["trace"]["file"] = "notes.txt".into();
+    let restored = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(restored.trace(), Some(TraceSpec::default()));
+}
+
 const TTL_PAST_THE_CLOCK: u64 = i64::MAX as u64 + 1;
 
 #[tokio::test]
