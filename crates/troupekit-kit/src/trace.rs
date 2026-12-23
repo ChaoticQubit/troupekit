@@ -7,8 +7,10 @@ use std::sync::Arc;
 use troupekit_core::ids::RunId;
 use troupekit_core::secret::Secret;
 use troupekit_trace::{
-    JsonlSink, Span, Trace, TraceSet, TraceSink, Tracer, default_trace_path, trace_span,
+    JsonlSink, LogLevel, Span, Trace, TraceSet, TraceSink, Tracer, default_trace_path, trace_span,
 };
+
+const DEFAULT_LOG_LEVEL: LogLevel = LogLevel::Off;
 
 #[derive(Clone, Default)]
 pub(crate) struct TraceConfig {
@@ -16,6 +18,7 @@ pub(crate) struct TraceConfig {
     content: bool,
     sink: Option<Arc<dyn TraceSink>>,
     file: Option<PathBuf>,
+    log: Option<LogLevel>,
 }
 
 #[derive(Clone)]
@@ -33,23 +36,42 @@ impl TraceConfig {
         self.categories = categories;
     }
 
+    fn set_logging(&mut self, on: bool) {
+        self.log = Some(if on { LogLevel::Info } else { LogLevel::Off });
+    }
+
+    fn log_level(&self, env: Option<LogLevel>, default: LogLevel) -> LogLevel {
+        if env == Some(LogLevel::Off) {
+            LogLevel::Off
+        } else {
+            self.log.or(env).unwrap_or(default)
+        }
+    }
+
     pub(crate) fn open(
         &self,
         owner: &str,
         name: &str,
         secrets: &[Secret],
     ) -> Result<Option<Traced>, KitError> {
-        let categories = self.categories;
-        if categories.is_empty() {
+        let categories = (!self.categories.is_empty()).then_some(self.categories);
+        let level = self.log_level(LogLevel::from_env(), DEFAULT_LOG_LEVEL);
+        let log = (level != LogLevel::Off).then_some(level);
+        if categories.is_none() && log.is_none() {
             return Ok(None);
         }
-        let mut builder = Tracer::builder()
-            .name(name)
-            .categories(categories)
-            .content(self.content);
+        let mut builder = Tracer::builder().name(name);
         for secret in secrets {
             builder = builder.scrub(secret.expose());
         }
+        if let Some(level) = log {
+            builder = builder.log(level);
+        }
+        let Some(categories) = categories else {
+            let only_log = builder.build().ok();
+            return Ok(only_log.map(|tracer| Traced { tracer, path: None }));
+        };
+        builder = builder.categories(categories).content(self.content);
         let (sink, path): (Arc<dyn TraceSink>, Option<PathBuf>) = match &self.sink {
             Some(sink) => (sink.clone(), None),
             None => {
@@ -162,8 +184,70 @@ impl Agent {
     /// Turns tracing on with every category, or off. Default off.
     /// Covers `build` and every run; spans go to `trace_to`, `trace_file`
     /// or `./traces/<name>-<trace id>.jsonl` (`$TROUPEKIT_TRACE_DIR`).
+    ///
+    /// [`Graph::build`](crate::Graph::build) refuses a node agent with
+    /// tracing on: set it on the graph.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_kit::Agent;
+    ///
+    /// let traced = Agent::new("helper").tracing(true);
+    /// ```
     pub fn tracing(mut self, on: bool) -> Self {
         self.trace.categories = on.then(TraceSet::all).unwrap_or_default();
+        self
+    }
+
+    /// Turns the process-wide log on at [`LogLevel::Info`], or off.
+    /// The same as [`log_level`](Self::log_level); the last call wins.
+    ///
+    /// A graph does not read this setting of a node's agent and reports
+    /// nothing, unlike [`tracing`](Self::tracing), which it refuses there:
+    /// set it on the graph.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_kit::Agent;
+    ///
+    /// let quiet = Agent::new("helper").logging(false);
+    /// ```
+    pub fn logging(mut self, on: bool) -> Self {
+        self.trace.set_logging(on);
+        self
+    }
+
+    /// Turns the process-wide log on at `level`, or off with
+    /// [`LogLevel::Off`]. The last call of this or
+    /// [`logging`](Self::logging) wins.
+    ///
+    /// The log is one per process: JSON lines in `./logs`, or the folder in
+    /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+    /// code says; otherwise the code wins over the variable. Without a call,
+    /// a level in the variable turns it on, and without either it is off.
+    /// Turning [`tracing`](Self::tracing) off, or an empty
+    /// [`trace`](Self::trace) list, leaves the log as it is.
+    ///
+    /// The log records every category at or above its level;
+    /// [`trace`](Self::trace) limits only the trace file or sink. The log
+    /// withholds content, also with
+    /// [`trace_content`](Self::trace_content), and never makes `build` or a
+    /// run fail. It has no [`trace_path`](crate::BuiltAgent::trace_path).
+    ///
+    /// A graph does not read the log setting of a node's agent; set it on
+    /// the graph.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_kit::prelude::{Agent, LogLevel};
+    ///
+    /// let careful = Agent::new("helper").log_level(LogLevel::Warn);
+    /// ```
+    pub fn log_level(mut self, level: LogLevel) -> Self {
+        self.trace.log = Some(level);
         self
     }
 
@@ -206,8 +290,70 @@ impl Graph {
     /// Turns tracing on with every category, or off. Default off.
     /// Covers `build`, every run and every agent node; spans go to
     /// `trace_to`, `trace_file` or `./traces/<name>-<trace id>.jsonl`.
+    ///
+    /// `build` refuses a subgraph with tracing on, and a node agent with
+    /// tracing on: set it on the outer graph.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_kit::Graph;
+    ///
+    /// let traced = Graph::new("pipeline").tracing(true);
+    /// ```
     pub fn tracing(mut self, on: bool) -> Self {
         self.trace.categories = on.then(TraceSet::all).unwrap_or_default();
+        self
+    }
+
+    /// Turns the process-wide log on at [`LogLevel::Info`], or off.
+    /// The same as [`log_level`](Self::log_level); the last call wins.
+    ///
+    /// The outer graph does not read this setting of a subgraph and reports
+    /// nothing, unlike [`tracing`](Self::tracing), which it refuses there:
+    /// set it on the outer graph.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_kit::Graph;
+    ///
+    /// let quiet = Graph::new("pipeline").logging(false);
+    /// ```
+    pub fn logging(mut self, on: bool) -> Self {
+        self.trace.set_logging(on);
+        self
+    }
+
+    /// Turns the process-wide log on at `level`, or off with
+    /// [`LogLevel::Off`]. The last call of this or
+    /// [`logging`](Self::logging) wins.
+    ///
+    /// The log is one per process: JSON lines in `./logs`, or the folder in
+    /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+    /// code says; otherwise the code wins over the variable. Without a call,
+    /// a level in the variable turns it on, and without either it is off.
+    /// Turning [`tracing`](Self::tracing) off, or an empty
+    /// [`trace`](Self::trace) list, leaves the log as it is.
+    ///
+    /// The log records every category at or above its level;
+    /// [`trace`](Self::trace) limits only the trace file or sink. The log
+    /// withholds content, also with
+    /// [`trace_content`](Self::trace_content), and never makes `build` or a
+    /// run fail. It has no [`trace_path`](crate::BuiltGraph::trace_path).
+    ///
+    /// The graph's setting covers its agent nodes and subgraphs; the log
+    /// setting of a node's own agent or of a subgraph is not read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use troupekit_kit::prelude::{Graph, LogLevel};
+    ///
+    /// let careful = Graph::new("pipeline").log_level(LogLevel::Warn);
+    /// ```
+    pub fn log_level(mut self, level: LogLevel) -> Self {
+        self.trace.log = Some(level);
         self
     }
 
@@ -243,5 +389,46 @@ impl Graph {
         self.trace.file = Some(path.as_ref().to_path_buf());
         self.trace.sink = None;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn switching_tracing_off_leaves_the_log_to_its_own_settings() {
+        let switched = Agent::new("a").tracing(false);
+        let emptied = Agent::new("a").trace([]);
+        for agent in [switched, emptied] {
+            assert_eq!(agent.trace.log_level(None, LogLevel::Info), LogLevel::Info);
+        }
+    }
+
+    #[test]
+    fn the_variable_off_then_code_then_the_variable_then_the_default() {
+        let (off, info, debug) = (LogLevel::Off, LogLevel::Info, LogLevel::Debug);
+        let mut config = TraceConfig::default();
+        assert_eq!(config.log_level(None, info), info);
+        assert_eq!(config.log_level(Some(debug), info), debug);
+        assert_eq!(config.log_level(Some(off), info), off);
+        config.log = Some(debug);
+        assert_eq!(config.log_level(Some(off), info), off);
+        assert_eq!(config.log_level(Some(info), off), debug);
+        config.log = Some(off);
+        assert_eq!(config.log_level(Some(debug), info), off);
+    }
+
+    #[test]
+    fn a_log_that_cannot_be_set_up_is_skipped() {
+        let mut config = TraceConfig::default();
+        config.set_logging(true);
+        let secrets: Vec<Secret> = (0..=1024)
+            .map(|n| Secret::new(format!("k{n}")).unwrap())
+            .collect();
+        assert!(matches!(config.open("o", "n", &secrets), Ok(None)));
+        config.set_categories(TraceSet::all());
+        config.sink = Some(Arc::new(troupekit_trace::MemorySink::default()));
+        assert!(config.open("o", "n", &secrets).is_err());
     }
 }
