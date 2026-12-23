@@ -783,7 +783,7 @@ fn drop_old_ops(tx: &Transaction<'_>, now_ms: i64, horizon_ms: i64) -> Result<()
 #[async_trait]
 impl UsageLedger for SqliteStore {
     fn instance_id(&self) -> Option<u64> {
-        Some(self.inner.ledger_id)
+        Some(self.ledger_id)
     }
 
     fn keeps_holds(&self) -> bool {

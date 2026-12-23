@@ -696,7 +696,7 @@ pub fn check_record_op(op: &str) -> Result<(), CoreError> {
 /// Returns a ledger id no earlier call in this process returned, from 1 up.
 ///
 /// A ledger takes one when it is built and returns it from
-/// [`UsageLedger::instance_id`]; clones of the ledger keep it.
+/// [`UsageLedger::instance_id`].
 ///
 /// # Examples
 ///
@@ -738,14 +738,17 @@ pub trait UsageLedger: Send + Sync {
 
     /// Returns an id no other ledger of this process ever had, or `None`.
     ///
-    /// A ledger takes its id from [`next_ledger_id`] when it is built and
-    /// its clones return the same one. In-process holds, as one a panic
-    /// keeps, are stored under this id. With `None` they are stored under
+    /// A ledger takes its id from [`next_ledger_id`] when it is built.
+    /// Callers of one id wait for each other and share the holds and the
+    /// unwritten spend this process keeps, such as a hold a panic keeps. So
+    /// a clone of a ledger whose store keeps the holds takes an id of its
+    /// own, and a clone of any other returns the same one. With `None` they are stored under
     /// the ledger's address, which a later ledger can reuse: that ledger
     /// then counts the hold as its own, refusing calls that fit its caps,
     /// and a graph tool can run without taking a store hold. A wrapper that
     /// forwards this id forwards [`keeps_holds`](UsageLedger::keeps_holds)
-    /// too, or its callers wait for each other. Defaults to `None`.
+    /// too, or tenants over it wait for each other and the spend of a route
+    /// can stay unwritten. Defaults to `None`.
     fn instance_id(&self) -> Option<u64> {
         None
     }
@@ -753,9 +756,8 @@ pub trait UsageLedger: Send + Sync {
     /// Returns whether [`hold`](UsageLedger::hold) keeps holds in the
     /// ledger's own store.
     ///
-    /// Return `true` only when `hold` checks the caps and holds in one step
-    /// and never answers [`Hold::Unsupported`]: admissions then do not wait
-    /// for each other in this process, and one that gets that answer fails.
+    /// Return `true` only when `hold` never answers [`Hold::Unsupported`]: an
+    /// admission that gets that answer then fails.
     /// A scoping wrapper over such a ledger can take its own
     /// [`instance_id`](UsageLedger::instance_id), since the store counts
     /// the holds of every wrapper together. Defaults to `false`.

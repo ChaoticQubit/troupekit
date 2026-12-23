@@ -284,8 +284,8 @@ impl SqliteStoreBuilder {
             .await
             .unwrap_or_else(join_failed)?;
         Ok(SqliteStore {
+            ledger_id: next_ledger_id(),
             inner: Arc::new(Inner {
-                ledger_id: next_ledger_id(),
                 conn: Mutex::new(conn),
                 clock: self.clock,
                 limits: self.limits,
@@ -448,7 +448,6 @@ fn join_failed<T>(e: tokio::task::JoinError) -> Result<T, CoreError> {
 }
 
 struct Inner {
-    ledger_id: u64,
     conn: Mutex<Connection>,
     clock: Arc<dyn Clock>,
     limits: Limits,
@@ -465,9 +464,20 @@ struct Inner {
 /// one. A caller that stops waiting does not stop the call: it runs to its
 /// commit or rollback. Open one with [`SqliteStore::open`] or
 /// [`SqliteStore::builder`].
-#[derive(Clone)]
 pub struct SqliteStore {
     inner: Arc<Inner>,
+    ledger_id: u64,
+}
+
+impl Clone for SqliteStore {
+    /// Shares everything but the ledger id, so callers of two clones never
+    /// wait for each other's admissions or ledger writes in this process.
+    fn clone(&self) -> SqliteStore {
+        SqliteStore {
+            inner: Arc::clone(&self.inner),
+            ledger_id: next_ledger_id(),
+        }
+    }
 }
 
 impl std::fmt::Debug for SqliteStore {

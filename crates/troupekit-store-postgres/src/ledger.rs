@@ -427,7 +427,7 @@ impl PgStore {
 #[async_trait]
 impl UsageLedger for PgStore {
     fn instance_id(&self) -> Option<u64> {
-        Some(self.inner.ledger_id)
+        Some(self.ledger_id)
     }
 
     fn keeps_holds(&self) -> bool {

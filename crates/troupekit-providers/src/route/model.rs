@@ -78,10 +78,10 @@ struct Shared {
     clock: Arc<dyn Clock>,
 }
 
-/// What every route of one policy name on one ledger shares in this process: spend parked and
+/// What every route on one ledger shares in this process: spend parked and
 /// not yet written, the in-flight reservations of a ledger without holds
-/// per day key, and the locks that order admissions and writes. Routes with
-/// one policy name admit against one cap, so they share one pool. The
+/// per day key, and the locks that order admissions and writes. One ledger
+/// is one pool, so routes with one policy name admit against one cap. The
 /// pool owns its ledger, so a live pool always implies a live ledger and
 /// the ledger's address cannot be reused while the pool is reachable.
 struct Pool {
@@ -101,26 +101,22 @@ enum LedgerKey {
     Addr(usize),
 }
 
-type Pools = HashMap<(LedgerKey, String), std::sync::Weak<Pool>>;
+static POOLS: Mutex<Option<HashMap<LedgerKey, std::sync::Weak<Pool>>>> = Mutex::new(None);
 
-static POOLS: Mutex<Option<Pools>> = Mutex::new(None);
-
-/// Returns the pool of policy `name` on `ledger`, shared by every such
-/// route. A pool
+/// Returns the pool of `ledger`, shared by every route built on it. A pool
 /// keeps its ledger alive, so an address is never reused under a live pool;
 /// dead entries are dropped. A found pool must hold the same ledger.
-fn pool_of(ledger: &Arc<dyn UsageLedger>, name: &str) -> Arc<Pool> {
-    let id = match ledger.instance_id() {
+fn pool_of(ledger: &Arc<dyn UsageLedger>) -> Arc<Pool> {
+    let key = match ledger.instance_id() {
         Some(n) => LedgerKey::Instance(n),
         None => LedgerKey::Addr(Arc::as_ptr(ledger).cast::<()>() as usize),
     };
-    let key = (id, name.to_owned());
     let mut pools = POOLS.lock().unwrap_or_else(|p| p.into_inner());
     let pools = pools.get_or_insert_with(HashMap::new);
     pools.retain(|_, pool| pool.strong_count() > 0);
     if let Some(pool) = pools.get(&key).and_then(std::sync::Weak::upgrade) {
         assert!(
-            matches!(id, LedgerKey::Instance(_)) || Arc::ptr_eq(&pool.ledger, ledger),
+            matches!(key, LedgerKey::Instance(_)) || Arc::ptr_eq(&pool.ledger, ledger),
             "a pool found by address holds that ledger"
         );
         return pool;
@@ -371,9 +367,9 @@ impl RoutedModelBuilder {
     /// reached; a failed write is kept in memory, counted and retried. The
     /// keys start with `route/`, which a tenant ledger that admits only
     /// `<tenant>:` keys refuses: no remote call is then sent. Calls in flight
-    /// and unwritten spend are shared by every model in this process with the
-    /// same policy name and ledger; across processes only a ledger that keeps
-    /// holds sees them, so the cap is soft there.
+    /// and unwritten spend are shared by every model in this process built on
+    /// the same ledger; across processes only a ledger that keeps holds sees
+    /// them, so the cap is soft there.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -430,12 +426,12 @@ impl RoutedModelBuilder {
             .unwrap_or_else(|| Arc::new(DayLedger::default()));
         let shared = Shared {
             targets: self.bound.iter().map(|b| b.target.clone()).collect(),
+            policy: self.policy,
             bound: self.bound,
             app_probe: self.app_probe,
             passive,
             device: self.device,
-            pool: pool_of(&ledger, self.policy.name()),
-            policy: self.policy,
+            pool: pool_of(&ledger),
             ledger,
             key_asked: AtomicBool::new(false),
             clock: self.clock,
@@ -1044,6 +1040,9 @@ impl RoutedModel {
             match held {
                 Hold::Held(id) => ledger_hold = Some((id, key)),
                 Hold::Crossed(_) => return Err(held_cap()),
+                Hold::Unsupported if worst > 0 && shared.ledger.keeps_holds() => {
+                    return Err(unread_cap());
+                }
                 Hold::Unsupported => {
                     let Ok(stored) = shared.ledger.held(&key).await else {
                         return Err(unread_cap());
@@ -1605,12 +1604,11 @@ mod tests {
     fn a_pool_keeps_its_ledger_alive_and_is_found_for_that_ledger() {
         let ledger: Arc<dyn UsageLedger> = Arc::new(DayLedger::default());
         let weak = Arc::downgrade(&ledger);
-        let pool = pool_of(&ledger, "office");
+        let pool = pool_of(&ledger);
         assert!(Arc::ptr_eq(&pool.ledger, &ledger));
         drop(ledger);
         let held = weak.upgrade().expect("the pool keeps its ledger alive");
-        assert!(Arc::ptr_eq(&pool_of(&held, "office"), &pool));
-        assert!(!Arc::ptr_eq(&pool_of(&held, "home"), &pool));
+        assert!(Arc::ptr_eq(&pool_of(&held), &pool));
         drop(held);
         drop(pool);
         assert!(weak.upgrade().is_none());

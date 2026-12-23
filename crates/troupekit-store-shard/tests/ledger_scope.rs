@@ -1291,14 +1291,17 @@ async fn a_route_over_a_tenant_ledger_still_answers_on_the_device() {
 }
 
 /// A real store whose `record_once` and `acme:` holds wait until their gate
-/// is closed.
+/// is closed. Route spend cannot be written while `broken` is set. A clone holds a clone
+/// of the store and the same gates.
+#[derive(Clone)]
 struct Gate {
     store: SqliteStore,
-    writing: Semaphore,
-    writes: Semaphore,
-    holding: Semaphore,
-    holds: Semaphore,
-    _dir: tempfile::TempDir,
+    writing: Arc<Semaphore>,
+    writes: Arc<Semaphore>,
+    holding: Arc<Semaphore>,
+    holds: Arc<Semaphore>,
+    broken: Arc<AtomicBool>,
+    _dir: Arc<tempfile::TempDir>,
 }
 
 impl Gate {
@@ -1307,12 +1310,20 @@ impl Gate {
         let store = SqliteStore::open(dir.path().join("gate.db")).await.unwrap();
         Arc::new(Gate {
             store,
-            writing: Semaphore::new(0),
-            writes: Semaphore::new(0),
-            holding: Semaphore::new(0),
-            holds: Semaphore::new(0),
-            _dir: dir,
+            writing: Arc::new(Semaphore::new(0)),
+            writes: Arc::new(Semaphore::new(0)),
+            holding: Arc::new(Semaphore::new(0)),
+            holds: Arc::new(Semaphore::new(0)),
+            broken: Arc::default(),
+            _dir: Arc::new(dir),
         })
+    }
+
+    fn unbroken(&self) -> Result<(), CoreError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("the write failed".into()));
+        }
+        Ok(())
     }
 
     async fn route_total(&self, name: &str) -> u64 {
@@ -1346,6 +1357,7 @@ impl UsageLedger for Gate {
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
         self.writing.add_permits(1);
         let _closed = self.writes.acquire().await;
+        self.unbroken()?;
         self.store.record_once(key, usage, op).await
     }
 
@@ -1374,6 +1386,7 @@ impl UsageLedger for Gate {
     }
 
     async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        self.unbroken()?;
         self.store.record_held(key, usage, hold).await
     }
 }
@@ -1447,7 +1460,7 @@ async fn a_stalled_write_of_one_route_does_not_hold_up_another() {
     let ledgers: [(Wrap, bool); 3] = [
         (|gate| for_tenant(gate, "acme"), false),
         (|gate| scoped(gate, "acme"), true),
-        (|gate| gate.clone(), true),
+        (|gate| Arc::new(Gate::clone(gate)), true),
     ];
     for (ledger, answers) in ledgers {
         let gate = Gate::open().await;
@@ -1462,6 +1475,25 @@ async fn a_stalled_write_of_one_route_does_not_hold_up_another() {
         assert_eq!(answered, answers);
         gate.writes.close();
         assert!(stalled.await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn spend_a_failed_write_left_is_written_by_a_route_of_another_name() {
+    for budget in ["", DAY_CAP] {
+        let gate = Gate::open().await;
+        gate.writes.close();
+        let acme = named_route("acme", budget, gate.clone());
+        let globex = named_route("globex", budget, gate.clone());
+        gate.broken.store(true, Ordering::SeqCst);
+        assert!(ask(&globex).await.unwrap());
+        assert_eq!(gate.route_total("globex").await, 0);
+        drop(globex);
+        gate.broken.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            assert!(ask(&acme).await.unwrap());
+        }
+        assert_eq!(gate.route_total("globex").await, 20, "{budget}");
     }
 }
 
@@ -1483,9 +1515,10 @@ async fn one_tenants_queued_admissions_do_not_delay_another_tenant() {
 }
 
 #[tokio::test]
-async fn queued_admissions_on_one_store_do_not_delay_another() {
+async fn queued_admissions_on_one_clone_of_a_store_do_not_delay_another_clone() {
     let gate = Gate::open().await;
-    queued_admissions_do_not_delay_another(&gate, gate.clone(), gate.clone()).await;
+    let clone = Arc::new(Gate::clone(&gate));
+    queued_admissions_do_not_delay_another(&gate, gate.clone(), clone).await;
 }
 
 async fn queued_admissions_do_not_delay_another(
@@ -1509,6 +1542,8 @@ async fn queued_admissions_do_not_delay_another(
         .await
         .expect("globex waited behind the admissions of acme");
     assert!(matches!(admitted, Ok(Some(Ok(_)))));
+    let more = gate.holding.available_permits();
+    assert_eq!(more, 0, "a queue sends the store one admission at a time");
     gate.holds.close();
     for job in queued {
         assert!(job.await.unwrap());
@@ -1517,6 +1552,7 @@ async fn queued_admissions_do_not_delay_another(
 
 #[tokio::test]
 async fn a_ledger_that_says_it_keeps_holds_and_keeps_none_admits_nothing() {
+    #[derive(Default)]
     struct Claims(InMemoryLedger);
 
     #[async_trait]
@@ -1534,9 +1570,11 @@ async fn a_ledger_that_says_it_keeps_holds_and_keeps_none_admits_nothing() {
         }
     }
 
-    let ledger = Claims(InMemoryLedger::default());
-    let refused = hold_room(&period_cap("goal", 1_000), 1, &ledger).await;
+    let ledger = Arc::new(Claims::default());
+    let refused = hold_room(&period_cap("goal", 1_000), 1, &*ledger).await;
     assert!(matches!(refused, Err(CoreError::Store(_))), "{refused:?}");
+    let route = named_route("office", DAY_CAP, ledger);
+    assert!(!ask(&route).await.unwrap());
 }
 
 #[tokio::test]
