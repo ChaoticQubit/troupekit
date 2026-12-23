@@ -3,6 +3,7 @@ use serde_json::{Map, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 use troupekit_agent::run::{AgentRun, StepOutcome};
 use troupekit_agent::{
     Limits, MemorySource, PeriodLimit, Persona, PersonaLoader, SimpleIo, UsageLedger,
@@ -1108,19 +1109,24 @@ async fn a_tenant_ledger_forwards_the_ledger_id_of_its_store() {
 
 const CAPPED: &str =
     "name = 'office'\n[[target]]\nid = 'cloud'\n[budget]\ncloud_usd_per_day = 1.0\n";
+const UNCAPPED: &str = "name = 'office'\n[[target]]\nid = 'cloud'\n";
 const PAIR: &str = "name = 'office'\n[[target]]\nid = 'cloud'\n[[target]]\nid = 'local'\n[budget]\ncloud_usd_per_day = 1.0\n";
 
 fn counted(id: &str) -> Arc<FnModel> {
     Arc::new(FnModel::new(id, |_| text_reply("ok", 10)))
 }
 
-async fn refused_route(ledger: Arc<dyn UsageLedger>) -> (ProviderError, usize) {
-    let cloud = counted("cloud");
-    let route = RoutedModel::builder(RoutePolicy::parse("route.toml", CAPPED).unwrap())
+fn cloud_route(policy: &str, cloud: &Arc<FnModel>, ledger: Arc<dyn UsageLedger>) -> RoutedModel {
+    RoutedModel::builder(RoutePolicy::parse("route.toml", policy).unwrap())
         .remote("cloud", cloud.clone(), PRICE)
         .ledger(ledger)
         .build()
-        .unwrap();
+        .unwrap()
+}
+
+async fn refused_route(ledger: Arc<dyn UsageLedger>) -> (ProviderError, usize) {
+    let cloud = counted("cloud");
+    let route = cloud_route(CAPPED, &cloud, ledger);
     let error = route.complete(&CompletionRequest::user("hi", 16)).await;
     (error.unwrap_err(), cloud.calls())
 }
@@ -1136,6 +1142,63 @@ async fn a_route_over_a_tenant_ledger_names_the_refused_key_and_sends_nothing() 
     assert_eq!(calls, 0);
     assert_eq!(error.kind, ProviderErrorKind::BadRequest, "{error}");
     assert!(error.to_string().contains("ledger refuses"), "{error}");
+}
+
+#[tokio::test]
+async fn an_uncapped_route_over_a_tenant_ledger_sends_nothing_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("open.db")).await.unwrap();
+    let tenant = TenantLedger::for_tenant(Arc::new(store), "acme").unwrap();
+    let cloud = counted("cloud");
+    let route = cloud_route(UNCAPPED, &cloud, Arc::new(tenant));
+    let request = CompletionRequest::user("hi", 16);
+    let error = route.complete(&request).await.unwrap_err();
+    assert_eq!(error.kind, ProviderErrorKind::BadRequest, "{error}");
+    let error = route.stream(&request, &mut |_| {}).await.unwrap_err();
+    assert_eq!(error.kind, ProviderErrorKind::BadRequest, "{error}");
+    assert_eq!(cloud.calls(), 0);
+}
+
+#[tokio::test]
+async fn an_uncapped_route_reads_a_good_ledger_once_and_waits_for_no_stuck_one() {
+    struct Reads {
+        stuck: bool,
+        count: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl UsageLedger for Reads {
+        async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+            self.count.fetch_add(1, Ordering::SeqCst);
+            if self.stuck {
+                std::future::pending::<()>().await;
+            }
+            Ok(0)
+        }
+
+        async fn record(&self, _key: &str, _usage: Usage) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn admission_timeout(&self) -> Duration {
+            Duration::from_millis(20)
+        }
+    }
+
+    for (stuck, reads) in [(false, 1), (true, 2)] {
+        let ledger = Arc::new(Reads {
+            stuck,
+            count: AtomicUsize::new(0),
+        });
+        let cloud = counted("cloud");
+        let route = cloud_route(UNCAPPED, &cloud, ledger.clone());
+        for _ in 0..2 {
+            let request = CompletionRequest::user("hi", 16);
+            route.complete(&request).await.unwrap();
+        }
+        assert_eq!(cloud.calls(), 2);
+        assert_eq!(ledger.count.load(Ordering::SeqCst), reads, "{stuck}");
+    }
 }
 
 #[tokio::test]

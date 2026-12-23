@@ -71,6 +71,8 @@ struct Shared {
     passive: PassiveProbe,
     device: Option<DeviceState>,
     ledger: Arc<dyn UsageLedger>,
+    /// Whether the ledger has answered for the route's key without a cap.
+    key_taken: AtomicBool,
     pool: Arc<Pool>,
     clock: Arc<dyn Clock>,
 }
@@ -363,12 +365,10 @@ impl RoutedModelBuilder {
     /// Default: in memory, lost on restart. A failed read counts as the cap
     /// reached; a failed write is kept in memory, counted and retried. The
     /// keys start with `route/`, which a tenant ledger that admits only
-    /// `<tenant>:` keys refuses: under a daily cap no remote call is then
-    /// sent, and without a cap calls are sent and their spend is never
-    /// written. Calls
-    /// in flight and unwritten spend are shared by every model in this
-    /// process built on the same ledger; across processes only a ledger that
-    /// keeps holds sees them, so the cap is soft there.
+    /// `<tenant>:` keys refuses: no remote call is then sent. Calls in flight
+    /// and unwritten spend are shared by every model in this process built on
+    /// the same ledger; across processes only a ledger that keeps holds sees
+    /// them, so the cap is soft there.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -432,6 +432,7 @@ impl RoutedModelBuilder {
             device: self.device,
             pool: pool_of(&ledger),
             ledger,
+            key_taken: AtomicBool::new(false),
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -920,7 +921,29 @@ async fn write_batch(shared: &Shared, key: &str, unwritten: &mut Unwritten) -> b
 }
 
 impl RoutedModel {
-    /// Admits planned target `at`. Under a cap, a remote target is skipped
+    /// Whether the ledger refuses the route's key, asked before remote calls
+    /// without a cap until the ledger answers once. A read that fails or
+    /// takes longer than the ledger's admission timeout does not hold up the
+    /// call.
+    async fn key_refused(&self) -> bool {
+        let shared = &self.shared;
+        if shared.key_taken.load(Ordering::Relaxed) {
+            return false;
+        }
+        let key = self.day_key();
+        let read = shared.ledger.period_total(&key);
+        match tokio::time::timeout(shared.ledger.admission_timeout(), read).await {
+            Ok(Err(CoreError::InvalidMessage(_))) => true,
+            Ok(Ok(_)) => {
+                shared.key_taken.store(true, Ordering::Relaxed);
+                false
+            }
+            Ok(Err(_)) | Err(_) => false,
+        }
+    }
+
+    /// Admits planned target `at`. Without a cap, a remote target is refused
+    /// when the ledger refuses the route's key. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
     /// reserves its worst-case cost: the token bound of the call and of each
     /// of the target's extra calls, plus the fee of every hosted web search
@@ -937,7 +960,7 @@ impl RoutedModel {
     /// Returns the reservation to hold until the reply is charged, or the
     /// refusal: `over_cap` when today's spend reached the cap, `held_cap`
     /// when in-flight reservations fill the rest, `unread_cap` when the
-    /// ledger read failed.
+    /// ledger read failed, `refused_key` when the ledger refuses the key.
     async fn starts(
         &self,
         at: usize,
@@ -953,10 +976,11 @@ impl RoutedModel {
         let mut amount = 0;
         let mut slot = String::new();
         let mut ledger_hold = None;
-        if let (false, Some(cap)) = (
-            b.target.is_on_device(),
-            shared.policy.budget().cloud_usd_micros_per_day(),
-        ) {
+        let cap = shared.policy.budget().cloud_usd_micros_per_day();
+        if cap.is_none() && !b.target.is_on_device() && self.key_refused().await {
+            return Err(refused_key());
+        }
+        if let (false, Some(cap)) = (b.target.is_on_device(), cap) {
             let _admit = shared.pool.admit.lock().await;
             let (spent, key, _io) = self.ledger_today().await;
             let extra = b.model.extra_calls(req);
