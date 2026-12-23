@@ -126,11 +126,14 @@ pub(crate) fn write_headed(headed: &AtomicBool, header: impl FnOnce() -> String,
 fn with_files(f: impl FnOnce(&mut LogFiles) -> Option<String>) {
     static FILES: OnceLock<Mutex<LogFiles>> = OnceLock::new();
     let files = FILES.get_or_init(|| {
-        let dir = std::env::var_os("TROUPEKIT_LOG_DIR")
-            .filter(|dir| !dir.is_empty())
+        let named = std::env::var_os("TROUPEKIT_LOG_DIR").filter(|dir| !dir.is_empty());
+        let dir = named
+            .as_ref()
             .map_or_else(|| PathBuf::from("logs"), PathBuf::from);
         let dir = std::path::absolute(&dir).unwrap_or(dir);
-        Mutex::new(LogFiles::new(dir, FILE_BYTES_MAX, DIR_BYTES_MAX))
+        let mut files = LogFiles::new(dir, FILE_BYTES_MAX, DIR_BYTES_MAX);
+        files.default_dir = named.is_none();
+        Mutex::new(files)
     });
     let failure = f(&mut locked(files));
     if let Some(failure) = failure {
@@ -165,6 +168,8 @@ fn say(line: &str) {
 
 struct LogFiles {
     dir: PathBuf,
+    /// The folder is `./logs`, which nobody named, so it must prove private.
+    default_dir: bool,
     file_max: u64,
     dir_max: u64,
     current: Option<(File, u64)>,
@@ -177,6 +182,7 @@ impl LogFiles {
         assert!(file_max <= dir_max, "one file fits in the folder");
         LogFiles {
             dir,
+            default_dir: false,
             file_max,
             dir_max,
             current: None,
@@ -217,10 +223,10 @@ impl LogFiles {
         Ok(())
     }
 
-    /// Makes room, then creates, locks and heads the next file.
+    /// Creates and locks the next file, makes room and writes its header. The
+    /// file is removed again when the folder is refused or the header fails.
     fn open_next(&mut self) -> io::Result<(File, u64)> {
         make_dir(&self.dir)?;
-        prune(&self.dir, self.dir_max - self.file_max, FILES_MAX - 1);
         let mut tries = 0;
         let (path, mut file) = loop {
             let name = file_name(SystemTime::now(), std::process::id(), self.part);
@@ -232,19 +238,68 @@ impl LogFiles {
                 result => break (path, result?),
             }
         };
+        match self.start(&mut file) {
+            Ok(written) => Ok((file, written)),
+            Err(error) => {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                Err(error)
+            }
+        }
+    }
+
+    /// Checks the folder, prunes it and heads `file`, whose owner is taken as
+    /// this process's user. Returns the header's size.
+    fn start(&self, file: &mut File) -> io::Result<u64> {
+        let owner = owner(&file.metadata()?);
+        #[cfg(unix)]
+        if let (true, Some(user)) = (self.default_dir, owner) {
+            check_private(&self.dir, user)?;
+        }
+        prune_owned(
+            &self.dir,
+            self.dir_max - self.file_max,
+            FILES_MAX - 1,
+            owner,
+        );
         let started_us = since_epoch(SystemTime::now()).as_micros();
         let header = format!(
             "{FIRST_LINE}\"started_us\":{started_us},\"categories\":[],\"content\":false,\
              \"troupekit\":\"{}\"}}\n",
             env!("CARGO_PKG_VERSION")
         );
-        if let Err(error) = file.write_all(header.as_bytes()) {
-            drop(file);
-            let _ = std::fs::remove_file(path);
-            return Err(error);
-        }
-        Ok((file, header.len() as u64))
+        file.write_all(header.as_bytes())?;
+        Ok(header.len() as u64)
     }
+}
+
+/// The user a file belongs to, where the platform says.
+fn owner(meta: &Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(std::os::unix::fs::MetadataExt::uid(meta))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+/// Refuses a folder that is a symlink, belongs to someone other than `user`
+/// or root, or can be written by everyone.
+#[cfg(unix)]
+fn check_private(dir: &Path, user: u32) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.is_dir() && [user, 0].contains(&meta.uid()) && meta.mode() & 0o002 == 0 {
+        return Ok(());
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "the folder is a symlink, another user's or writable by everyone; \
+         set TROUPEKIT_LOG_DIR to a folder only you can write",
+    ))
 }
 
 /// Creates `dir` when missing. Only the call that creates it adds the
@@ -287,8 +342,9 @@ fn create_locked(path: &Path) -> io::Result<File> {
 
 /// Deletes the oldest idle log files until the log's files number at most
 /// `files_keep` and hold at most `bytes_keep` bytes. Files the log did not
-/// make, and files too short to name it, are neither counted nor touched.
-fn prune(dir: &Path, bytes_keep: u64, files_keep: usize) {
+/// make, files too short to name it and files of a user other than `user` are
+/// neither counted nor touched.
+fn prune_owned(dir: &Path, bytes_keep: u64, files_keep: usize, user: Option<u32>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -298,7 +354,9 @@ fn prune(dir: &Path, bytes_keep: u64, files_keep: usize) {
         .filter_map(|entry| {
             let path = entry.path();
             let meta = std::fs::symlink_metadata(&path).ok()?;
-            (meta.is_file() && meta.len() >= FIRST_LINE.len() as u64).then_some((path, meta))
+            let ours = user.is_none() || owner(&meta) == user;
+            (ours && meta.is_file() && meta.len() >= FIRST_LINE.len() as u64)
+                .then_some((path, meta))
         })
         .collect();
     let mut total: u64 = files.iter().map(|(_, meta)| meta.len()).sum();
@@ -451,6 +509,10 @@ mod tests {
         names
     }
 
+    fn prune(dir: &Path, bytes_keep: u64, files_keep: usize) {
+        prune_owned(dir, bytes_keep, files_keep, None);
+    }
+
     fn old(n: u32) -> String {
         file_name(UNIX_EPOCH + Duration::from_secs(u64::from(n)), 1, 0)
     }
@@ -548,6 +610,19 @@ mod tests {
         assert_eq!(names(&dir), held);
         drop(live);
         prune(&dir, 0, FILES_MAX);
+        assert!(names(&dir).is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_users_files_are_neither_counted_nor_deleted() {
+        let dir = scratch("owner");
+        plant(&dir, &old(1), FIRST_LINE);
+        let user = owner(&std::fs::metadata(dir.join(old(1))).unwrap()).unwrap();
+        prune_owned(&dir, 0, 0, Some(user.wrapping_add(1)));
+        assert_eq!(names(&dir), [old(1)]);
+        prune_owned(&dir, 0, 0, Some(user));
         assert!(names(&dir).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }

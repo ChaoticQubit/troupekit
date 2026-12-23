@@ -655,3 +655,82 @@ fn a_file_whose_header_fails_is_removed() {
     assert_eq!(log_files(&dir), Vec::<PathBuf>::new());
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+fn chmod(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn fill(dir: &Path) -> Vec<PathBuf> {
+    for n in 0..210 {
+        let name = format!("troupekit-20000101T000000.{n:06}Z-1-0.jsonl");
+        let header = "{\"v\":1,\"t\":\"header\",\"trace\":\"0000000000000000\",\
+                      \"name\":\"troupekit-log\",}\n";
+        fs::write(dir.join(name), header).unwrap();
+    }
+    log_files(dir)
+}
+
+#[cfg(unix)]
+fn run_in(case: &str, base: &Path) -> String {
+    let output = command(case, base)
+        .env_remove("TROUPEKIT_LOG_DIR")
+        .current_dir(base)
+        .output();
+    stderr_of(output.unwrap())
+}
+
+#[cfg(unix)]
+fn assert_refused(base: &Path, folder: &Path) {
+    let before = fill(folder);
+    let stderr = run_in("alarms", base);
+    assert_eq!(
+        stderr.matches("log file unavailable").count(),
+        1,
+        "{stderr}"
+    );
+    assert!(stderr.contains("TROUPEKIT_LOG_DIR"), "{stderr}");
+    assert_eq!(log_files(folder), before);
+    assert_eq!(fs::read_dir(folder).unwrap().count(), before.len());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_default_folder_anyone_can_write_is_refused() {
+    let base = scratch_dir("log-open");
+    let dir = base.join("logs");
+    fs::create_dir(&dir).unwrap();
+    chmod(&dir, 0o777);
+    assert_refused(&base, &dir);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_default_folder_is_refused() {
+    let base = scratch_dir("log-linked");
+    let target = base.join("elsewhere");
+    fs::create_dir(&target).unwrap();
+    std::os::unix::fs::symlink(&target, base.join("logs")).unwrap();
+    assert_refused(&base, &target);
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_group_writable_default_folder_and_a_named_open_one_are_used() {
+    let base = scratch_dir("log-group");
+    let dir = base.join("logs");
+    fs::create_dir(&dir).unwrap();
+    chmod(&dir, 0o775);
+    assert_eq!(run_in("one", &base), "");
+    assert_eq!(log_files(&dir).len(), 1);
+    chmod(&dir, 0o777);
+    let link = base.join("named");
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    assert_eq!(run("one", &link), "");
+    assert_eq!(log_files(&dir).len(), 2);
+    fs::remove_dir_all(base).unwrap();
+}
