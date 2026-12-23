@@ -1019,3 +1019,24 @@ async fn a_held_childs_kept_child_run_is_counted_in_a_refusal_at_restore() {
     let why = ("branch write ", 2, 50);
     refused(&io, &store, id, (&model, &gates), why, "held kept flow").await;
 }
+
+#[tokio::test]
+async fn an_unreadable_kept_write_of_a_held_child_names_the_debt_beside_it() {
+    let mut split = flows(1, true);
+    let nodes = [tool("l"), agent("k", "out"), agent("m", "y"), join()];
+    let edges = [("l", "k"), ("l", "m"), ("k", "j"), ("m", "j"), ("j", "e")];
+    split[1].1 = flow("f1", "", "l", &nodes, &edges);
+    let (io, model, gates) = setup(split);
+    let store = Store::default();
+    let how = Cut {
+        parent: true,
+        ..plain(true)
+    };
+    let (id, children) = cut(&io, &store, &[], how).await;
+    for (node, change) in [("k", unread as Edit), ("m", owes)] {
+        let at = find_write(&store, &children, node).await;
+        edit(&store, at, change).await;
+    }
+    let why = ("of child step ", 2, 50);
+    refused(&io, &store, id, (&model, &gates), why, "held child sibling").await;
+}
