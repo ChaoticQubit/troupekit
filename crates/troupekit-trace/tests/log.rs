@@ -673,12 +673,15 @@ fn forked_while_stuck() {
     std::process::exit(0);
 }
 
+/// Ends with one error a second after stderr was read again. The wait for
+/// stderr is whole again by then, so the line is not lost at the exit.
 fn read_again() {
     let dir = named_dir();
     let tracer = logger("again", LogLevel::Warn);
     warn(&tracer, WARNINGS);
     fs::write(dir.join("stuck"), "").unwrap();
     wait_for(&dir.join("drained"));
+    std::thread::sleep(Duration::from_millis(1200));
     tracer.enter(|| trace!(level: Level::Error, Trace::Tools, "tool.after"));
 }
 
