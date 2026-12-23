@@ -3567,3 +3567,35 @@ async fn a_scope_that_only_logs_still_writes_the_agent_trace_file() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn the_log_withholds_a_tool_name_the_model_made_up() {
+    const INVENTED: &str = "planted-invented-tool";
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, stderr) = in_child(
+            "run::the_log_withholds_a_tool_name_the_model_made_up",
+            dir.path(),
+        );
+        let file = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+        assert!(file.contains(&format!("\"name\":\"{INVENTED}\"")), "{file}");
+        assert!(log.contains("\"name\":\"echo\""), "{log}");
+        assert!(log.contains("tool.call"), "{log}");
+        assert!(!log.contains(INVENTED), "{log}");
+        assert!(!stderr.contains(INVENTED), "{stderr}");
+        return;
+    };
+    let replies = vec![calls(&[("c1", "echo"), ("c2", INVENTED)]), text("done")];
+    let s = setup(replies, PRICE);
+    let p = persona("tools = ['echo']");
+    let mut run = AgentRun::new(&p, ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    let file = dir.join("trace.jsonl");
+    run.set_trace(
+        troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all())
+            .with_content(true)
+            .with_file(file.to_str().unwrap()),
+    );
+    log_only().in_scope(run_to_end(&mut run, &s.io)).await;
+}

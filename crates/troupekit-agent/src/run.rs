@@ -2617,11 +2617,16 @@ impl AgentRun {
                 .with_ledger(ledger, keys.clone())
                 .with_periods(scope.clone(), user.clone())
                 .with_stop(stop.clone());
+            let name = if allowed.contains(&c.name) {
+                troupekit_trace::Value::from(c.name.as_str())
+            } else {
+                content(c.name.as_str())
+            };
             async move {
                 let mut span = trace_span!(
                     Trace::Tools,
                     "tool.call",
-                    name = c.name.as_str(),
+                    name = name,
                     call_id = c.id.as_str(),
                     args = content(c.arguments.to_string()),
                 );
