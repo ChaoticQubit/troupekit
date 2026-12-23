@@ -864,7 +864,8 @@ async fn write_parked(shared: &Shared) {
 
 /// Writes the next batch of `key` under its op, under the ledger lock the
 /// caller holds. A failed write leaves the batch waiting and is added to
-/// `unwritten`. Output: false when the write failed.
+/// `unwritten` with the loose spend behind it. Output: false when the write
+/// failed.
 async fn write_batch(shared: &Shared, key: &str, unwritten: &mut Unwritten) -> bool {
     let next = shared
         .pool
@@ -875,7 +876,13 @@ async fn write_batch(shared: &Shared, key: &str, unwritten: &mut Unwritten) -> b
     let Some(batch) = next else { return true };
     let write = shared.ledger.record_once(key, batch.usage, &batch.op);
     if let Err(e) = write.await {
-        unwritten.add(batch.usage, &e);
+        let owed = shared
+            .pool
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let behind = owed.loose.get(key).copied().unwrap_or_default();
+        unwritten.add(batch.usage + behind, &e);
         return false;
     }
     shared

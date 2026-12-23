@@ -233,3 +233,25 @@ fn a_batch_that_changed_while_it_waited_is_refused() {
     sent.usage.cost_usd_micros += 1;
     owed.written("day", &sent);
 }
+
+#[tokio::test]
+async fn a_failed_pass_records_all_that_is_owed_and_not_only_the_batch() {
+    let route = Route::without_a_cap();
+    route.fail(usize::MAX, 0);
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder().sink(sink.clone());
+    let tracer = tracer.build().unwrap();
+    for _ in 0..3 {
+        tracer.in_scope(route.charge()).await;
+    }
+    drop(tracer);
+    let owed: Vec<u64> = sink
+        .lines()
+        .iter()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .filter(|r| r["fields"]["law"] == "route_spend_recorded")
+        .map(|r| r["fields"]["owed_usd_micros"].as_u64().unwrap())
+        .collect();
+    assert_eq!(owed, [100, 200, 300]);
+    assert_eq!(route.parked(&route.model.day_key()), 300);
+}
