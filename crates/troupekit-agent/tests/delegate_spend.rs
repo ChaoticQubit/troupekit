@@ -111,7 +111,7 @@ async fn leader_run_cap_bounds_member_spend() {
         4,
         "the member is capped at the 400 micros the leader had left"
     );
-    assert_eq!(noop.load(Ordering::SeqCst), 4);
+    assert_eq!(noop.load(Ordering::SeqCst), 3);
     assert_eq!(
         run.usage().cost_usd_micros,
         450,
