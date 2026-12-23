@@ -794,6 +794,8 @@ impl Runner {
     /// passed (checked before each claim). Returns the report or the claim error.
     /// Each step runs on its own task, so dropping this future does not
     /// cancel a step in flight: its spend is still saved and recorded.
+    /// While the queue does not renew, the check before a save waits up to
+    /// nine tenths of the lease (270 s by default), past `budget_ms`.
     pub async fn tick(&self, opts: TickOptions) -> Result<TickReport, HostError> {
         self.check_lease()?;
         let start = self.now();
@@ -821,7 +823,9 @@ impl Runner {
 
     /// Worker mode: ticks in a loop, sleeping `idle_ms` after a tick that
     /// processed nothing or failed to claim. Returns once `shutdown` is
-    /// true (or its sender is gone), after the tick in progress.
+    /// true (or its sender is gone), after the tick in progress, which a
+    /// queue that does not renew holds for up to nine tenths of the lease
+    /// (270 s by default) before a save.
     /// Each step runs on its own task, so dropping this future does not
     /// cancel a step in flight: its spend is still saved and recorded.
     pub async fn work(&self, opts: WorkOptions, mut shutdown: watch::Receiver<bool>) {

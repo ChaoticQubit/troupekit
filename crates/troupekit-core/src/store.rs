@@ -521,7 +521,9 @@ pub trait JobQueue: Send + Sync {
 
 /// The shortest job lease, in ms, a kit graph, kit agent or host worker
 /// takes: renewed every third of its length, a shorter lease leaves a
-/// renew no time for its round trip. Fixed at 1_000.
+/// renew no time for its round trip. Fixed at 1_000. Each renew is cut after
+/// a third of the lease, so a queue whose renew takes that long or longer
+/// loses the lease at the first `check`.
 pub const MIN_LEASE_MS: u64 = 1_000;
 
 /// Checks that `lease_ms` is at least `MIN_LEASE_MS`, comparing without a
@@ -673,9 +675,10 @@ impl LeaseKeeper {
     }
 
     /// Renews the lease now, before its holder saves a step, waiting out a
-    /// failing queue as long as the lease has time. Output: `Ok` while the
-    /// lease is held, or `Conflict` once it was given up, so the step is
-    /// not saved over a run another holder may step.
+    /// failing queue as long as the lease has time: up to nine tenths of
+    /// `lease_ms` while no renew succeeds. Output: `Ok` while the lease is
+    /// held, or `Conflict` once it was given up, so the step is not saved
+    /// over a run another holder may step.
     pub async fn check(&self) -> Result<(), CoreError> {
         let term = &self.kept.term;
         if term.renew(true).await {
