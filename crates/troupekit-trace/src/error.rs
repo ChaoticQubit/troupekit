@@ -21,6 +21,13 @@ pub enum TraceError {
     MissingSink,
     /// A tracer was built from inside a sink write or flush.
     InsideSink,
+    /// The folder given to [`set_log_dir`](crate::set_log_dir) was empty.
+    EmptyLogDir,
+    /// A relative log folder could not be made absolute, as when the current
+    /// folder is gone.
+    UnresolvedLogDir,
+    /// The process-wide log already has another folder, or none.
+    LogDirInUse,
 }
 
 impl TraceError {
@@ -44,6 +51,11 @@ impl fmt::Display for TraceError {
             TraceError::InsideSink => {
                 f.write_str("a tracer cannot be built inside a sink write or flush")
             }
+            TraceError::EmptyLogDir => f.write_str("the log folder is an empty path"),
+            TraceError::UnresolvedLogDir => f.write_str("the log folder cannot be made absolute"),
+            TraceError::LogDirInUse => f.write_str(
+                "the log already has another folder or none; name it before the first record",
+            ),
         }
     }
 }

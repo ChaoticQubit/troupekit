@@ -2,6 +2,7 @@ use crate::error::TraceError;
 use crate::level::Level;
 use crate::sink::{create_private_dirs, locked};
 use crate::view::escape;
+use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -21,6 +22,8 @@ const STAMP_SHAPE: &[u8] = b"00000000T000000.000000Z";
 const OFF_WORDS: [&str; 4] = ["0", "false", "no", "none"];
 const FIRST_LINE: &str =
     "{\"v\":1,\"t\":\"header\",\"trace\":\"0000000000000000\",\"name\":\"troupekit-log\",";
+/// The chain of logs, one for each process, which holds the chosen folder.
+static FIRST: OnceLock<Box<Slot>> = OnceLock::new();
 
 /// The least severe [`Level`] the process-wide log keeps, or nothing.
 ///
@@ -111,6 +114,92 @@ impl FromStr for LogLevel {
     }
 }
 
+/// Names the folder of this process's log.
+///
+/// A non-empty `TROUPEKIT_LOG_DIR` still wins, so whoever runs a program can
+/// redirect its log: the call then succeeds and changes nothing. Otherwise
+/// the log goes to `dir`, which is made absolute now, so a later change of
+/// the current folder does not move it. Nothing is opened or created until
+/// the first record. The folder is set once, and a forked child inherits it.
+///
+/// Call this before the first agent or graph is built. On iOS and Android
+/// nothing is written without it. Give a folder private to the app and left
+/// out of backups, because the log names tools, agents and models.
+///
+/// # Errors
+///
+/// [`TraceError::EmptyLogDir`] for an empty path,
+/// [`TraceError::UnresolvedLogDir`] when a relative path cannot be made
+/// absolute, and [`TraceError::LogDirInUse`] when the process already has
+/// another folder, or wrote its first record on a phone without one.
+///
+/// # Examples
+///
+/// ```no_run
+/// troupekit_trace::set_log_dir("/data/app/no_backup/troupekit")?;
+/// # Ok::<(), troupekit_trace::TraceError>(())
+/// ```
+pub fn set_log_dir(dir: impl Into<PathBuf>) -> Result<(), TraceError> {
+    let dir = dir.into();
+    if dir.as_os_str().is_empty() {
+        return Err(TraceError::EmptyLogDir);
+    }
+    if env_dir().is_some() {
+        return Ok(());
+    }
+    let dir = std::path::absolute(dir).map_err(|_| TraceError::UnresolvedLogDir)?;
+    claim(&FIRST, process_id(), dir)
+}
+
+/// Makes the absolute `dir` the log's folder, unless it already has another.
+/// Whoever sets the first slot decides, a record or a caller.
+fn claim(first: &OnceLock<Box<Slot>>, process: u32, dir: PathBuf) -> Result<(), TraceError> {
+    let chosen = slot(first, process, || Folder {
+        dir: Some(dir.clone()),
+        default_dir: false,
+    });
+    if chosen.folder.dir.as_ref() == Some(&dir) {
+        Ok(())
+    } else {
+        Err(TraceError::LogDirInUse)
+    }
+}
+
+fn env_dir() -> Option<OsString> {
+    std::env::var_os("TROUPEKIT_LOG_DIR").filter(|dir| !dir.is_empty())
+}
+
+fn process_id() -> u32 {
+    if cfg!(unix) { std::process::id() } else { 0 }
+}
+
+/// The folder nobody named. A phone app has none: its current folder is not
+/// its own.
+fn default_dir(target_os: &str) -> Option<&'static str> {
+    (!matches!(target_os, "ios" | "android")).then_some("logs")
+}
+
+/// The folder of a log whose first record comes before any call to
+/// [`set_log_dir`].
+fn unclaimed_folder(named: Option<OsString>, target_os: &str) -> Folder {
+    let default = named.is_none();
+    let dir = named
+        .map(PathBuf::from)
+        .or_else(|| default_dir(target_os).map(PathBuf::from));
+    Folder {
+        dir: dir.map(|dir| std::path::absolute(&dir).unwrap_or(dir)),
+        default_dir: default,
+    }
+}
+
+/// Whether the log has no folder, or would choose none now. Chooses nothing.
+fn folderless(first: &OnceLock<Box<Slot>>, named: bool, target_os: &str) -> bool {
+    first.get().map_or_else(
+        || !named && default_dir(target_os).is_none(),
+        |slot| slot.folder.dir.is_none(),
+    )
+}
+
 /// Appends one record line to the process-wide log.
 pub(crate) fn write(line: &str) {
     with_files(|files| files.write(line));
@@ -129,21 +218,13 @@ pub(crate) fn write_headed(headed: &AtomicBool, header: impl FnOnce() -> String,
     });
 }
 
-/// Runs `f` on the process-wide log. The folder is chosen on the first call.
+/// Runs `f` on the process-wide log. The folder is chosen on the first call,
+/// unless [`set_log_dir`] chose it before.
 fn with_files(f: impl FnOnce(&mut LogFiles) -> Option<String>) {
-    static FIRST: OnceLock<Box<Slot>> = OnceLock::new();
-    let process = if cfg!(unix) { std::process::id() } else { 0 };
-    let files = slot(&FIRST, process, || {
-        let named = std::env::var_os("TROUPEKIT_LOG_DIR").filter(|dir| !dir.is_empty());
-        let dir = named
-            .as_ref()
-            .map_or_else(|| PathBuf::from("logs"), PathBuf::from);
-        Folder {
-            dir: std::path::absolute(&dir).unwrap_or(dir),
-            default_dir: named.is_none(),
-        }
+    let slot = slot(&FIRST, process_id(), || {
+        unclaimed_folder(env_dir(), std::env::consts::OS)
     });
-    let failure = f(&mut locked(files));
+    let failure = f(&mut locked(&slot.files));
     if let Some(failure) = failure {
         say(&failure);
     }
@@ -152,7 +233,8 @@ fn with_files(f: impl FnOnce(&mut LogFiles) -> Option<String>) {
 /// Where the log writes.
 #[derive(Clone)]
 struct Folder {
-    dir: PathBuf,
+    /// `None` when the log has no folder and writes nothing.
+    dir: Option<PathBuf>,
     default_dir: bool,
 }
 
@@ -171,18 +253,16 @@ struct Slot {
 /// takes the folder of the one before it, and only a first slot calls `choose`.
 /// A slot is built before it is set, so a child forked meanwhile has no
 /// half-set cell to wait on.
-fn slot(
-    first: &OnceLock<Box<Slot>>,
-    process: u32,
-    choose: impl Fn() -> Folder,
-) -> &Mutex<LogFiles> {
+fn slot(first: &OnceLock<Box<Slot>>, process: u32, choose: impl Fn() -> Folder) -> &Slot {
     let mut link = first;
     let mut before: Option<&Box<Slot>> = None;
     loop {
         let slot = link.get().unwrap_or_else(|| {
             let folder = before.map_or_else(&choose, |slot| slot.folder.clone());
-            let mut files = LogFiles::new(folder.dir.clone(), FILE_BYTES_MAX, DIR_BYTES_MAX);
+            let dir = folder.dir.clone().unwrap_or_default();
+            let mut files = LogFiles::new(dir, FILE_BYTES_MAX, DIR_BYTES_MAX);
             files.default_dir = folder.default_dir;
+            files.failed = folder.dir.is_none();
             let built = Box::new(Slot {
                 process,
                 folder,
@@ -197,7 +277,7 @@ fn slot(
             link.get().expect("a slot was just set")
         });
         if slot.process == process && slot.next.get().is_none() {
-            return &slot.files;
+            return slot;
         }
         before = Some(slot);
         link = &slot.next;
@@ -213,8 +293,12 @@ fn close_inherited(files: &Mutex<LogFiles>) {
     }
 }
 
-/// Writes a warning or an error to stderr as one line.
+/// Writes a warning or an error to stderr as one line, unless the log has no
+/// folder.
 pub(crate) fn alert(level: Level, name: &str, reason: Option<&str>) {
+    if folderless(&FIRST, env_dir().is_some(), std::env::consts::OS) {
+        return;
+    }
     let mut line = format!(
         "{} {} {}",
         rfc3339(SystemTime::now()),
@@ -696,20 +780,20 @@ mod tests {
     fn each_process_id_gets_its_own_log_whatever_its_parent_holds() {
         let first = OnceLock::new();
         let folder = |dir: &str| Folder {
-            dir: PathBuf::from(dir),
+            dir: Some(PathBuf::from(dir)),
             default_dir: true,
         };
         let open = || folder("parent");
-        let parent = slot(&first, 7, open);
-        assert!(std::ptr::eq(parent, slot(&first, 7, open)));
+        let parent = &slot(&first, 7, open).files;
+        assert!(std::ptr::eq(parent, &slot(&first, 7, open).files));
         let _held = locked(parent);
-        let child = slot(&first, 8, || folder("elsewhere"));
+        let child = &slot(&first, 8, || folder("elsewhere")).files;
         assert_eq!(locked(child).dir, PathBuf::from("parent"));
         assert!(locked(child).default_dir);
         assert!(!std::ptr::eq(parent, child));
         assert!(child.try_lock().is_ok());
-        assert!(std::ptr::eq(child, slot(&first, 8, open)));
-        let reused = slot(&first, 7, open);
+        assert!(std::ptr::eq(child, &slot(&first, 8, open).files));
+        let reused = &slot(&first, 7, open).files;
         assert!(!std::ptr::eq(parent, reused) && !std::ptr::eq(child, reused));
     }
 
@@ -717,13 +801,13 @@ mod tests {
     fn a_second_caller_does_not_wait_for_the_first_to_build_its_slot() {
         static FIRST: OnceLock<Box<Slot>> = OnceLock::new();
         let folder = |dir: &str| Folder {
-            dir: PathBuf::from(dir),
+            dir: Some(PathBuf::from(dir)),
             default_dir: true,
         };
         let outer = slot(&FIRST, 7, || {
             let (done, finished) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                let inner = slot(&FIRST, 7, || folder("inner"));
+                let inner = &slot(&FIRST, 7, || folder("inner")).files;
                 done.send(locked(inner).dir.clone()).unwrap();
             });
             let dir = finished.recv_timeout(Duration::from_secs(5));
@@ -733,7 +817,7 @@ mod tests {
             );
             folder("outer")
         });
-        assert_eq!(locked(outer).dir, PathBuf::from("inner"));
+        assert_eq!(locked(&outer.files).dir, PathBuf::from("inner"));
     }
 
     #[test]
@@ -741,12 +825,12 @@ mod tests {
         let dir = scratch("inherited");
         let first = OnceLock::new();
         let open = || Folder {
-            dir: dir.clone(),
+            dir: Some(dir.clone()),
             default_dir: false,
         };
-        let parent = slot(&first, 7, open);
+        let parent = &slot(&first, 7, open).files;
         assert_eq!(locked(parent).write("{}"), None);
-        let child = slot(&first, 8, open);
+        let child = &slot(&first, 8, open).files;
         assert!(locked(parent).current.is_none());
         assert_eq!(locked(child).write("{}"), None);
         let held = locked(child);
@@ -756,5 +840,52 @@ mod tests {
         assert_eq!(names(&dir).iter().filter(|n| is_log_name(n)).count(), 2);
         drop(first);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_forked_child_keeps_the_named_folder_and_writes_to_it() {
+        let base = scratch("forked");
+        let dir = base.join("app");
+        let first = OnceLock::new();
+        assert_eq!(claim(&first, 7, dir.clone()), Ok(()));
+        assert!(!dir.exists());
+        let parent = slot(&first, 7, || unreachable!("the folder is chosen"));
+        let _held = locked(&parent.files);
+        assert_eq!(
+            claim(&first, 8, base.join("other")),
+            Err(TraceError::LogDirInUse)
+        );
+        assert_eq!(claim(&first, 8, dir.clone()), Ok(()));
+        let child = slot(&first, 8, || unreachable!("the folder is inherited"));
+        assert!(!child.folder.default_dir);
+        assert_eq!(locked(&child.files).write("{}"), None);
+        assert_eq!(names(&dir).iter().filter(|n| is_log_name(n)).count(), 1);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_phone_without_a_named_folder_writes_and_prints_nothing() {
+        for os in ["ios", "android"] {
+            let first = OnceLock::new();
+            assert!(folderless(&first, false, os));
+            assert!(!folderless(&first, true, os));
+            assert!(first.get().is_none(), "asking chooses nothing");
+            let chosen = slot(&first, 7, || unclaimed_folder(None, os));
+            assert_eq!(chosen.folder.dir, None);
+            assert_eq!(locked(&chosen.files).write("{}"), None);
+            assert!(locked(&chosen.files).current.is_none());
+            assert!(folderless(&first, true, os));
+            let late = claim(&first, 7, std::env::temp_dir().join("late"));
+            assert_eq!(late, Err(TraceError::LogDirInUse));
+        }
+        assert!(!folderless(&OnceLock::new(), false, "macos"));
+    }
+
+    #[test]
+    fn only_a_phone_lacks_a_default_folder() {
+        assert_eq!(default_dir("ios"), None);
+        assert_eq!(default_dir("android"), None);
+        assert_eq!(default_dir("linux"), Some("logs"));
+        assert!(unclaimed_folder(Some("/named".into()), "ios").dir.is_some());
     }
 }
