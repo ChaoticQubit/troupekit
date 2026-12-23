@@ -1,13 +1,16 @@
 //! The process log's lines on stderr, which never keep a caller waiting long.
 //!
 //! One thread per process writes them, through a duplicate of the descriptor,
-//! so Rust's stderr lock is never held while a write waits for a reader.
+//! so Rust's stderr lock is not held while a write waits for a reader. That
+//! lock is taken only where the duplicate cannot serve: when the process has no
+//! free descriptor, on a target that is neither Unix nor Windows, and on a
+//! Windows console, which garbles UTF-8 written to the handle.
 
 use super::process_id;
 use crate::sink::locked;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -135,8 +138,24 @@ impl Writer {
 /// Writes `line` whole. A stderr that is closed or gone is left silent.
 fn write_line(mut line: String) {
     line.push('\n');
-    if let Ok(mut stderr) = duplicate() {
-        let _ = stderr.write_all(line.as_bytes());
+    let _ = Stderr.write_all(line.as_bytes());
+}
+
+/// The process's stderr: a duplicate of the descriptor for each write, or
+/// Rust's handle and its lock where that cannot serve.
+struct Stderr;
+
+impl Write for Stderr {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let console = cfg!(windows) && io::stderr().is_terminal();
+        if !console && let Ok(mut own) = duplicate() {
+            return own.write(bytes);
+        }
+        io::stderr().write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 

@@ -29,7 +29,11 @@ const WARNINGS: usize = 5000;
 const WARNERS: usize = 4;
 
 fn command(case: &str, dir: &Path) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    set_up(Command::new(std::env::current_exe().unwrap()), case, dir)
+}
+
+/// `command`, told to run `case` of this file with its log in `dir`.
+fn set_up(mut command: Command, case: &str, dir: &Path) -> Command {
     command
         .args(["--exact", "log::child", "--nocapture", "--test-threads=1"])
         .env(CASE, case)
@@ -39,6 +43,16 @@ fn command(case: &str, dir: &Path) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
+}
+
+/// Like [`command`], in a process that may hold 64 descriptors.
+#[cfg(unix)]
+fn command_with_few_descriptors(case: &str, dir: &Path) -> Command {
+    let mut shell = Command::new("sh");
+    shell
+        .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap());
+    set_up(shell, case, dir)
 }
 
 fn run(case: &str, dir: &Path) -> String {
@@ -613,6 +627,19 @@ fn read_again() {
     tracer.enter(|| trace!(level: Level::Error, Trace::Tools, "tool.after"));
 }
 
+/// Warns and reports a parked spend while no descriptor is free, also none
+/// for the log file.
+#[cfg(unix)]
+fn no_descriptor() {
+    let tracer = logger("starved", LogLevel::Info);
+    let held: Vec<fs::File> = std::iter::from_fn(|| fs::File::open("/dev/null").ok()).collect();
+    assert!(!held.is_empty());
+    warn(&tracer, 5);
+    tracer.enter(|| {
+        trace!(level: Level::Error, Trace::Laws, "law.check", law = "route_spend_recorded");
+    });
+}
+
 /// Waits for `child`, and kills it when it has not ended within `limit`.
 fn finish(mut child: Child, limit: Duration) -> Output {
     let started = Instant::now();
@@ -721,12 +748,30 @@ fn stderr_read_again_gets_later_lines_and_the_number_left_out() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn warnings_reach_stderr_when_no_descriptor_is_free() {
+    let dir = scratch_dir("log-stderr-no-descriptor");
+    let output = command_with_few_descriptors("no-descriptor", &dir).output();
+    let stderr = stderr_of(output.unwrap());
+    assert_eq!(stderr.matches(" warn tool.retry\n").count(), 5, "{stderr}");
+    assert_eq!(stderr.matches(" error law.check\n").count(), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("log file unavailable").count(),
+        1,
+        "{stderr}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
         return;
     };
     match case.as_str() {
+        #[cfg(unix)]
+        "no-descriptor" => no_descriptor(),
         "one" => {
             let tracer = logger("demo", LogLevel::Info);
             tracer.enter(|| {
