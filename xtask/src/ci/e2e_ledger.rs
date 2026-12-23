@@ -124,14 +124,17 @@ pub(crate) fn run_identity(
 }
 
 /// The run key, as the e2e suite reads it. Input: the raw `E2E_RUN_KEY`.
-/// Output: the key, or why it is refused: a non-UTF-8 or empty key would
-/// name a different ledger row than the suite's spend.
+/// Output: the key, or why it is refused: a non-UTF-8, empty or padded key
+/// would name a different ledger row than the suite's spend.
 pub(crate) fn run_key(raw: std::ffi::OsString) -> Result<String, String> {
     let key = raw
         .into_string()
         .map_err(|_| "E2E_RUN_KEY is not valid UTF-8".to_string())?;
     if key.is_empty() {
         return Err("E2E_RUN_KEY is empty".to_string());
+    }
+    if key != key.trim() {
+        return Err("E2E_RUN_KEY must not start or end with whitespace".to_string());
     }
     Ok(key)
 }
@@ -152,7 +155,8 @@ pub(crate) fn env_target(
     if path.is_empty() {
         return Err("E2E_SPEND_DB is empty".to_string());
     }
-    if path.to_str().is_some_and(|p| p != p.trim()) {
+    let text = path.to_string_lossy();
+    if text != text.trim() {
         return Err("E2E_SPEND_DB must not start or end with whitespace".to_string());
     }
     if !std::path::Path::new(&path).is_absolute() {
@@ -791,6 +795,28 @@ mod env_tests {
                 "{why}"
             );
         }
+    }
+
+    #[test]
+    fn a_padded_run_key_is_refused_naming_the_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db").display().to_string();
+        for key in ["1-1 ", "1-1\n", " 1-1"] {
+            let why = env_target(os(&path), os(key)).unwrap_err();
+            assert!(
+                why.contains("E2E_RUN_KEY") && why.contains("whitespace"),
+                "{why}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_padded_path_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(b"/tmp/x\xff.db ".to_vec());
+        let why = env_target(Some(raw), os("run-1")).unwrap_err();
+        assert!(why.contains("whitespace"), "{why}");
     }
 
     #[test]

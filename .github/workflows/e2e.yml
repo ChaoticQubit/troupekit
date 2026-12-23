@@ -85,6 +85,7 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
+          trap 'exit 130' INT TERM
           for name in ${E2E_SECRET_ENV//,/ }; do
             value="${!name:-}"
             if [ -n "$value" ]; then echo "::add-mask::$value"; fi
@@ -351,6 +352,7 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
+          trap 'exit 130' INT TERM
           for name in ${E2E_SECRET_ENV//,/ }; do
             value="${!name:-}"
             if [ -n "$value" ]; then echo "::add-mask::$value"; fi

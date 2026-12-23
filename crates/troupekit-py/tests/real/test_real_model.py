@@ -98,7 +98,7 @@ def capped(builder):
     Input: an agent builder. Output: the builder with the ledger attached
     at the 5 USD e2e cap. Fails, never skips, when a model key is set and
     E2E_SPEND_DB or E2E_RUN_KEY is missing, empty or, under GitHub
-    Actions, not the run's own, or E2E_SPEND_DB is relative or padded; without a key it returns the builder, as
+    Actions, not the run's own, E2E_SPEND_DB is relative or padded, or E2E_RUN_KEY is padded; without a key it returns the builder, as
     nothing can spend.
     """
     if not os.environ.get(KEY_ENV, "").strip():
@@ -111,6 +111,8 @@ def capped(builder):
         pytest.fail(f"E2E_SPEND_DB must not start or end with whitespace, got {path!r}")
     if not os.path.isabs(path.strip()):
         pytest.fail(f"E2E_SPEND_DB must be an absolute path, got {path.strip()}")
+    if run_key != run_key.strip():
+        pytest.fail(f"E2E_RUN_KEY must not start or end with whitespace, got {run_key!r}")
     why = github_identity_error(path, run_key)
     if why:
         pytest.fail(why)

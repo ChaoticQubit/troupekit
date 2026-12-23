@@ -18,12 +18,12 @@ const PYTHON_DIR: &str = "crates/troupekit-py/tests/real";
 const KOTLIN_DIR: &str = "bindings/kotlin/troupekit/src/realTest";
 const SWIFT_DIR: &str = "bindings/swift/TestsReal/TroupekitRealTests";
 
-const PYTHON_PIN: &str = "78885cea5824359de3b4b8fc53811986a4d25da47290c5055b393490fac792b4";
-const KOTLIN_PIN: &str = "ea33bc29af8a2f067cb131a6424a8970ff8ec440393971906483e9dadb783ff9";
+const PYTHON_PIN: &str = "d9806deed8ae8339c1873a13d953c9909c4d0cb43d72e5e1b9961af3c273777d";
+const KOTLIN_PIN: &str = "c62c88eb6e135f28abd2b54c645c77d44604529a0121b14ce93402fe67ce81bf";
 
 const SWIFT_PIN: &str = "d1ce9a7982c27aa292d2e8026ec8d32b95b578470d39eea6122af84c932e4046";
 
-const WORKFLOW_PIN: &str = "1cb7be83a14e9ff8a7a19d03ba0147479d09a82e960440de794a84a10444bf9e";
+const WORKFLOW_PIN: &str = "04ac4e2fc58ede4e31058254e6689169fa3dd336493b7db473473921cebbcec8";
 
 const WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
 
@@ -538,6 +538,8 @@ fn python_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
             "pytest.fail(f\"E2E_SPEND_DB must not start or end with whitespace",
             "if not os.path.isabs(path.strip()):",
             "pytest.fail(f\"E2E_SPEND_DB must be an absolute path",
+            "if run_key != run_key.strip():",
+            "pytest.fail(f\"E2E_RUN_KEY must not start or end with whitespace",
             "github_identity_error(path, run_key)",
             "pytest.fail(why)",
             "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS, hold_ms=LEDGER_HOLD_MS)",
@@ -591,10 +593,12 @@ fn kotlin_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
             "System.getenv(MODEL_KEY_ENV)",
             "return builder",
             "\"E2E_SPEND_DB\"",
-            "\"E2E_RUN_KEY\"",
+            "val runKey = System.getenv(\"E2E_RUN_KEY\").orEmpty()\n",
             "check(path.isNotEmpty()",
             "val relative = spendPathError(path)",
             "check(relative == null)",
+            "val padded = runKeyError(runKey)",
+            "check(padded == null)",
             "githubIdentityError(System.getenv(), path, runKey)",
             "check(why == null)",
             "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)",
@@ -608,6 +612,8 @@ fn kotlin_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
             "if (java.io.File(path).isAbsolute) return null",
         ],
     )?;
+    let key = section(text, "fun runKeyError(")?;
+    in_order(key, &["if (runKey != runKey.trim()) return"])?;
     let identity = section(text, "fun githubIdentityError(")?;
     in_order(
         identity,
@@ -893,31 +899,35 @@ const SWIFT_IF: &str = r####"    if: >-
         github.event.pull_request.head.repo.full_name == github.repository))
 "####;
 
-/// The steps that only test offline, record or scan, so their `if:` is free.
-const AFTER_SPEND_STEPS: [(&str, &str); 5] = [
-    ("e2e", "ledger reader test"),
-    ("e2e", "release assertions row"),
-    ("e2e", "results file"),
-    ("e2e", "scan results, recordings and summary for secrets"),
-    ("swift", "scan results and recordings for secrets"),
-];
-
-/// What the paid steps run.
-const PAID_COMMANDS: [&str; 6] = [
-    "troupekit-e2e",
-    "record-each",
-    "xtask run-examples",
-    "pytest",
-    "gradlew",
-    "swift test",
-];
+/// The only steps that may hold a key and run after a cancel, by exact text:
+/// each starts only the secret scanner, which calls no model.
+const E2E_SCAN_STEP: &str = r####"      - name: scan results, recordings and summary for secrets
+        id: scan
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          paths=(e2e-results.json "$RUNNER_TEMP/summary.md")
+          if [ "$E2E_RECORD" = true ] && [ -d "${E2E_RECORD_DIR:-}" ]; then paths+=("$E2E_RECORD_DIR"); fi
+          target/debug/xtask scan-secrets "${paths[@]}"
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+"####;
+const SWIFT_SCAN_STEP: &str = r####"      - name: scan results and recordings for secrets
+        id: scan
+        if: always()
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          set -euo pipefail
+          paths=("$RUNNER_TEMP/e2e-results-swift.jsonl")
+          if [ "$E2E_RECORD" = true ]; then paths+=("$RUNNER_TEMP/recordings/swift"); fi
+          cargo xtask scan-secrets "${paths[@]}"
+"####;
 
 const TRAPPED_RUN: &str = "\n        run: |\n          trap 'exit 130' INT TERM\n";
-
-fn is_paid(step: &str) -> bool {
-    let step = step.replace("run-examples --check", "");
-    PAID_COMMANDS.iter().any(|command| step.contains(command))
-}
 
 fn has_allowed_conditions(step: &str) -> bool {
     let lines: Vec<&str> = step.lines().filter(|l| !l.trim().is_empty()).collect();
@@ -933,14 +943,6 @@ fn has_allowed_conditions(step: &str) -> bool {
     })
 }
 
-fn is_upload(step: &str) -> bool {
-    let keys = ["      - uses:", "        uses:"];
-    step.lines().any(|line| {
-        let value = keys.iter().find_map(|key| line.strip_prefix(key));
-        value.is_some_and(|v| v.trim().starts_with("actions/upload-artifact@"))
-    })
-}
-
 fn job_condition(header: &str) -> String {
     let mut lines = header.lines().skip_while(|l| !l.starts_with("    if:"));
     let first = lines.next();
@@ -953,25 +955,25 @@ fn job_condition(header: &str) -> String {
 }
 
 fn paid_job(name: &str, job: &str) -> Result<(), String> {
-    let wanted = if name == "e2e" { E2E_IF } else { SWIFT_IF };
-    if job_condition(header(job)) != wanted {
+    let (condition, scan) = match name {
+        "e2e" => (E2E_IF, E2E_SCAN_STEP),
+        _ => (SWIFT_IF, SWIFT_SCAN_STEP),
+    };
+    if job_condition(header(job)) != condition {
         return Err(format!(
             "the {name} job condition changed: another one may start it after a cancel"
         ));
     }
-    for step in steps_of(job) {
+    if header(job).contains("secrets.") {
+        return Err(format!("the {name} job gives every step a key"));
+    }
+    let keyed = |step: &&str| step.contains("secrets.") && *step != scan;
+    for step in steps_of(job).into_iter().filter(keyed) {
         let title = step.trim().lines().next().unwrap_or("");
-        let why = if step.contains("uses: ./") {
-            "a local action, whose steps no check reads"
-        } else if AFTER_SPEND_STEPS.contains(&(name, step_name(step))) {
-            if !is_paid(step) {
-                continue;
-            }
-            "it may run after a cancel, so it must run no paid model"
-        } else if !is_upload(step) && !has_allowed_conditions(step) {
+        let why = if !has_allowed_conditions(step) {
             "its `if:` is not on the allow list, so it may start after a cancel"
-        } else if is_paid(step) && !step.contains(TRAPPED_RUN) {
-            "a paid `run:` block must open with `trap 'exit 130' INT TERM`"
+        } else if !step.contains(TRAPPED_RUN) {
+            "a `run:` block with a key must open with `trap 'exit 130' INT TERM`"
         } else {
             continue;
         };
@@ -980,23 +982,15 @@ fn paid_job(name: &str, job: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A cancelled run starts no new paid step: the paid jobs keep their exact
-/// conditions, allowed `if:` lines and the trap, and no text outside them
-/// names an environment or a secret. The error names the step or line and
-/// why. `WORKFLOW_PIN` catches every other edit.
+/// A cancelled run starts no new step with a provider key: the paid jobs keep
+/// their exact conditions, each keyed step but the pinned scans has an allowed
+/// `if:` and the trap, and no text outside those jobs names an environment or
+/// a secret. The error names the step or line and why. `WORKFLOW_PIN` catches
+/// every other edit.
 fn cancel_workflow(workflow: &str) -> Result<(), String> {
     let (e2e, swift) = (job_block(workflow, "e2e")?, job_block(workflow, "swift")?);
     paid_job("e2e", e2e)?;
     paid_job("swift", swift)?;
-    for (job, step) in AFTER_SPEND_STEPS {
-        let line = format!("\n      - name: {step}\n");
-        let found = (e2e.matches(&line).count(), swift.matches(&line).count());
-        if found != if job == "e2e" { (1, 0) } else { (0, 1) } {
-            return Err(format!(
-                "the step `{step}` must occur once, in the {job} job"
-            ));
-        }
-    }
     let rest = workflow.replacen(e2e, "", 1).replacen(swift, "", 1);
     let held = ["environment:", "secrets.", "secrets:"];
     match rest.lines().find(|l| held.iter().any(|h| l.contains(h))) {
@@ -1684,6 +1678,13 @@ const NOT_ON_THE_ALLOW_LIST: [&str; 17] = [
 const BEFORE_READER: &str = "      - name: ledger reader test\n";
 const BEFORE_SWIFT_ROWS: &str = "      - name: swift real-model rows\n";
 
+const KEY_ENV: &str = "        env:\n          K: ${{ secrets.ANTHROPIC_API_KEY }}\n";
+
+/// A new step that holds a provider key, with the given lines after the key.
+fn keyed(lines: &str) -> String {
+    format!("      - name: one more\n{KEY_ENV}{lines}")
+}
+
 fn stops(what: &str, from: &str, to: &str, reason: &str) {
     assert!(WORKFLOW.contains(from), "{what}: `{from}`");
     let why = cancel_workflow(&WORKFLOW.replacen(from, to, 1)).expect_err(what);
@@ -1694,7 +1695,7 @@ fn stops(what: &str, from: &str, to: &str, reason: &str) {
 fn a_condition_outside_the_allow_list_is_refused() {
     cancel_workflow(WORKFLOW).unwrap();
     for bad in NOT_ON_THE_ALLOW_LIST {
-        let step = format!("      - name: one more\n        if: {bad}\n        run: echo\n");
+        let step = keyed(&format!("        if: {bad}\n        run: echo\n"));
         let suite = format!("        id: suite\n        if: {bad}\n");
         let swift = format!("{BEFORE_SWIFT_ROWS}        if: {bad}\n");
         for (from, to) in [
@@ -1705,7 +1706,7 @@ fn a_condition_outside_the_allow_list_is_refused() {
             stops(bad, from, &to, "allow list");
         }
     }
-    let first_key = format!("      - if: always()\n        run: echo\n{BEFORE_READER}");
+    let first_key = format!("      - if: always()\n{KEY_ENV}        run: echo\n{BEFORE_READER}");
     stops("`if:` first", BEFORE_READER, &first_key, "allow list");
     for bad in [
         "always()",
@@ -1733,52 +1734,52 @@ fn a_condition_outside_the_allow_list_is_refused() {
 }
 
 #[test]
+fn a_step_with_a_key_needs_the_trap_whatever_it_runs() {
+    for (what, lines) in [
+        (
+            "an unlisted command",
+            "        run: cargo test --workspace\n",
+        ),
+        (
+            "an example",
+            "        run: cargo run -p troupekit --example chat\n",
+        ),
+        ("an action", "        uses: ./.github/actions/paid\n"),
+        (
+            "a late trap",
+            "        run: |\n          node a.js\n          trap 'exit 130' INT TERM\n",
+        ),
+    ] {
+        let to = format!("{}{BEFORE_READER}", keyed(lines));
+        stops(what, BEFORE_READER, &to, "trap");
+    }
+}
+
+#[test]
+fn only_the_pinned_scans_hold_a_key_and_run_after_a_cancel() {
+    let extra = "cargo run -p troupekit --example chat; ";
+    for scan in [
+        "target/debug/xtask scan-secrets",
+        "cargo xtask scan-secrets",
+    ] {
+        stops(scan, scan, &format!("{extra}{scan}"), "allow list");
+    }
+    let late = "      - name: release assertions row\n        if: always()\n";
+    let held = format!("{late}{KEY_ENV}");
+    stops("a late key", late, &held, "allow list");
+}
+
+#[test]
+fn a_key_for_a_whole_job_is_refused() {
+    let key = "      K: ${{ secrets.ANTHROPIC_API_KEY }}\n";
+    let e2e = format!("{key}{E2E_ENV_FIRST}");
+    stops("the e2e env", E2E_ENV_FIRST, &e2e, "every step");
+    let swift = format!("    needs: e2e\n    env:\n{key}");
+    stops("the swift env", "    needs: e2e\n", &swift, "every step");
+}
+
+#[test]
 fn spend_outside_the_checked_steps_is_refused() {
-    let before = |step: &str| format!("{step}{BEFORE_READER}");
-    for (what, step, reason) in [
-        (
-            "a second results file",
-            "      - name: results file\n        if: always()\n        run: echo\n",
-            "once",
-        ),
-        (
-            "a local action",
-            "      - uses: ./.github/actions/paid\n",
-            "local action",
-        ),
-        (
-            "a new paid step",
-            "      - name: one more\n        run: cargo test -p troupekit-e2e\n",
-            "trap",
-        ),
-    ] {
-        stops(what, BEFORE_READER, &before(step), reason);
-    }
-    let reused =
-        format!("{BEFORE_READER}        if: always()\n        run: echo\n{BEFORE_SWIFT_ROWS}");
-    stops(
-        "an e2e name in swift",
-        BEFORE_SWIFT_ROWS,
-        &reused,
-        "allow list",
-    );
-    for (from, paid) in [
-        (
-            "cargo test -p xtask --locked --features ledger ci::e2e_ledger",
-            "cargo test -p troupekit-e2e",
-        ),
-        (
-            "target/debug/xtask scan-secrets",
-            "target/debug/xtask run-examples; target/debug/xtask scan-secrets",
-        ),
-        ("touch \"$E2E_RESULTS\"", "python -m pytest"),
-        (
-            "cargo xtask scan-secrets",
-            "swift test; cargo xtask scan-secrets",
-        ),
-    ] {
-        stops(paid, from, paid, "no paid model");
-    }
     let mobile = "    uses: ./.github/workflows/mobile.yml\n";
     let inherit = format!("{mobile}    secrets: inherit\n");
     stops("inherited secrets", mobile, &inherit, "outside");
@@ -1796,10 +1797,10 @@ fn spend_outside_the_checked_steps_is_refused() {
 }
 
 #[test]
-fn every_paid_block_opens_with_the_trap() {
+fn every_keyed_block_opens_with_the_trap() {
     const TRAP: &str = "          trap 'exit 130' INT TERM\n";
     let traps: Vec<usize> = WORKFLOW.match_indices(TRAP).map(|(at, _)| at).collect();
-    assert_eq!(traps.len(), 6, "one per paid block");
+    assert_eq!(traps.len(), 8, "one per keyed block");
     for at in traps {
         let edited = format!("{}{}", &WORKFLOW[..at], &WORKFLOW[at + TRAP.len()..]);
         let why = cancel_workflow(&edited).unwrap_err();
@@ -2127,6 +2128,12 @@ fn the_python_helper_refuses_a_ledger_path_that_may_be_relative() {
             "if False:".to_string(),
         ),
         (
+            "key padding",
+            PY_FILE,
+            "if run_key != run_key.strip():",
+            "if False:".to_string(),
+        ),
+        (
             "a skip",
             PY_FILE,
             fail,
@@ -2159,6 +2166,12 @@ fn the_kotlin_helper_refuses_a_ledger_path_that_may_be_relative() {
             KT_FILE,
             "if (java.io.File(path).isAbsolute) return null",
             "return null".to_string(),
+        ),
+        (
+            "key padding",
+            KT_FILE,
+            "if (runKey != runKey.trim())",
+            "if (false)".to_string(),
         ),
     ];
     refused("kotlin", &tree, minutes, kotlin_helper, &edits);

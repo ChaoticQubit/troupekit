@@ -4,7 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Test
 
-/** The paid rows' ledger path rule, which needs no model key. */
+/** The paid rows' ledger path and run key rules, which need no model key. */
 class SpendPathTest {
     @Test
     fun aRelativeLedgerPathIsRefused() {
@@ -19,6 +19,14 @@ class SpendPathTest {
         for (path in listOf("$absolute ", "$absolute\n", " $absolute")) {
             assertEquals("E2E_SPEND_DB must not start or end with whitespace, got '$path'", spendPathError(path))
         }
+    }
+
+    @Test
+    fun aPaddedRunKeyIsRefused() {
+        for (key in listOf("1-1 ", "1-1\n", " 1-1")) {
+            assertEquals("E2E_RUN_KEY must not start or end with whitespace, got '$key'", runKeyError(key))
+        }
+        assertNull(runKeyError("1-1"))
     }
 
     @Test
