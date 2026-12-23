@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use troupekit_agent::EventSink;
+use troupekit_core::error::CoreError;
 use troupekit_core::event::{Event, EventBody, PauseReason};
 use troupekit_core::ids::RunId;
 use troupekit_graph::{GraphError, GraphOutcome, GraphStatus};
 use troupekit_host::{
-    EventLog, HostError, JobQueue, JobState, Processed, TickOptions, WorkOptions,
+    EventLog, HostError, JobQueue, JobState, Lease, Processed, Runner, TickOptions, WorkOptions,
 };
 
 #[tokio::test]
@@ -2085,10 +2086,10 @@ async fn failed_owing_graph(
     (s, ledger, id)
 }
 
-/// A failed run that keeps owing is not a new failure of its job at every
-/// claim: the job is logged failed once, when its tries are used up.
+/// A failed run that keeps owing is logged failed by the claim that failed
+/// it, then only by the claim that uses up its tries.
 #[tokio::test]
-async fn a_failed_graph_that_owes_is_logged_failed_once_when_its_tries_are_used_up() {
+async fn a_failed_graph_that_owes_is_logged_when_it_fails_and_when_its_tries_are_used_up() {
     let sink = Arc::new(troupekit_trace::MemorySink::default());
     let (s, _, id) = failed_owing_graph(200, &sink).await;
     for _ in 0..400 {
@@ -2098,8 +2099,13 @@ async fn a_failed_graph_that_owes_is_logged_failed_once_when_its_tries_are_used_
         traced_tick(&s, &sink).await;
     }
     assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
-    assert!(s.saved(id).await.steps() > 200, "claims added steps");
-    assert_eq!(failed_job_reasons(&sink), ["unrecorded_spend"]);
+    let saved = s.saved(id).await;
+    assert!(saved.steps() > 200, "claims added steps");
+    assert_ne!(saved.failure_code(), "unrecorded_spend");
+    assert_eq!(
+        failed_job_reasons(&sink),
+        [saved.failure_code(), "unrecorded_spend"]
+    );
 }
 
 /// The claims that record an owed cost add steps past `max_steps`, which
@@ -2117,7 +2123,11 @@ async fn a_failed_graph_keeps_its_reason_past_max_steps_once_its_debt_is_recorde
         .store(false, std::sync::atomic::Ordering::SeqCst);
     traced_tick(&s, &sink).await;
     assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
-    assert_eq!(failed_job_reasons(&sink), ["retries_exhausted"]);
+    assert_eq!(
+        failed_job_reasons(&sink),
+        ["retries_exhausted", "retries_exhausted"],
+        "once by the claim that failed the run, once by the one that failed the job"
+    );
 }
 
 /// The level and reason of each `graph.job_panicked` record of `text`.
@@ -2213,5 +2223,128 @@ fn a_job_cancelled_by_a_runtime_shutdown_is_recorded_as_failed() {
         entered.notified().await;
     });
     drop(runtime);
-    assert_eq!(failed_job_reasons(&sink), ["panic"]);
+    assert_eq!(failed_job_reasons(&sink), ["cancelled"]);
+}
+
+/// A queue that claims nothing. Each claim takes the next step of its
+/// script, which moves the clock on and names the error to answer with; a
+/// spent script shuts the worker down.
+struct Scripted {
+    clock: Arc<troupekit_core::clock::FixedClock>,
+    script: std::sync::Mutex<std::collections::VecDeque<(i64, &'static str)>>,
+    shutdown: watch::Sender<bool>,
+}
+
+#[async_trait::async_trait]
+impl JobQueue for Scripted {
+    async fn enqueue(&self, _: RunId, _: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn claim_due(&self, _: usize, _: i64) -> Result<Vec<Lease>, CoreError> {
+        let Some((advance, error)) = self.script.lock().unwrap().pop_front() else {
+            self.shutdown.send(true).unwrap();
+            return Ok(Vec::new());
+        };
+        self.clock.advance(advance);
+        match error {
+            "store" => Err(CoreError::Store("planted-queue-text".into())),
+            "not_found" => Err(CoreError::NotFound("planted-queue-text".into())),
+            _ => Ok(Vec::new()),
+        }
+    }
+    async fn complete(&self, _: &Lease) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn fail(&self, _: &Lease, _: &str) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn retry(&self, _: &Lease, _: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn reschedule(&self, _: &Lease, _: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn claim(
+        &self,
+        _: RunId,
+        _: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        Ok(None)
+    }
+}
+
+/// Runs `work` outside any trace scope over a queue that answers as
+/// `script`, until the script is spent.
+async fn work_through(script: Vec<(i64, &'static str)>) {
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let (shutdown, stopped) = watch::channel(false);
+    let queue = Scripted {
+        clock: s.clock.clone(),
+        script: std::sync::Mutex::new(script.into()),
+        shutdown,
+    };
+    let runner = Runner::new(Arc::new(queue), s.checkpoints.clone(), s.io.clone());
+    let opts = WorkOptions {
+        tick: TickOptions::default(),
+        idle_ms: 0,
+    };
+    runner.work(opts, stopped).await;
+}
+
+#[tokio::test]
+async fn an_idle_worker_over_a_healthy_queue_writes_no_log_file() {
+    let Some(_) = log_child() else {
+        let name = "runner::an_idle_worker_over_a_healthy_queue_writes_no_log_file";
+        let dir = in_logging_child(name, Some("debug"));
+        assert!(!dir.join("logs").exists(), "{}", log_text(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    };
+    work_through(vec![(1_000, ""); 500]).await;
+}
+
+#[tokio::test]
+async fn a_queue_that_stays_down_is_logged_at_a_bounded_rate() {
+    let Some(_) = log_child() else {
+        let name = "runner::a_queue_that_stays_down_is_logged_at_a_bounded_rate";
+        let dir = in_logging_child(name, Some("info"));
+        let log = log_text(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!log.contains("planted"), "{log}");
+        let said: Vec<_> = records(&log)
+            .into_iter()
+            .filter(|l| !["header", "footer"].contains(&l["t"].as_str().unwrap()))
+            .map(|l| {
+                (
+                    l["name"].clone(),
+                    l["level"].clone(),
+                    l["fields"]["reason"].clone(),
+                )
+            })
+            .collect();
+        let failed = |why: &str| (json!("queue.claim_failed"), json!("error"), json!(why));
+        let recovered = (json!("queue.claim_recovered"), json!("warn"), json!(null));
+        let expected = [
+            failed("store"),
+            failed("store"),
+            failed("not_found"),
+            recovered.clone(),
+            failed("store"),
+            recovered,
+        ];
+        assert_eq!(said, expected, "{log}");
+        return;
+    };
+    let mut script = vec![(1_000, "store"); 290];
+    script.push((10_000, "store"));
+    script.extend(vec![(1_000, "store"); 100]);
+    script.extend(vec![(1_000, "not_found"); 50]);
+    script.extend(vec![(1_000, ""); 50]);
+    for _ in 0..50 {
+        script.extend([(100, "not_found"), (100, "")]);
+    }
+    script.push((300_000, "store"));
+    script.push((1_000, ""));
+    work_through(script).await;
 }

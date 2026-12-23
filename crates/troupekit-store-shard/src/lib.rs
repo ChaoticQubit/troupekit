@@ -42,7 +42,8 @@ pub use tenant::TenantView;
 use async_trait::async_trait;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{Message, Role};
@@ -269,7 +270,44 @@ struct Inner {
     source: Source,
     route: Route,
     next: AtomicUsize,
+    claim_outages: Vec<Mutex<ClaimOutage>>,
     cache: Mutex<HashMap<RunId, String>>,
+}
+
+/// The least time between two records of one reason a shard cannot be
+/// claimed.
+const CLAIM_LOG_EVERY: Duration = Duration::from_secs(300);
+
+/// What the log was told about claims of one shard, so one that stays down
+/// is recorded at a bounded rate.
+///
+/// A reason is recorded at most once per `CLAIM_LOG_EVERY`, a shard that
+/// fails and answers in turn included; a recovery only after a new record of
+/// a failure. Reasons are fixed codes, so the list stays short.
+#[derive(Default)]
+struct ClaimOutage {
+    said: Vec<(&'static str, Instant)>,
+    open: bool,
+}
+
+impl ClaimOutage {
+    /// Notes a claim that failed for `reason` at `now`. Returns whether to
+    /// record it.
+    fn failed(&mut self, reason: &'static str, now: Instant) -> bool {
+        self.said
+            .retain(|(_, at)| now.saturating_duration_since(*at) < CLAIM_LOG_EVERY);
+        if self.said.iter().any(|(said, _)| *said == reason) {
+            return false;
+        }
+        self.said.push((reason, now));
+        self.open = true;
+        true
+    }
+
+    /// Notes a claim that succeeded. Returns whether to record the recovery.
+    fn recovered(&mut self) -> bool {
+        std::mem::take(&mut self.open)
+    }
 }
 
 /// Several named stores behind one checkpoint store, memory log, blob
@@ -447,6 +485,7 @@ impl Sharded {
     fn build(names: Vec<String>, source: Source, route: Route) -> Sharded {
         Sharded {
             inner: Arc::new(Inner {
+                claim_outages: names.iter().map(|_| Mutex::default()).collect(),
                 names,
                 source,
                 route,
@@ -469,6 +508,78 @@ impl Sharded {
         match &self.inner.source {
             Source::Fixed(shards) => shards.len(),
             Source::Lazy { set, .. } => set.lock().expect("open set lock").open.len(),
+        }
+    }
+
+    /// `JobQueue::claim_due`, at the time `now`.
+    async fn claim_at(
+        &self,
+        limit: usize,
+        lease_ms: i64,
+        now: Instant,
+    ) -> Result<Vec<Lease>, CoreError> {
+        let n = self.n();
+        let start = self.inner.next.fetch_add(1, Ordering::Relaxed) % n;
+        let mut leases = Vec::new();
+        let mut first_error = None;
+        for step in 0..n {
+            let missing = limit - leases.len();
+            if missing == 0 {
+                break;
+            }
+            let index = (start + step) % n;
+            let claimed = match self.shard(index).await {
+                Ok(shard) => shard.queue.claim_due(missing, lease_ms).await,
+                Err(e) => Err(e),
+            };
+            self.note_claim(index, claimed.as_ref().err(), now);
+            match claimed {
+                Ok(got) => {
+                    assert!(got.len() <= missing, "a shard claimed more than asked");
+                    for lease in got {
+                        leases.push(self.outer_lease(lease, index)?);
+                    }
+                }
+                Err(e) => {
+                    first_error.get_or_insert(e);
+                }
+            }
+        }
+        assert!(leases.len() <= limit);
+        match first_error {
+            Some(e) if leases.is_empty() => Err(e),
+            _ => Ok(leases),
+        }
+    }
+
+    /// Traces that claims of shard `index` started or kept failing with
+    /// `error`, or succeed again when `None`, as `ClaimOutage` allows.
+    fn note_claim(&self, index: usize, error: Option<&CoreError>, now: Instant) {
+        let say = {
+            let mut outage = self.inner.claim_outages[index]
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match error {
+                Some(e) => outage.failed(e.code(), now),
+                None => outage.recovered(),
+            }
+        };
+        match error {
+            _ if !say => {}
+            Some(e) => trace!(
+                level: Level::Error,
+                Trace::Store,
+                "shard_claim_failed",
+                shard = self.name(index),
+                reason = e.code(),
+                error = content(e.to_string()),
+            ),
+            None => trace!(
+                level: Level::Warn,
+                Trace::Store,
+                "shard_claim_recovered",
+                shard = self.name(index),
+            ),
         }
     }
 
@@ -1004,47 +1115,11 @@ impl JobQueue for Sharded {
     /// the first is asked for `limit`, the next for what is still missing.
     /// Each shard is earliest-first; across shards the order is the
     /// rotation. A failing shard is traced by name and skipped; its error
-    /// is returned only when no shard gave a lease.
+    /// is returned only when no shard gave a lease. A shard that stays down
+    /// is traced when it starts to fail, when its reason changes and then
+    /// at most every five minutes; its recovery is traced too.
     async fn claim_due(&self, limit: usize, lease_ms: i64) -> Result<Vec<Lease>, CoreError> {
-        let n = self.n();
-        let start = self.inner.next.fetch_add(1, Ordering::Relaxed) % n;
-        let mut leases = Vec::new();
-        let mut first_error = None;
-        for step in 0..n {
-            let missing = limit - leases.len();
-            if missing == 0 {
-                break;
-            }
-            let index = (start + step) % n;
-            let claimed = match self.shard(index).await {
-                Ok(shard) => shard.queue.claim_due(missing, lease_ms).await,
-                Err(e) => Err(e),
-            };
-            match claimed {
-                Ok(got) => {
-                    assert!(got.len() <= missing, "a shard claimed more than asked");
-                    for lease in got {
-                        leases.push(self.outer_lease(lease, index)?);
-                    }
-                }
-                Err(e) => {
-                    trace!(
-                        level: Level::Error,
-                        Trace::Store,
-                        "shard_claim_failed",
-                        shard = self.name(index),
-                        reason = e.code(),
-                        error = content(e.to_string()),
-                    );
-                    first_error.get_or_insert(e);
-                }
-            }
-        }
-        assert!(leases.len() <= limit);
-        match first_error {
-            Some(e) if leases.is_empty() => Err(e),
-            _ => Ok(leases),
-        }
+        self.claim_at(limit, lease_ms, Instant::now()).await
     }
 
     async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
@@ -1115,6 +1190,10 @@ impl JobQueue for Sharded {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use troupekit_core::clock::FixedClock;
+    use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
+    use troupekit_host::InMemQueue;
+    use troupekit_trace::{MemorySink, Tracer};
 
     #[test]
     fn fnv_matches_the_reference_vectors_and_the_shard_table() {
@@ -1136,5 +1215,96 @@ mod tests {
         for bad in ["", "Acme", "a/b", "a:b", "a.b", &"a".repeat(65)] {
             assert!(!valid_name(bad), "{bad}");
         }
+    }
+
+    const DOWN: [&str; 3] = ["", "store", "not_found"];
+
+    /// Opens a shard in memory, except `s1` while `down` indexes a failure
+    /// of `DOWN`.
+    struct Flaky(Arc<AtomicUsize>);
+
+    #[async_trait]
+    impl ShardOpener for Flaky {
+        async fn open(&self, name: &str) -> Result<Shard, CoreError> {
+            match (name, DOWN[self.0.load(Ordering::SeqCst)]) {
+                ("s1", "store") => Err(CoreError::Store("planted".into())),
+                ("s1", "not_found") => Err(CoreError::NotFound("planted".into())),
+                _ => Ok(Shard::from_parts(
+                    name,
+                    Arc::new(InMemCheckpoints::with_history()),
+                    Arc::new(InMemMemory::default()),
+                    Arc::new(InMemBlobs::default()),
+                    Arc::new(InMemQueue::new(Arc::new(FixedClock::new(0)))),
+                )),
+            }
+        }
+    }
+
+    /// The claim records in `sink` as name, level, shard and reason.
+    fn said(sink: &MemorySink) -> Vec<String> {
+        sink.lines()
+            .iter()
+            .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+            .filter(|r| {
+                r["name"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .starts_with("shard_claim")
+            })
+            .map(|r| {
+                let fields = &r["fields"];
+                [&r["name"], &r["level"], &fields["shard"], &fields["reason"]]
+                    .map(|v| v.as_str().unwrap_or("-"))
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_shard_that_stays_down_is_recorded_at_a_bounded_rate() {
+        let down = Arc::new(AtomicUsize::new(1));
+        let names = vec!["s0".to_string(), "s1".to_string()];
+        let opener = Arc::new(Flaky(down.clone()));
+        let store = Sharded::open_lazy(names, opener, 1, Router::Hash)
+            .await
+            .unwrap();
+        let sink = Arc::new(MemorySink::default());
+        let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+        let start = Instant::now();
+        let claims = |state: usize, at_s: u64, count: u32| {
+            down.store(state, Ordering::SeqCst);
+            let at = start + Duration::from_secs(at_s);
+            let store = &store;
+            let claim = async move {
+                for _ in 0..count {
+                    let _ = store.claim_at(10, 1_000, at).await;
+                }
+            };
+            tracer.in_scope(claim)
+        };
+        let failed = |why: &str| format!("shard_claim_failed error s1 {why}");
+        let recovered = "shard_claim_recovered warn s1 -".to_string();
+        let mut expected = vec![failed("store")];
+        claims(1, 0, 500).await;
+        claims(1, 299, 500).await;
+        assert_eq!(said(&sink), expected);
+        claims(1, 300, 500).await;
+        expected.push(failed("store"));
+        assert_eq!(said(&sink), expected);
+        claims(2, 301, 500).await;
+        expected.push(failed("not_found"));
+        assert_eq!(said(&sink), expected);
+        claims(0, 302, 500).await;
+        expected.push(recovered.clone());
+        assert_eq!(said(&sink), expected);
+        for _ in 0..50 {
+            claims(1, 303, 1).await;
+            claims(0, 303, 1).await;
+        }
+        assert_eq!(said(&sink), expected, "a shard that flaps stays quiet");
+        claims(1, 700, 500).await;
+        claims(0, 701, 500).await;
+        expected.extend([failed("store"), recovered]);
+        assert_eq!(said(&sink), expected);
     }
 }

@@ -1149,6 +1149,7 @@ impl GraphRun {
     }
 
     /// Returns the error the step check fails a run past `max_steps` with.
+    /// Its one number is the workflow's own, so it is never scrubbed.
     fn step_check_error(&self) -> String {
         format!("max_steps {} reached", self.workflow.max_steps)
     }
@@ -1156,7 +1157,7 @@ impl GraphRun {
     /// Reports whether the step check failed the run. Steps taken after that,
     /// to record owed costs, do not count.
     fn failed_its_step_check(&self) -> bool {
-        let check = self.scrub(&self.step_check_error());
+        let check = self.step_check_error();
         matches!(&self.status, GraphStatus::Failed { error } if *error == check)
     }
 
@@ -2796,7 +2797,9 @@ impl GraphRun {
         let mut live = BTreeSet::new();
         self.child_ids(false, &mut live);
         self.gone = seen.difference(&live).copied().collect();
-        if let GraphOutcome::Failed(error) | GraphOutcome::RetryAt { error, .. } = &mut outcome {
+        if let GraphOutcome::Failed(error) | GraphOutcome::RetryAt { error, .. } = &mut outcome
+            && *error != self.step_check_error()
+        {
             *error = self.scrub(error);
         }
         match &outcome {
