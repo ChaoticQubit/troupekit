@@ -5,9 +5,10 @@ use serde_json::Value;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
+use troupekit_agent::persona::open_log;
 use troupekit_agent::{Limits, UsageLedger};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -211,6 +212,7 @@ type LimitsFor = Arc<
 /// the io's clock.
 #[derive(Clone)]
 pub struct Runner {
+    log: Arc<OnceLock<Option<Tracer>>>,
     queue: Arc<dyn JobQueue>,
     checkpoints: Arc<dyn CheckpointStore>,
     io: Arc<dyn GraphIo>,
@@ -232,6 +234,7 @@ impl Runner {
         io: Arc<dyn GraphIo>,
     ) -> Self {
         Self {
+            log: Arc::default(),
             queue,
             checkpoints,
             io,
@@ -331,6 +334,16 @@ impl Runner {
         Ok(())
     }
 
+    /// The tracer of this runner and its clones that feeds the process log,
+    /// opened by the first job processed outside any trace scope. `None`
+    /// inside a scope or when the log is off.
+    fn log_tracer(&self) -> Option<Tracer> {
+        if troupekit_trace::current().is_some() {
+            return None;
+        }
+        self.log.get_or_init(|| open_log("host-runner")).clone()
+    }
+
     async fn step(&self, run: &mut GraphRun, io: &dyn GraphIo) -> Result<GraphOutcome, GraphError> {
         let store = self.checkpoints.as_ref();
         let scope = troupekit_trace::current().filter(|s| s.has_sink());
@@ -426,7 +439,11 @@ impl Runner {
         };
         let runner = self.clone();
         let lease = lease.clone();
-        let scope = troupekit_trace::current();
+        let log = self.log_tracer();
+        let scope = match &log {
+            Some(log) => log.enter(troupekit_trace::current),
+            None => troupekit_trace::current(),
+        };
         let step = {
             let runner = runner.clone();
             let lease = lease.clone();
@@ -436,10 +453,14 @@ impl Runner {
                 None => tokio::spawn(task),
             }
         };
-        let supervisor = tokio::spawn(async move {
+        let supervised = async move {
             let _claim = claim;
             runner.supervise(step, &lease).await
-        });
+        };
+        let supervisor = match log {
+            Some(log) => tokio::spawn(log.in_scope(supervised)),
+            None => tokio::spawn(supervised),
+        };
         match supervisor.await {
             Ok(result) => result,
             Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
