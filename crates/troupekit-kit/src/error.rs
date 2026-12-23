@@ -149,9 +149,6 @@ impl KitError {
         }
     }
 
-    /// Returns the run this error belongs to, for traces and callers: the
-    /// run id of a failed, paused, cancelled, retried or wrapped run, and
-    /// `None` for pre-run errors.
     /// A fixed word for the kind of this error, safe for a trace record.
     pub(crate) fn code(&self) -> &'static str {
         match self {
@@ -179,6 +176,9 @@ impl KitError {
         }
     }
 
+    /// Returns the run this error belongs to, for traces and callers: the
+    /// run id of a failed, paused, cancelled, retried or wrapped run, and
+    /// `None` for pre-run errors.
     pub(crate) fn run_id(&self) -> Option<RunId> {
         match self {
             KitError::Failed { run_id, .. }
