@@ -446,6 +446,10 @@ impl Ctx {
         self.inner.log_min.is_some()
     }
 
+    pub(crate) fn has_sink(&self) -> bool {
+        self.inner.sink.is_some()
+    }
+
     /// Writes one record of `level` to the sink, the log, or both. `build`
     /// runs a second time only when the sink keeps content, so the log gets
     /// a record without it.

@@ -148,7 +148,7 @@ impl Open {
         let fields = std::mem::take(&mut self.held);
         let pass = Pass {
             content: false,
-            count: false,
+            count: !scope.has_sink(),
         };
         scope.log_line(&record::start(
             (&scope, pass),

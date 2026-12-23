@@ -7,8 +7,8 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use troupekit_trace::view::{ViewLimits, read_jsonl};
 use troupekit_trace::{
-    JsonlSink, Level, LogLevel, MemorySink, Trace, TraceSet, TraceSink, Tracer, content, trace,
-    trace_span,
+    JsonlSink, Level, LogLevel, MemorySink, Span, Trace, TraceSet, TraceSink, Tracer, content,
+    trace, trace_span,
 };
 
 const CASE: &str = "TROUPEKIT_TEST_LOG_CASE";
@@ -134,6 +134,23 @@ fn slow_sink() {
     fs::write(dir.join("sink-line"), event).unwrap();
 }
 
+fn replays() {
+    let sinks: [Option<Arc<dyn TraceSink>>; 2] = [None, Some(Arc::new(MemorySink::default()))];
+    for sink in sinks {
+        let mut builder = Tracer::builder().log(LogLevel::Warn);
+        if let Some(sink) = sink {
+            builder = builder.sink(sink);
+        }
+        let tracer = builder.build().unwrap();
+        tracer.enter(|| {
+            let mut fields = vec![("big", "y".repeat(20 * 1024).into())];
+            fields.extend((0..39).map(|_| ("n", 1u64.into())));
+            let mut span = Span::open(Trace::Tools, Level::Info, "tool.call", fields);
+            span.fail("broke");
+        });
+    }
+}
+
 #[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
@@ -257,6 +274,7 @@ fn child() {
         "env-off" => assert_eq!(LogLevel::from_env(), Some(LogLevel::Off)),
         "race" => race(),
         "slow" => slow_sink(),
+        "replay" => replays(),
         other => panic!("unknown case {other}"),
     }
 }
@@ -595,5 +613,22 @@ fn both_outputs_give_an_event_the_same_time() {
         .find(|l| l.contains("\"t\":\"event\""))
         .unwrap();
     assert_eq!(field(&sunk, "ts_us"), field(logged, "ts_us"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_replayed_start_counts_its_lost_fields_once() {
+    let dir = scratch_dir("log-replay");
+    run("replay", &dir);
+    let text = log_text(&dir);
+    let footers: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("\"t\":\"footer\""))
+        .collect();
+    assert_eq!(footers.len(), 2, "{text}");
+    for footer in footers {
+        let counts = (field(footer, "dropped"), field(footer, "truncated"));
+        assert_eq!(counts, ("8", "1"), "{footer}");
+    }
     fs::remove_dir_all(dir).unwrap();
 }
