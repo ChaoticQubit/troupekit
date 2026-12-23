@@ -765,6 +765,15 @@ pub fn shared_cache_warning(persona: &Persona, limits: &Limits) -> Option<String
     })
 }
 
+/// Refuses settings, from a persona built in code or a restored checkpoint,
+/// that a step of the run would panic on. Output: why, naming the setting.
+fn check_spec(cache: CacheSettings) -> Result<(), String> {
+    if cache.ttl_ms.is_some_and(|ttl| i64::try_from(ttl).is_err()) {
+        return Err(format!("cache.ttl is above {} ms", i64::MAX));
+    }
+    Ok(())
+}
+
 /// Returns the retry of a step that could not record a call's cost: the
 /// run waits with its state unchanged, so no paid call is made again.
 fn unrecorded_retry(error: &CoreError) -> StepOutcome {
@@ -783,7 +792,8 @@ impl AgentRun {
     ///
     /// Returns [`AgentError::Setup`] naming the persona file when `input` is
     /// empty, the instructions are not loaded, a tool or eval is not
-    /// registered, or `io` serves no model for the persona or a judge.
+    /// registered, `cache.ttl` is above `i64::MAX` milliseconds, or `io`
+    /// serves no model for the persona or a judge.
     pub async fn new(
         persona: &Persona,
         input: Vec<Message>,
@@ -797,6 +807,7 @@ impl AgentRun {
         if persona.instructions.trim().is_empty() {
             return Err(setup("instructions are not loaded".into()));
         }
+        check_spec(persona.cache).map_err(&setup)?;
         if let Some(t) = persona.tools.iter().find(|t| io.tools().get(t).is_none()) {
             return Err(setup(format!("tool `{t}` is not registered")));
         }
@@ -1066,7 +1077,8 @@ impl AgentRun {
     /// Restores a run from `cp`. Returns `Checkpoint` when the state does
     /// not parse, has unknown fields, has another `RUN_FORMAT`, does not
     /// match the checkpoint's run id and step, or saves an owed op outside
-    /// `check_record_op`'s bounds, naming the run.
+    /// `check_record_op`'s bounds, naming the run, or settings no run can
+    /// start with.
     pub fn from_checkpoint(cp: &Checkpoint) -> Result<AgentRun, AgentError> {
         let run: AgentRun = serde_json::from_value(cp.state.clone())
             .map_err(|e| AgentError::Checkpoint(e.to_string()))?;
@@ -1089,6 +1101,8 @@ impl AgentRun {
                 AgentError::Checkpoint(format!("run {}: a saved owed op: {e}", run.run_id))
             })?;
         }
+        check_spec(run.spec.cache)
+            .map_err(|e| AgentError::Checkpoint(format!("run {}: {e}", run.run_id)))?;
         Ok(run)
     }
 
@@ -2621,7 +2635,7 @@ impl AgentRun {
             hash: k.hash,
             key: k.key,
             reply: serde_json::to_value(reply).expect("a reply serializes"),
-            expires_ms: now.saturating_add(i64::try_from(ttl).expect("TTL checked at parse")),
+            expires_ms: now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)),
         };
         let swept = match io.cache_vectors() {
             Some(vectors) => delete_expired_vectors(store, vectors, now).await,
