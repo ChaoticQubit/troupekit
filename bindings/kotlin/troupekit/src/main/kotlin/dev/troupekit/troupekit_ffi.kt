@@ -950,6 +950,10 @@ internal object IntegrityCheckingUniffiLib {
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_lease_ms(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_log_level(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_logging(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_manages(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_max_tokens(
@@ -1025,6 +1029,10 @@ internal object IntegrityCheckingUniffiLib {
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_laws(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_lease_ms(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_log_level(
+    ): Int
+    external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_logging(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_graphbuilder_max_steps(
     ): Int
@@ -1205,6 +1213,10 @@ internal object UniffiLib {
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_lease_ms(`ptr`: Long,`leaseMs`: Long,uniffi_out_err: Pointer, 
     ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_log_level(`ptr`: Long,`level`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_agentbuilder_logging(`ptr`: Long,`on`: Byte,uniffi_out_err: Pointer, 
+    ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_manages(`ptr`: Long,`members`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_agentbuilder_max_tokens(`ptr`: Long,`tokens`: Int,uniffi_out_err: Pointer, 
@@ -1296,6 +1308,10 @@ internal object UniffiLib {
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_laws(`ptr`: Long,`path`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_lease_ms(`ptr`: Long,`leaseMs`: Long,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphbuilder_log_level(`ptr`: Long,`level`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Long
+    external fun uniffi_troupekit_ffi_fn_method_graphbuilder_logging(`ptr`: Long,`on`: Byte,uniffi_out_err: Pointer, 
     ): Long
     external fun uniffi_troupekit_ffi_fn_method_graphbuilder_max_steps(`ptr`: Long,`steps`: Int,uniffi_out_err: Pointer, 
     ): Long
@@ -1641,6 +1657,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_lease_ms() and 0xFFFF) != 35149) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_log_level() and 0xFFFF) != 19828) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_logging() and 0xFFFF) != 2839) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if ((lib.uniffi_troupekit_ffi_checksum_method_agentbuilder_manages() and 0xFFFF) != 2687) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1753,6 +1775,12 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_lease_ms() and 0xFFFF) != 45429) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_log_level() and 0xFFFF) != 42531) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_logging() and 0xFFFF) != 60213) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_method_graphbuilder_max_steps() and 0xFFFF) != 4042) {
@@ -2568,6 +2596,39 @@ public interface AgentBuilderInterface {
     
     fun `leaseMs`(`leaseMs`: kotlin.ULong): AgentBuilder
     
+    /**
+     * Turns the process-wide log on at `level`, or off with `Off`. The last
+     * call of this or `logging` wins.
+     *
+     * The log holds one JSON line per record of every trace category at or
+     * above `level`, whatever `trace` lists: runs, model calls, tool calls
+     * and failures. Prompts, replies and tool text are withheld, also with
+     * `trace_content` on, and keys are removed. Warnings and errors also go
+     * to stderr.
+     *
+     * It is one log per process, in `./logs` or the folder named by
+     * `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+     * code says; otherwise the code wins over the variable. Without a call,
+     * a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
+     * the default for now. A log that cannot be written never fails `build`
+     * or a run.
+     *
+     * On a phone the working folder cannot be written, so set
+     * `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+     * built.
+     */
+    fun `logLevel`(`level`: LogLevel): AgentBuilder
+    
+    /**
+     * Turns the process-wide log on at the `Info` level, or off. The same
+     * as `log_level`; the last call of either wins. The log is off by
+     * default for now. `log_level` says what it holds and where it goes.
+     *
+     * A graph does not read this setting of a node's agent; set it on the
+     * graph.
+     */
+    fun `logging`(`on`: kotlin.Boolean): AgentBuilder
+    
     fun `manages`(`members`: List<AgentBuilder>): AgentBuilder
     
     /**
@@ -3131,6 +3192,63 @@ open class AgentBuilder: Disposable, AutoCloseable, AgentBuilderInterface
         it,
         
         FfiConverterULong.lower(`leaseMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Turns the process-wide log on at `level`, or off with `Off`. The last
+     * call of this or `logging` wins.
+     *
+     * The log holds one JSON line per record of every trace category at or
+     * above `level`, whatever `trace` lists: runs, model calls, tool calls
+     * and failures. Prompts, replies and tool text are withheld, also with
+     * `trace_content` on, and keys are removed. Warnings and errors also go
+     * to stderr.
+     *
+     * It is one log per process, in `./logs` or the folder named by
+     * `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+     * code says; otherwise the code wins over the variable. Without a call,
+     * a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
+     * the default for now. A log that cannot be written never fails `build`
+     * or a run.
+     *
+     * On a phone the working folder cannot be written, so set
+     * `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+     * built.
+     */override fun `logLevel`(`level`: LogLevel): AgentBuilder {
+            return FfiConverterTypeAgentBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_agentbuilder_log_level(
+        it,
+        
+        FfiConverterTypeLogLevel.lower(`level`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Turns the process-wide log on at the `Info` level, or off. The same
+     * as `log_level`; the last call of either wins. The log is off by
+     * default for now. `log_level` says what it holds and where it goes.
+     *
+     * A graph does not read this setting of a node's agent; set it on the
+     * graph.
+     */override fun `logging`(`on`: kotlin.Boolean): AgentBuilder {
+            return FfiConverterTypeAgentBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_agentbuilder_logging(
+        it,
+        
+        FfiConverterBoolean.lower(`on`),_status)
 }
     }
     )
@@ -4865,6 +4983,36 @@ public interface GraphBuilderInterface {
     fun `leaseMs`(`leaseMs`: kotlin.ULong): GraphBuilder
     
     /**
+     * Turns the process-wide log on at `level`, or off with `Off`. The last
+     * call of this or `logging` wins.
+     *
+     * The log holds one JSON line per record of every trace category at or
+     * above `level`, whatever `trace` lists: runs, model calls, tool calls
+     * and failures. Prompts, replies and tool text are withheld, also with
+     * `trace_content` on, and keys are removed. Warnings and errors also go
+     * to stderr.
+     *
+     * It is one log per process, in `./logs` or the folder named by
+     * `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+     * code says; otherwise the code wins over the variable. Without a call,
+     * a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
+     * the default for now. A log that cannot be written never fails `build`
+     * or a run.
+     *
+     * On a phone the working folder cannot be written, so set
+     * `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+     * built.
+     */
+    fun `logLevel`(`level`: LogLevel): GraphBuilder
+    
+    /**
+     * Turns the process-wide log on at the `Info` level, or off. The same
+     * as `log_level`; the last call of either wins. The log is off by
+     * default for now. `log_level` says what it holds and where it goes.
+     */
+    fun `logging`(`on`: kotlin.Boolean): GraphBuilder
+    
+    /**
      * Caps the steps of one graph run.
      * Zero is refused at build.
      */
@@ -5231,6 +5379,60 @@ open class GraphBuilder: Disposable, AutoCloseable, GraphBuilderInterface
         it,
         
         FfiConverterULong.lower(`leaseMs`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Turns the process-wide log on at `level`, or off with `Off`. The last
+     * call of this or `logging` wins.
+     *
+     * The log holds one JSON line per record of every trace category at or
+     * above `level`, whatever `trace` lists: runs, model calls, tool calls
+     * and failures. Prompts, replies and tool text are withheld, also with
+     * `trace_content` on, and keys are removed. Warnings and errors also go
+     * to stderr.
+     *
+     * It is one log per process, in `./logs` or the folder named by
+     * `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+     * code says; otherwise the code wins over the variable. Without a call,
+     * a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
+     * the default for now. A log that cannot be written never fails `build`
+     * or a run.
+     *
+     * On a phone the working folder cannot be written, so set
+     * `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+     * built.
+     */override fun `logLevel`(`level`: LogLevel): GraphBuilder {
+            return FfiConverterTypeGraphBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_graphbuilder_log_level(
+        it,
+        
+        FfiConverterTypeLogLevel.lower(`level`),_status)
+}
+    }
+    )
+    }
+    
+
+    
+    /**
+     * Turns the process-wide log on at the `Info` level, or off. The same
+     * as `log_level`; the last call of either wins. The log is off by
+     * default for now. `log_level` says what it holds and where it goes.
+     */override fun `logging`(`on`: kotlin.Boolean): GraphBuilder {
+            return FfiConverterTypeGraphBuilder.lift(
+    callWithHandle {
+    uniffiRustCall() { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_method_graphbuilder_logging(
+        it,
+        
+        FfiConverterBoolean.lower(`on`),_status)
 }
     }
     )
@@ -10612,6 +10814,49 @@ public object FfiConverterTypeHostError : FfiConverterRustBuffer<HostException> 
     }
 
 }
+
+
+
+/**
+ * How much the process-wide log keeps, mirrored from `LogLevel`. Each
+ * level keeps what the levels before it keep: `Off` nothing, `Error`
+ * failures, `Warn` also warnings, `Info` everything but debugging
+ * detail, `Debug` everything.
+ */
+
+enum class LogLevel {
+    
+    OFF,
+    ERROR,
+    WARN,
+    INFO,
+    DEBUG;
+
+    
+
+
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeLogLevel: FfiConverterRustBuffer<LogLevel> {
+    override fun read(buf: ByteBuffer) = try {
+        LogLevel.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: LogLevel) = 4UL
+
+    override fun write(value: LogLevel, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
+    }
+}
+
+
 
 
 

@@ -21,6 +21,33 @@ use troupekit_providers::Price;
 use troupekit_providers::model::MAX_REPLY_BYTES;
 use troupekit_providers::wire::AuthStyle;
 
+/// How much the process-wide log keeps, as the kit's `LogLevel`. Each
+/// level keeps what the levels before it keep: `Off` nothing, `Error`
+/// failures, `Warn` also warnings, `Info` everything but debugging
+/// detail, `Debug` everything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl From<LogLevel> for troupekit_kit::prelude::LogLevel {
+    /// Maps each level to the kit level of the same name.
+    /// Output: the level.
+    fn from(value: LogLevel) -> Self {
+        match value {
+            LogLevel::Off => troupekit_kit::prelude::LogLevel::Off,
+            LogLevel::Error => troupekit_kit::prelude::LogLevel::Error,
+            LogLevel::Warn => troupekit_kit::prelude::LogLevel::Warn,
+            LogLevel::Info => troupekit_kit::prelude::LogLevel::Info,
+            LogLevel::Debug => troupekit_kit::prelude::LogLevel::Debug,
+        }
+    }
+}
+
 /// Builder for an agent, driven step by step from the host language.
 ///
 /// Every setter returns the same builder, so calls chain; nothing is
@@ -419,6 +446,39 @@ impl AgentBuilder {
         self.update(|agent| Ok(agent.trace_content(on)))
     }
 
+    /// Turns the process-wide log on at the `Info` level, or off. The same
+    /// as `log_level`; the last call of either wins. The log is off by
+    /// default for now. `log_level` says what it holds and where it goes.
+    ///
+    /// A graph does not read this setting of a node's agent; set it on the
+    /// graph.
+    pub fn logging(self: &Arc<Self>, on: bool) -> Arc<Self> {
+        self.update(|agent| Ok(agent.logging(on)))
+    }
+
+    /// Turns the process-wide log on at `level`, or off with `Off`. The last
+    /// call of this or `logging` wins.
+    ///
+    /// The log holds one JSON line per record of every trace category at or
+    /// above `level`, whatever `trace` lists: runs, model calls, tool calls
+    /// and failures. Prompts, replies and tool text are withheld, also with
+    /// `trace_content` on, and keys are removed. Warnings and errors also go
+    /// to stderr.
+    ///
+    /// It is one log per process, in `./logs` or the folder named by
+    /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+    /// code says; otherwise the code wins over the variable. Without a call,
+    /// a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
+    /// the default for now. A log that cannot be written never fails `build`
+    /// or a run.
+    ///
+    /// On a phone the working folder cannot be written, so set
+    /// `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+    /// built.
+    pub fn log_level(self: &Arc<Self>, level: LogLevel) -> Arc<Self> {
+        self.update(|agent| Ok(agent.log_level(level.into())))
+    }
+
     /// Writes trace records to the new JSON Lines file `path`; an
     /// existing file is refused at build. Replaces `trace_listener`.
     pub fn trace_jsonl(self: &Arc<Self>, path: String) -> Arc<Self> {
@@ -741,4 +801,23 @@ fn spend_ledger(
         ErrorCode::Unsupported,
         "spend_ledger needs troupekit built with the sqlite feature",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use troupekit_kit::prelude::LogLevel as Kit;
+
+    #[test]
+    fn every_log_level_maps_to_its_own_kit_level() {
+        for (level, kit) in [
+            (LogLevel::Off, Kit::Off),
+            (LogLevel::Error, Kit::Error),
+            (LogLevel::Warn, Kit::Warn),
+            (LogLevel::Info, Kit::Info),
+            (LogLevel::Debug, Kit::Debug),
+        ] {
+            assert_eq!(Kit::from(level), kit);
+        }
+    }
 }

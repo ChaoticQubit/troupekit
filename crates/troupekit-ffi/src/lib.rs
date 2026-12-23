@@ -24,7 +24,7 @@ mod records;
 mod store;
 mod stream;
 
-pub use agent::{AgentBuilder, AgentHandle};
+pub use agent::{AgentBuilder, AgentHandle, LogLevel};
 pub use cancel::CancelToken;
 pub use error::{ErrorCode, HostError, TroupekitError};
 pub use graph::{GraphBuilder, GraphHandle};

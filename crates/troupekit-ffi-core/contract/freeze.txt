@@ -3,6 +3,7 @@ init
 RuntimeSettings
 ErrorCode
 FfiError
+LogLevel
 AgentBuilder
 AgentBuilder::new
 AgentBuilder::from_toml
@@ -32,6 +33,8 @@ AgentBuilder::auto_laws
 AgentBuilder::tracing
 AgentBuilder::trace
 AgentBuilder::trace_content
+AgentBuilder::logging
+AgentBuilder::log_level
 AgentBuilder::trace_jsonl
 AgentBuilder::trace_listener
 AgentBuilder::build
@@ -56,6 +59,8 @@ GraphBuilder::auto_laws
 GraphBuilder::tracing
 GraphBuilder::trace
 GraphBuilder::trace_content
+GraphBuilder::logging
+GraphBuilder::log_level
 GraphBuilder::trace_jsonl
 GraphBuilder::trace_listener
 GraphBuilder::build
