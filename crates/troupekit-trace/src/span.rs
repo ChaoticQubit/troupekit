@@ -93,7 +93,8 @@ impl Span {
         self.open.is_some()
     }
 
-    /// Returns the span id, or 0 when disabled.
+    /// Returns the span id, or 0 when disabled. No two spans of a process
+    /// share an id, whichever tracers opened them.
     pub fn id(&self) -> u64 {
         self.open.as_ref().map_or(0, |open| open.ctx.span_id())
     }

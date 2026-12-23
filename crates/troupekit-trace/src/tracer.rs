@@ -24,23 +24,17 @@ thread_local! {
     static EMITTING: Cell<bool> = const { Cell::new(false) };
 }
 
+/// The next span id of this process. Every tracer takes its ids here, so
+/// records that meet in one trace file or in the log never share an id.
+static NEXT_SPAN: AtomicU64 = AtomicU64::new(1);
+
 pub(crate) struct Shared {
     pub(crate) trace_id: u64,
     pub(crate) name: String,
     pub(crate) started_us: u64,
     logged: AtomicBool,
-    next_span: AtomicU64,
     /// What the log dropped or cut.
     log_counts: Counts,
-}
-
-impl Shared {
-    fn alloc_span(&self) -> u64 {
-        let id = self.next_span.fetch_add(1, Ordering::Relaxed);
-        assert!(id > 0, "span ids start at 1");
-        assert!(id < u64::MAX, "span ids exhausted");
-        id
-    }
 }
 
 impl Drop for Shared {
@@ -364,7 +358,6 @@ impl TracerBuilder {
             name,
             started_us: record::now_us(),
             logged: AtomicBool::new(false),
-            next_span: AtomicU64::new(1),
             log_counts: Counts::default(),
         });
         let output = self.sink.map(|sink| {
@@ -535,7 +528,8 @@ impl Ctx {
     }
 
     pub(crate) fn alloc_span(&self) -> u64 {
-        let id = self.inner.shared.alloc_span();
+        let id = NEXT_SPAN.fetch_add(1, Ordering::Relaxed);
+        assert!(id < u64::MAX, "span ids exhausted");
         check_parent(self.span, id);
         id
     }
