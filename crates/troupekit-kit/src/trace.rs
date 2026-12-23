@@ -62,6 +62,15 @@ impl Tracing {
         let fresh = silent(&quiet.owner, &quiet.keys).inspect_err(warn_log_unavailable);
         fresh.ok().or_else(|| self.bare.clone())
     }
+
+    /// Returns the scope of a build without a trace of its own: a quiet one
+    /// when no scope is around, so the build writes nothing to the log.
+    pub(crate) fn build_scope(&self) -> Option<Tracer> {
+        match troupekit_trace::current() {
+            Some(_) => None,
+            None => self.bare_scope(),
+        }
+    }
 }
 
 pub(crate) enum Brought<'a> {
@@ -137,6 +146,41 @@ impl TraceConfig {
             bare: Some(tracer),
             quiet,
         })
+    }
+
+    /// Returns the traces of a graph. With more keys than can be scrubbed
+    /// and tracing off, the graph is quiet and one warning says so; with
+    /// tracing on, this fails.
+    pub(crate) fn of_graph(
+        &self,
+        owner: &str,
+        name: &str,
+        keys: &[Secret],
+    ) -> Result<(Option<Traced>, Tracing), KitError> {
+        match silent(name, keys) {
+            Err(error @ TraceError::TooManySecrets(_)) if !self.is_on() => {
+                self.warn_unscrubbed(&error);
+                let off = TraceConfig {
+                    log: Some(LogLevel::Off),
+                    ..TraceConfig::default()
+                };
+                Ok((None, off.bare(owner, &[])?))
+            }
+            _ => Ok((self.open(owner, name, keys)?, self.bare(owner, keys)?)),
+        }
+    }
+
+    fn warn_unscrubbed(&self, error: &TraceError) {
+        if troupekit_trace::current().is_some() {
+            trace!(
+                level: Level::Warn,
+                Trace::Agents,
+                "log.unavailable",
+                reason = error.to_string()
+            );
+        } else if self.log_level(LogLevel::from_env(), LogLevel::Warn) != LogLevel::Off {
+            warn_log_unavailable(error);
+        }
     }
 
     pub(crate) fn open(
@@ -516,6 +560,12 @@ impl Graph {
     /// [`Agent::trace_content`](crate::Agent::trace_content) apply. A key
     /// that a tool closure, an embedder, a store or a model client holds
     /// itself is not known here.
+    ///
+    /// A trace can remove at most 1024 different keys. With more, `build`
+    /// fails when tracing is on. Otherwise the runs keep the process log off
+    /// and `build` warns once with `log.unavailable`, unless the log is
+    /// turned off. A trace scope that is already there still decides what is
+    /// written, and it is told none of the graph's keys.
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self

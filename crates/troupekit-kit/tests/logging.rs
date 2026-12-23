@@ -277,8 +277,7 @@ async fn brings_graph(kind: &str, lead: Agent) {
     let _ = built.run("hi").await;
 }
 
-async fn crowd(keys: &str) {
-    let mut graph = Graph::new("crowd").logging(true).law("ok");
+fn crowded(mut graph: Graph, keys: &str) -> Graph {
     for s in 0..17 {
         let mut part = Graph::new(format!("part-{s}"));
         for a in 0..61 {
@@ -288,7 +287,22 @@ async fn crowd(keys: &str) {
         }
         graph = graph.subgraph(format!("s{s}"), part);
     }
-    graph.build().await.unwrap();
+    graph
+}
+
+async fn crowd(keys: &str) {
+    let graph = Graph::new("crowd").logging(true).law("ok");
+    crowded(graph, keys).build().await.unwrap();
+}
+
+async fn overfull() {
+    let step = tool("leak", "Writes a key", |args: InnerArgs| async move {
+        trace!(Trace::Agents, "probe", note = planted_key("crowd", 1000));
+        Err::<String, String>(format!("no answer to {}", args.input))
+    });
+    let graph = crowded(Graph::new("overfull").step("leak", step), "distinct");
+    let built = Box::pin(graph.build()).await.unwrap();
+    assert!(Box::pin(built.run("go")).await.is_err());
 }
 
 const TENANTS: usize = 70;
@@ -429,6 +443,7 @@ async fn run_case(case: &str) {
         }
         "nested" => nested().await,
         "crowd" => crowd(ops).await,
+        "overfull" => Box::pin(overfull()).await,
         "tenants" if ops == "agent" => Box::pin(shared_quiet_agent()).await,
         "tenants" => Box::pin(shared_quiet_graph()).await,
         "members" => {
@@ -1158,5 +1173,15 @@ fn a_shared_quiet_agent_or_graph_keeps_no_key_of_one_run_for_the_next() {
             .map(|record| record["trace"].to_string())
             .collect();
         assert_eq!(traces.len(), TENANTS, "{kind}: one trace id per run");
+    }
+}
+
+#[test]
+fn a_graph_with_more_keys_than_can_be_scrubbed_is_not_logged() {
+    let ran = child_log("overfull", Some("info"));
+    for text in [ran.stderr.clone(), ran.log()] {
+        assert!(!text.contains("sk-planted"), "a planted key was written");
+        let warnings = text.matches("log.unavailable").count();
+        assert_eq!(warnings, 1, "{text}");
     }
 }

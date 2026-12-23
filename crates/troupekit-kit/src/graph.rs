@@ -230,18 +230,10 @@ impl Graph {
         let owner = format!("graph:{}", self.name);
         check_lease_ms(self.lease_ms).map_err(|m| KitError::config(&owner, m))?;
         let keys = crate::trace::model_keys(crate::trace::Brought::Graph(&self));
-        let traced = self.trace.open(&owner, &self.name, &keys)?;
-        let bare = self
-            .trace
-            .bare(&owner, &keys)
-            .or_else(|_| self.trace.bare(&owner, &[]))?;
-        let built = match traced {
-            Some(t) => {
-                let tracer = t.tracer.clone();
-                tracer.in_scope(self.build_in(owner, Some(t))).await
-            }
-            None => self.build_in(owner, None).await,
-        };
+        let (traced, bare) = self.trace.of_graph(&owner, &self.name, &keys)?;
+        let scope = traced.as_ref().map(|t| t.tracer.clone());
+        let scope = scope.or_else(|| bare.build_scope());
+        let built = crate::trace::in_trace(scope, self.build_in(owner, traced)).await;
         Ok(built?.with_bare(bare))
     }
 
