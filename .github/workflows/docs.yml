@@ -56,6 +56,7 @@ jobs:
 
       - name: Check the version on this commit is published on crates.io
         id: published
+        if: github.event_name != 'pull_request'
         shell: bash
         run: |
           version="$(cargo metadata --no-deps --format-version 1 --locked \

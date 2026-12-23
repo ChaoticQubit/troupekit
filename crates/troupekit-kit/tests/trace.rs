@@ -344,3 +344,65 @@ async fn graph_refuses_a_persona_that_turns_on_its_own_tracing() {
         "{err}"
     );
 }
+
+struct Hangs;
+
+#[async_trait::async_trait]
+impl troupekit_core::store::CheckpointStore for Hangs {
+    async fn save(
+        &self,
+        _cp: troupekit_core::store::Checkpoint,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        std::future::pending().await
+    }
+
+    async fn latest(
+        &self,
+        _run_id: troupekit_core::ids::RunId,
+    ) -> Result<Option<troupekit_core::store::Checkpoint>, troupekit_core::error::CoreError> {
+        Ok(None)
+    }
+}
+
+fn assert_root_failed(sink: &MemorySink, name: &str) {
+    let records = records(&sink.lines());
+    let run = root(&records, name);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == run["span"])
+        .expect("the run span ends");
+    assert_eq!(end["ok"], false, "{end}");
+}
+
+#[tokio::test]
+async fn agent_run_dropped_during_setup_writes_a_failed_root_span() {
+    let sink = Arc::new(MemorySink::default());
+    let built = echo("echo")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .checkpoints(troupekit::Storage::custom(Arc::new(Hangs)))
+        .build()
+        .await
+        .unwrap();
+    let timed = tokio::time::timeout(std::time::Duration::from_millis(100), built.stream("hi"));
+    assert!(timed.await.is_err(), "setup should hang");
+    drop(built);
+    assert_root_failed(&sink, "agent.run");
+}
+
+#[tokio::test]
+async fn graph_run_dropped_during_setup_writes_a_failed_root_span() {
+    let sink = Arc::new(MemorySink::default());
+    let built = Graph::new("pipe")
+        .agent("first", echo("first"))
+        .tracing(true)
+        .trace_to(sink.clone())
+        .checkpoints(troupekit::Storage::custom(Arc::new(Hangs)))
+        .build()
+        .await
+        .unwrap();
+    let timed = tokio::time::timeout(std::time::Duration::from_millis(100), built.stream("hi"));
+    assert!(timed.await.is_err(), "setup should hang");
+    drop(built);
+    assert_root_failed(&sink, "graph.run");
+}

@@ -809,6 +809,8 @@ jobs:
             ~/.cargo/git
             target
           key: ${{ runner.os }}-full-${{ hashFiles('Cargo.lock') }}
+      - name: dependency budget
+        run: cargo xtask dep-budget
       - name: full suite
         env:
           TROUPEKIT_E2E_RUNS: "100"

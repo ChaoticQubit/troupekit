@@ -91,6 +91,15 @@ impl Span {
         }
     }
 
+    /// Clears a failure set by [`fail`](Self::fail); the `end` record has
+    /// `ok: true` again. Use it to guard a span against being dropped
+    /// early: fail it when opened, complete it when the work finishes.
+    pub fn complete(&mut self) {
+        if let Some(open) = self.open.as_mut() {
+            open.err = None;
+        }
+    }
+
     /// Runs `f` with this span as the current parent on this thread and
     /// returns its result.
     pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {

@@ -76,7 +76,10 @@ fn path_deps<'a>(package: &'a Value, names: &[&str]) -> Vec<(&'a str, bool)> {
 
 /// Path dependencies without a version, of any kind, from published
 /// packages on other published crates; cargo strips them from the published
-/// manifest. A dependency on the package itself is never missing. Input: cargo metadata JSON. Output: "crate -> dep (kind)" rows.
+/// manifest. A versionless dependency on the package itself is accepted only
+/// when it sets neither features nor `default-features`, since cargo strips
+/// it and the packaged tests would lose them. Input: cargo metadata JSON.
+/// Output: "crate -> dep (kind)" rows.
 fn bare_path(meta: &Value) -> Vec<String> {
     let packages = published(meta);
     let names: Vec<&str> = packages.iter().filter_map(|p| p["name"].as_str()).collect();
@@ -88,9 +91,12 @@ fn bare_path(meta: &Value) -> Vec<String> {
             .map_or(&[][..], Vec::as_slice);
         for dep in deps {
             let target = dep["name"].as_str().unwrap_or("");
+            let selfish = target == name;
+            let tuned = !dep["features"].as_array().is_none_or(Vec::is_empty)
+                || dep["uses_default_features"] == false;
             if !dep["path"].is_null()
                 && dep["req"] == "*"
-                && target != name
+                && (!selfish || tuned)
                 && names.contains(&target)
             {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
@@ -191,15 +197,36 @@ mod tests {
     }
 
     #[test]
-    fn a_versionless_self_dev_dependency_is_accepted() {
+    fn a_versionless_self_dev_dependency_with_features_fails() {
         let work = tempfile::tempdir().unwrap();
-        let dir = ws(
-            work.path(),
-            "selfdev",
+        let w = work.path();
+        let plain = ws(w, "plain", "", r#"b = { path = "." }"#);
+        assert_eq!(check(&plain), Ok(vec![]), "plain self edge rejected");
+        let featured = ws(
+            w,
+            "featured",
             "[features]\nextra = []",
             r#"b = { path = ".", features = ["extra"] }"#,
         );
-        assert_eq!(check(&dir), Ok(vec![]));
+        assert_eq!(check(&featured), Ok(vec!["b -> b (dev)".to_string()]));
+        let bare = ws(
+            w,
+            "nodefault",
+            "",
+            r#"b = { path = ".", default-features = false }"#,
+        );
+        assert_eq!(check(&bare), Ok(vec!["b -> b (dev)".to_string()]));
+        let versioned = ws(
+            w,
+            "versioned",
+            "[features]\nextra = []",
+            r#"b = { path = ".", version = "0.1.0", features = ["extra"] }"#,
+        );
+        assert_eq!(
+            check(&versioned),
+            Ok(vec![]),
+            "versioned self edge rejected"
+        );
     }
 
     #[test]
@@ -209,7 +236,7 @@ mod tests {
             work.path(),
             "cycle",
             "[features]\nextra = []",
-            "a = { path = \"../a\", version = \"0.1.0\" }\nb = { path = \".\", features = [\"extra\"] }",
+            "a = { path = \"../a\", version = \"0.1.0\" }\nb = { path = \".\", version = \"0.1.0\", features = [\"extra\"] }",
         );
         std::fs::write(
             dir.join("a/Cargo.toml"),

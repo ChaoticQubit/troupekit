@@ -725,6 +725,79 @@ async fn failed_save_keeps_error_text_out_of_the_trace() {
 }
 
 #[tokio::test]
+async fn failed_load_keeps_error_text_out_of_the_trace() {
+    use std::sync::Arc;
+    use troupekit_trace::{MemorySink, Tracer};
+    let t = temp();
+    let s = t.open().await;
+    let run = RunId::new();
+    s.save(cp(run, 0)).await.unwrap();
+    rusqlite::Connection::open(&t.path)
+        .unwrap()
+        .execute(
+            "UPDATE checkpoint SET state_json = X'7b22' WHERE step = 0",
+            [],
+        )
+        .unwrap();
+    let sink = Arc::new(MemorySink::default());
+    let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+    let error = tracer
+        .in_scope(async { s.latest(run).await.unwrap_err().to_string() })
+        .await;
+    drop(tracer);
+    let records = trace_records(&sink);
+    let failed: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| r["t"] == "end" && r["ok"] == false)
+        .collect();
+    assert_eq!(failed.len(), 1, "{records:?}");
+    assert_eq!(failed[0]["err"], "checkpoint load failed");
+    assert_eq!(failed[0]["fields"]["error"]["bytes"], error.len());
+    assert!(
+        sink.lines().iter().all(|l| !l.contains(&error)),
+        "the load error text reached a trace with content off"
+    );
+}
+
+#[tokio::test]
+async fn failed_upsert_keeps_error_text_out_of_the_trace() {
+    use std::sync::Arc;
+    use troupekit_core::store::{VectorRecord, VectorStore};
+    use troupekit_store_sqlite::VectorSettings;
+    use troupekit_trace::{MemorySink, Tracer};
+    let t = temp();
+    let s = t.with(|b| b.busy_timeout_ms(1)).await;
+    let vectors = s.vectors("docs", VectorSettings::new(4)).await.unwrap();
+    let lock = rusqlite::Connection::open(&t.path).unwrap();
+    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let record = VectorRecord {
+        id: "a".into(),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        text: "t".into(),
+        meta: Default::default(),
+    };
+    let sink = Arc::new(MemorySink::default());
+    let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+    let error = tracer
+        .in_scope(async { vectors.upsert(vec![record]).await.unwrap_err().to_string() })
+        .await;
+    drop(tracer);
+    drop(lock);
+    let records = trace_records(&sink);
+    let failed: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| r["t"] == "end" && r["ok"] == false)
+        .collect();
+    assert_eq!(failed.len(), 1, "{records:?}");
+    assert_eq!(failed[0]["err"], "vector upsert failed");
+    assert_eq!(failed[0]["fields"]["error"]["bytes"], error.len());
+    assert!(
+        sink.lines().iter().all(|l| !l.contains(&error)),
+        "the upsert error text reached a trace with content off"
+    );
+}
+
+#[tokio::test]
 async fn blocking_store_call_keeps_parent_span() {
     use std::sync::Arc;
     use troupekit_core::store::{Filter, VectorRecord, VectorStore};
