@@ -871,8 +871,8 @@ fn swift_workflow(workflow: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The `e2e` job's steps that call a paid model, reserve money for one, or
-/// set up the toolchain of such a step.
+/// The `e2e` job's steps that may start after an earlier step failed and that
+/// call a paid model or reserve money for one.
 const SPENDING_STEPS: [&str; 5] = [
     "encrypted store rows",
     "swift binding rows reserve",
@@ -1588,6 +1588,10 @@ fn the_workflow_pins_the_ledger_identity_and_gates_the_paid_job_on_the_guard() {
 #[test]
 fn a_cancelled_run_starts_no_new_spend() {
     cancel_workflow(WORKFLOW).unwrap();
+    let wider = "${{ !cancelled() || steps.suite.outcome == 'failure' }}";
+    let widened = WORKFLOW.replacen("${{ !cancelled() }}", wider, 1);
+    let why = cancel_workflow(&widened).unwrap_err();
+    assert!(why.contains("must run with"), "{why}");
     let steps = steps_of(job_block(WORKFLOW, "e2e").unwrap());
     for name in SPENDING_STEPS {
         let step = steps.iter().find(|s| step_name(s) == name).expect(name);
@@ -1600,6 +1604,11 @@ fn a_cancelled_run_starts_no_new_spend() {
         }
     }
     for (what, from, to) in [
+        (
+            "an e2e job that always runs",
+            "!cancelled() && needs.binding-guard",
+            "always() && needs.binding-guard",
+        ),
         (
             "a new step that always runs",
             "      - name: every example is listed\n",
