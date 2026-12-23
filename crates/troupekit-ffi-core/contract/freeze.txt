@@ -1,5 +1,6 @@
 version
 init
+set_log_dir
 RuntimeSettings
 ErrorCode
 FfiError
