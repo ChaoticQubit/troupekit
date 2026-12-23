@@ -7,6 +7,8 @@ use troupekit_core::store::UsageLedger;
 use troupekit_graph::settle::{lost_text, settle_lost};
 use troupekit_tools::OwedEntry;
 
+use crate::run::{child_dir, in_child};
+
 const COST: u64 = 700;
 
 fn spend() -> Usage {
@@ -163,6 +165,7 @@ async fn a_settle_traces_each_entry_and_how_it_was_recorded() {
     let sink = std::sync::Arc::new(troupekit_trace::MemorySink::default());
     let tracer = troupekit_trace::Tracer::builder()
         .sink(sink.clone())
+        .content(true)
         .build()
         .unwrap();
     let entries = vec![
@@ -183,6 +186,8 @@ async fn a_settle_traces_each_entry_and_how_it_was_recorded() {
         .collect();
     assert_eq!(settled.len(), 1, "{settled:?}");
     assert_eq!(settled[0]["fields"]["run"], run.to_string());
+    assert_eq!(settled[0]["fields"]["count"], 4);
+    assert_eq!(settled[0]["fields"]["usd_micros"], 4 * COST);
     let listed = settled[0]["fields"]["entries"].as_str().unwrap();
     for part in [
         "record_once user-1 700 micro-USD op run-a@1#0",
@@ -192,4 +197,48 @@ async fn a_settle_traces_each_entry_and_how_it_was_recorded() {
     ] {
         assert!(listed.contains(part), "{part} missing from: {listed}");
     }
+}
+
+#[tokio::test]
+async fn the_log_withholds_the_budget_keys_of_a_settle() {
+    const HELD: &str = "planted-held@example.com";
+    const REFUSED: &str = "planted-refused@example.com";
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, stderr) = in_child(
+            "settle::the_log_withholds_the_budget_keys_of_a_settle",
+            dir.path(),
+        );
+        let file = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+        for (name, planted, plain) in [
+            ("budget.settled", HELD, "\"count\":1"),
+            ("budget.unsettled", REFUSED, "\"usd_micros\":700"),
+        ] {
+            let kept = file.lines().find(|l| l.contains(name)).unwrap();
+            assert!(kept.contains(planted), "{kept}");
+            let logged = log.lines().find(|l| l.contains(name)).unwrap();
+            assert!(logged.contains(plain), "{logged}");
+            assert!(!log.contains(planted), "{log}");
+            assert!(!stderr.contains(planted), "{stderr}");
+        }
+        return;
+    };
+    let sink = std::sync::Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .log(troupekit_trace::LogLevel::Info)
+        .sink(sink.clone())
+        .content(true)
+        .build()
+        .unwrap();
+    let held = OwedEntry::new(HELD, spend(), None, None);
+    let refused = OwedEntry::new(REFUSED, spend(), None, None);
+    let ledger = InMemoryLedger::default();
+    let run = RunId::new();
+    tracer
+        .in_scope(async {
+            settle_lost(run, &ledger, vec![held]).await;
+            settle_lost(run, &Refusing, vec![refused]).await;
+        })
+        .await;
+    std::fs::write(dir.join("trace.jsonl"), sink.lines().join("\n")).unwrap();
 }
