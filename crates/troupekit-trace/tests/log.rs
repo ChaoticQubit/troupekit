@@ -5,9 +5,12 @@ use crate::switch::first_stuck_child;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Barrier};
+use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant};
 use troupekit_trace::view::{ViewLimits, read_jsonl};
 use troupekit_trace::{
@@ -20,6 +23,10 @@ const PEER: &str = "TROUPEKIT_TEST_LOG_PEER";
 const SECRET: &str = "sk-planted-0123456789";
 const PROMPT: &str = "planted prompt about the merger";
 const RACED: usize = 500;
+/// Warnings that are far more bytes of stderr than a pipe and the log's queue
+/// hold.
+const WARNINGS: usize = 5000;
+const WARNERS: usize = 4;
 
 fn command(case: &str, dir: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -538,6 +545,182 @@ fn forked_step() {
     assert_eq!(first_stuck_child(1, child), None);
 }
 
+fn warn(tracer: &Tracer, warnings: usize) {
+    tracer.enter(|| {
+        for n in 0..warnings {
+            trace!(level: Level::Warn, Trace::Tools, "tool.retry", n = n);
+        }
+    });
+}
+
+fn named_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("TROUPEKIT_LOG_DIR").unwrap())
+}
+
+/// Warns from one thread and then from several while nobody reads stderr. It
+/// reports through a file, because a panic could not be written.
+fn flood_stuck() {
+    let tracer = logger("flood", LogLevel::Warn);
+    let started = Instant::now();
+    warn(&tracer, WARNINGS);
+    std::thread::scope(|scope| {
+        for _ in 0..WARNERS {
+            scope.spawn(|| warn(&tracer, WARNINGS / WARNERS));
+        }
+    });
+    let taken = started.elapsed();
+    let verdict = if taken < Duration::from_secs(20) {
+        "done".to_owned()
+    } else {
+        format!("slow {taken:?}")
+    };
+    fs::write(named_dir().join("flood"), verdict).unwrap();
+}
+
+/// Forks once the warnings of another thread have filled stderr.
+#[cfg(unix)]
+fn forked_while_stuck() {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    std::thread::spawn(move || {
+        let tracer = logger("flood", LogLevel::Warn);
+        for _ in 0..WARNINGS {
+            warn(&tracer, 1);
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut seen = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = sent.load(Ordering::Relaxed);
+        if now == WARNINGS || (now == seen && now > 0) {
+            break;
+        }
+        seen = now;
+    }
+    let stuck = first_stuck_child(1, || warn(&logger("own", LogLevel::Warn), 1));
+    let verdict = if stuck.is_none() { "done" } else { "stuck" };
+    fs::write(named_dir().join("fork"), verdict).unwrap();
+    std::process::exit(0);
+}
+
+fn read_again() {
+    let dir = named_dir();
+    let tracer = logger("again", LogLevel::Warn);
+    warn(&tracer, WARNINGS);
+    fs::write(dir.join("stuck"), "").unwrap();
+    wait_for(&dir.join("drained"));
+    tracer.enter(|| trace!(level: Level::Error, Trace::Tools, "tool.after"));
+}
+
+/// Waits for `child`, and kills it when it has not ended within `limit`.
+fn finish(mut child: Child, limit: Duration) -> Output {
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > limit {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the child did not end within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// A child whose stderr is a pipe, which the caller reads or leaves to fill.
+fn piped(case: &str, dir: &Path) -> Child {
+    command(case, dir).stdout(Stdio::null()).spawn().unwrap()
+}
+
+fn warning_records(dir: &Path) -> usize {
+    log_text(dir).matches("\"name\":\"tool.retry\"").count()
+}
+
+#[test]
+fn warnings_return_when_nobody_reads_stderr() {
+    let dir = scratch_dir("log-stderr-full");
+    let output = finish(piped("flood-stuck", &dir), Duration::from_secs(40));
+    let stderr = stderr_of(output);
+    assert_eq!(fs::read_to_string(dir.join("flood")).unwrap(), "done");
+    let sent = WARNINGS + WARNERS * (WARNINGS / WARNERS);
+    assert_eq!(warning_records(&dir), sent);
+    let shown = stderr.matches(" warn tool.retry").count();
+    assert!(shown < sent, "stderr never filled");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_error_logged_right_before_the_exit_reaches_stderr() {
+    let dir = scratch_dir("log-stderr-exit");
+    for run in 0..100 {
+        let output = finish(piped("log-and-exit", &dir), Duration::from_secs(30));
+        let stderr = stderr_of(output);
+        assert!(
+            stderr.contains(" error tool.lost\n"),
+            "run {run}: {stderr:?}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_forked_while_stderr_is_stuck_logs_and_ends() {
+    let dir = scratch_dir("log-stderr-fork");
+    stderr_of(finish(piped("fork-stuck", &dir), Duration::from_secs(40)));
+    assert_eq!(fs::read_to_string(dir.join("fork")).unwrap(), "done");
+    let files = records(&dir);
+    assert_eq!(files.len(), 2);
+    let own = ["header troupekit-log", "header own", "event", "footer"];
+    assert_eq!(files[1], own);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stderr_read_again_gets_later_lines_and_the_number_left_out() {
+    let dir = scratch_dir("log-stderr-again");
+    let mut child = piped("read-again", &dir);
+    let started = Instant::now();
+    while !dir.join("stuck").exists() {
+        if started.elapsed() > Duration::from_secs(40) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the warnings did not return");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let pipe = BufReader::new(child.stderr.take().unwrap());
+    let (send, lines) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in pipe.lines() {
+            send.send(line.unwrap()).unwrap();
+        }
+    });
+    let (mut shown, mut left_out, mut after) = (0, Vec::new(), 0);
+    loop {
+        let line = match lines.recv_timeout(Duration::from_secs(20)) {
+            Ok(line) => line,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                child.kill().unwrap();
+                panic!("no more stderr after {shown} warnings, notices {left_out:?}");
+            }
+        };
+        shown += usize::from(line.contains(" warn tool.retry"));
+        after += usize::from(line.ends_with(" error tool.after"));
+        if let Some(count) = line.strip_prefix("troupekit: lines left out of stderr: ") {
+            left_out.push(count.parse::<usize>().unwrap());
+            fs::write(dir.join("drained"), "").unwrap();
+        }
+    }
+    reader.join().unwrap();
+    assert!(finish(child, Duration::from_secs(20)).status.success());
+    assert_eq!((left_out.len(), after), (1, 1), "{left_out:?}");
+    assert_eq!(shown + left_out[0], WARNINGS);
+    assert_eq!(warning_records(&dir), WARNINGS);
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
@@ -677,6 +860,15 @@ fn child() {
         "forked-other" => forked_other(),
         #[cfg(unix)]
         "forked-step" => forked_step(),
+        "flood-stuck" => flood_stuck(),
+        "log-and-exit" => {
+            let tracer = logger("exit", LogLevel::Info);
+            tracer.enter(|| trace!(level: Level::Error, Trace::Tools, "tool.lost"));
+            std::process::exit(0);
+        }
+        #[cfg(unix)]
+        "fork-stuck" => forked_while_stuck(),
+        "read-again" => read_again(),
         "in-turn" => shared_sink(false),
         "at-once" => shared_sink(true),
         other => panic!("unknown case {other}"),
