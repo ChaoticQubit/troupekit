@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -2201,7 +2202,7 @@ async fn checkpoint_with_an_outside_trace_file_is_refused() {
     assert!(AgentRun::from_checkpoint(&cp).is_ok());
 }
 
-struct FailingLedger;
+pub(crate) struct FailingLedger;
 
 #[async_trait]
 impl UsageLedger for FailingLedger {
@@ -3483,4 +3484,118 @@ async fn a_run_saved_after_a_step_cut_inside_its_bill_records_the_bill_once() {
         restored.usage().cost_usd_micros,
         "the bill a cut step had recorded was recorded again from the saved run"
     );
+}
+
+const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+
+/// The folder of this process's case when it is a child of `in_child`.
+pub(crate) fn child_dir() -> Option<PathBuf> {
+    std::env::var_os(LOG_CHILD).map(PathBuf::from)
+}
+
+/// Runs test `name` again in a process whose log goes to `dir/log`.
+/// Returns the text of that log and the child's stderr.
+pub(crate) fn in_child(name: &str, dir: &Path) -> (String, String) {
+    let logs = dir.join("log");
+    std::fs::create_dir(&logs).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(LOG_CHILD, dir)
+        .env("TROUPEKIT_LOG_DIR", &logs)
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "child failed: {stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    let log = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    (log, stderr)
+}
+
+/// A tracer that only feeds the process log.
+pub(crate) fn log_only() -> troupekit_trace::Tracer {
+    troupekit_trace::Tracer::builder()
+        .log(troupekit_trace::LogLevel::Info)
+        .build()
+        .unwrap()
+}
+
+fn trace_id(line: &str) -> &str {
+    line.split_once("\"trace\":\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_scope_that_only_logs_still_writes_the_agent_trace_file() {
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _) = in_child(
+            "run::a_scope_that_only_logs_still_writes_the_agent_trace_file",
+            dir.path(),
+        );
+        let file = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+        assert!(file.contains("\"name\":\"agent.step\""), "{file}");
+        let marker = log.lines().find(|l| l.contains("test.marker")).unwrap();
+        let outer = trace_id(marker);
+        assert!(log.contains("\"name\":\"agent.step\""), "{log}");
+        let mut records = log.lines().filter(|l| !l.contains("troupekit-log"));
+        assert!(records.all(|l| trace_id(l) == outer), "{log}");
+        assert_ne!(trace_id(file.lines().next().unwrap()), outer);
+        return;
+    };
+    let s = setup(vec![text("done")], PRICE);
+    let p = persona("");
+    let mut run = AgentRun::new(&p, ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    let file = dir.join("trace.jsonl");
+    run.set_trace(
+        troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all())
+            .with_file(file.to_str().unwrap()),
+    );
+    log_only()
+        .in_scope(async {
+            troupekit_trace::trace!(troupekit_trace::Trace::Agents, "test.marker");
+            run_to_end(&mut run, &s.io).await
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_log_withholds_a_tool_name_the_model_made_up() {
+    const INVENTED: &str = "planted-invented-tool";
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, stderr) = in_child(
+            "run::the_log_withholds_a_tool_name_the_model_made_up",
+            dir.path(),
+        );
+        let file = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+        assert!(file.contains(&format!("\"name\":\"{INVENTED}\"")), "{file}");
+        assert!(log.contains("\"name\":\"echo\""), "{log}");
+        assert!(log.contains("tool.call"), "{log}");
+        assert!(!log.contains(INVENTED), "{log}");
+        assert!(!stderr.contains(INVENTED), "{stderr}");
+        return;
+    };
+    let replies = vec![calls(&[("c1", "echo"), ("c2", INVENTED)]), text("done")];
+    let s = setup(replies, PRICE);
+    let p = persona("tools = ['echo']");
+    let mut run = AgentRun::new(&p, ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    let file = dir.join("trace.jsonl");
+    run.set_trace(
+        troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all())
+            .with_content(true)
+            .with_file(file.to_str().unwrap()),
+    );
+    log_only().in_scope(run_to_end(&mut run, &s.io)).await;
 }

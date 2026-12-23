@@ -2381,7 +2381,7 @@ impl GraphRun {
     }
 
     /// Runs `step_with_once`, under the run's trace spec when it has one and
-    /// can work: the step nests in the active scope, keeping content only
+    /// can work: the step nests in an active scope that has a sink, keeping content only
     /// when both the scope and the spec keep it, or writes its own file.
     /// Returns what `step_with_once` returns.
     async fn step_with(
@@ -2393,7 +2393,7 @@ impl GraphRun {
         let Some(spec) = self.trace().filter(|_| working) else {
             return self.step_with_once(io, store).await;
         };
-        if let Some(scope) = troupekit_trace::current() {
+        if let Some(scope) = troupekit_trace::current().filter(|s| s.has_sink()) {
             let content = scope.content() && spec.content();
             let nested = scope.nest(spec.categories(), Some(content));
             assert!(!nested.content() || scope.content());

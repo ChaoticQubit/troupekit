@@ -68,6 +68,7 @@ pub async fn settle_lost(
 ) -> Vec<Unsettled> {
     let mut unsettled = Vec::new();
     let mut settled = Vec::new();
+    let mut settled_usd_micros = 0u64;
     for entry in entries {
         let (key, usage) = (entry.key.as_str(), entry.usage);
         let op = entry.op.as_deref();
@@ -79,10 +80,13 @@ pub async fn settle_lost(
             (Method::Plain, _) => ("record", "with no op or hold".to_string()),
         };
         match recorded {
-            Ok(()) => settled.push(format!(
-                "{method} {key} {} micro-USD {id}",
-                usage.cost_usd_micros
-            )),
+            Ok(()) => {
+                settled_usd_micros = settled_usd_micros.saturating_add(usage.cost_usd_micros);
+                settled.push(format!(
+                    "{method} {key} {} micro-USD {id}",
+                    usage.cost_usd_micros
+                ));
+            }
             Err(e) => unsettled.push(Unsettled {
                 entry,
                 reason: e.to_string(),
@@ -94,7 +98,9 @@ pub async fn settle_lost(
             Trace::Budget,
             "budget.settled",
             run = run_id.to_string(),
-            entries = settled.join("; ")
+            count = settled.len(),
+            usd_micros = settled_usd_micros,
+            entries = content(settled.join("; "))
         );
     }
     for u in &unsettled {
@@ -102,7 +108,7 @@ pub async fn settle_lost(
             Trace::Budget,
             "budget.unsettled",
             run = run_id.to_string(),
-            key = u.entry.key.as_str(),
+            key = content(u.entry.key.as_str()),
             usd_micros = u.entry.usage.cost_usd_micros,
             op = u.entry.op.as_deref().unwrap_or(""),
             error = content(u.reason.clone())

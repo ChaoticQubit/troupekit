@@ -333,7 +333,7 @@ impl Runner {
 
     async fn step(&self, run: &mut GraphRun, io: &dyn GraphIo) -> Result<GraphOutcome, GraphError> {
         let store = self.checkpoints.as_ref();
-        let scope = troupekit_trace::current();
+        let scope = troupekit_trace::current().filter(|s| s.has_sink());
         let (Some(sink), Some(spec), None) = (&self.trace_sink, run.trace(), scope) else {
             return run.step_durable(io, store).await;
         };
