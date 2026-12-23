@@ -43,11 +43,21 @@ internal fun githubIdentityError(env: Map<String, String>, path: String, runKey:
 }
 
 /**
+ * Says why a ledger path is refused as relative.
+ * Input: `E2E_SPEND_DB`. Output: null for an absolute path, else the reason:
+ * each working directory would open its own ledger with its own cap.
+ */
+internal fun spendPathError(path: String): String? {
+    if (java.io.File(path).isAbsolute) return null
+    return "E2E_SPEND_DB must be an absolute path, got $path"
+}
+
+/**
  * Records every call of the agent in the shared e2e spend ledger.
  * Input: an agent builder. Output: the builder with the ledger attached at
  * the 5 USD e2e cap. Fails, never skips, when a model key is set and
  * `E2E_SPEND_DB` or `E2E_RUN_KEY` is missing, empty or, under GitHub
- * Actions, not the run's own; without a key it returns the builder, as
+ * Actions, not the run's own, or `E2E_SPEND_DB` is relative; without a key it returns the builder, as
  * nothing can spend.
  */
 internal fun capped(builder: AgentBuilder): AgentBuilder {
@@ -57,6 +67,8 @@ internal fun capped(builder: AgentBuilder): AgentBuilder {
     check(path.isNotEmpty() && runKey.isNotEmpty()) {
         "E2E_SPEND_DB and E2E_RUN_KEY are required with a model key: a paid run must record in the e2e ledger"
     }
+    val relative = spendPathError(path)
+    check(relative == null) { relative.orEmpty() }
     val why = githubIdentityError(System.getenv(), path, runKey)
     check(why == null) { why.orEmpty() }
     return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)

@@ -19,7 +19,7 @@ const KOTLIN_DIR: &str = "bindings/kotlin/troupekit/src/realTest";
 const SWIFT_DIR: &str = "bindings/swift/TestsReal/TroupekitRealTests";
 
 const PYTHON_PIN: &str = "ec7897d2303b10dc68ebdf66d7b1d41f984a6b682e5b21b3dcae6ef7872e5718";
-const KOTLIN_PIN: &str = "ff4c9aeee564461561a05eff4a62038faf7b6ee729a7719b2fc57bcbd8bb20e8";
+const KOTLIN_PIN: &str = "ecff4d4b8ff802d43b6234bb7b3763af598743a3c9de97cfeefaa1f8317d23c3";
 
 const SWIFT_PIN: &str = "d1ce9a7982c27aa292d2e8026ec8d32b95b578470d39eea6122af84c932e4046";
 
@@ -591,10 +591,17 @@ fn kotlin_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
             "\"E2E_SPEND_DB\"",
             "\"E2E_RUN_KEY\"",
             "check(path.isNotEmpty()",
+            "val relative = spendPathError(path)",
+            "check(relative == null)",
             "githubIdentityError(System.getenv(), path, runKey)",
             "check(why == null)",
             "return builder.spendLedger(path, runKey, LEDGER_CAP_USD_MICROS, LEDGER_HOLD_MS)",
         ],
+    )?;
+    let absolute = section(text, "fun spendPathError(")?;
+    in_order(
+        absolute,
+        &["if (java.io.File(path).isAbsolute) return null"],
     )?;
     let identity = section(text, "fun githubIdentityError(")?;
     in_order(
@@ -1801,6 +1808,28 @@ fn the_python_helper_refuses_a_ledger_path_that_may_be_relative() {
         ),
     ];
     refused("python", &tree, minutes, python_helper, &edits);
+}
+
+#[test]
+fn the_kotlin_helper_refuses_a_ledger_path_that_may_be_relative() {
+    let tree = read_tree(KOTLIN_DIR);
+    let minutes = job_timeout(WORKFLOW, "e2e").unwrap();
+    kotlin_helper(&tree, minutes).unwrap();
+    let edits: Vec<Edit> = vec![
+        (
+            "no check",
+            KT_FILE,
+            "    check(relative == null) { relative.orEmpty() }\n",
+            String::new(),
+        ),
+        (
+            "a rule that accepts every path",
+            KT_FILE,
+            "if (java.io.File(path).isAbsolute) return null",
+            "return null".to_string(),
+        ),
+    ];
+    refused("kotlin", &tree, minutes, kotlin_helper, &edits);
 }
 
 #[test]
