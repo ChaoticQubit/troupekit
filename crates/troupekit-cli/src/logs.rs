@@ -99,9 +99,8 @@ fn follow(
     loop {
         let owner = owner_of(&file.metadata().map_err(cannot("read", &path))?);
         let listed = match &key {
-            Some(key) if waiting.is_empty() => {
-                log_files(dir).map(|files| waiting = successors(files.into_iter(), key, owner))
-            }
+            Some(key) if waiting.is_empty() => log_files(dir, |next| follows(next, key))
+                .map(|files| waiting = successors(files.into_iter(), key, owner)),
             _ => Ok(()),
         };
         lines
@@ -171,7 +170,12 @@ mod tests {
             .unwrap();
         file.rewind().unwrap();
         let mut out = Flushes::default();
-        print_once(file, &mut Printer::new(troupekit_trace::Level::Info, false), &mut out).unwrap();
+        print_once(
+            file,
+            &mut Printer::new(troupekit_trace::Level::Info, false),
+            &mut out,
+        )
+        .unwrap();
         assert!(out.at[0] < out.written / 2, "{:?}", out.at);
     }
 }

@@ -50,7 +50,7 @@ pub(super) fn find(place: &Path, by_user: bool) -> Result<Opened, String> {
         });
     }
     let me = current_user().map_err(|e| format!("cannot tell the current user: {e}"))?;
-    match open_newest(|| log_files(place), place, me).map_err(|e| e.to_string())? {
+    match open_newest(|| log_files(place, |_| true), place, me).map_err(|e| e.to_string())? {
         Some((found, file)) => Ok(Opened {
             dir: place.to_path_buf(),
             path: found.path,
@@ -97,12 +97,14 @@ fn open_newest(
     Err(cannot("read", place)(gone))
 }
 
-/// The regular files of `dir` that are named like a log. Links are skipped.
-pub(super) fn log_files(dir: &Path) -> io::Result<Vec<Found>> {
+/// The regular files of `dir` that are named like a log and pass `keep`.
+/// Links are skipped.
+pub(super) fn log_files(dir: &Path, keep: impl Fn(&Key) -> bool) -> io::Result<Vec<Found>> {
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
-        let Some(key) = entry.file_name().to_str().and_then(key_of) else {
+        let key = entry.file_name().to_str().and_then(key_of);
+        let Some(key) = key.filter(&keep) else {
             continue;
         };
         let metadata = match entry.metadata() {
@@ -282,6 +284,25 @@ mod tests {
         };
         let opened = open_newest(list, tmp.path(), 501).unwrap();
         assert_eq!(opened.map(|(found, _)| found.path), Some(kept));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_is_not_wanted_is_not_looked_at() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let name = "troupekit-20260101T000000.000000Z-7-0.jsonl";
+        std::fs::write(tmp.path().join(name), "").unwrap();
+        let mode = |mode| std::fs::set_permissions(tmp.path(), PermissionsExt::from_mode(mode));
+        mode(0o400).unwrap();
+        let wanted = log_files(tmp.path(), |_| true);
+        let unwanted = log_files(tmp.path(), |_| false);
+        mode(0o700).unwrap();
+        assert!(unwanted.unwrap().is_empty());
+        if current_user().unwrap() != 0 {
+            assert!(wanted.is_err(), "the folder lets no file be looked at");
+        }
     }
 
     #[cfg(unix)]
