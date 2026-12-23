@@ -330,6 +330,9 @@ fn logging_and_log_level_decide_what_is_written() {
                 "{kind} [{ops}]: {log}"
             );
             assert!(!log.contains(PROMPT), "{kind} [{ops}]: {log}");
+            if matches!(ops, "" | "off" | "level-off" | "on,off" | "on,level-off") {
+                assert!(log.is_empty(), "{kind} [{ops}]: {log}");
+            }
         }
     }
 }
