@@ -692,7 +692,7 @@ pub(crate) fn valid_model(model: &str) -> bool {
     }
 }
 
-fn check_judge(call: &Call) -> Result<(), String> {
+pub(crate) fn check_judge(call: &Call) -> Result<(), String> {
     if call.name != "judge" {
         return Ok(());
     }

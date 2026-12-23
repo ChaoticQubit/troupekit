@@ -6,7 +6,8 @@ use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
 use crate::persona::{
-    CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, open_trace, valid_model, valid_name,
+    CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, check_judge, open_trace, valid_model,
+    valid_name,
 };
 use crate::record::{self, Shrink};
 use crate::schema::{parse_json, validate};
@@ -767,11 +768,11 @@ pub fn shared_cache_warning(persona: &Persona, limits: &Limits) -> Option<String
 
 /// Refuses settings, from a persona built in code or a restored checkpoint,
 /// that a step of the run would panic on. Output: why, naming the setting.
-fn check_spec(cache: CacheSettings) -> Result<(), String> {
+fn check_spec(cache: CacheSettings, evals: &[Call]) -> Result<(), String> {
     if cache.ttl_ms.is_some_and(|ttl| i64::try_from(ttl).is_err()) {
         return Err(format!("cache.ttl is above {} ms", i64::MAX));
     }
-    Ok(())
+    evals.iter().try_for_each(check_judge)
 }
 
 /// Returns the retry of a step that could not record a call's cost: the
@@ -792,8 +793,9 @@ impl AgentRun {
     ///
     /// Returns [`AgentError::Setup`] naming the persona file when `input` is
     /// empty, the instructions are not loaded, a tool or eval is not
-    /// registered, `cache.ttl` is above `i64::MAX` milliseconds, or `io`
-    /// serves no model for the persona or a judge.
+    /// registered, `cache.ttl` is above `i64::MAX` milliseconds, a `judge`
+    /// eval has arguments no persona file may declare, or `io` serves no
+    /// model for the persona or a judge.
     pub async fn new(
         persona: &Persona,
         input: Vec<Message>,
@@ -807,7 +809,7 @@ impl AgentRun {
         if persona.instructions.trim().is_empty() {
             return Err(setup("instructions are not loaded".into()));
         }
-        check_spec(persona.cache).map_err(&setup)?;
+        check_spec(persona.cache, &persona.evals).map_err(&setup)?;
         if let Some(t) = persona.tools.iter().find(|t| io.tools().get(t).is_none()) {
             return Err(setup(format!("tool `{t}` is not registered")));
         }
@@ -1101,7 +1103,7 @@ impl AgentRun {
                 AgentError::Checkpoint(format!("run {}: a saved owed op: {e}", run.run_id))
             })?;
         }
-        check_spec(run.spec.cache)
+        check_spec(run.spec.cache, &run.spec.evals)
             .map_err(|e| AgentError::Checkpoint(format!("run {}: {e}", run.run_id)))?;
         Ok(run)
     }

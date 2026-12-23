@@ -4168,16 +4168,21 @@ const ODD_JUDGE: &str = "PLANTED judge";
 
 /// Steps a run of persona `coach` that asks for listed tools, an odd and a
 /// gone one among them, then one judged by `selector`, both restored from a
-/// hand-made checkpoint.
+/// hand-made checkpoint. An invalid selector is the run's own model, which
+/// the judge takes when it names none.
 async fn run_planted_tool_and_selector(tool: &str, selector: &str) {
     let verdict = text(r#"{"score": 9, "reason": "ok"}"#);
     let asked = calls(&[("c1", "echo"), ("c2", tool), ("c3", "PLANTED asked")]);
-    let s = setup(vec![asked, text("a short plan"), verdict], PRICE);
+    let mut s = setup(vec![asked, text("a short plan"), verdict], PRICE);
+    s.io = s.io.with_model(selector, s.model.clone(), PRICE);
     let p = persona("tools = ['echo']\nevals = [\"judge('Plan is short', 7, 'fake/m')\"]");
     let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
     let mut cp = new.unwrap().checkpoint();
     cp.state["spec"]["tools"] = json!(["echo", tool]);
-    cp.state["spec"]["evals"][0]["args"][2] = json!(selector);
+    if selector != "fake/m" {
+        cp.state["spec"]["model"] = json!(selector);
+        cp.state["spec"]["evals"][0]["args"] = json!(["Plan is short", 7]);
+    }
     let mut run = AgentRun::from_checkpoint(&cp).unwrap();
     step_to_end(&mut run, &s.io).await;
 }
@@ -4212,4 +4217,82 @@ async fn a_trace_with_content_keeps_odd_tool_names_and_judge_selectors() {
     for planted in [ODD_TOOL, ODD_JUDGE, "PLANTED asked"] {
         assert!(lines.contains(planted), "{planted}: {lines}");
     }
+}
+
+/// Loads `cp` and, when it loads, steps it to its end, so a state that only a
+/// step refuses panics here. Returns true when the load refused it.
+async fn refused_at_load(cp: &troupekit_core::store::Checkpoint, io: &dyn AgentIo) -> bool {
+    match AgentRun::from_checkpoint(cp) {
+        Ok(mut run) => {
+            step_to_end(&mut run, io).await;
+            false
+        }
+        Err(e) => matches!(e, AgentError::Checkpoint(_)),
+    }
+}
+
+#[tokio::test]
+async fn a_judge_eval_no_persona_could_declare_is_refused_before_any_model_call() {
+    let s = setup(vec![text("plan")], PRICE);
+    let p = persona("evals = [\"judge('Plan is short', 7)\"]");
+    let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+    let cp = new.unwrap().checkpoint();
+    for args in [
+        json!([]),
+        json!(["  ", 7]),
+        json!(["Plan is short"]),
+        json!(["Plan is short", 11]),
+        json!(["Plan is short", 7, "Not A Model"]),
+        json!(["Plan is short", 7, "fake/m", 1]),
+    ] {
+        let mut bad = cp.clone();
+        bad.state["spec"]["evals"][0]["args"] = args.clone();
+        assert!(refused_at_load(&bad, &s.io).await, "{args}");
+        let mut built = p.clone();
+        built.evals[0].args = serde_json::from_value(args.clone()).unwrap();
+        let started = AgentRun::new(&built, ask(), Limits::default(), &s.io).await;
+        assert!(matches!(started, Err(AgentError::Setup(_))), "{args}");
+    }
+    assert!(s.model.seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_checkpoint_an_older_release_saved_with_a_judge_eval_still_loads() {
+    let verdict = text(r#"{"score": 9, "reason": "ok"}"#);
+    let s = setup(vec![verdict], PRICE);
+    let run_id = "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b";
+    let cp = troupekit_core::store::Checkpoint {
+        run_id: serde_json::from_value(json!(run_id)).unwrap(),
+        step: 1,
+        state: json!({
+            "format": 1,
+            "run_id": run_id,
+            "spec": {
+                "persona": "coach",
+                "model": "fake/m",
+                "system": "You are Coach.",
+                "tools": [],
+                "evals": [{"name": "judge", "args": ["Plan is short", 7, "fake/m"]}],
+                "output": null,
+                "max_turns": 8,
+                "max_tokens": 1024
+            },
+            "limits": {"call": null, "run": 5000, "scope": null, "user": null},
+            "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": "Plan my week"}]},
+                {"role": "assistant", "parts": [{"type": "text", "text": "Done."}]}
+            ],
+            "state": {"state": "check", "answer": "Done."},
+            "model_calls": 1,
+            "repaired": false,
+            "usage": {"input_tokens": 10, "output_tokens": 5, "cost_usd_micros": 20},
+            "seq": 6,
+            "steps": 1
+        }),
+    };
+    let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("Done."))
+    );
 }
