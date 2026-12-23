@@ -116,7 +116,7 @@ fn random_hold_id() -> i64 {
 }
 
 /// Inserts a hold row under a random id and one key row for each of `keys`,
-/// which hold no repeats, and returns the id. The id is random so no caller
+/// which come sorted and hold no repeats, and returns the id. The id is random so no caller
 /// can name the hold of another run by counting. The identity column is
 /// `GENERATED ALWAYS`, so the insert says `OVERRIDING SYSTEM VALUE`. An id
 /// already taken inserts nothing and is drawn again. A row is deleted only
@@ -130,6 +130,10 @@ async fn insert_hold(
     expires_at_ms: i64,
     keys: &[&str],
 ) -> Result<i64, CoreError> {
+    assert!(
+        keys.windows(2).all(|w| w[0] < w[1]),
+        "a hold names each key once, in order"
+    );
     insert_hold_with(tx, s, amount, expires_at_ms, keys, random_hold_id).await
 }
 
@@ -616,7 +620,7 @@ impl UsageLedger for PgStore {
 
 #[cfg(test)]
 mod tests {
-    use super::{PgStore, insert_hold_with, lock_order};
+    use super::{PgStore, insert_hold, insert_hold_with, lock_order};
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio_postgres::IsolationLevel;
@@ -641,6 +645,22 @@ mod tests {
         let schema = format!("t_{}_{nanos}", std::process::id());
         let builder = PgStore::builder().url(Secret::new(url).unwrap());
         Some(builder.schema(schema).open().await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_repeated_key_trips_the_hold_insert() {
+        let Some(store) = fresh("a_repeated_key_trips_the_hold_insert").await else {
+            return;
+        };
+        let call = tokio::spawn(async move {
+            let mut client = store.client().await.unwrap();
+            let level = IsolationLevel::ReadCommitted;
+            let tx = store.begin(&mut client, level, false).await.unwrap();
+            let _ = insert_hold(&tx, store.schema(), 7, 2_000, &["a", "a"]).await;
+        });
+        let panic = call.await.unwrap_err().into_panic();
+        let text = panic.downcast_ref::<&str>().copied();
+        assert_eq!(text, Some("a hold names each key once, in order"));
     }
 
     #[tokio::test]

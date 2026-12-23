@@ -1102,7 +1102,7 @@ fn random_hold_id() -> i64 {
 }
 
 /// Inserts a hold row under a random id and one key row for each of `keys`,
-/// which hold no repeats, and returns the id. The id is random so no caller
+/// which come sorted and hold no repeats, and returns the id. The id is random so no caller
 /// can name the hold of another run by counting. An id already taken is
 /// drawn again. A row is deleted only `HOLD_RETENTION_MS` after its end, and
 /// a draw of 63 random bits lands on a deleted id with a chance of 2^-63
@@ -1114,6 +1114,10 @@ fn insert_hold(
     expires_at_ms: i64,
     keys: &[impl AsRef<str>],
 ) -> Result<i64, CoreError> {
+    assert!(
+        keys.windows(2).all(|w| w[0].as_ref() < w[1].as_ref()),
+        "a hold names each key once, in order"
+    );
     insert_hold_with(tx, amount, expires_at_ms, keys, random_hold_id)
 }
 
@@ -1223,5 +1227,13 @@ mod tests {
         assert_eq!(holds, [(1, 30, 1_000), (2, 7, 2_000)]);
         let expected = [(1, "taken"), (2, "a"), (2, "b")].map(|(h, k)| (h, k.to_owned()));
         assert_eq!(keys, expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "a hold names each key once, in order")]
+    fn a_repeated_key_trips_the_hold_insert() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = immediate(&mut conn).unwrap();
+        let _ = insert_hold(&tx, 7, 2_000, &["a", "a"]);
     }
 }
