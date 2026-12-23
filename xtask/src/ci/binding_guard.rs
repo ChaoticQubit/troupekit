@@ -899,8 +899,8 @@ const SWIFT_IF: &str = r####"    if: >-
         github.event.pull_request.head.repo.full_name == github.repository))
 "####;
 
-/// The only steps that may hold a key and run after a cancel, by exact text:
-/// each starts only the secret scanner, which calls no model.
+/// With the three below, the only steps that may run after a cancel on their
+/// own `if:`, by exact text: each scan starts only the secret scanner.
 const E2E_SCAN_STEP: &str = r####"      - name: scan results, recordings and summary for secrets
         id: scan
         if: always()
@@ -925,6 +925,45 @@ const SWIFT_SCAN_STEP: &str = r####"      - name: scan results and recordings fo
           paths=("$RUNNER_TEMP/e2e-results-swift.jsonl")
           if [ "$E2E_RECORD" = true ]; then paths+=("$RUNNER_TEMP/recordings/swift"); fi
           cargo xtask scan-secrets "${paths[@]}"
+"####;
+
+const LEDGER_READER_STEP: &str = r####"      - name: ledger reader test
+        if: always()
+        run: cargo test -p xtask --locked --features ledger ci::e2e_ledger
+"####;
+const RELEASE_ROW_STEP: &str = r####"      - name: release assertions row
+        if: always()
+        run: |
+          started=$(date +%s)
+          status=fail
+          if [ "$E2E_RECORD" = true ]; then
+            target/debug/xtask record "$E2E_RECORD_DIR/checks" "cargo xtask check-asserts" -- target/debug/xtask check-asserts && status=pass
+          else
+            target/debug/xtask check-asserts && status=pass
+          fi
+          jq -nc --arg status "$status" --argjson ms "$(( ($(date +%s) - started) * 1000 ))" \
+            '{feature: "assertions.release", test: "cargo xtask check-asserts", source: "xtask/src/ci/check_asserts.rs", mode: "offline", status: $status, duration_ms: $ms, cost_usd_micros: null}' \
+            >> "$E2E_RESULTS"
+          [ "$status" = pass ]
+"####;
+const RESULTS_STEP: &str = r####"      - name: results file
+        if: always()
+        env:
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          COMMIT: ${{ github.sha }}
+          REF: ${{ github.head_ref || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          touch "$E2E_RESULTS"
+          ledger="$(target/debug/xtask e2e-ledger)"
+          jq -s --argjson ledger "$ledger" --arg run_url "$RUN_URL" --arg commit "$COMMIT" --arg ref "$REF" --arg event "$EVENT" \
+            --arg cap_usd_micros 5000000 \
+            '{run_url: $run_url, commit: $commit, ref: $ref, event: $event, spend_cap_usd_micros: ($cap_usd_micros | tonumber), ledger_cost_usd_micros: $ledger, examples_bound_usd_micros: (map(.bound_usd_micros // 0) | add // 0), ledger_covers: "the Rust suite rows and the Python and Kotlin binding rows, which record every paid call in this ledger at runtime under the 5 USD cap, plus the declared worst case of the Swift binding rows, reserved here before the Swift job starts; the Swift rows then cap their own ledger at that bound; the examples are not counted in this ledger but bounded: run-examples starts an online example only when the ledger total plus the declared worst case of every started example stays under the cap, and examples_bound_usd_micros is that bound", results: .}' \
+            "$E2E_RESULTS" > e2e-results.json
+          {
+            jq -r '.results | group_by(.status) | map("\(.[0].status): \(length)") | .[]' e2e-results.json
+            echo "run: $RUN_URL"
+          } > "$RUNNER_TEMP/summary.md"
 "####;
 
 const TRAPPED_RUN: &str = "\n        run: |\n          trap 'exit 130' INT TERM\n";
@@ -954,17 +993,50 @@ fn job_condition(header: &str) -> String {
         .collect()
 }
 
-/// Whether the text reads the `secrets` context. GitHub ignores its case.
+/// The action a step `uses:`, when it runs one.
+fn action(step: &str) -> Option<&str> {
+    let keys = ["      - uses:", "        uses:"];
+    let mut lines = step.lines();
+    let value = lines.find_map(|line| keys.iter().find_map(|key| line.strip_prefix(key)));
+    value.map(str::trim)
+}
+
+/// Whether an expression names the `secrets` context. GitHub ignores its case.
 fn reads_secrets(text: &str) -> bool {
-    let text = text.to_ascii_lowercase();
-    let reads = ["secrets.", "secrets[", "(secrets", "secrets }}"];
-    reads.iter().any(|read| text.contains(read))
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
+    text.to_ascii_lowercase().split("${{").skip(1).any(|part| {
+        let expression = part.split("}}").next().unwrap_or(part);
+        expression.split(|c| !word(c)).any(|w| w == "secrets")
+    })
+}
+
+/// Whether the line's value is a YAML anchor or alias, which copies a key to
+/// a place where no check can read it.
+fn anchors_or_aliases(line: &str) -> bool {
+    let line = line.trim_start();
+    let line = line.strip_prefix("- ").unwrap_or(line);
+    let value = line.split_once(": ").map_or(line, |(_, value)| value);
+    let name = value.trim_start().strip_prefix(['&', '*']);
+    name.is_some_and(|n| n.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+}
+
+fn names_secrets_key(line: &str) -> bool {
+    let key = line.split_once(':').map(|(key, _)| key.trim());
+    line.contains("secrets:") || key.is_some_and(|k| k.trim_matches(['"', '\'']) == "secrets")
 }
 
 fn paid_job(name: &str, job: &str) -> Result<(), String> {
-    let (condition, scan) = match name {
-        "e2e" => (E2E_IF, E2E_SCAN_STEP),
-        _ => (SWIFT_IF, SWIFT_SCAN_STEP),
+    let (condition, pins): (_, &[(&str, &str)]) = match name {
+        "e2e" => (
+            E2E_IF,
+            &[
+                ("E2E_SCAN_STEP", E2E_SCAN_STEP),
+                ("LEDGER_READER_STEP", LEDGER_READER_STEP),
+                ("RELEASE_ROW_STEP", RELEASE_ROW_STEP),
+                ("RESULTS_STEP", RESULTS_STEP),
+            ],
+        ),
+        _ => (SWIFT_IF, &[("SWIFT_SCAN_STEP", SWIFT_SCAN_STEP)]),
     };
     if job_condition(header(job)) != condition {
         return Err(format!(
@@ -974,39 +1046,74 @@ fn paid_job(name: &str, job: &str) -> Result<(), String> {
     if reads_secrets(header(job)) {
         return Err(format!("the {name} job gives every step a key"));
     }
-    let keyed = |step: &&str| reads_secrets(step) && *step != scan;
-    for step in steps_of(job).into_iter().filter(keyed) {
+    let unpinned = |step: &&str| !pins.iter().any(|(_, text)| text == step);
+    for step in steps_of(job).into_iter().filter(unpinned) {
         let title = step.trim().lines().next().unwrap_or("");
-        let why = if !has_allowed_conditions(step) {
-            "its `if:` is not on the allow list, so it may start after a cancel"
-        } else if !step.contains(TRAPPED_RUN) {
-            "a `run:` block with a key must open with `trap 'exit 130' INT TERM`"
-        } else {
-            continue;
-        };
-        return Err(format!("{name} step `{title}`: {why}"));
+        step_check(step, pins).map_err(|why| format!("{name} step `{title}`: {why}"))?;
     }
     Ok(())
 }
 
-/// A cancelled run starts no new step with a provider key: the paid jobs keep
-/// their exact conditions, each keyed step but the pinned scans has an allowed
-/// `if:` and the trap, and no text outside those jobs names an environment or
-/// a secret. The error names the step or line and why. `WORKFLOW_PIN` catches
-/// every other edit.
+/// The rules for a step that equals no pinned one.
+fn step_check(step: &str, pins: &[(&str, &str)]) -> Result<(), String> {
+    let first = step.lines().next();
+    if let Some((pin, _)) = pins.iter().find(|(_, text)| text.lines().next() == first) {
+        return Err(format!(
+            "it differs from its pinned text: compare with `{pin}`"
+        ));
+    }
+    let used = action(step);
+    let upload = used.is_some_and(|a| a.starts_with("actions/upload-artifact@"));
+    if !upload && !has_allowed_conditions(step) {
+        return Err(
+            "its `if:` is not on the allow list, `STEP_IFS`, so it may start after a cancel".into(),
+        );
+    }
+    if !reads_secrets(step) {
+        return Ok(());
+    }
+    let later = ["GITHUB_ENV", "GITHUB_OUTPUT"];
+    if let Some(file) = later.iter().find(|file| step.contains(**file)) {
+        return Err(format!(
+            "it holds a key and writes `{file}`, which later steps read"
+        ));
+    }
+    if used.is_some() {
+        return Err("it gives an action a key, and an action cannot open with the trap".into());
+    }
+    if !step.contains(TRAPPED_RUN) {
+        return Err("a `run:` block with a key must open with `trap 'exit 130' INT TERM`".into());
+    }
+    Ok(())
+}
+
+/// A cancelled run starts no new step that may spend: the paid jobs keep their
+/// exact conditions, each step but the pinned ones and the uploads has no `if:`
+/// outside `STEP_IFS`, a keyed one has the trap and exports nothing, the
+/// workflow has no anchor or alias, and no text outside those jobs names an
+/// environment or a secret. The error names the step or line and why.
+/// `WORKFLOW_PIN` catches every other edit.
 fn cancel_workflow(workflow: &str) -> Result<(), String> {
+    if let Some(line) = workflow.lines().find(|line| anchors_or_aliases(line)) {
+        return Err(format!("`{}` is a YAML anchor or alias", line.trim()));
+    }
     let (e2e, swift) = (job_block(workflow, "e2e")?, job_block(workflow, "swift")?);
     paid_job("e2e", e2e)?;
     paid_job("swift", swift)?;
     let rest = workflow.replacen(e2e, "", 1).replacen(swift, "", 1);
-    let held = |l: &&str| l.contains("environment:") || l.contains("secrets:") || reads_secrets(l);
-    match rest.lines().find(held) {
-        Some(line) => Err(format!(
+    let held = |line: &&str| line.contains("environment:") || names_secrets_key(line);
+    if let Some(line) = rest.lines().find(held) {
+        return Err(format!(
             "`{}` is outside the checked jobs, so it may spend",
             line.trim()
-        )),
-        None => Ok(()),
+        ));
     }
+    if reads_secrets(&rest) {
+        return Err(
+            "an expression outside the checked jobs reads `secrets`, so it may spend".into(),
+        );
+    }
+    Ok(())
 }
 
 const RUN_KEY_LINE: &str = "      E2E_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}\n";
@@ -1693,9 +1800,161 @@ fn keyed(lines: &str) -> String {
 }
 
 fn stops(what: &str, from: &str, to: &str, reason: &str) {
-    assert!(WORKFLOW.contains(from), "{what}: `{from}`");
-    let why = cancel_workflow(&WORKFLOW.replacen(from, to, 1)).expect_err(what);
+    stops_all(what, &[(from, to)], reason);
+}
+
+fn stops_all(what: &str, edits: &[(&str, &str)], reason: &str) {
+    let mut edited = WORKFLOW.to_string();
+    for (from, to) in edits {
+        assert!(edited.contains(from), "{what}: `{from}`");
+        edited = edited.replacen(from, to, 1);
+    }
+    let why = cancel_workflow(&edited).expect_err(what);
     assert!(why.contains(reason), "{what}: {why}");
+}
+
+const SUITE_ENV: &str = "        id: suite\n        env:\n";
+const SUITE_TRAP: &str = "          trap 'exit 130' INT TERM\n          if [ \"$E2E_RECORD\" = true ]; then\n            target/debug/xtask record-each";
+const MASK_ECHO: &str = "            if [ -n \"$value\" ]; then echo \"::add-mask::$value\"; fi\n";
+const PAY: &str = "        run: cargo test -p troupekit-e2e --test e2e\n";
+
+/// A new step with the given body, put before the ledger reader test.
+fn late(body: &str) -> String {
+    format!("      - name: one more\n{body}{BEFORE_READER}")
+}
+
+#[test]
+fn a_step_without_a_key_still_may_not_start_after_a_cancel() {
+    let paid = late(&format!("        if: always()\n{PAY}"));
+    stops("an unkeyed paid step", BEFORE_READER, &paid, "allow list");
+    for (pin, command) in [
+        ("LEDGER_READER_STEP", "--features ledger ci::e2e_ledger"),
+        ("RELEASE_ROW_STEP", "started=$(date +%s)"),
+        ("RESULTS_STEP", "touch \"$E2E_RESULTS\""),
+    ] {
+        let to = format!("{command}; cargo run --example chat");
+        stops(pin, command, &to, pin);
+    }
+}
+
+#[test]
+fn a_spelled_out_expression_still_reads_a_key() {
+    for key in [
+        "${{ toJSON( secrets ) }}",
+        "${{ toJSON(\n            secrets) }}",
+        "${{ secrets ['ANTHROPIC_API_KEY'] }}",
+        "${{ secrets .ANTHROPIC_API_KEY }}",
+        "${{secrets}}",
+    ] {
+        let step = late(&format!("        env:\n          K: {key}\n{PAY}"));
+        stops(key, BEFORE_READER, &step, "trap");
+        let outside = format!("env:\n  K: {key}\n");
+        stops(key, "env:\n", &outside, "outside");
+    }
+}
+
+#[test]
+fn a_late_step_that_reads_a_spaced_secrets_context_is_refused() {
+    let body = format!(
+        "        if: always()\n        env:\n          K: ${{{{ toJSON( secrets ) }}}}\n{PAY}"
+    );
+    stops("probe 10", BEFORE_READER, &late(&body), "allow list");
+}
+
+#[test]
+fn a_late_step_that_takes_the_key_by_alias_is_refused() {
+    let anchor = (SUITE_ENV, "        id: suite\n        env: &keys\n");
+    let step = late(&format!("        env: *keys\n        if: always()\n{PAY}"));
+    stops_all(
+        "probe 21",
+        &[anchor, (BEFORE_READER, step.as_str())],
+        "anchor",
+    );
+}
+
+#[test]
+fn an_unconditional_step_that_takes_the_key_by_alias_is_refused() {
+    let anchor = (SUITE_ENV, "        id: suite\n        env: &keys\n");
+    let step = late(&format!("        env: *keys\n{PAY}"));
+    stops_all(
+        "probe 22",
+        &[anchor, (BEFORE_READER, step.as_str())],
+        "anchor",
+    );
+}
+
+/// The suite step with a line that writes the key to `file`, as an edit.
+fn exporting(name: &str, file: &str) -> String {
+    let line = format!("INT TERM\n          echo \"{name}=$ANTHROPIC_API_KEY\" >> \"${file}\"\n");
+    SUITE_TRAP.replacen("INT TERM\n", &line, 1)
+}
+
+#[test]
+fn a_key_exported_to_the_environment_of_a_late_step_is_refused() {
+    let suite = exporting("ANTHROPIC_API_KEY", "GITHUB_ENV");
+    let step = late(&format!("        if: always()\n{PAY}"));
+    let edits = [(SUITE_TRAP, suite.as_str()), (BEFORE_READER, step.as_str())];
+    stops_all("probe 28", &edits, "GITHUB_ENV");
+}
+
+#[test]
+fn a_key_passed_to_a_late_step_as_an_output_is_refused() {
+    let suite = exporting("k", "GITHUB_OUTPUT");
+    let step = late(&format!(
+        "        if: always()\n        env:\n          K: ${{{{ steps.suite.outputs.k }}}}\n{PAY}"
+    ));
+    let edits = [(SUITE_TRAP, suite.as_str()), (BEFORE_READER, step.as_str())];
+    stops_all("probe 31", &edits, "GITHUB_OUTPUT");
+}
+
+#[test]
+fn a_keyed_step_hands_no_key_to_a_later_step() {
+    let export = format!("{MASK_ECHO}            echo \"$name=$value\" >> \"$GITHUB_ENV\"\n");
+    stops("the mask step exports", MASK_ECHO, &export, "GITHUB_ENV");
+    for file in ["GITHUB_ENV", "GITHUB_OUTPUT"] {
+        stops(file, SUITE_TRAP, &exporting("k", file), file);
+    }
+}
+
+#[test]
+fn an_anchor_or_an_alias_is_refused() {
+    let anchor = (SUITE_ENV, "        id: suite\n        env: &keys\n");
+    stops("an anchor", anchor.0, anchor.1, "anchor");
+    for alias in [
+        format!("        env: *keys\n        if: always()\n{PAY}"),
+        format!("        env: *keys\n{PAY}"),
+        format!("        env:\n          <<: *keys\n{PAY}"),
+    ] {
+        let step = late(&alias);
+        stops(&alias, BEFORE_READER, &step, "alias");
+        stops_all(&alias, &[anchor, (BEFORE_READER, step.as_str())], "anchor");
+    }
+}
+
+#[test]
+fn a_secrets_key_is_refused_in_any_spelling() {
+    let mobile = "    uses: ./.github/workflows/mobile.yml\n";
+    for key in [
+        "secrets : inherit",
+        "\"secrets\": inherit",
+        "'secrets': inherit",
+    ] {
+        let to = format!("{mobile}    {key}\n");
+        stops(key, mobile, &to, "outside");
+    }
+}
+
+#[test]
+fn a_refusal_names_its_real_cause() {
+    let edited = "cargo xtask scan-secrets results ";
+    stops(
+        "an edited scan",
+        "cargo xtask scan-secrets ",
+        edited,
+        "SWIFT_SCAN_STEP",
+    );
+    let action = format!("{}{BEFORE_READER}", keyed("        uses: a/b@v1\n"));
+    stops("a keyed action", BEFORE_READER, &action, "an action");
 }
 
 #[test]
@@ -1787,15 +2046,15 @@ fn every_way_to_read_a_secret_counts_as_a_key() {
 #[test]
 fn only_the_pinned_scans_hold_a_key_and_run_after_a_cancel() {
     let extra = "cargo run -p troupekit --example chat; ";
-    for scan in [
-        "target/debug/xtask scan-secrets",
-        "cargo xtask scan-secrets",
+    for (scan, pin) in [
+        ("target/debug/xtask scan-secrets", "E2E_SCAN_STEP"),
+        ("cargo xtask scan-secrets", "SWIFT_SCAN_STEP"),
     ] {
-        stops(scan, scan, &format!("{extra}{scan}"), "allow list");
+        stops(scan, scan, &format!("{extra}{scan}"), pin);
     }
     let late = "      - name: release assertions row\n        if: always()\n";
     let held = format!("{late}{KEY_ENV}");
-    stops("a late key", late, &held, "allow list");
+    stops("a late key", late, &held, "RELEASE_ROW_STEP");
 }
 
 #[test]
@@ -2201,6 +2460,18 @@ fn the_kotlin_helper_refuses_a_ledger_path_that_may_be_relative() {
             KT_FILE,
             "if (runKey != runKey.trim())",
             "if (false)".to_string(),
+        ),
+        (
+            "no key check",
+            KT_FILE,
+            "    check(padded == null) { padded.orEmpty() }\n",
+            String::new(),
+        ),
+        (
+            "a trimmed key",
+            KT_FILE,
+            "System.getenv(\"E2E_RUN_KEY\").orEmpty()\n",
+            "System.getenv(\"E2E_RUN_KEY\").orEmpty().trim()\n".to_string(),
         ),
     ];
     refused("kotlin", &tree, minutes, kotlin_helper, &edits);
