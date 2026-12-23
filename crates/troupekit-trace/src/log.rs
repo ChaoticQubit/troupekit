@@ -211,22 +211,21 @@ fn folderless(first: &OnceLock<Box<Slot>>, named: impl FnOnce() -> bool, target_
 }
 
 /// Queues `line` for this process's log, after `header()` when the log has not
-/// had it, so no other record of the trace comes first. `headed` keeps the
-/// generation of the log that got the header last. An `urgent` line, a warning
-/// or an error, is written when this returns unless the disk is slow. Returns
-/// `false` when the queue had no room and the line is dropped.
+/// had it. `headed` keeps the generation of the log that got the header last. A
+/// warning or an error is written when this returns, within [`Queue::record`]'s
+/// waits. Returns `false` when the queue had no room and the line is dropped.
 pub(crate) fn write_headed(
     headed: &AtomicU32,
     header: impl FnOnce() -> String,
     line: &str,
-    urgent: bool,
+    level: Level,
 ) -> bool {
     let slot = slot(&FIRST, process_id(), || {
         unclaimed_folder(env_dir(), std::env::consts::OS)
     });
     slot.since.get_or_init(SystemTime::now);
     let to = (slot.generation, headed);
-    slot.queue.record(to, header, line, urgent, writer(slot))
+    slot.queue.record(to, header, line, level, writer(slot))
 }
 
 /// Queues the closing `line()` of a trace, only for the log that got its

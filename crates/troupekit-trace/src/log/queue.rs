@@ -4,6 +4,7 @@
 
 use super::stderr::say_once;
 use super::waits::Waits;
+use crate::level::Level;
 use crate::sink::locked;
 use std::cell::LazyCell;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -50,19 +51,25 @@ struct State {
     running: bool,
     /// Whether what is queued and what comes later is thrown away.
     dead: bool,
-    /// What warnings, errors and records that find the queue full have waited.
+    /// What warnings, and other records but errors that find the queue full,
+    /// have waited.
     urgent: Waits<50, 1000>,
+    /// What errors have waited, which no other record can use up.
+    errors: Waits<50, 1000>,
     /// When the wait of a last footer last ran out.
     stalled: Option<Instant>,
 }
+
+/// The waits a record takes its own from.
+type Budget = fn(&mut State) -> &mut Waits<50, 1000>;
 
 /// How long a caller stays for its line to be written.
 #[derive(Clone, Copy)]
 enum Patience {
     /// Not at all.
     None,
-    /// As a warning or an error does.
-    Alarm,
+    /// As a warning or an error does, within its budget.
+    Alarm(Budget),
     /// As the footer that no other open trace follows does.
     Last,
 }
@@ -108,13 +115,18 @@ impl Queue {
         (generation, headed): (u32, &AtomicU32),
         header: impl FnOnce() -> String,
         line: &str,
-        urgent: bool,
+        level: Level,
         out: Out,
     ) -> bool
     where
         Out: Fn(&str) -> Option<String> + Copy + Send + 'static,
     {
         let header = LazyCell::new(header);
+        let budget: Budget = if level == Level::Error {
+            |s| &mut s.errors
+        } else {
+            |s| &mut s.urgent
+        };
         let mut state = locked(&self.state);
         let mut waited = false;
         let first = loop {
@@ -130,7 +142,7 @@ impl Queue {
             if waited {
                 return false;
             }
-            state = self.wait(state, |s| &mut s.urgent, |s| s.lines.is_empty() || s.dead);
+            state = self.wait(state, budget, |s| s.lines.is_empty() || s.dead);
             waited = true;
         };
         if first {
@@ -139,8 +151,8 @@ impl Queue {
             push_line(&mut state.lines, &header);
         }
         push_line(&mut state.lines, line);
-        let patience = if urgent {
-            Patience::Alarm
+        let patience = if level >= Level::Warn {
+            Patience::Alarm(budget)
         } else {
             Patience::None
         };
@@ -196,7 +208,7 @@ impl Queue {
         let written = move |s: &State| s.done >= number || s.dead;
         match patience {
             Patience::None => {}
-            Patience::Alarm => drop(self.wait(state, |s| &mut s.urgent, written)),
+            Patience::Alarm(budget) => drop(self.wait(state, budget, written)),
             Patience::Last => self.wait_last(state, written),
         }
     }
@@ -287,6 +299,8 @@ mod tests {
         shut: Mutex<bool>,
         opened: Condvar,
         kept: Mutex<String>,
+        /// How long each write takes.
+        takes: Duration,
     }
 
     impl Gate {
@@ -296,7 +310,15 @@ mod tests {
             gate
         }
 
+        fn slow(takes: Duration) -> &'static Gate {
+            Box::leak(Box::new(Gate {
+                takes,
+                ..Gate::default()
+            }))
+        }
+
         fn take(&self, lines: &str) -> Option<String> {
+            thread::sleep(self.takes);
             drop(
                 self.opened
                     .wait_while(locked(&self.shut), |shut| *shut)
@@ -331,8 +353,19 @@ mod tests {
         line: &str,
         urgent: bool,
     ) -> bool {
+        let level = if urgent { Level::Warn } else { Level::Info };
+        log_at(own, gate, headed, line, level)
+    }
+
+    fn log_at(
+        own: &'static Queue,
+        gate: &'static Gate,
+        headed: &AtomicU32,
+        line: &str,
+        level: Level,
+    ) -> bool {
         let out = move |lines: &str| gate.take(lines);
-        own.record((1, headed), || "head".to_owned(), line, urgent, out)
+        own.record((1, headed), || "head".to_owned(), line, level, out)
     }
 
     fn close(own: &'static Queue, gate: &'static Gate, line: &str) {
@@ -398,6 +431,37 @@ mod tests {
             gate.kept() == "head\nwarning\n"
         });
         assert!(written);
+    }
+
+    #[test]
+    fn an_error_is_written_at_its_return_after_a_burst_of_warnings() {
+        let gate = Gate::slow(Duration::from_millis(2));
+        let kept = ends(move || {
+            let (own, headed) = (queue(), AtomicU32::new(0));
+            for _ in 0..100 {
+                put(own, gate, &headed, "warning", true);
+            }
+            log_at(own, gate, &headed, "error", Level::Error);
+            gate.kept()
+        });
+        assert!(kept.ends_with("error\n"), "{} bytes kept", kept.len());
+    }
+
+    #[test]
+    fn an_error_waits_for_room_after_others_spent_their_waits() {
+        let (own, gate) = (queue(), Gate::shut());
+        let kept = ends(move || {
+            let (line, headed) = ("x".repeat(1024 * 1024), AtomicU32::new(0));
+            while put(own, gate, &headed, &line, false) {}
+            let opener = thread::spawn(|| {
+                thread::sleep(Duration::from_millis(10));
+                gate.open();
+            });
+            let kept = log_at(own, gate, &headed, &line, Level::Error);
+            opener.join().unwrap();
+            kept
+        });
+        assert!(kept, "the error was dropped");
     }
 
     #[test]
@@ -504,7 +568,7 @@ mod tests {
                 (1, &AtomicU32::new(0)),
                 || "head".to_owned(),
                 "a",
-                false,
+                Level::Info,
                 out,
             );
             own.close("end", out);
@@ -579,12 +643,12 @@ mod tests {
         let count = calls.clone();
         let taken = ends(move || {
             let headed = AtomicU32::new(0);
-            let record = |urgent| own.record((1, &headed), String::new, "line", urgent, out);
-            record(false);
+            let record = |level| own.record((1, &headed), String::new, "line", level, out);
+            record(Level::Info);
             wait_until(|| locked(&own.state).dead);
             timed(|| {
                 for _ in 0..100 {
-                    assert!(record(true));
+                    assert!(record(Level::Warn));
                     count.fetch_add(1, Ordering::SeqCst);
                 }
                 own.close("end", out);

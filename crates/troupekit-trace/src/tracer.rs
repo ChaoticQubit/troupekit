@@ -692,7 +692,7 @@ impl Ctx {
             record::header(&self.inner, TraceSet::all(), pass)
         };
         let shared = &self.inner.shared;
-        if !log::write_headed(&shared.headed, header, line, level >= Level::Warn) {
+        if !log::write_headed(&shared.headed, header, line, level) {
             shared.log_counts.add(1, 0);
         }
     }
