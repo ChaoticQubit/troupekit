@@ -617,8 +617,6 @@ fn pool_error(e: PoolError) -> CoreError {
 pub(crate) const TEXT: Type = Type::TEXT;
 /// The parameter type of a `bigint` bind, for `query_typed`.
 pub(crate) const INT8: Type = Type::INT8;
-/// The parameter type of an `integer` bind, for `query_typed`.
-pub(crate) const INT4: Type = Type::INT4;
 /// The parameter type of a `text[]` bind, for `query_typed`.
 pub(crate) const TEXT_ARRAY: Type = Type::TEXT_ARRAY;
 /// The parameter type of an `integer[]` bind, for `query_typed`.
