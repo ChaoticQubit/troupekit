@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
 use troupekit_agent::EventSink;
+use troupekit_core::error::CoreError;
 use troupekit_core::event::{Event, EventBody, PauseReason};
 use troupekit_core::ids::RunId;
 use troupekit_graph::{GraphError, GraphOutcome, GraphStatus};
 use troupekit_host::{
-    EventLog, HostError, JobQueue, JobState, Processed, TickOptions, WorkOptions,
+    EventLog, HostError, JobQueue, JobState, Lease, Processed, Runner, TickOptions, WorkOptions,
 };
 
 #[tokio::test]
@@ -2214,4 +2215,127 @@ fn a_job_cancelled_by_a_runtime_shutdown_is_recorded_as_failed() {
     });
     drop(runtime);
     assert_eq!(failed_job_reasons(&sink), ["panic"]);
+}
+
+/// A queue that claims nothing. Each claim takes the next step of its
+/// script, which moves the clock on and names the error to answer with; a
+/// spent script shuts the worker down.
+struct Scripted {
+    clock: Arc<troupekit_core::clock::FixedClock>,
+    script: std::sync::Mutex<std::collections::VecDeque<(i64, &'static str)>>,
+    shutdown: watch::Sender<bool>,
+}
+
+#[async_trait::async_trait]
+impl JobQueue for Scripted {
+    async fn enqueue(&self, _: RunId, _: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn claim_due(&self, _: usize, _: i64) -> Result<Vec<Lease>, CoreError> {
+        let Some((advance, error)) = self.script.lock().unwrap().pop_front() else {
+            self.shutdown.send(true).unwrap();
+            return Ok(Vec::new());
+        };
+        self.clock.advance(advance);
+        match error {
+            "store" => Err(CoreError::Store("planted-queue-text".into())),
+            "not_found" => Err(CoreError::NotFound("planted-queue-text".into())),
+            _ => Ok(Vec::new()),
+        }
+    }
+    async fn complete(&self, _: &Lease) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn fail(&self, _: &Lease, _: &str) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn retry(&self, _: &Lease, _: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn reschedule(&self, _: &Lease, _: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn claim(
+        &self,
+        _: RunId,
+        _: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        Ok(None)
+    }
+}
+
+/// Runs `work` outside any trace scope over a queue that answers as
+/// `script`, until the script is spent.
+async fn work_through(script: Vec<(i64, &'static str)>) {
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let (shutdown, stopped) = watch::channel(false);
+    let queue = Scripted {
+        clock: s.clock.clone(),
+        script: std::sync::Mutex::new(script.into()),
+        shutdown,
+    };
+    let runner = Runner::new(Arc::new(queue), s.checkpoints.clone(), s.io.clone());
+    let opts = WorkOptions {
+        tick: TickOptions::default(),
+        idle_ms: 0,
+    };
+    runner.work(opts, stopped).await;
+}
+
+#[tokio::test]
+async fn an_idle_worker_over_a_healthy_queue_writes_no_log_file() {
+    let Some(_) = log_child() else {
+        let name = "runner::an_idle_worker_over_a_healthy_queue_writes_no_log_file";
+        let dir = in_logging_child(name, Some("debug"));
+        assert!(!dir.join("logs").exists(), "{}", log_text(&dir));
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    };
+    work_through(vec![(1_000, ""); 500]).await;
+}
+
+#[tokio::test]
+async fn a_queue_that_stays_down_is_logged_at_a_bounded_rate() {
+    let Some(_) = log_child() else {
+        let name = "runner::a_queue_that_stays_down_is_logged_at_a_bounded_rate";
+        let dir = in_logging_child(name, Some("info"));
+        let log = log_text(&dir);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(!log.contains("planted"), "{log}");
+        let said: Vec<_> = records(&log)
+            .into_iter()
+            .filter(|l| !["header", "footer"].contains(&l["t"].as_str().unwrap()))
+            .map(|l| {
+                (
+                    l["name"].clone(),
+                    l["level"].clone(),
+                    l["fields"]["reason"].clone(),
+                )
+            })
+            .collect();
+        let failed = |why: &str| (json!("queue.claim_failed"), json!("error"), json!(why));
+        let recovered = (json!("queue.claim_recovered"), json!("warn"), json!(null));
+        let expected = [
+            failed("store"),
+            failed("store"),
+            failed("not_found"),
+            recovered.clone(),
+            failed("store"),
+            recovered,
+        ];
+        assert_eq!(said, expected, "{log}");
+        return;
+    };
+    let mut script = vec![(1_000, "store"); 290];
+    script.push((10_000, "store"));
+    script.extend(vec![(1_000, "store"); 100]);
+    script.extend(vec![(1_000, "not_found"); 50]);
+    script.extend(vec![(1_000, ""); 50]);
+    for _ in 0..50 {
+        script.extend([(100, "not_found"), (100, "")]);
+    }
+    script.push((300_000, "store"));
+    script.push((1_000, ""));
+    work_through(script).await;
 }

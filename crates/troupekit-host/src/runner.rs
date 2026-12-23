@@ -134,6 +134,51 @@ const PAID_FIXED_TEXT: &str = "paid tries in a row could not be saved";
 /// The text a job fails with when the store refuses a step error message.
 const STEP_FIXED_TEXT: &str = "the step failed";
 
+/// The least time between two records of one reason a queue cannot be
+/// claimed, in milliseconds.
+const CLAIM_LOG_EVERY_MS: u64 = 300_000;
+
+/// What the log was told about claims of the queue, so one that stays down
+/// is recorded at a bounded rate.
+///
+/// A reason is recorded at most once per `CLAIM_LOG_EVERY_MS`, a queue that
+/// fails and answers in turn included; a recovery only after a new record of
+/// a failure. Reasons are fixed codes, so the list stays short.
+#[derive(Default)]
+struct ClaimOutage {
+    said: Vec<(&'static str, i64)>,
+    open: bool,
+}
+
+impl ClaimOutage {
+    /// Notes a claim that failed for `reason` at `now`. Returns whether to
+    /// record it.
+    fn failed(&mut self, reason: &'static str, now: i64) -> bool {
+        self.said
+            .retain(|(_, at)| now.abs_diff(*at) < CLAIM_LOG_EVERY_MS);
+        if self.said.iter().any(|(said, _)| *said == reason) {
+            return false;
+        }
+        self.said.push((reason, now));
+        self.open = true;
+        true
+    }
+
+    /// Notes a claim that succeeded. Returns whether to record the recovery.
+    fn recovered(&mut self) -> bool {
+        std::mem::take(&mut self.open)
+    }
+}
+
+/// The log trace for what happens outside any job and any trace scope.
+/// Its file is opened by its first record.
+fn runner_log() -> Option<Tracer> {
+    match troupekit_trace::current() {
+        Some(_) => None,
+        None => open_log("host-runner"),
+    }
+}
+
 /// Why a claim failed its run or job, for its `graph.job` span.
 type Why = Option<&'static str>;
 
@@ -251,6 +296,7 @@ pub struct Runner {
     trace_content: bool,
     ledger_for: Option<LedgerFor>,
     limits_for: Option<LimitsFor>,
+    claim_outage: Arc<Mutex<ClaimOutage>>,
 }
 
 impl Runner {
@@ -272,6 +318,7 @@ impl Runner {
             trace_content: false,
             ledger_for: None,
             limits_for: None,
+            claim_outage: Arc::default(),
         }
     }
 
@@ -817,14 +864,28 @@ impl Runner {
     /// Each step runs on its own task, so dropping this future does not
     /// cancel a step in flight: its spend is still saved and recorded.
     pub async fn tick(&self, opts: TickOptions) -> Result<TickReport, HostError> {
+        self.tick_logged(opts, runner_log().as_ref()).await
+    }
+
+    /// [`tick`](Self::tick), with each claim in the scope of `log` when set,
+    /// so what a queue records about it is kept. Jobs are processed outside
+    /// that scope, so each has its own log trace.
+    async fn tick_logged(
+        &self,
+        opts: TickOptions,
+        log: Option<&Tracer>,
+    ) -> Result<TickReport, HostError> {
         self.check_lease()?;
         let start = self.now();
         let mut report = TickReport::default();
         while report.processed < opts.max_jobs && self.now() - start < opts.budget_ms {
-            let leases = self
+            let claim = self
                 .queue
-                .claim_due(opts.max_jobs - report.processed, self.lease_ms)
-                .await?;
+                .claim_due(opts.max_jobs - report.processed, self.lease_ms);
+            let leases = match log {
+                Some(log) => log.in_scope(claim).await?,
+                None => claim.await?,
+            };
             if leases.is_empty() {
                 break;
             }
@@ -844,14 +905,16 @@ impl Runner {
     /// Worker mode: ticks in a loop, sleeping `idle_ms` after a tick that
     /// processed nothing or failed to claim. Returns once `shutdown` is
     /// true (or its sender is gone), after the tick in progress.
+    /// A failed claim is logged when it starts, when its reason changes and
+    /// then at most every five minutes; the next good claim is logged too.
     /// Each step runs on its own task, so dropping this future does not
     /// cancel a step in flight: its spend is still saved and recorded.
     pub async fn work(&self, opts: WorkOptions, mut shutdown: watch::Receiver<bool>) {
+        let log = runner_log();
         while !*shutdown.borrow() {
-            let idle = self
-                .tick(opts.tick)
-                .await
-                .map_or(true, |r| r.processed == 0);
+            let ticked = self.tick_logged(opts.tick, log.as_ref()).await;
+            self.note_claim(ticked.as_ref().err(), log.as_ref());
+            let idle = ticked.map_or(true, |r| r.processed == 0);
             if !idle || *shutdown.borrow() {
                 continue;
             }
@@ -863,6 +926,39 @@ impl Runner {
                     }
                 }
             }
+        }
+    }
+
+    /// Records, in `log` when set, that claims started or kept failing with
+    /// `error`, or succeed again when `None`, as `ClaimOutage` allows.
+    fn note_claim(&self, error: Option<&HostError>, log: Option<&Tracer>) {
+        let now = self.now();
+        let say = {
+            let mut outage = self
+                .claim_outage
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match error {
+                Some(e) => outage.failed(e.code(), now),
+                None => outage.recovered(),
+            }
+        };
+        if !say {
+            return;
+        }
+        let record = || match error {
+            Some(e) => trace!(
+                level: Level::Error,
+                Trace::Graphs,
+                "queue.claim_failed",
+                reason = e.code(),
+                error = troupekit_trace::content(e.to_string()),
+            ),
+            None => trace!(level: Level::Warn, Trace::Graphs, "queue.claim_recovered"),
+        };
+        match log {
+            Some(log) => log.enter(record),
+            None => record(),
         }
     }
 
