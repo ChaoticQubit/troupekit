@@ -23,7 +23,7 @@ const KOTLIN_PIN: &str = "ecff4d4b8ff802d43b6234bb7b3763af598743a3c9de97cfeefaa1
 
 const SWIFT_PIN: &str = "d1ce9a7982c27aa292d2e8026ec8d32b95b578470d39eea6122af84c932e4046";
 
-const WORKFLOW_PIN: &str = "9ff609011947a6602c244cd9500b8899d3086c3cebec8687692cdeab420f7927";
+const WORKFLOW_PIN: &str = "d55806d20856b5a796904ad5f3f5b7b77f3e1d4ab232dd98a7cb4137c99289c5";
 
 const WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
 
@@ -61,7 +61,7 @@ const SWIFT_PACKAGE_PIN: &str = "1a3335462ffcb0805498fb3b3ac57ed475e2b174876f3a5
 
 const SWIFT_RESERVE_STEP: &str = r####"      - name: swift binding rows reserve
         id: swift_reserve
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           target/debug/xtask e2e-ledger reserve-binding swift && echo "run_key=$E2E_RUN_KEY" >> "$GITHUB_OUTPUT"
 "####;
@@ -871,6 +871,67 @@ fn swift_workflow(workflow: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The `e2e` job's steps that call a paid model, reserve money for one, or
+/// set up the toolchain of such a step.
+const SPENDING_STEPS: [&str; 5] = [
+    "encrypted store rows",
+    "swift binding rows reserve",
+    "python binding rows",
+    "kotlin binding rows",
+    "examples",
+];
+
+/// The steps that only test offline, record or scan what was already spent,
+/// so they may still run after a cancel; artifact uploads may too.
+const AFTER_SPEND_STEPS: [&str; 5] = [
+    "ledger reader test",
+    "release assertions row",
+    "results file",
+    "scan results, recordings and summary for secrets",
+    "scan results and recordings for secrets",
+];
+
+const NOT_CANCELLED_IF: &str = "\n        if: ${{ !cancelled() }}\n";
+
+fn starts_after_cancel(text: &str) -> bool {
+    text.contains("always()") || text.replace("!cancelled()", "").contains("cancelled()")
+}
+
+/// A cancelled run starts no new spend. Input: the workflow. Output: an error
+/// when a job or a step of `e2e` or `swift` may start after a cancel and is
+/// not on the after-spend list, or a spending step is not held by
+/// `!cancelled()`.
+fn cancel_workflow(workflow: &str) -> Result<(), String> {
+    for name in ["e2e", "swift"] {
+        let job = job_block(workflow, name)?;
+        if starts_after_cancel(header(job)) {
+            return Err(format!("the {name} job may start after a cancel"));
+        }
+        for step in steps_of(job) {
+            let listed = step.starts_with("      - uses: actions/upload-artifact@")
+                || AFTER_SPEND_STEPS.contains(&step_name(step));
+            if !listed && starts_after_cancel(step) {
+                return Err(format!(
+                    "a step of the {name} job may start after a cancel: `{}`",
+                    step.trim().lines().next().unwrap_or("")
+                ));
+            }
+        }
+    }
+    let steps = steps_of(job_block(workflow, "e2e")?);
+    for name in SPENDING_STEPS {
+        let held = steps
+            .iter()
+            .any(|s| step_name(s) == name && s.contains(NOT_CANCELLED_IF));
+        if !held {
+            return Err(format!(
+                "`{name}` must run with `if: ${{{{ !cancelled() }}}}`"
+            ));
+        }
+    }
+    Ok(())
+}
+
 const RUN_KEY_LINE: &str = "      E2E_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}\n";
 const SPEND_DB_LINE: &str =
     "          echo \"E2E_SPEND_DB=$RUNNER_TEMP/e2e-spend.db\" >> \"$GITHUB_ENV\"\n";
@@ -1522,6 +1583,45 @@ fn the_workflow_pins_the_ledger_identity_and_gates_the_paid_job_on_the_guard() {
         1,
     );
     assert!(gate_workflow(&secret).is_err(), "a secret in the guard job");
+}
+
+#[test]
+fn a_cancelled_run_starts_no_new_spend() {
+    cancel_workflow(WORKFLOW).unwrap();
+    let steps = steps_of(job_block(WORKFLOW, "e2e").unwrap());
+    for name in SPENDING_STEPS {
+        let step = steps.iter().find(|s| step_name(s) == name).expect(name);
+        for bad in ["always()", "${{ cancelled() || success() }}"] {
+            let edited = step.replacen("${{ !cancelled() }}", bad, 1);
+            assert!(
+                cancel_workflow(&WORKFLOW.replacen(step, &edited, 1)).is_err(),
+                "{name} with `if: {bad}`"
+            );
+        }
+    }
+    for (what, from, to) in [
+        (
+            "a new step that always runs",
+            "      - name: every example is listed\n",
+            "      - name: one more paid row\n        if: always()\n        run: cargo test\n      - name: every example is listed\n",
+        ),
+        (
+            "a swift row that always runs",
+            "      - name: swift real-model rows\n",
+            "      - name: swift real-model rows\n        if: always()\n",
+        ),
+        (
+            "a swift job that always runs",
+            "    needs: e2e\n",
+            "    needs: e2e\n    continue-on-error: ${{ always() }}\n",
+        ),
+    ] {
+        assert!(WORKFLOW.contains(from), "{what}: `{from}`");
+        assert!(
+            cancel_workflow(&WORKFLOW.replacen(from, to, 1)).is_err(),
+            "{what}"
+        );
+    }
 }
 
 #[test]

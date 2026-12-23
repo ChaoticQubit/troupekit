@@ -192,7 +192,7 @@ jobs:
             cargo test -p troupekit-e2e --features llama --locked --test e2e -- --nocapture --test-threads=4
           fi
       - name: encrypted store rows
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
@@ -204,11 +204,11 @@ jobs:
           fi
       - name: swift binding rows reserve
         id: swift_reserve
-        if: always()
+        if: ${{ !cancelled() }}
         run: |
           target/debug/xtask e2e-ledger reserve-binding swift && echo "run_key=$E2E_RUN_KEY" >> "$GITHUB_OUTPUT"
       - name: python binding rows
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
@@ -224,14 +224,14 @@ jobs:
             "$RUNNER_TEMP/py/bin/python" -m pytest --noconftest --disable-plugin-autoload -p no:cacheprovider -c "$GITHUB_WORKSPACE/crates/troupekit-py/tests/real/pytest.ini" --rootdir "$GITHUB_WORKSPACE/crates/troupekit-py/tests/real" "$GITHUB_WORKSPACE/crates/troupekit-py/tests/real"
           fi
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c
-        if: always()
+        if: ${{ !cancelled() }}
       - name: kotlin binding rows
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
@@ -251,7 +251,7 @@ jobs:
           fi
       - name: examples
         id: examples
-        if: always()
+        if: ${{ !cancelled() }}
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
