@@ -442,6 +442,8 @@ impl Agent {
 
     /// Serves `model` for the selector instead of connecting one.
     /// For tests, aliases and custom hosts; needs no key or network.
+    /// With a key from [`api_key`](Self::api_key) or the environment, the
+    /// messages of its errors have that key replaced by `[redacted]`.
     pub fn model_client(mut self, model: Arc<dyn Model>) -> Self {
         self.model_client = Some(model);
         self

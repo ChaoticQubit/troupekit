@@ -1,10 +1,14 @@
 use crate::error::KitError;
+use async_trait::async_trait;
 use std::sync::{Arc, OnceLock};
 use troupekit_agent::ModelHandle;
+use troupekit_core::error::ProviderError;
+use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
 use troupekit_providers::wire::AuthStyle;
 use troupekit_providers::{
-    BUILTIN_CATALOG, Catalog, CatalogError, MeteredModel, Model, Price, Transport,
+    BUILTIN_CATALOG, Catalog, CatalogError, CompletionRequest, CompletionResponse, Delta,
+    FailedCall, MeteredModel, Model, Price, Transport,
 };
 
 pub(crate) fn builtin_catalog() -> &'static Catalog {
@@ -34,11 +38,16 @@ pub(crate) fn resolve(mut choice: ModelChoice<'_>) -> Result<ModelHandle, KitErr
             .check_order()
             .map_err(|problem| KitError::config(agent, format!("price: {problem}")))?;
     }
-    if let Some(model) = choice.client.take() {
+    if let Some(client) = choice.client.take() {
         let price = choice
             .price
             .or_else(|| choice.catalog.price(selector).ok())
             .unwrap_or(Price::FREE);
+        let key = trace_secret(selector, choice.api_key.take(), choice.api_key_env);
+        let model = match key {
+            Some(key) => Arc::new(KeyFree { client, key }) as Arc<dyn Model>,
+            None => client,
+        };
         return Ok(ModelHandle { model, price });
     }
     if !selector.contains('/') {
@@ -128,6 +137,96 @@ fn key_and_transport(
         None => default_transport(choice.agent)?,
     };
     Ok((key, transport))
+}
+
+/// The caller's model client, with the agent's key replaced by
+/// `[redacted]` in the message of every error it returns. Catalog clients
+/// do this themselves.
+struct KeyFree {
+    client: Arc<dyn Model>,
+    key: Secret,
+}
+
+impl KeyFree {
+    fn clean(&self, mut error: ProviderError) -> ProviderError {
+        error.message = error.message.replace(self.key.expose(), "[redacted]");
+        error
+    }
+
+    fn clean_failed(&self, mut failed: FailedCall) -> FailedCall {
+        failed.error = self.clean(failed.error);
+        failed
+    }
+}
+
+#[async_trait]
+impl Model for KeyFree {
+    fn id(&self) -> &str {
+        self.client.id()
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.client.complete(req).await.map_err(|e| self.clean(e))
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        let reply = self.client.stream(req, on_delta).await;
+        reply.map_err(|e| self.clean(e))
+    }
+
+    fn prices_replies(&self) -> bool {
+        self.client.prices_replies()
+    }
+
+    fn failures_carry_usage(&self) -> bool {
+        self.client.failures_carry_usage()
+    }
+
+    fn meter_price(&self) -> Option<Price> {
+        self.client.meter_price()
+    }
+
+    fn extra_calls(&self, req: &CompletionRequest) -> u32 {
+        self.client.extra_calls(req)
+    }
+
+    async fn complete_billed(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        let reply = self.client.complete_billed(req).await;
+        reply.map_err(|f| self.clean_failed(f))
+    }
+
+    async fn stream_billed(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        let reply = self.client.stream_billed(req, on_delta).await;
+        reply.map_err(|f| self.clean_failed(f))
+    }
+
+    async fn complete_split(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        let reply = self.client.complete_split(req).await;
+        reply.map_err(|f| self.clean_failed(f))
+    }
+
+    async fn stream_split(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        let reply = self.client.stream_split(req, on_delta).await;
+        reply.map_err(|f| self.clean_failed(f))
+    }
 }
 
 pub(crate) fn trace_secret(
