@@ -4,7 +4,7 @@ use crate::run::{
 };
 use std::sync::Arc;
 use troupekit_agent::persona::duration_ms;
-use troupekit_agent::run::{AgentRun, StepOutcome};
+use troupekit_agent::run::{AgentRun, StepOutcome, shared_cache_warning};
 use troupekit_agent::{AgentError, Limits, PeriodLimit, UsageLedger};
 use troupekit_context::ContextError;
 use troupekit_context::embed::{Embedder, HashingEmbedder};
@@ -926,4 +926,38 @@ async fn a_cache_ttl_past_the_clock_is_refused_before_any_model_call() {
     ));
     assert_eq!(c.s.model.seen().len(), 1);
     assert!(c.s.ledger.period_total("user:ada").await.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn the_shared_cache_warning_is_a_warning_that_names_no_source() {
+    const SOURCE: &str = "/planted/PLANTED\u{202e}\n.toml";
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, stderr) = in_child(
+            "cache::the_shared_cache_warning_is_a_warning_that_names_no_source",
+            dir.path(),
+        );
+        let record = log
+            .lines()
+            .find(|l| l.contains("cache.shared_across_users"))
+            .unwrap();
+        assert!(record.contains("\"level\":\"warn\""), "{record}");
+        assert!(!record.contains("\"level\":\"info\""), "{record}");
+        assert!(record.contains("may be shared across users"), "{record}");
+        assert!(stderr.contains("cache.shared_across_users"), "{stderr}");
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(!stderr.contains("PLANTED"), "{stderr}");
+        return;
+    };
+    let c = similar(vec![], hashing());
+    let mut p = persona(SIMILAR);
+    p.source = SOURCE.into();
+    let warning = shared_cache_warning(&p, &Limits::default()).unwrap();
+    assert!(warning.starts_with(SOURCE), "{warning}");
+    let tracer = troupekit_trace::Tracer::builder()
+        .log(troupekit_trace::LogLevel::Warn)
+        .build()
+        .unwrap();
+    let new = AgentRun::new(&p, crate::run::ask(), Limits::default(), &c.s.io);
+    tracer.in_scope(new).await.unwrap();
 }

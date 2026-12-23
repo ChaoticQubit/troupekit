@@ -750,6 +750,10 @@ fn embed_skipped(name: &'static str, reason: &'static str, error: String) {
     );
 }
 
+/// What [`shared_cache_warning`] says after the persona file, and all that
+/// its record says.
+const SHARED_CACHE: &str = "cache.match similar is on with no user or scope key, so cached answers may be shared across users; set a user or scope limit key, or turn similar matching off";
+
 /// The warning for a local cache that matches by meaning under `limits`
 /// with neither a user key nor a scope key: such a cache is shared by
 /// every caller of the agent, so one user's answer may be served to
@@ -758,12 +762,8 @@ fn embed_skipped(name: &'static str, reason: &'static str, error: String) {
 pub fn shared_cache_warning(persona: &Persona, limits: &Limits) -> Option<String> {
     let similar = matches!(persona.cache.matching, CacheMatch::Similar(_));
     let keyed = limits.user.is_some() || limits.scope.is_some();
-    (similar && persona.cache.mode.uses_local() && !keyed).then(|| {
-        format!(
-            "{}: cache.match similar is on with no user or scope key, so cached answers may be shared across users; set a user or scope limit key, or turn similar matching off",
-            persona.source
-        )
-    })
+    (similar && persona.cache.mode.uses_local() && !keyed)
+        .then(|| format!("{}: {SHARED_CACHE}", persona.source))
 }
 
 /// Refuses settings, from a persona built in code or a restored checkpoint,
@@ -829,13 +829,13 @@ impl AgentRun {
             io.model(m).await.map_err(|e| setup(e.to_string()))?;
         }
         let cache = persona.cache;
-        if let Some(warning) = shared_cache_warning(persona, &limits) {
+        if shared_cache_warning(persona, &limits).is_some() {
             trace!(
+                level: Level::Warn,
                 Trace::Agents,
                 "cache.shared_across_users",
-                level = "warn",
                 persona = persona_value(&persona.name),
-                warning = warning
+                warning = SHARED_CACHE
             );
         }
         if let CacheMatch::Similar(threshold) = cache.matching {
