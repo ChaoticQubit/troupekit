@@ -62,11 +62,13 @@ impl CheckpointStore for InMemCheckpoints {
         let mut maps = self.inner.lock().await;
         let expected = next_step(maps.runs.get(&cp.run_id));
         if cp.step != expected {
-            span.fail("step conflict");
-            return Err(CoreError::Conflict {
+            let conflict = CoreError::Conflict {
                 expected,
                 actual: cp.step,
-            });
+            };
+            span.fail("step conflict");
+            span.record("reason", conflict.code());
+            return Err(conflict);
         }
         let kept = maps.runs.entry(cp.run_id).or_default();
         if !self.keep_history {
