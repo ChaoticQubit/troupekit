@@ -1,5 +1,4 @@
 mod files;
-mod lines;
 mod text;
 
 use std::collections::VecDeque;
@@ -13,10 +12,10 @@ use crate::args::LogsArgs;
 use files::{
     Found, Key, Opened, cannot, find, follows, log_files, open_regular, owner_of, successors,
 };
-use lines::{Lines, NO_TRACE, trace_of};
-use text::{Printer, clean, shown_path};
+use text::{Lines, Printer, REASON_CHARS_MAX, clean, trace_of};
 
 const TRACE_SCAN_BYTES_MAX: u64 = 16 << 20;
+const NO_TRACE: &str = "0000000000000000";
 const POLL: Duration = Duration::from_millis(250);
 
 /// Runs one `troupekit logs` call, writing records to stdout. A closed
@@ -48,6 +47,10 @@ pub fn run(call: &LogsArgs) -> Result<(), String> {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.to_string()),
         _ => Ok(()),
     }
+}
+
+fn shown_path(path: &Path) -> String {
+    clean(&path.display().to_string(), REASON_CHARS_MAX)
 }
 
 /// Names on stderr a file that is read, so a wrong one is seen.

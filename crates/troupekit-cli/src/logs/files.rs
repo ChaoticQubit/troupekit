@@ -3,7 +3,7 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::text::shown_path;
+use super::shown_path;
 
 const LIST_TRIES_MAX: usize = 16;
 
@@ -241,8 +241,6 @@ pub(super) fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Duration;
-
     use super::*;
 
     fn found(day: u32, part: u64, owner: u32) -> Found {
@@ -303,6 +301,9 @@ mod tests {
         assert!(made.unwrap().success());
         let (send, answer) = std::sync::mpsc::channel();
         std::thread::spawn(move || send.send(open_regular(&path).is_err()));
-        assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(true));
+        assert_eq!(
+            answer.recv_timeout(std::time::Duration::from_secs(10)),
+            Ok(true)
+        );
     }
 }
