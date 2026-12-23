@@ -742,10 +742,12 @@ pub trait UsageLedger: Send + Sync {
     /// Callers of one id wait for each other and share the holds and the
     /// unwritten spend this process keeps, such as a hold a panic keeps. So
     /// a clone of a ledger whose store keeps the holds takes an id of its
-    /// own, and a clone of any other returns the same one. With `None` they are stored under
-    /// the ledger's address, which a later ledger can reuse: that ledger
-    /// then counts the hold as its own, refusing calls that fit its caps,
-    /// and a graph tool can run without taking a store hold. A wrapper that
+    /// own, and a clone of any other returns the same one.
+    ///
+    /// With `None` they are stored under the ledger's address, which a later
+    /// ledger can reuse: that ledger then counts the hold as its own,
+    /// refusing calls that fit its caps, and a graph tool can run without
+    /// taking a store hold. A wrapper that
     /// forwards this id forwards [`keeps_holds`](UsageLedger::keeps_holds)
     /// too, or tenants over it wait for each other and the spend of a route
     /// can stay unwritten. Defaults to `None`.
@@ -758,6 +760,7 @@ pub trait UsageLedger: Send + Sync {
     ///
     /// Return `true` only when `hold` never answers [`Hold::Unsupported`]: an
     /// admission that gets that answer then fails.
+    ///
     /// A scoping wrapper over such a ledger can take its own
     /// [`instance_id`](UsageLedger::instance_id), since the store counts
     /// the holds of every wrapper together. Defaults to `false`.

@@ -47,11 +47,23 @@ type Wrappers = Mutex<HashMap<(LedgerId, String), Weak<TenantLedger>>>;
 /// It does not bind a tenant that writes its own checkpoints to its own
 /// period cap: a run's owed spend and hold ids live in its checkpoint, so a
 /// tenant can zero or drop its own owed entries.
-#[derive(Clone)]
 pub struct TenantLedger {
     inner: Arc<dyn UsageLedger>,
     scope: Scope,
     id: u64,
+}
+
+impl Clone for TenantLedger {
+    /// Wraps the same ledger with the same scope under an id of its own, so
+    /// over a ledger that keeps holds two clones share no admission turn and
+    /// no route pool in this process.
+    fn clone(&self) -> TenantLedger {
+        TenantLedger {
+            inner: Arc::clone(&self.inner),
+            scope: Arc::clone(&self.scope),
+            id: next_ledger_id(),
+        }
+    }
 }
 
 impl std::fmt::Debug for TenantLedger {
@@ -186,7 +198,7 @@ impl UsageLedger for TenantLedger {
         self.inner.record(key, usage).await
     }
 
-    /// Returns this wrapper's own id, which its clones share, over an inner
+    /// Returns this wrapper's own id, which no clone shares, over an inner
     /// ledger that keeps holds, else the inner ledger's id.
     fn instance_id(&self) -> Option<u64> {
         if self.inner.keeps_holds() {

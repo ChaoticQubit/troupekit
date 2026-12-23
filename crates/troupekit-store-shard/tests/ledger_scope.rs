@@ -1109,12 +1109,14 @@ async fn a_tenant_ledger_has_its_own_id_only_over_a_ledger_that_keeps_holds() {
     assert!(first.instance_id().is_some());
     assert_ne!(first.instance_id(), store.instance_id());
     assert_ne!(first.instance_id(), second.instance_id());
-    assert_eq!(first.clone().instance_id(), first.instance_id());
+    assert_eq!(first.instance_id(), first.instance_id());
+    assert_ne!(first.clone().instance_id(), first.instance_id());
 
     let memory: Arc<dyn UsageLedger> = Arc::new(InMemoryLedger::default());
     let over_memory = TenantLedger::for_tenant(memory.clone(), "acme").unwrap();
     assert!(!over_memory.keeps_holds());
     assert_eq!(over_memory.instance_id(), memory.instance_id());
+    assert_eq!(over_memory.clone().instance_id(), memory.instance_id());
 }
 
 const CAPPED: &str =

@@ -470,8 +470,8 @@ pub struct SqliteStore {
 }
 
 impl Clone for SqliteStore {
-    /// Shares everything but the ledger id, so callers of two clones never
-    /// wait for each other's admissions or ledger writes in this process.
+    /// Shares everything but the ledger id, so callers of two clones share
+    /// no admission turn and no route pool in this process.
     fn clone(&self) -> SqliteStore {
         SqliteStore {
             inner: Arc::clone(&self.inner),
