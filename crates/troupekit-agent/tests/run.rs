@@ -4523,8 +4523,8 @@ async fn one_call_under_two_ledger_keys_is_named_as_two_entries() {
     cp.state["unrecorded"] = json!([["scope:a", usage, null], ["user:b", usage, null]]);
     cp.step += 1;
     let why = refusal(&cp);
-    let named = "; 2 owed entries of 40 micro-USD, one for each call and ledger key, \
-                 are not recorded";
+    let named = "; this checkpoint lists 2 owed entries of 40 micro-USD, one for each \
+                 call and ledger key";
     assert!(why.ends_with(named), "{why}");
 }
 

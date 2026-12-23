@@ -1191,8 +1191,8 @@ impl AgentRun {
         AgentError::Checkpoint(match entries {
             0 => why,
             _ => format!(
-                "{why}; {entries} owed entries of {} micro-USD, one for each call and \
-                 ledger key, are not recorded",
+                "{why}; this checkpoint lists {entries} owed entries of {} micro-USD, one \
+                 for each call and ledger key",
                 self.owed_micros()
             ),
         })
