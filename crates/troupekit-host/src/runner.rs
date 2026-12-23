@@ -1052,7 +1052,8 @@ impl Runner {
     /// one whose flow changed since its kept write, and the child runs whose
     /// own kept results were dropped. Returns the node of each dropped
     /// result, as `node/child node` for a child's; nothing changes when the
-    /// step stays put. Returns `Busy` while a worker steps the run.
+    /// step stays put. Each child run whose cut step the drop takes loses one
+    /// of its `max_steps`. Returns `Busy` while a worker steps the run.
     pub async fn drop_kept(&self, run_id: RunId) -> Result<Vec<String>, HostError> {
         self.held(run_id, async {
             let Some(cp) = self.checkpoints.latest(run_id).await? else {

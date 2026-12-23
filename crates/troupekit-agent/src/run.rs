@@ -1117,7 +1117,7 @@ impl AgentRun {
     /// entries are owed and their sum, which no ledger has recorded.
     pub fn from_checkpoint(cp: &Checkpoint) -> Result<AgentRun, AgentError> {
         let run: AgentRun = serde_json::from_value(cp.state.clone())
-            .map_err(|e| AgentError::Checkpoint(e.to_string()))?;
+            .map_err(|e| AgentError::Checkpoint(format!("run {}: {e}", cp.run_id)))?;
         let header = run.run_id == cp.run_id && run.steps == cp.step;
         run.load_fault()
             .and_then(|()| match header {
@@ -1191,8 +1191,8 @@ impl AgentRun {
         AgentError::Checkpoint(match entries {
             0 => why,
             _ => format!(
-                "{why}; {entries} owed entries of {} micro-USD, one for each call and \
-                 ledger key, are not recorded",
+                "{why}; this checkpoint lists {entries} owed entries of {} micro-USD, one \
+                 for each call and ledger key",
                 self.owed_micros()
             ),
         })
@@ -1393,9 +1393,10 @@ impl AgentRun {
             .enumerate()
             .map(|(i, o)| {
                 let e = OwedEntry::new(o.key.clone(), o.usage, o.hold, o.at_ms);
+                let op = o.op.clone().filter(|op| check_record_op(op).is_ok());
                 match o.hold {
                     None => e
-                        .with_op(o.op.clone().unwrap_or_else(|| {
+                        .with_op(op.unwrap_or_else(|| {
                             op_at(self.run_id, self.steps, self.taken_at(self.steps) + i)
                         }))
                         .expect("an op built from a run id and step fits 512 characters"),
