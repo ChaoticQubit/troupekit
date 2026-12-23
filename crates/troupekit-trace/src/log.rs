@@ -7,7 +7,7 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -206,31 +206,34 @@ fn folderless(first: &OnceLock<Box<Slot>>, named: impl FnOnce() -> bool, target_
     )
 }
 
-/// Appends one record line to the process-wide log.
-pub(crate) fn write(line: &str) {
-    with_files(|files| files.write(line));
-}
-
-/// Appends `line`, after `header()` when `headed` is still unset. Both are
-/// written under the log's lock, so no other record of the trace comes first.
-pub(crate) fn write_headed(headed: &AtomicBool, header: impl FnOnce() -> String, line: &str) {
-    with_files(|files| {
-        let failure = if headed.swap(true, Ordering::Relaxed) {
-            None
-        } else {
-            files.write(&header())
-        };
-        failure.or_else(|| files.write(line))
-    });
-}
-
-/// Runs `f` on the process-wide log. The folder is chosen on the first call,
-/// unless [`set_log_dir`] chose it before.
-fn with_files(f: impl FnOnce(&mut LogFiles) -> Option<String>) {
+/// Appends `line`, after `header()` when `headed` is still 0. Both are written
+/// under the log's lock, so no other record of the trace comes first. `headed`
+/// keeps the generation of the log that got the header.
+pub(crate) fn write_headed(headed: &AtomicU32, header: impl FnOnce() -> String, line: &str) {
     let slot = slot(&FIRST, process_id(), || {
         unclaimed_folder(env_dir(), std::env::consts::OS)
     });
-    let failure = f(&mut locked(&slot.files));
+    let failure = {
+        let mut files = locked(&slot.files);
+        let first = headed
+            .compare_exchange(0, slot.generation, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok();
+        let failure = first.then(|| files.write(&header())).flatten();
+        failure.or_else(|| files.write(line))
+    };
+    if let Some(failure) = failure {
+        say(&failure);
+    }
+}
+
+/// Appends the closing `line()` of a trace, only to the log that got its
+/// header. It never chooses the folder or starts the log of a forked child.
+pub(crate) fn write_closing(headed: &AtomicU32, line: impl FnOnce() -> String) {
+    let headed = headed.load(Ordering::Relaxed);
+    let Some(slot) = own_slot(&FIRST, process_id()).filter(|slot| slot.generation == headed) else {
+        return;
+    };
+    let failure = locked(&slot.files).write(&line());
     if let Some(failure) = failure {
         say(&failure);
     }
@@ -248,6 +251,9 @@ struct Folder {
 /// whose lock a thread that the child does not have may hold.
 struct Slot {
     process: u32,
+    /// 1 for the first log of the chain, then one more for each. Unlike the
+    /// process id it is never used again.
+    generation: u32,
     /// Kept outside the lock, for a child to copy.
     folder: Folder,
     files: Mutex<LogFiles>,
@@ -271,6 +277,7 @@ fn slot(first: &OnceLock<Box<Slot>>, process: u32, choose: impl Fn() -> Folder) 
             files.failed = folder.dir.is_none();
             let built = Box::new(Slot {
                 process,
+                generation: before.map_or(1, |slot| slot.generation + 1),
                 folder,
                 files: Mutex::new(files),
                 next: OnceLock::new(),
@@ -288,6 +295,15 @@ fn slot(first: &OnceLock<Box<Slot>>, process: u32, choose: impl Fn() -> Folder) 
         before = Some(slot);
         link = &slot.next;
     }
+}
+
+/// The log `process` already has, without making one.
+fn own_slot(first: &OnceLock<Box<Slot>>, process: u32) -> Option<&Slot> {
+    let mut last = first.get()?;
+    while let Some(next) = last.next.get() {
+        last = next;
+    }
+    (last.process == process).then_some(last)
 }
 
 /// Closes the log file a forked child inherited. It is not unlocked: the

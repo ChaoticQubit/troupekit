@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,7 +32,8 @@ pub(crate) struct Shared {
     pub(crate) trace_id: u64,
     pub(crate) name: String,
     pub(crate) started_us: u64,
-    logged: AtomicBool,
+    /// The generation of the log that got the header, 0 for none.
+    headed: AtomicU32,
     /// What the log dropped or cut.
     log_counts: Counts,
     learned: Learned,
@@ -40,9 +41,9 @@ pub(crate) struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if self.logged.load(Ordering::Relaxed) {
-            log::write(&record::footer(self.trace_id, &self.log_counts));
-        }
+        log::write_closing(&self.headed, || {
+            record::footer(self.trace_id, &self.log_counts)
+        });
     }
 }
 
@@ -385,7 +386,7 @@ impl TracerBuilder {
             trace_id: self.trace_id,
             name,
             started_us: record::now_us(),
-            logged: AtomicBool::new(false),
+            headed: AtomicU32::new(0),
             log_counts: Counts::default(),
             learned: Learned::new(),
         });
@@ -654,7 +655,7 @@ impl Ctx {
             };
             record::header(&self.inner, TraceSet::all(), pass)
         };
-        log::write_headed(&self.inner.shared.logged, header, line);
+        log::write_headed(&self.inner.shared.headed, header, line);
     }
 
     /// Shows a kept warning or error on stderr. The reason is `err`, or else
