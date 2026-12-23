@@ -805,7 +805,7 @@ impl VectorStore for SqliteVectors {
         let mut span = trace_span!(
             Trace::Knowledge,
             "vectors.upsert",
-            index = self.state.name.as_str(),
+            index = troupekit_trace::content(self.state.name.as_str()),
             records = records.len()
         );
         let result = span
@@ -1884,5 +1884,72 @@ mod tests {
         assert_eq!(cut_utf8("abc", 5), "abc");
         assert_eq!(cut_utf8("aé", 2), "a");
         assert_eq!(cut_utf8("aé", 3), "aé");
+    }
+
+    const INDEX: &str = "planted_tenant_index";
+    const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+
+    async fn refused_upsert(dir: &std::path::Path) {
+        let path = dir.join("kb.db");
+        let store = SqliteStore::open(&path).await.unwrap();
+        let vectors = store.vectors(INDEX, VectorSettings::new(4)).await.unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON chunk \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .unwrap();
+        let record = VectorRecord {
+            id: "a".into(),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            text: "a".into(),
+            meta: Default::default(),
+        };
+        vectors.upsert(vec![record]).await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn an_index_name_stays_out_of_the_log_and_the_trace() {
+        use troupekit_trace::{LogLevel, MemorySink, Tracer};
+        if let Some(dir) = std::env::var_os(LOG_CHILD).map(std::path::PathBuf::from) {
+            let sink = Arc::new(MemorySink::default());
+            let tracer = Tracer::builder()
+                .log(LogLevel::Warn)
+                .sink(sink.clone())
+                .build()
+                .unwrap();
+            tracer.in_scope(refused_upsert(&dir)).await;
+            drop(tracer);
+            std::fs::write(dir.join("trace"), sink.lines().join("\n")).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let name = "vectors::tests::an_index_name_stays_out_of_the_log_and_the_trace";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(LOG_CHILD, dir.path())
+            .env("TROUPEKIT_LOG_DIR", dir.path().join("logs"))
+            .env_remove("TROUPEKIT_LOG")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        let log: String = std::fs::read_dir(dir.path().join("logs"))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+        for out in [log, trace] {
+            assert!(out.contains("vectors.upsert"), "{out}");
+            assert!(out.contains(r#""reason":"store""#), "{out}");
+            assert!(!out.contains(INDEX), "{out}");
+        }
     }
 }
