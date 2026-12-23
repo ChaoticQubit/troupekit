@@ -899,8 +899,8 @@ const SWIFT_IF: &str = r####"    if: >-
         github.event.pull_request.head.repo.full_name == github.repository))
 "####;
 
-/// With the three below, the only steps that may run after a cancel on their
-/// own `if:`, by exact text: each scan starts only the secret scanner.
+/// With the three below, the only steps besides the uploads that may run after
+/// a cancel, by exact text: each scan starts only the secret scanner.
 const E2E_SCAN_STEP: &str = r####"      - name: scan results, recordings and summary for secrets
         id: scan
         if: always()
@@ -1065,9 +1065,11 @@ fn step_check(step: &str, pins: &[(&str, &str)]) -> Result<(), String> {
     let used = action(step);
     let upload = used.is_some_and(|a| a.starts_with("actions/upload-artifact@"));
     if !upload && !has_allowed_conditions(step) {
-        return Err(
-            "its `if:` is not on the allow list, `STEP_IFS`, so it may start after a cancel".into(),
-        );
+        let names: Vec<&str> = pins.iter().map(|(name, _)| *name).collect();
+        return Err(format!(
+            "its `if:` is not on the allow list, `STEP_IFS`, and it is not word for word a pinned step, `{}`",
+            names.join("`, `")
+        ));
     }
     if !reads_secrets(step) {
         return Ok(());
@@ -1091,7 +1093,7 @@ fn step_check(step: &str, pins: &[(&str, &str)]) -> Result<(), String> {
 /// exact conditions, each step but the pinned ones and the uploads has no `if:`
 /// outside `STEP_IFS`, a keyed one has the trap and exports nothing, the
 /// workflow has no anchor or alias, and no text outside those jobs names an
-/// environment or a secret. The error names the step or line and why.
+/// environment or a secret. The error says why, with the step or line if one.
 /// `WORKFLOW_PIN` catches every other edit.
 fn cancel_workflow(workflow: &str) -> Result<(), String> {
     if let Some(line) = workflow.lines().find(|line| anchors_or_aliases(line)) {
@@ -1953,6 +1955,8 @@ fn a_refusal_names_its_real_cause() {
         edited,
         "SWIFT_SCAN_STEP",
     );
+    let name = "- name: scan results and recordings for secrets";
+    stops("a renamed scan", name, "- name: scan", "`SWIFT_SCAN_STEP`");
     let action = format!("{}{BEFORE_READER}", keyed("        uses: a/b@v1\n"));
     stops("a keyed action", BEFORE_READER, &action, "an action");
 }
