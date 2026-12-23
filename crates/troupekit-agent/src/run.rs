@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::time::Instant;
+use troupekit_context::ContextError;
 use troupekit_context::embed::{Embedder, Meter, embed_checked, worst_cost_usd_micros};
 use troupekit_core::error::{CoreError, ProviderErrorKind};
 use troupekit_core::event::{Event, EventBody, PauseReason, Usage};
@@ -26,8 +27,8 @@ use troupekit_core::store::{
 use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason,
 };
-use troupekit_tools::{OwedEntry, StopFlag, ToolContext, ToolOutput};
-use troupekit_trace::{Trace, TraceSpec, content, trace, trace_span};
+use troupekit_tools::{OwedEntry, StopFlag, ToolContext, ToolError, ToolOutput};
+use troupekit_trace::{Level, Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized run.
 /// [`AgentRun::from_checkpoint`] refuses any other, so a deploy never resumes
@@ -512,6 +513,19 @@ pub struct AgentRun {
     stop: RunStop,
     #[serde(skip)]
     log: RunLog,
+    #[serde(skip)]
+    why: Why,
+}
+
+/// The code of the run's last failure, for trace records. It is never saved
+/// and takes no part in comparing runs.
+#[derive(Debug, Clone, Default)]
+struct Why(Option<&'static str>);
+
+impl PartialEq for Why {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// The stop flag a host gives a run, passed to the tools it calls. Kept in
@@ -617,13 +631,89 @@ fn is_zero(n: &u32) -> bool {
 /// failed store release; the store then expires the hold.
 async fn release(io: &dyn AgentIo, reservation: budget::Reservation) {
     if let Err(e) = reservation.release(io.ledger()).await {
-        trace!(
-            Trace::Budget,
-            "budget.release",
-            ok = false,
-            error = content(e.to_string()),
-        );
+        ledger_failed("budget.release", &e);
     }
+}
+
+/// Traces the ledger failure `e` as the event `name`, its text as content.
+fn ledger_failed(name: &'static str, e: &CoreError) {
+    trace!(
+        level: Level::Error,
+        Trace::Budget,
+        name,
+        ok = false,
+        reason = e.code(),
+        error = content(e.to_string()),
+    );
+}
+
+/// Makes one tool call of a step under its `tool.call` span, which ends
+/// failed with a fixed reason when the call was refused or did not succeed.
+/// A tool the persona does not list is not called, and its name is content.
+async fn call_traced(
+    io: &dyn AgentIo,
+    pending: &PendingCall,
+    allowed: bool,
+    ctx: &ToolContext,
+    key: String,
+) -> ToolOutput {
+    let name = if allowed {
+        troupekit_trace::Value::from(pending.name.as_str())
+    } else {
+        content(pending.name.as_str())
+    };
+    let mut span = trace_span!(
+        Trace::Tools,
+        "tool.call",
+        name = name,
+        call_id = content(pending.id.as_str()),
+        call = key,
+        args = content(pending.arguments.to_string()),
+    );
+    let (out, reason) = if allowed {
+        let call = io
+            .tools()
+            .call(&pending.name, pending.arguments.clone(), ctx);
+        let result = span.instrument(call).await;
+        let reason = match &result {
+            Ok(out) => out.is_error.then_some("tool_error"),
+            Err(e) => Some(ToolError::code(e)),
+        };
+        (ToolOutput::from_result(result), reason)
+    } else {
+        let refusal = format!("tool `{}` is not allowed for this agent", pending.name);
+        (ToolOutput::error(refusal), Some("not_allowed"))
+    };
+    if let Some(reason) = reason {
+        span.fail("tool call failed");
+        span.record("reason", reason);
+    }
+    if span.is_enabled() {
+        span.record("is_error", out.is_error);
+        span.record("output", content(out.content.as_str()));
+    }
+    out
+}
+
+/// Returns the fixed code of an embedding failure for trace records.
+fn embed_code(error: &ContextError) -> &'static str {
+    match error {
+        ContextError::Core(e) => e.code(),
+        ContextError::Invalid(_) => "invalid_input",
+        ContextError::Embed(_) => "embed",
+    }
+}
+
+/// Traces the question embedding a cache lookup went without, as the event
+/// `name`, with its fixed reason and the failure's text as content.
+fn embed_skipped(name: &'static str, reason: &'static str, error: String) {
+    trace!(
+        level: Level::Warn,
+        Trace::Agents,
+        name,
+        reason = reason,
+        error = content(error)
+    );
 }
 
 /// The warning for a local cache that matches by meaning under `limits`
@@ -797,6 +887,7 @@ impl AgentRun {
             parked: ParkedHold::default(),
             stop: RunStop::default(),
             log: RunLog::default(),
+            why: Why::default(),
         })
     }
 
@@ -1015,6 +1106,25 @@ impl AgentRun {
     /// never from its text, and saved in every checkpoint.
     pub fn host_failed(&self) -> bool {
         self.host_failed
+    }
+
+    /// Returns the fixed code of the failure this value saw last, `failed`
+    /// when it saw none, as after a restore.
+    #[doc(hidden)]
+    pub fn failure_code(&self) -> &'static str {
+        self.why.0.unwrap_or("failed")
+    }
+
+    /// Returns why a model call ended in `outcome` without a reply. A retry
+    /// no model failure asked for is the ledger's.
+    fn incomplete_code(&self, outcome: &StepOutcome) -> &'static str {
+        match outcome {
+            StepOutcome::Paused(_) => "over_budget",
+            StepOutcome::Retry { .. } => self.why.0.unwrap_or("store"),
+            StepOutcome::Continue | StepOutcome::Done(_) | StepOutcome::Failed(_) => {
+                self.failure_code()
+            }
+        }
     }
 
     /// Returns true while a call's cost is not yet in the ledger: the
@@ -1312,12 +1422,7 @@ impl AgentRun {
         self.drop_stale_handed(io.clock().now_ms());
         while let Some(h) = self.handed_out.first().cloned() {
             if let Err(e) = io.ledger().record_held(&h.key, h.usage, h.hold).await {
-                trace!(
-                    Trace::Budget,
-                    "budget.record",
-                    ok = false,
-                    error = content(e.to_string()),
-                );
+                ledger_failed("budget.record", &e);
                 break;
             }
             self.handed_out.remove(0);
@@ -1347,9 +1452,11 @@ impl AgentRun {
         self.handed_out = fresh;
         for h in stale {
             trace!(
+                level: Level::Error,
                 Trace::Budget,
                 "budget.handed",
                 ok = false,
+                reason = "stale_hold",
                 key = content(h.key.as_str()),
                 cost_usd_micros = h.usage.cost_usd_micros,
                 hold = h.hold,
@@ -1473,12 +1580,7 @@ impl AgentRun {
                 continue;
             }
             if let Err(e) = io.ledger().release(id).await {
-                trace!(
-                    Trace::Budget,
-                    "budget.release",
-                    ok = false,
-                    error = content(e.to_string()),
-                );
+                ledger_failed("budget.release", &e);
             }
         }
         if !self.owes() {
@@ -1697,6 +1799,7 @@ impl AgentRun {
             .await;
         if let StepOutcome::Failed(error) = &outcome {
             span.fail("step failed");
+            span.record("reason", self.failure_code());
             span.record("error", content(error.as_str()));
         }
         let finishing = matches!(
@@ -1832,7 +1935,8 @@ impl AgentRun {
         self.seq += 1;
     }
 
-    fn fail(&mut self, error: String) -> StepOutcome {
+    fn fail(&mut self, why: &'static str, error: String) -> StepOutcome {
+        self.why = Why(Some(why));
         self.state = RunState::Failed {
             error: error.clone(),
         };
@@ -1884,11 +1988,12 @@ impl AgentRun {
             max_turns = self.spec.max_turns,
         );
         if !held {
-            return self.fail(format!("max_turns {} reached", self.spec.max_turns));
+            let error = format!("max_turns {} reached", self.spec.max_turns);
+            return self.fail("max_turns", error);
         }
         let handle = match io.model(&self.spec.model).await {
             Ok(h) => h,
-            Err(e) => return self.fail(e.to_string()),
+            Err(e) => return self.fail("no_model", e.to_string()),
         };
         let req = self.request(io);
         let reply = match self
@@ -2061,12 +2166,7 @@ impl AgentRun {
         drop(turn);
         for id in ids {
             if let Err(e) = io.ledger().release(id).await {
-                trace!(
-                    Trace::Budget,
-                    "budget.release",
-                    ok = false,
-                    error = content(e.to_string()),
-                );
+                ledger_failed("budget.release", &e);
             }
         }
         assert!(self.kept.0.is_empty());
@@ -2129,6 +2229,7 @@ impl AgentRun {
         }
         if let Err(FailedCall { error: e, .. }) = &result {
             span.fail("model call failed");
+            span.record("reason", e.kind.code());
             span.record("retryable", e.is_retryable());
             span.record("error", content(e.to_string()));
         }
@@ -2153,13 +2254,14 @@ impl AgentRun {
                     .await?;
                 }
                 if e.is_retryable() {
+                    self.why = Why(Some(e.kind.code()));
                     return Err(StepOutcome::Retry {
                         error: e.to_string(),
                         retry_after_ms: e.retry_after_ms,
                     });
                 }
                 self.host_failed = e.kind == ProviderErrorKind::Host;
-                return Err(self.fail(e.to_string()));
+                return Err(self.fail(e.kind.code(), e.to_string()));
             }
         };
         reply.usage = priced_reply(handle, &reply);
@@ -2343,15 +2445,11 @@ impl AgentRun {
         let reservation = match admitted {
             Ok(Ok(reservation)) => reservation,
             Ok(Err(layer)) => {
-                trace!(Trace::Agents, "cache.embed_refused", layer = layer);
+                trace!(level: Level::Warn, Trace::Agents, "cache.embed_refused", layer = layer, reason = "over_budget");
                 return None;
             }
             Err(e) => {
-                trace!(
-                    Trace::Agents,
-                    "cache.embed_refused",
-                    error = content(e.to_string())
-                );
+                embed_skipped("cache.embed_refused", e.code(), e.to_string());
                 return None;
             }
         };
@@ -2370,11 +2468,7 @@ impl AgentRun {
         match embedded {
             Ok(mut v) => Some(v.pop().expect("one vector per text")),
             Err(e) => {
-                trace!(
-                    Trace::Agents,
-                    "cache.embed_failed",
-                    error = content(e.to_string())
-                );
+                embed_skipped("cache.embed_failed", embed_code(&e), e.to_string());
                 None
             }
         }
@@ -2494,7 +2588,7 @@ impl AgentRun {
         };
         match Redactor::new(config) {
             Ok(r) => Ok(Some(r)),
-            Err(e) => Err(self.fail(format!("record.redact: {e}"))),
+            Err(e) => Err(self.fail("record_redact", format!("record.redact: {e}"))),
         }
     }
 
@@ -2579,12 +2673,7 @@ impl AgentRun {
         }));
         self.kept.0.extend(held);
         if let Err(e) = self.settle(io).await {
-            trace!(
-                Trace::Budget,
-                "budget.record",
-                ok = false,
-                error = content(e.to_string()),
-            );
+            ledger_failed("budget.record", &e);
         }
     }
 
@@ -2644,30 +2733,10 @@ impl AgentRun {
                 .with_ledger(ledger, keys.clone())
                 .with_periods(scope.clone(), user.clone())
                 .with_stop(stop.clone());
-            let name = if allowed.contains(&c.name) {
-                troupekit_trace::Value::from(c.name.as_str())
-            } else {
-                content(c.name.as_str())
-            };
+            let allowed = allowed.contains(&c.name);
             async move {
-                let mut span = trace_span!(
-                    Trace::Tools,
-                    "tool.call",
-                    name = name,
-                    call_id = content(c.id.as_str()),
-                    call = format!("{run_id}:{step}:{i}"),
-                    args = content(c.arguments.to_string()),
-                );
-                let out = if allowed.contains(&c.name) {
-                    let call = io.tools().call(&c.name, c.arguments.clone(), &ctx);
-                    ToolOutput::from_result(span.instrument(call).await)
-                } else {
-                    ToolOutput::error(format!("tool `{}` is not allowed for this agent", c.name))
-                };
-                if span.is_enabled() {
-                    span.record("is_error", out.is_error);
-                    span.record("output", content(out.content.as_str()));
-                }
+                let key = format!("{run_id}:{step}:{i}");
+                let out = call_traced(io, c, allowed, &ctx, key).await;
                 (out, io.clock().now_ms())
             }
         }))
@@ -2698,12 +2767,7 @@ impl AgentRun {
         }
         self.kept.0.extend(holds.into_iter().flatten());
         if let Err(e) = self.settle(io).await {
-            trace!(
-                Trace::Budget,
-                "budget.record",
-                ok = false,
-                error = content(e.to_string()),
-            );
+            ledger_failed("budget.record", &e);
         }
         if let Err(outcome) = self
             .record_tools(io, calls, &outputs, started_ms, &finished)
@@ -2770,7 +2834,7 @@ impl AgentRun {
                 continue;
             }
             let admitted = match amount {
-                0 if run_spent => Ok(Err("run")),
+                0 if run_spent => Ok(Err(budget::spent_run())),
                 0 => match budget::spent_layer(&periods, io.ledger()).await {
                     Ok(Some(layer)) => Ok(Err(layer)),
                     Ok(None) => {
@@ -2866,7 +2930,8 @@ impl AgentRun {
                     continue;
                 }
                 let Some(f) = io.evals().get(&call.name) else {
-                    return self.fail(format!("eval `{}` is not registered", call.name));
+                    let error = format!("eval `{}` is not registered", call.name);
+                    return self.fail("unknown_eval", error);
                 };
                 let mut span = trace_span!(Trace::Evals, "eval.run", name = call.name.as_str());
                 let passed = f(&output, &call.args);
@@ -2887,7 +2952,7 @@ impl AgentRun {
             self.state = RunState::Repair { errors };
             return StepOutcome::Continue;
         }
-        self.fail(errors.join("; "))
+        self.fail("eval_failed", errors.join("; "))
     }
 
     async fn judge(
@@ -2924,14 +2989,16 @@ impl AgentRun {
             Ok(h) => h,
             Err(e) => {
                 span.fail("judge model unavailable");
+                span.record("reason", "no_model");
                 span.record("error", content(e.to_string()));
-                return Err(self.fail(format!("judge: {e}")));
+                return Err(self.fail("no_model", format!("judge: {e}")));
             }
         };
         let req = judge_request(criteria, output);
         let resume = RunState::Check {
             answer: answer.to_string(),
         };
+        self.why = Why::default();
         let reply = match span
             .instrument(self.call(io, &handle, &req, false, used, resume))
             .await
@@ -2939,6 +3006,7 @@ impl AgentRun {
             Ok(reply) => reply,
             Err(outcome) => {
                 span.fail("judge call did not complete");
+                span.record("reason", self.incomplete_code(&outcome));
                 return Err(outcome);
             }
         };

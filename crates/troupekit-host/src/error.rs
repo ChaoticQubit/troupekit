@@ -17,3 +17,17 @@ pub enum HostError {
     #[error("run {0} is being stepped by a worker; try again after its step")]
     Busy(RunId),
 }
+
+impl HostError {
+    /// Returns the fixed code of this error for trace records, which holds
+    /// none of its text.
+    #[doc(hidden)]
+    pub fn code(&self) -> &'static str {
+        match self {
+            HostError::Graph(e) => e.code(),
+            HostError::Store(e) => e.code(),
+            HostError::NoCheckpoint(_) => "no_checkpoint",
+            HostError::Busy(_) => "busy",
+        }
+    }
+}
