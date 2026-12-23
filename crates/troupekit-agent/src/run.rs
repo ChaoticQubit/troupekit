@@ -5,7 +5,9 @@ use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
-use crate::persona::{CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, open_trace};
+use crate::persona::{
+    CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, open_trace, valid_model, valid_name,
+};
 use crate::record::{self, Shrink};
 use crate::schema::{parse_json, validate};
 use serde::{Deserialize, Serialize};
@@ -27,7 +29,7 @@ use troupekit_core::store::{
 use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason,
 };
-use troupekit_tools::{OwedEntry, StopFlag, ToolContext, ToolError, ToolOutput};
+use troupekit_tools::{OwedEntry, StopFlag, ToolContext, ToolError, ToolOutput, valid_tool_name};
 use troupekit_trace::{Ctx, Instrumented, Level, Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized run.
@@ -271,6 +273,36 @@ fn stop_value(stop: &StopReason) -> troupekit_trace::Value {
         | StopReason::MaxTokens
         | StopReason::Refusal
         | StopReason::PauseTurn => text.into(),
+    }
+}
+
+/// The `persona` of a record: in clear when the name passes [`valid_name`],
+/// else as content, since a restored checkpoint can hold any text.
+fn persona_value(name: &str) -> troupekit_trace::Value {
+    if valid_name(name) {
+        name.into()
+    } else {
+        content(name)
+    }
+}
+
+/// A tool name in a record: in clear when it passes [`valid_tool_name`],
+/// else as content.
+fn tool_value(name: &str) -> troupekit_trace::Value {
+    if valid_tool_name(name) {
+        name.into()
+    } else {
+        content(name)
+    }
+}
+
+/// A judge's model selector in a record: in clear when it passes
+/// [`valid_model`], the rule a persona is parsed under, else as content.
+fn selector_value(selector: &str) -> troupekit_trace::Value {
+    if valid_model(selector) {
+        selector.into()
+    } else {
+        content(selector)
     }
 }
 
@@ -649,7 +681,8 @@ fn ledger_failed(name: &'static str, e: &CoreError) {
 
 /// Makes one tool call of a step under its `tool.call` span, which ends
 /// failed with a fixed reason when the call was refused or did not succeed.
-/// A tool the persona does not list is not called, and its name is content.
+/// A tool the persona does not list is not called, and its name is content;
+/// a listed one is named as [`tool_value`] allows.
 async fn call_traced(
     io: &dyn AgentIo,
     pending: &PendingCall,
@@ -658,7 +691,7 @@ async fn call_traced(
     key: String,
 ) -> ToolOutput {
     let name = if allowed {
-        troupekit_trace::Value::from(pending.name.as_str())
+        tool_value(&pending.name)
     } else {
         content(pending.name.as_str())
     };
@@ -788,7 +821,7 @@ impl AgentRun {
                 Trace::Agents,
                 "cache.shared_across_users",
                 level = "warn",
-                persona = persona.name.as_str(),
+                persona = persona_value(&persona.name),
                 warning = warning
             );
         }
@@ -826,7 +859,7 @@ impl AgentRun {
                 Some(why) => trace!(
                     Trace::Agents,
                     "cache.local_inactive",
-                    persona = persona.name.as_str(),
+                    persona = persona_value(&persona.name),
                     missing = why
                 ),
                 None if io.response_cache().is_none() => {
@@ -1726,7 +1759,8 @@ impl AgentRun {
     /// Returns the scope a step runs under when it is not the current one.
     /// With no scope current the run's log is entered first.
     fn step_scope(&mut self) -> Option<Ctx> {
-        match self.log.tracer(&self.spec.persona) {
+        let name = Some(self.spec.persona.as_str()).filter(|n| valid_name(n));
+        match self.log.tracer(name.unwrap_or_default()) {
             Some(log) => log.enter(|| self.spec_scope().or_else(troupekit_trace::current)),
             None => self.spec_scope(),
         }
@@ -1793,7 +1827,7 @@ impl AgentRun {
             "agent.step",
             run = self.run_id.to_string(),
             state = name,
-            persona = self.spec.persona.as_str(),
+            persona = persona_value(&self.spec.persona),
         );
         self.emit(
             io,
@@ -3008,7 +3042,7 @@ impl AgentRun {
             Trace::Evals,
             "eval.judge",
             name = "judge",
-            selector = selector.as_str(),
+            selector = selector_value(&selector),
         );
         let handle = match io.model(&selector).await {
             Ok(h) => h,

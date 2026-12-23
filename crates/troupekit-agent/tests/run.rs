@@ -3859,7 +3859,7 @@ async fn the_log_withholds_the_providers_stop_and_call_id() {
     let Some(dir) = child_dir() else {
         let dir = tempfile::tempdir().unwrap();
         let name = "run::the_log_withholds_the_providers_stop_and_call_id";
-        let log = log_at(name, dir.path(), "info");
+        let log = log_at(name, dir.path(), "debug");
         assert!(!log.contains("PLANTED"), "{log}");
         let trace = logged(&log, "coach").remove(0);
         let stops: Vec<&Value> = starts(&trace, "model.call")
@@ -3882,6 +3882,19 @@ async fn the_log_withholds_the_providers_stop_and_call_id() {
         step_to_end(&mut run, &s.io).await,
         StepOutcome::Done(json!("done"))
     );
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_the_providers_stop_and_call_id() {
+    let mut asked = calls(&[("PLANTED-ID", "echo")]).unwrap();
+    asked.stop = StopReason::Other("PLANTED-STOP".into());
+    let s = setup(vec![Ok(asked), text("done")], PRICE);
+    let mut run = echo_run(&s.io).await;
+    let (tracer, sink) = traced(true);
+    tracer.in_scope(step_to_end(&mut run, &s.io)).await;
+    let lines = sink.lines().join("\n");
+    assert!(lines.contains("PLANTED-STOP"), "{lines}");
+    assert!(lines.contains("PLANTED-ID"), "{lines}");
 }
 
 #[tokio::test]
@@ -4105,5 +4118,98 @@ fn usage_cost(cost_usd_micros: u64) -> Usage {
     Usage {
         cost_usd_micros,
         ..Usage::default()
+    }
+}
+
+const ODD_PERSONA: &str = "PLANTED coach";
+
+/// A run of persona `coach` restored from a checkpoint saved under `name`.
+async fn restored_as(io: &dyn AgentIo, name: &str) -> AgentRun {
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["persona"] = json!(name);
+    AgentRun::from_checkpoint(&cp).unwrap()
+}
+
+#[tokio::test]
+async fn the_log_names_a_restored_persona_only_when_its_name_is_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_a_restored_persona_only_when_its_name_is_valid";
+        let log = log_at(name, dir.path(), "debug");
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(log.contains("\"persona\":\"coach\""), "{log}");
+        assert_eq!(logged(&log, "coach").len(), 1, "{log}");
+        assert_eq!(logged(&log, "").len(), 1, "{log}");
+        return;
+    };
+    let s = setup(vec![text("done"), text("done")], PRICE);
+    for name in ["coach", ODD_PERSONA] {
+        let mut run = restored_as(&s.io, name).await;
+        assert_eq!(
+            step_to_end(&mut run, &s.io).await,
+            StepOutcome::Done(json!("done"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_a_restored_persona_name() {
+    let s = setup(vec![text("done")], PRICE);
+    let mut run = restored_as(&s.io, ODD_PERSONA).await;
+    let (tracer, sink) = traced(true);
+    tracer.in_scope(step_to_end(&mut run, &s.io)).await;
+    let lines = sink.lines().join("\n");
+    assert!(lines.contains(ODD_PERSONA), "{lines}");
+}
+
+const ODD_TOOL: &str = "PLANTED tool";
+const ODD_JUDGE: &str = "PLANTED judge";
+
+/// Steps a run of persona `coach` that asks for listed tools, an odd and a
+/// gone one among them, then one judged by `selector`, both restored from a
+/// hand-made checkpoint.
+async fn run_planted_tool_and_selector(tool: &str, selector: &str) {
+    let verdict = text(r#"{"score": 9, "reason": "ok"}"#);
+    let asked = calls(&[("c1", "echo"), ("c2", tool), ("c3", "PLANTED asked")]);
+    let s = setup(vec![asked, text("a short plan"), verdict], PRICE);
+    let p = persona("tools = ['echo']\nevals = [\"judge('Plan is short', 7, 'fake/m')\"]");
+    let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["tools"] = json!(["echo", tool]);
+    cp.state["spec"]["evals"][0]["args"][2] = json!(selector);
+    let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+    step_to_end(&mut run, &s.io).await;
+}
+
+#[tokio::test]
+async fn the_log_names_tools_and_judge_selectors_only_when_they_are_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_tools_and_judge_selectors_only_when_they_are_valid";
+        let log = log_at(name, dir.path(), "debug");
+        assert!(!log.contains("PLANTED"), "{log}");
+        for clear in [
+            "\"name\":\"echo\"",
+            "\"name\":\"gone\"",
+            "\"selector\":\"fake/m\"",
+        ] {
+            assert!(log.contains(clear), "{clear}: {log}");
+        }
+        return;
+    };
+    run_planted_tool_and_selector("gone", "fake/m").await;
+    run_planted_tool_and_selector(ODD_TOOL, ODD_JUDGE).await;
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_odd_tool_names_and_judge_selectors() {
+    let (tracer, sink) = traced(true);
+    tracer
+        .in_scope(run_planted_tool_and_selector(ODD_TOOL, ODD_JUDGE))
+        .await;
+    let lines = sink.lines().join("\n");
+    for planted in [ODD_TOOL, ODD_JUDGE, "PLANTED asked"] {
+        assert!(lines.contains(planted), "{planted}: {lines}");
     }
 }
