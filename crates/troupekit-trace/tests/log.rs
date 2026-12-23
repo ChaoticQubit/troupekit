@@ -137,6 +137,16 @@ fn race() {
     }
 }
 
+const SHORT_TRACES: usize = 300;
+
+/// Short traces one after another, and the process ends right after the last.
+fn short_traces() {
+    for _ in 0..SHORT_TRACES {
+        flood(&logger("short", LogLevel::Info), 1);
+    }
+    std::process::exit(0);
+}
+
 const CROWD: usize = 8;
 const CROWD_EACH: usize = 5000;
 
@@ -1127,6 +1137,7 @@ fn child() {
         "switched" => switched(),
         "lost" => lost_to_the_log(),
         "race" => race(),
+        "short-traces" => short_traces(),
         "crowd" => crowd(),
         #[cfg(unix)]
         "forked-queued" => forked_queued(),
@@ -1637,6 +1648,19 @@ fn threads_that_start_a_trace_together_log_its_header_first() {
         assert_eq!(header, !seen, "{line}");
     }
     assert_eq!(headed.len(), RACED);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn short_traces_in_a_row_are_all_on_disk_when_the_process_ends() {
+    let dir = scratch_dir("log-short-traces");
+    run("short-traces", &dir);
+    let text = log_text(&dir);
+    assert_eq!(text.matches("\"t\":\"footer\"").count(), SHORT_TRACES);
+    assert_eq!(
+        text.matches("\"name\":\"tool.result\"").count(),
+        SHORT_TRACES
+    );
     fs::remove_dir_all(dir).unwrap();
 }
 

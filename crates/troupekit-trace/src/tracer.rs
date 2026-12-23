@@ -283,8 +283,12 @@ impl TracerBuilder {
     /// Info and debug records do not wait, so a process that is killed, aborts
     /// or exits without returning from `main` can lose the last of them. A
     /// program that ends normally loses none if its tracers are dropped first
-    /// and the disk takes them within a second. A record that finds 8 MiB
-    /// waiting is dropped and counted in the trace's footer.
+    /// and the disk does not stall: the drop of a tracer that leaves no other
+    /// trace of the log open waits until all is written, for at most 1 s.
+    /// After such a wait runs out, no drop waits for 10 s. A record that finds
+    /// 8 MiB waiting is dropped and counted in the trace's footer. When no
+    /// thread can be started, each caller writes its own record and waits as
+    /// long as the disk takes.
     ///
     /// A file holds at most 16 MiB. The oldest of the log's own
     /// files are deleted to keep them near 128 MiB and near 200 files; a

@@ -1,5 +1,6 @@
 //! The queue of one process log: callers put lines in, and one thread writes
-//! them, so no caller waits on the disk longer than a fixed budget.
+//! them, so no caller waits on the disk longer than a fixed budget, unless no
+//! thread can be started.
 
 use super::stderr::say_once;
 use super::waits::Waits;
@@ -8,11 +9,17 @@ use std::cell::LazyCell;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// The most bytes of lines that wait for the writer. A line that alone holds
 /// more is taken by an empty queue.
 const QUEUED_BYTES_MAX: usize = 8 * 1024 * 1024;
+
+/// The longest a last footer waits to be written.
+const LAST_WAIT: Duration = Duration::from_secs(1);
+
+/// How long no footer waits after the wait of one ran out.
+const STALLED_REST: Duration = Duration::from_secs(10);
 
 /// What the writer's thread runs.
 type Body = Box<dyn FnOnce() + Send>;
@@ -45,8 +52,8 @@ struct State {
     dead: bool,
     /// What warnings, errors and records that find the queue full have waited.
     urgent: Waits<50, 1000>,
-    /// What last footers have waited.
-    last: Waits<1000, 10_000>,
+    /// When the wait of a last footer last ran out.
+    stalled: Option<Instant>,
 }
 
 /// How long a caller stays for its line to be written.
@@ -143,7 +150,8 @@ impl Queue {
 
     /// Queues the closing `line` of a trace that has its header here, whatever
     /// the queue already holds. When no other such trace is open, waits until
-    /// it is written, for at most 1 s in any 10 s.
+    /// it is written, for at most 1 s. After a wait that ran out, no footer
+    /// waits for 10 s.
     pub(super) fn close<Out>(&'static self, line: &str, out: Out)
     where
         Out: Fn(&str) -> Option<String> + Copy + Send + 'static,
@@ -164,8 +172,9 @@ impl Queue {
     }
 
     /// Hands the lines just queued to the writer, and starts it first when it
-    /// does not run. Without a thread they are written here, under the lock,
-    /// which keeps their order.
+    /// does not run. Without a thread the caller writes them itself under the
+    /// queue's lock, which keeps their order: it, and every caller behind it,
+    /// then waits as long as the disk takes, with no budget.
     fn send<Out>(&'static self, mut state: MutexGuard<'_, State>, patience: Patience, out: Out)
     where
         Out: Fn(&str) -> Option<String> + Copy + Send + 'static,
@@ -188,7 +197,7 @@ impl Queue {
         match patience {
             Patience::None => {}
             Patience::Alarm => drop(self.wait(state, |s| &mut s.urgent, written)),
-            Patience::Last => drop(self.wait(state, |s| &mut s.last, written)),
+            Patience::Last => self.wait_last(state, written),
         }
     }
 
@@ -212,6 +221,22 @@ impl Queue {
             .unwrap_or_else(PoisonError::into_inner);
         waits(&mut state).give_back(Instant::now(), started.elapsed());
         state
+    }
+
+    /// Waits for `done` as a last footer does. Any number of callers may wait
+    /// at once, and only a wait that runs out stops later ones.
+    fn wait_last(&self, state: MutexGuard<'_, State>, done: impl Fn(&State) -> bool) {
+        let rested = |at: Instant| at.elapsed() >= STALLED_REST;
+        if done(&state) || !state.stalled.is_none_or(rested) {
+            return;
+        }
+        let (mut state, timeout) = self
+            .moved
+            .wait_timeout_while(state, LAST_WAIT, |state| !done(state))
+            .unwrap_or_else(PoisonError::into_inner);
+        if timeout.timed_out() {
+            state.stalled = Some(Instant::now());
+        }
     }
 
     /// Writes all that is queued, again and again, until `out` says the log
@@ -247,6 +272,10 @@ fn push_line(lines: &mut String, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
     use std::sync::Arc;
     use std::sync::atomic::AtomicUsize;
     use std::sync::mpsc;
@@ -421,6 +450,87 @@ mod tests {
         assert!(last >= Duration::from_millis(900), "{last:?}");
         assert!(last < Duration::from_secs(5), "{last:?}");
         assert!(next < Duration::from_millis(500), "{next:?}");
+    }
+
+    #[test]
+    fn three_footers_on_a_stalled_output_wait_one_second_together() {
+        let (own, gate) = (queue(), Gate::shut());
+        let (three, rested) = ends(move || {
+            let trace = || {
+                let headed = AtomicU32::new(0);
+                put(own, gate, &headed, "line", false);
+                close(own, gate, "end");
+            };
+            let three = timed(|| (0..3).for_each(|_| trace()));
+            let rested = Instant::now().checked_sub(Duration::from_secs(11));
+            locked(&own.state).stalled = rested;
+            (three, timed(trace))
+        });
+        assert!(three >= Duration::from_millis(900), "{three:?}");
+        assert!(three < Duration::from_millis(2000), "{three:?}");
+        assert!(rested >= Duration::from_millis(900), "{rested:?}");
+    }
+
+    #[test]
+    fn a_last_footer_waits_while_another_one_still_waits() {
+        let (own, gate) = (queue(), Gate::shut());
+        let second = ends(move || {
+            put(own, gate, headed(), "a", false);
+            let first = thread::spawn(move || close(own, gate, "end a"));
+            wait_until(|| locked(&own.state).taken == 2);
+            put(own, gate, headed(), "b", false);
+            let second = timed(|| close(own, gate, "end b"));
+            first.join().unwrap();
+            second
+        });
+        assert!(second >= Duration::from_millis(900), "{second:?}");
+    }
+
+    const SLOW_DISK: &str = "TROUPEKIT_TEST_QUEUE_SLOW_DISK";
+    const SHORT_TRACES: usize = 300;
+
+    /// Closes many traces one after another on an output that takes 5 ms for
+    /// each write, then ends the process.
+    fn close_short_traces(path: &'static Path) -> ! {
+        let own = queue();
+        let out = move |lines: &str| {
+            thread::sleep(Duration::from_millis(5));
+            let mut file = OpenOptions::new().append(true).create(true).open(path);
+            file.as_mut().unwrap().write_all(lines.as_bytes()).unwrap();
+            None
+        };
+        for _ in 0..SHORT_TRACES {
+            own.record(
+                (1, &AtomicU32::new(0)),
+                || "head".to_owned(),
+                "a",
+                false,
+                out,
+            );
+            own.close("end", out);
+        }
+        std::process::exit(0);
+    }
+
+    #[test]
+    fn short_traces_in_a_row_lose_nothing_on_a_slow_disk() {
+        if let Some(path) = std::env::var_os(SLOW_DISK) {
+            close_short_traces(Box::leak(Box::new(PathBuf::from(path))));
+        }
+        let name = "short_traces_in_a_row_lose_nothing_on_a_slow_disk";
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let file = format!("troupekit-queue-slow-{}", std::process::id());
+        let path = std::env::temp_dir().join(file);
+        let _ = std::fs::remove_file(&path);
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("{module}::{name}")])
+            .env(SLOW_DISK, &path)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "head\na\nend\n".repeat(SHORT_TRACES));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

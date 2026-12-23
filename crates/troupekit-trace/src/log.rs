@@ -732,6 +732,50 @@ mod tests {
         prune_owned(dir, bytes_keep, files_keep, None);
     }
 
+    #[test]
+    fn a_footer_counts_the_records_a_full_queue_dropped() {
+        const CHILD: &str = "TROUPEKIT_TEST_LOG_FULL_QUEUE";
+        const RECORDS: usize = 200_000;
+        if std::env::var_os(CHILD).is_none() {
+            let dir = scratch("full-queue");
+            let name = "a_footer_counts_the_records_a_full_queue_dropped";
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{module}::{name}")])
+                .env(CHILD, "1")
+                .env("TROUPEKIT_LOG_DIR", &dir)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let slot = slot(&FIRST, process_id(), || {
+            unclaimed_folder(env_dir(), std::env::consts::OS)
+        });
+        let stalled = locked(&slot.files);
+        let tracer = crate::Tracer::builder()
+            .name("full")
+            .log(LogLevel::Info)
+            .build()
+            .unwrap();
+        tracer.enter(|| {
+            for n in 0..RECORDS {
+                crate::trace!(crate::Trace::Tools, "tool.result", n = n);
+            }
+        });
+        drop(stalled);
+        drop(tracer);
+        let dir = slot.folder.dir.clone().unwrap();
+        let read = |name: &String| std::fs::read_to_string(dir.join(name)).unwrap();
+        let text: String = names(&dir).iter().map(read).collect();
+        let written = text.matches("\"name\":\"tool.result\"").count();
+        assert!(written < RECORDS, "nothing was dropped");
+        let dropped = format!("\"dropped\":{},", RECORDS - written);
+        let footer = text.lines().find(|l| l.contains("\"t\":\"footer\""));
+        assert!(footer.unwrap().contains(&dropped), "{footer:?} {dropped}");
+    }
+
     fn old(n: u32) -> String {
         file_name(UNIX_EPOCH + Duration::from_secs(u64::from(n)), 1, 0)
     }

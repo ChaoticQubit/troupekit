@@ -9,9 +9,11 @@
 //!
 //! The process log is written by a thread of its own. A warning or an error is
 //! on disk when the call returns, unless the disk is slow; a process that is
-//! killed or aborts can lose the last info and debug records; a program that
-//! ends normally loses none if its tracers are dropped first and the disk takes
-//! them within a second. [`TracerBuilder::log`] says the rest.
+//! killed or aborts can lose the last info and debug records. A program that
+//! ends normally loses none if its tracers are dropped first and the disk does
+//! not stall: the drop of the last open tracer that logs waits up to 1 s for
+//! the file, and after such a wait runs out, none waits for 10 s.
+//! [`TracerBuilder::log`] says the rest.
 //!
 //! Most applications reach this crate as `troupekit::trace` through the
 //! `troupekit` facade; depend on it directly to instrument a crate without
