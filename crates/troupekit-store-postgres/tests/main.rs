@@ -1413,6 +1413,7 @@ async fn claim_due_refuses_a_lease_past_the_clock() {
     assert_eq!(store.job(run).await.unwrap(), before);
     let next = store.claim_due(1, 500).await.unwrap().remove(0);
     assert_eq!(next.token, held.token + 1);
+    assert_eq!(next.attempts, held.attempts + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1432,6 +1433,7 @@ async fn claim_refuses_a_lease_past_the_clock() {
     assert_eq!(store.job(unknown).await.unwrap(), None);
     let (next, _) = store.claim(run, 500).await.unwrap().unwrap();
     assert_eq!(next.token, held.token + 1);
+    assert_eq!(next.attempts, held.attempts);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1450,4 +1452,5 @@ async fn renew_refuses_a_lease_past_the_clock() {
     clock.advance(500);
     let next = store.claim_due(1, 500).await.unwrap().remove(0);
     assert_eq!(next.token, held.token + 1);
+    assert_eq!(next.attempts, held.attempts + 1);
 }
