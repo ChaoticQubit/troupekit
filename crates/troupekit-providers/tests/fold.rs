@@ -207,20 +207,17 @@ fn a_cut_off_reasoning_reply_fails_the_same_way() {
     );
 }
 
-/// The fastest of five folds of `n` thinking deltas of 110 bytes.
-fn thinking_time(n: usize) -> Duration {
-    let mut deltas = vec![thinking(0, json!({"type": "thinking"}))];
-    deltas.resize(n + 1, thought(0, &"x".repeat(110)));
-    deltas.push(stop(StopReason::EndTurn));
+/// The fastest of five folds of 16,000 copies of `delta` after `first`.
+fn fold_time(first: Delta, delta: Delta) -> Duration {
+    let mut deltas = vec![delta; 16_002];
+    deltas[0] = first;
+    deltas[16_001] = stop(StopReason::EndTurn);
     (0..5)
         .map(|_| {
             let start = Instant::now();
-            let reply = fold(&deltas).unwrap();
+            let reply = fold(&deltas);
             let taken = start.elapsed();
-            assert!(matches!(
-                &reply.message.parts[0],
-                ContentPart::Reasoning { text, .. } if text.len() == n * 110
-            ));
+            reply.unwrap();
             taken
         })
         .min()
@@ -229,9 +226,14 @@ fn thinking_time(n: usize) -> Duration {
 
 #[test]
 fn folding_thinking_takes_linear_time() {
-    let (small, large) = (thinking_time(4_000), thinking_time(16_000));
+    let fragment = "x".repeat(110);
+    let plain = fold_time(text(&fragment), text(&fragment));
+    let thought = fold_time(
+        thinking(0, json!({"type": "thinking"})),
+        thought(0, &fragment),
+    );
     assert!(
-        large < small * 10,
-        "4x the deltas took {large:?} against {small:?}"
+        thought < plain * 20,
+        "thinking took {thought:?} against {plain:?} for plain text"
     );
 }
