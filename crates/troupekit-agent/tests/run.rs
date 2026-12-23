@@ -3859,7 +3859,7 @@ async fn the_log_withholds_the_providers_stop_and_call_id() {
     let Some(dir) = child_dir() else {
         let dir = tempfile::tempdir().unwrap();
         let name = "run::the_log_withholds_the_providers_stop_and_call_id";
-        let log = log_at(name, dir.path(), "info");
+        let log = log_at(name, dir.path(), "debug");
         assert!(!log.contains("PLANTED"), "{log}");
         let trace = logged(&log, "coach").remove(0);
         let stops: Vec<&Value> = starts(&trace, "model.call")
@@ -3882,6 +3882,19 @@ async fn the_log_withholds_the_providers_stop_and_call_id() {
         step_to_end(&mut run, &s.io).await,
         StepOutcome::Done(json!("done"))
     );
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_the_providers_stop_and_call_id() {
+    let mut asked = calls(&[("PLANTED-ID", "echo")]).unwrap();
+    asked.stop = StopReason::Other("PLANTED-STOP".into());
+    let s = setup(vec![Ok(asked), text("done")], PRICE);
+    let mut run = echo_run(&s.io).await;
+    let (tracer, sink) = traced(true);
+    tracer.in_scope(step_to_end(&mut run, &s.io)).await;
+    let lines = sink.lines().join("\n");
+    assert!(lines.contains("PLANTED-STOP"), "{lines}");
+    assert!(lines.contains("PLANTED-ID"), "{lines}");
 }
 
 #[tokio::test]
