@@ -124,6 +124,48 @@ impl From<TeamMode> for neutral::FfiTeamMode {
     }
 }
 
+/// How much the process-wide log keeps, mirrored from the neutral
+/// `LogLevel`. Each level keeps what the levels before it keep: `Off`
+/// nothing, `Error` failures, `Warn` also warnings, `Info` everything but
+/// debugging detail, `Debug` everything. Input only.
+#[pyclass(frozen, eq, eq_int, from_py_object, module = "troupekit")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl From<LogLevel> for neutral::LogLevel {
+    fn from(value: LogLevel) -> Self {
+        match value {
+            LogLevel::Off => neutral::LogLevel::Off,
+            LogLevel::Error => neutral::LogLevel::Error,
+            LogLevel::Warn => neutral::LogLevel::Warn,
+            LogLevel::Info => neutral::LogLevel::Info,
+            LogLevel::Debug => neutral::LogLevel::Debug,
+        }
+    }
+}
+
+/// Reads a `LogLevel` argument of `log_level`. Raises `TroupekitError` with
+/// `ErrorCode.InvalidArgument` for any other value.
+pub(crate) fn log_level_of(value: &Bound<'_, PyAny>) -> PyResult<neutral::LogLevel> {
+    match value.extract::<LogLevel>() {
+        Ok(level) => Ok(level.into()),
+        Err(_) => Err(crate::error::raise(
+            value.py(),
+            neutral::FfiError {
+                code: neutral::ErrorCode::InvalidArgument,
+                message: "log_level takes a troupekit.LogLevel".to_owned(),
+                run_id: None,
+            },
+        )),
+    }
+}
+
 /// How a join combines its branches' writes, mirrored from `FfiReducer`.
 /// Input only.
 #[pyclass(frozen, eq, eq_int, from_py_object, module = "troupekit")]
