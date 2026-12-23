@@ -5,7 +5,7 @@ use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 use troupekit::prelude::{LogLevel, Trace};
-use troupekit::{Agent, Graph, TeamMode, Tool, tool};
+use troupekit::{Agent, Graph, KitError, TeamMode, Tool, tool};
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_graph::testing::{FnModel, text_reply};
@@ -380,15 +380,6 @@ async fn run_case(case: &str) {
             let (_, count) = BRINGS.iter().find(|(kind, _)| *kind == ops).unwrap();
             brings(ops, *count).await;
         }
-        "node-settings" => {
-            let child = Graph::new("child").logging(true).agent("b", echo("b"));
-            Graph::new("g")
-                .agent("a", echo("a").log_level(LogLevel::Debug))
-                .subgraph("s", child)
-                .run("hi")
-                .await
-                .unwrap();
-        }
         "secret-name" => {
             echo(KEY)
                 .api_key_env(KEY_VAR)
@@ -631,10 +622,32 @@ fn the_log_scrubs_a_key_in_a_field_it_keeps() {
     assert!(!log.contains(KEY), "key leaked into the log");
 }
 
-#[test]
-fn a_graph_does_not_read_the_log_setting_of_a_node_or_subgraph() {
-    let ran = child_log("node-settings", None);
-    assert!(ran.log_files().is_empty(), "{}", ran.log());
+#[tokio::test]
+async fn a_log_setting_on_a_node_subgraph_or_team_member_is_refused() {
+    let node = |ops: &str| Graph::new("g").agent("a", set_agent(echo("a"), ops));
+    let sub = |ops: &str| {
+        let child = set_graph(Graph::new("child"), ops).agent("b", echo("b"));
+        Graph::new("g").subgraph("s", child)
+    };
+    for ops in ["on", "off", "debug", "off,error"] {
+        for (graph, names) in [
+            (node(ops), "agent node `a` sets its own logging"),
+            (sub(ops), "subgraph `s`: sets its own logging"),
+        ] {
+            let Err(error) = graph.build().await else {
+                panic!("{ops}: {names}");
+            };
+            assert!(matches!(error, KitError::Config { .. }), "{ops}: {error}");
+            assert!(error.to_string().contains(names), "{ops}: {error}");
+        }
+        let lead = echo("lead").manages([set_agent(echo("w"), ops)]);
+        let Err(error) = lead.build().await else {
+            panic!("{ops}: the member was not refused");
+        };
+        assert!(matches!(error, KitError::Config { .. }), "{ops}: {error}");
+        let names = "member `w` sets its own logging; set it on the leader";
+        assert!(error.to_string().contains(names), "{ops}: {error}");
+    }
 }
 
 #[test]

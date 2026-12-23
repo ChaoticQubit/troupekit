@@ -68,6 +68,10 @@ impl TraceConfig {
         self.log = Some(if on { LogLevel::Info } else { LogLevel::Off });
     }
 
+    pub(crate) fn sets_log(&self) -> bool {
+        self.log.is_some()
+    }
+
     pub(crate) fn follow_log(&mut self, leader: &TraceConfig) {
         self.log = leader.log.or(self.log);
     }
@@ -250,9 +254,8 @@ impl Agent {
     /// Turns the process-wide log on at [`LogLevel::Info`], or off.
     /// The same as [`log_level`](Self::log_level); the last call wins.
     ///
-    /// A graph does not read this setting of a node's agent and reports
-    /// nothing, unlike [`tracing`](Self::tracing), which it refuses there:
-    /// set it on the graph.
+    /// [`Graph::build`](crate::Graph::build) refuses a node agent with this
+    /// set, on or off: set it on the graph. A team refuses it on a member.
     ///
     /// # Examples
     ///
@@ -288,8 +291,10 @@ impl Agent {
     /// follow their leader: its setting also holds while they are built, and
     /// a member's own setting has no effect on its runs.
     ///
-    /// A graph does not read the log setting of a node's agent; set it on
-    /// the graph.
+    /// [`Graph::build`](crate::Graph::build) refuses a node agent with a log
+    /// setting: set it on the graph. A team refuses one on a
+    /// [member](Self::members) or [handoff](Self::handoffs): set it on the
+    /// leader.
     ///
     /// # Examples
     ///
@@ -366,8 +371,7 @@ impl Graph {
     /// Turns the process-wide log on at [`LogLevel::Info`], or off.
     /// The same as [`log_level`](Self::log_level); the last call wins.
     ///
-    /// The outer graph does not read this setting of a subgraph and reports
-    /// nothing, unlike [`tracing`](Self::tracing), which it refuses there:
+    /// `build` refuses a node agent or a subgraph with this set, on or off:
     /// set it on the outer graph.
     ///
     /// # Examples
@@ -400,8 +404,8 @@ impl Graph {
     /// run fail: a log that cannot start is left off with one warning. It
     /// has no [`trace_path`](crate::BuiltGraph::trace_path).
     ///
-    /// The graph's setting covers its agent nodes and subgraphs; the log
-    /// setting of a node's own agent or of a subgraph is not read.
+    /// The graph's setting covers its agent nodes and subgraphs; `build`
+    /// refuses a log setting on a node's agent or on a subgraph.
     ///
     /// # Examples
     ///

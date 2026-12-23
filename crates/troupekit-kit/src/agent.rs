@@ -712,6 +712,8 @@ impl Agent {
             Some("ledger; set it on the graph")
         } else if self.trace.is_on() {
             Some("tracing; set it on the graph")
+        } else if self.trace.sets_log() {
+            Some("logging; set it on the graph")
         } else if self.has_context() {
             Some("memory or knowledge; graphs do not take them in 0.2")
         } else {

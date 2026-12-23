@@ -169,7 +169,8 @@ impl Agent {
     /// Makes this agent the leader of `members`, working in `mode`. The
     /// agent and its members build into one flow from the team pattern and
     /// run as a graph behind `run` and `run_with`. Members run under the
-    /// leader's limits, ledger and storage, so `build` refuses their own.
+    /// leader's limits, ledger, storage, tracing and log setting, so `build`
+    /// refuses their own.
     /// Later calls add members; one in another mode, or `manages` after a
     /// mode other than `Coordinate`, makes `build` fail.
     pub fn members(mut self, members: impl IntoIterator<Item = Agent>, mode: TeamMode) -> Self {
