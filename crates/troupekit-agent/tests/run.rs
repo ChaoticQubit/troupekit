@@ -4343,3 +4343,47 @@ async fn a_trace_file_names_a_restored_persona_by_the_records_rule() {
         assert_eq!(written.contains("PLANTED"), content, "{written}");
     }
 }
+
+/// A model the application made, under the id it chose.
+struct Named(Arc<FakeModel>, &'static str);
+
+#[async_trait]
+impl Model for Named {
+    fn id(&self) -> &str {
+        self.1
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Reply {
+        self.0.complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        self.0.stream(req, on_delta).await
+    }
+}
+
+#[tokio::test]
+async fn the_log_names_a_model_only_when_its_id_is_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_a_model_only_when_its_id_is_valid";
+        let log = log_at(name, dir.path(), "debug");
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(log.contains("\"model\":\"host/own\""), "{log}");
+        return;
+    };
+    for id in ["host/own", "PLANTED model"] {
+        let model = Arc::new(Named(FakeModel::new(vec![text("done")]), id));
+        let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+        io.clock = Arc::new(FixedClock::new(1_000));
+        let new = AgentRun::new(&persona(""), ask(), Limits::default(), &io).await;
+        assert_eq!(
+            step_to_end(&mut new.unwrap(), &io).await,
+            StepOutcome::Done(json!("done"))
+        );
+    }
+}

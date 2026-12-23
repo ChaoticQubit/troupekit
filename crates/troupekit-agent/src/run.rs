@@ -297,7 +297,7 @@ fn tool_value(name: &str) -> troupekit_trace::Value {
     }
 }
 
-/// A judge's model selector in a record: in clear when it passes
+/// A judge's model selector or a model's id in a record: in clear when it passes
 /// [`valid_model`], the rule a persona is parsed under, else as content.
 fn selector_value(selector: &str) -> troupekit_trace::Value {
     if valid_model(selector) {
@@ -2282,7 +2282,7 @@ impl AgentRun {
         let mut span = trace_span!(
             Trace::Models,
             "model.call",
-            model = handle.model.id(),
+            model = selector_value(handle.model.id()),
             stream = stream,
             messages = content(serde_json::to_string(&req.messages).expect("messages serialize")),
         );
