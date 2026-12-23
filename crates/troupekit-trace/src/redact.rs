@@ -404,8 +404,10 @@ fn is_web(scheme: &str) -> bool {
 
 /// Whether the host of `authority` may be a piece of userinfo: it is
 /// percent-encoded or full-width marked or has no readable port, or an `@`
-/// comes later, in a path that starts with `\\` or after a `:` or a bare
-/// name. A `relative` path has no host.
+/// comes later. In the path it counts after a port or a bare name, or when
+/// the path starts with `\\`. In the query or fragment it counts after a
+/// bare name or an empty port, or when the authority has a colon and no
+/// path. A `relative` path has no host.
 fn may_hold_userinfo(authority: &str, relative: bool, path: &str, dropped: &str) -> bool {
     let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
     if host.contains(['\u{ff20}', '\u{ff1a}']) {
