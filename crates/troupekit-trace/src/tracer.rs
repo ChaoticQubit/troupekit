@@ -204,8 +204,8 @@ impl Tracer {
     /// one's; a tracer
     /// entered without a sink can still withhold content with
     /// [`TracerBuilder::content`]. Where both have one, the outer sink stays,
-    /// the categories are added up and this tracer's content setting wins when
-    /// it has one.
+    /// the categories are added up and content is kept only when the outer
+    /// scope keeps it and this tracer does not refuse it.
     pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
         self.scope_ctx().enter(f)
     }
@@ -237,7 +237,8 @@ impl TracerBuilder {
     }
 
     /// Keeps (`true`) or withholds content values in the sink. Unset means
-    /// withheld, or the value of an outer scope that has a sink.
+    /// withheld, or the value of an outer scope that has a sink. Inside such a
+    /// scope `true` cannot turn content on; see [`Tracer::enter`].
     pub fn content(mut self, content: bool) -> TracerBuilder {
         self.content = Some(content);
         self
@@ -451,7 +452,8 @@ impl Ctx {
                 outer.content && (other.content || !other.content_set),
             ),
             (None, Some(_)) => (other.categories, other.content),
-            _ => (union, replaced),
+            (Some(_), Some(_)) => (union, outer.content && replaced),
+            (None, None) => (union, replaced),
         };
         let mut scrub = self.inner.scrub.clone();
         let mut known: HashSet<&str> = self.inner.scrub.iter().map(String::as_str).collect();

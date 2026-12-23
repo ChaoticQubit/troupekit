@@ -1,7 +1,7 @@
 use crate::support::{Collect, YieldOnce, lock, num, poll_once};
 use std::sync::{Arc, Barrier};
 use std::task::Poll;
-use troupekit_trace::{Trace, TraceSet, Tracer, current, enabled, trace, trace_span};
+use troupekit_trace::{Trace, TraceSet, Tracer, content, current, enabled, trace, trace_span};
 
 fn tracer(sink: &Arc<Collect>, categories: TraceSet) -> Tracer {
     Tracer::builder()
@@ -118,7 +118,7 @@ fn nested_scope_unions_categories() {
         inner.enter(|| {
             assert!(enabled(Trace::Tools));
             assert!(enabled(Trace::Laws));
-            assert!(current().unwrap().content());
+            assert!(!current().unwrap().content());
             trace!(Trace::Laws, "law.check", held = true);
         });
         let nested = current()
@@ -234,4 +234,35 @@ fn macros_accept_const_blocks_as_arguments() {
     drop(t);
     assert_eq!(sink.named("point.const")["cat"], "models");
     assert_eq!(sink.named("span.const")["cat"], "models");
+}
+
+/// Whether the outer of two sinks holds a prompt traced in a tracer built
+/// with `inner` content inside one built with `outer`.
+fn outer_sink_keeps_prompt(outer: Option<bool>, inner: Option<bool>) -> bool {
+    let build = |content: Option<bool>, sink: &Arc<Collect>| {
+        let mut builder = Tracer::builder().sink(sink.clone());
+        if let Some(content) = content {
+            builder = builder.content(content);
+        }
+        builder.build().unwrap()
+    };
+    let sink = Collect::new();
+    let around = build(outer, &sink);
+    let within = build(inner, &Collect::new());
+    around.enter(|| {
+        within.enter(|| trace!(Trace::Models, "model.note", ask = content("planted prompt")));
+    });
+    let lines = sink.lines().join("\n");
+    assert!(lines.contains("model.note"), "{lines}");
+    lines.contains("planted prompt")
+}
+
+#[test]
+fn two_sinks_keep_content_only_when_neither_tracer_refuses_it() {
+    let _guard = lock();
+    assert!(!outer_sink_keeps_prompt(Some(false), Some(true)));
+    assert!(!outer_sink_keeps_prompt(None, Some(true)));
+    assert!(!outer_sink_keeps_prompt(Some(true), Some(false)));
+    assert!(outer_sink_keeps_prompt(Some(true), Some(true)));
+    assert!(outer_sink_keeps_prompt(Some(true), None));
 }
