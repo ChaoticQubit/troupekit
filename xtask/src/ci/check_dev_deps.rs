@@ -75,11 +75,26 @@ fn path_deps<'a>(package: &'a Value, names: &[&str]) -> Vec<(&'a str, bool)> {
         .collect()
 }
 
+/// Whether `deps` hold a versionless path dev-dependency on an unpublished
+/// workspace crate, which cargo strips, so the packaged tests cannot build.
+fn strips_unpublished(meta: &Value, deps: &[Value]) -> bool {
+    let packages = meta["packages"].as_array().map_or(&[][..], Vec::as_slice);
+    deps.iter().any(|d| {
+        d["kind"] == "dev"
+            && !d["path"].is_null()
+            && d["req"] == "*"
+            && packages
+                .iter()
+                .any(|p| p["name"] == d["name"] && !p["publish"].is_null())
+    })
+}
+
 /// Path dependencies without a version, of any kind, from published
 /// packages on other published crates; cargo strips them from the published
 /// manifest. A versionless dependency on the package itself is accepted only
 /// when it sets neither features nor `default-features`, since cargo strips
-/// it and the packaged tests would lose them. Input: cargo metadata JSON.
+/// it and the packaged tests would lose them, unless `strips_unpublished`
+/// holds, so those tests cannot build anyway. Input: cargo metadata JSON.
 /// Output: "crate -> dep (kind)" rows.
 fn bare_path(meta: &Value) -> Vec<String> {
     let packages = published(meta);
@@ -97,7 +112,8 @@ fn bare_path(meta: &Value) -> Vec<String> {
                 || dep["uses_default_features"] == false;
             if !dep["path"].is_null()
                 && dep["req"] == "*"
-                && (!selfish || tuned)
+                && (!selfish
+                    || (tuned && !(dep["kind"] == "dev" && strips_unpublished(meta, deps))))
                 && names.contains(&target)
             {
                 let kind = dep["kind"].as_str().unwrap_or("normal");
@@ -228,6 +244,59 @@ mod tests {
             Ok(vec![]),
             "versioned self edge rejected"
         );
+    }
+
+    fn ws_self_edge(root: &Path, name: &str, a: &str, table: &str) -> std::path::PathBuf {
+        let dir = ws(
+            root,
+            name,
+            &format!("[features]\nextra = []\n{table}"),
+            r#"b = { path = ".", features = ["extra"] }"#,
+        );
+        std::fs::write(
+            dir.join("a/Cargo.toml"),
+            format!("[package]\nname = \"a\"\nversion = \"0.1.0\"\nedition = \"2024\"\n{a}\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_self_dev_dependency_beside_a_stripped_unpublished_one_passes() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = ws_self_edge(
+            work.path(),
+            "stripped",
+            "publish = false",
+            "[dev-dependencies.a]\npath = \"../a\"",
+        );
+        assert_eq!(check(&dir), Ok(vec![]));
+    }
+
+    #[test]
+    fn a_self_dev_dependency_beside_a_versioned_published_one_fails() {
+        let work = tempfile::tempdir().unwrap();
+        let dir = ws_self_edge(
+            work.path(),
+            "published",
+            "",
+            "[dev-dependencies.a]\npath = \"../a\"\nversion = \"0.1.0\"",
+        );
+        assert_eq!(check(&dir), Ok(vec!["b -> b (dev)".to_string()]));
+    }
+
+    #[test]
+    fn an_unpublished_normal_or_build_dependency_does_not_excuse_a_self_edge() {
+        let work = tempfile::tempdir().unwrap();
+        for table in ["dependencies", "build-dependencies"] {
+            let dir = ws_self_edge(
+                work.path(),
+                table,
+                "publish = false",
+                &format!("[{table}.a]\npath = \"../a\""),
+            );
+            assert_eq!(check(&dir), Ok(vec!["b -> b (dev)".to_string()]), "{table}");
+        }
     }
 
     #[test]
