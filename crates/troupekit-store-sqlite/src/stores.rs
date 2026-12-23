@@ -141,6 +141,7 @@ impl CheckpointStore for SqliteStore {
         let run = cp.run_id.to_string();
         let actual = cp.step;
         let mut span = trace_span!(
+            level: Level::Debug,
             Trace::Store,
             "checkpoint.save",
             store = "sqlite",
@@ -182,6 +183,7 @@ impl CheckpointStore for SqliteStore {
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
         let run = run_id.to_string();
         let mut span = trace_span!(
+            level: Level::Debug,
             Trace::Store,
             "checkpoint.latest",
             store = "sqlite",

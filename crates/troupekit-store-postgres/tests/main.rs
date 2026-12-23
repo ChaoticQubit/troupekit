@@ -1388,3 +1388,79 @@ async fn settle_hold_on_an_expired_hold_never_deadlocks_with_the_sweep() {
     drop(client);
     task.await.unwrap().unwrap();
 }
+
+const LOG_CHILD: &str = "TROUPEKIT_TEST_PG_LOG";
+
+/// Saves and loads a checkpoint, then makes one save fail, with the process
+/// log at the level of `TROUPEKIT_LOG`.
+async fn log_a_save_and_a_load(url: &str) {
+    use troupekit_trace::{LogLevel, Tracer};
+    let level = LogLevel::from_env().expect("TROUPEKIT_LOG names a level");
+    let store = fresh(url).await;
+    let run = RunId::new();
+    Tracer::builder()
+        .log(level)
+        .build()
+        .unwrap()
+        .in_scope(async {
+            store.save(cp(run, 0)).await.unwrap();
+            store.latest(run).await.unwrap().unwrap();
+            assert_eq!(conflict(store.save(cp(run, 3)).await), (1, 3));
+        })
+        .await;
+}
+
+/// Runs `name` in a child at `level`, which has a log of its own, and
+/// returns the records of that log.
+fn log_records_at(name: &str, level: &str) -> Vec<serde_json::Value> {
+    let dir = std::env::temp_dir().join(format!("troupekit-pg-log-{}", fresh_schema()));
+    std::fs::create_dir(&dir).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1"])
+        .env(LOG_CHILD, "1")
+        .env("TROUPEKIT_LOG", level)
+        .env("TROUPEKIT_LOG_DIR", &dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    let log: String = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    log.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_log_at_info_holds_only_a_failed_save() {
+    let name = "the_log_at_info_holds_only_a_failed_save";
+    let Some(url) = url(name) else {
+        return;
+    };
+    if std::env::var_os(LOG_CHILD).is_some() {
+        return log_a_save_and_a_load(&url).await;
+    }
+    let started = |records: &[serde_json::Value], name: &str| {
+        let starts = records
+            .iter()
+            .filter(|r| r["t"] == "start" && r["name"] == name);
+        starts.map(|r| r["span"].clone()).collect::<Vec<_>>()
+    };
+    let debug = log_records_at(name, "debug");
+    assert_eq!(started(&debug, "checkpoint.save").len(), 2, "{debug:?}");
+    assert_eq!(started(&debug, "checkpoint.latest").len(), 1, "{debug:?}");
+    let info = log_records_at(name, "info");
+    assert_eq!(started(&info, "checkpoint.latest").len(), 0, "{info:?}");
+    let saves = started(&info, "checkpoint.save");
+    assert_eq!(saves.len(), 1, "only the failed save: {info:?}");
+    let failed = info
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == saves[0])
+        .unwrap();
+    assert_eq!(failed["level"], "error", "{failed}");
+    assert_eq!(failed["err"], "checkpoint save failed", "{failed}");
+    assert_eq!(failed["fields"]["reason"], "conflict", "{failed}");
+}

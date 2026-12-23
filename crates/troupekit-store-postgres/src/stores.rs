@@ -8,7 +8,7 @@ use troupekit_core::message::Message;
 use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, MemoryLog,
 };
-use troupekit_trace::{Span, Trace, content, trace_span};
+use troupekit_trace::{Level, Span, Trace, content, trace_span};
 
 const STATE_DEPTH_MAX: usize = 127;
 
@@ -226,6 +226,7 @@ impl CheckpointStore for PgStore {
         }
         let run = cp.run_id.to_string();
         let mut span = trace_span!(
+            level: Level::Debug,
             Trace::Store,
             "checkpoint.save",
             store = "postgres",
@@ -243,6 +244,7 @@ impl CheckpointStore for PgStore {
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
         let run = run_id.to_string();
         let mut span = trace_span!(
+            level: Level::Debug,
             Trace::Store,
             "checkpoint.latest",
             store = "postgres",

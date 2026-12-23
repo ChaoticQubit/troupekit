@@ -1326,3 +1326,75 @@ async fn a_failed_vector_upsert_says_why_without_its_error_text() {
     let error = error.unwrap_err();
     assert_withheld(&sink, "vectors.upsert", "vector upsert failed", &error);
 }
+
+const LOG_CHILD: &str = "TROUPEKIT_TEST_SQLITE_LOG";
+
+/// Saves and loads a checkpoint, then makes one save fail, with the process
+/// log at the level of `TROUPEKIT_LOG`.
+async fn log_a_save_and_a_load() {
+    use troupekit_trace::{LogLevel, Tracer};
+    let level = LogLevel::from_env().expect("TROUPEKIT_LOG names a level");
+    let t = temp();
+    let s = t.open().await;
+    let run = RunId::new();
+    Tracer::builder()
+        .log(level)
+        .build()
+        .unwrap()
+        .in_scope(async {
+            s.save(cp(run, 0)).await.unwrap();
+            s.latest(run).await.unwrap().unwrap();
+            assert!(s.save(cp(run, 3)).await.is_err());
+        })
+        .await;
+}
+
+/// Runs `name` in a child at `level`, which has a log of its own, and
+/// returns the records of that log.
+fn log_records_at(name: &str, level: &str) -> Vec<serde_json::Value> {
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1"])
+        .env(LOG_CHILD, "1")
+        .env("TROUPEKIT_LOG", level)
+        .env("TROUPEKIT_LOG_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    let log: String = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    log.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_log_at_info_holds_only_a_failed_save() {
+    if std::env::var_os(LOG_CHILD).is_some() {
+        return log_a_save_and_a_load().await;
+    }
+    let name = "stores::the_log_at_info_holds_only_a_failed_save";
+    let started = |records: &[serde_json::Value], name: &str| {
+        let starts = records
+            .iter()
+            .filter(|r| r["t"] == "start" && r["name"] == name);
+        starts.map(|r| r["span"].clone()).collect::<Vec<_>>()
+    };
+    let debug = log_records_at(name, "debug");
+    assert_eq!(started(&debug, "checkpoint.save").len(), 2, "{debug:?}");
+    assert_eq!(started(&debug, "checkpoint.latest").len(), 1, "{debug:?}");
+    let info = log_records_at(name, "info");
+    assert_eq!(started(&info, "checkpoint.latest").len(), 0, "{info:?}");
+    let saves = started(&info, "checkpoint.save");
+    assert_eq!(saves.len(), 1, "only the failed save: {info:?}");
+    let failed = info
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == saves[0])
+        .unwrap();
+    assert_eq!(failed["level"], "error", "{failed}");
+    assert_eq!(failed["err"], "checkpoint save failed", "{failed}");
+    assert_eq!(failed["fields"]["reason"], "conflict", "{failed}");
+}
