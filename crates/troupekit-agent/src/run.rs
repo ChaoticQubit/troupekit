@@ -1119,6 +1119,7 @@ impl AgentRun {
     /// no model failure asked for is the ledger's.
     fn incomplete_code(&self, outcome: &StepOutcome) -> &'static str {
         match outcome {
+            StepOutcome::Paused(PauseReason::Budget { limit }) => budget::refusal_codes(limit).0,
             StepOutcome::Paused(_) => "over_budget",
             StepOutcome::Retry { .. } => self.why.0.unwrap_or("store"),
             StepOutcome::Continue | StepOutcome::Done(_) | StepOutcome::Failed(_) => {
@@ -2467,7 +2468,8 @@ impl AgentRun {
         let reservation = match admitted {
             Ok(Ok(reservation)) => reservation,
             Ok(Err(layer)) => {
-                trace!(level: Level::Warn, Trace::Agents, "cache.embed_refused", layer = layer, reason = "over_budget");
+                let (reason, _) = budget::refusal_codes(layer);
+                trace!(level: Level::Warn, Trace::Agents, "cache.embed_refused", layer = layer, reason = reason);
                 return None;
             }
             Err(e) => {

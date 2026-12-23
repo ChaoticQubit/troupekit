@@ -530,7 +530,7 @@ pub async fn check(
 
 /// Returns the fixed reason and cap codes of a refusal by `layer`, one of
 /// the layers [`check`] names. A `scope` cap is a period cap.
-fn refusal_codes(layer: &str) -> (&'static str, &'static str) {
+pub(crate) fn refusal_codes(layer: &str) -> (&'static str, &'static str) {
     match layer {
         "unverified_price" => ("unverified_price", "none"),
         "call" => ("over_budget", "call"),

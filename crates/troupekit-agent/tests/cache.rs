@@ -586,6 +586,37 @@ async fn under_limits_an_unconfirmed_embed_price_is_a_miss_and_never_billed() {
 }
 
 #[tokio::test]
+async fn an_embed_refused_for_an_unconfirmed_price_says_so() {
+    let c = similar(vec![text("done")], Arc::new(Unconfirmed));
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "team".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .categories(TraceSet::all())
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    let mut run = AgentRun::new(&persona(SIMILAR), crate::run::ask(), limits, &c.s.io)
+        .await
+        .unwrap();
+    tracer.in_scope(run_to_end(&mut run, &c.s.io)).await;
+    let refused = sink
+        .lines()
+        .into_iter()
+        .find(|l| l.contains("\"cache.embed_refused\""))
+        .expect("the refused embed is recorded");
+    assert!(
+        refused.contains("\"reason\":\"unverified_price\""),
+        "{refused}"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_embed_is_a_miss_not_a_failure() {
     let c = similar(vec![text("done"), text("again")], Arc::new(Down));
     ask(&c, SIMILAR, "Plan my week").await;
