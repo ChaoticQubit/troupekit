@@ -910,6 +910,8 @@ internal object IntegrityCheckingUniffiLib {
     internal fun ensureInitialized() = Unit
     external fun uniffi_troupekit_ffi_checksum_func_initialize(
     ): Int
+    external fun uniffi_troupekit_ffi_checksum_func_set_log_dir(
+    ): Int
     external fun uniffi_troupekit_ffi_checksum_func_version(
     ): Int
     external fun uniffi_troupekit_ffi_checksum_method_agentbuilder_agent_tool(
@@ -1473,6 +1475,8 @@ internal object UniffiLib {
     ): RustBuffer.ByValue
     external fun uniffi_troupekit_ffi_fn_func_initialize(`settings`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
     ): Unit
+    external fun uniffi_troupekit_ffi_fn_func_set_log_dir(`path`: RustBuffer.ByValue,uniffi_out_err: Pointer, 
+    ): Unit
     external fun uniffi_troupekit_ffi_fn_func_version(uniffi_out_err: Pointer, 
     ): RustBuffer.ByValue
     external fun ffi_troupekit_ffi_rustbuffer_alloc(`size`: Long,uniffi_out_err: Pointer, 
@@ -1595,6 +1599,9 @@ private fun uniffiCheckContractApiVersion(lib: IntegrityCheckingUniffiLib) {
 @Suppress("UNUSED_PARAMETER")
 private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if ((lib.uniffi_troupekit_ffi_checksum_func_initialize() and 0xFFFF) != 35391) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if ((lib.uniffi_troupekit_ffi_checksum_func_set_log_dir() and 0xFFFF) != 10824) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if ((lib.uniffi_troupekit_ffi_checksum_func_version() and 0xFFFF) != 41296) {
@@ -11728,6 +11735,38 @@ public object FfiConverterSequenceSequenceFloat: FfiConverterRustBuffer<List<Lis
     
         
         FfiConverterTypeRuntimeSettings.lower(`settings`),_status)
+}
+    
+    
+
+        /**
+         * Names the folder of the process log, exported to Swift and Kotlin.
+         *
+         * Call this before the first agent or graph is built. A non-empty
+         * `TROUPEKIT_LOG_DIR` wins: the call then succeeds and changes nothing.
+         * The folder is set once for the process, and nothing is created until the
+         * first record. It does not turn the log on.
+         *
+         * On iOS and Android nothing is written without a folder. On iOS, pass a
+         * folder inside the app's Application Support folder and exclude it from
+         * backup. On Android, pass a folder inside `context.noBackupFilesDir`.
+         * Keep the folder private to the app, because the log names tools, agents
+         * and models.
+         *
+         * # Errors
+         *
+         * The errors of `troupekit_ffi_core::set_log_dir`, as
+         * `TroupekitError::Failure` with the code as a number: an empty path, a
+         * path that cannot be made absolute, or another folder already in use.
+         * The message never holds the path.
+         */
+    @Throws(TroupekitException::class) fun `setLogDir`(`path`: kotlin.String)
+        = 
+    uniffiRustCallWithError(TroupekitException) { _status ->
+    UniffiLib.uniffi_troupekit_ffi_fn_func_set_log_dir(
+    
+        
+        FfiConverterString.lower(`path`),_status)
 }
     
     

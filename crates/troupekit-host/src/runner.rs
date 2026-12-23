@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
+use troupekit_agent::persona::open_log;
 use troupekit_agent::{Limits, UsageLedger};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -15,7 +16,7 @@ use troupekit_core::join::join_all;
 use troupekit_core::store::{CheckpointStore, ForkLink, LeaseKeeper, check_lease_ms};
 use troupekit_graph::settle::{lost_text, settle_lost};
 use troupekit_graph::{ChildStep, GraphError, GraphIo, GraphOutcome, GraphRun, Stop};
-use troupekit_trace::{Trace, TraceSink, Tracer, trace_span};
+use troupekit_trace::{Level, Trace, TraceSink, Tracer, trace, trace_span};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
@@ -132,6 +133,21 @@ const PAID_FIXED_TEXT: &str = "paid tries in a row could not be saved";
 
 /// The text a job fails with when the store refuses a step error message.
 const STEP_FIXED_TEXT: &str = "the step failed";
+
+/// Why a claim failed its run or job, for its `graph.job` span.
+type Why = Option<&'static str>;
+
+/// Returns why the step that ended in `outcome` failed `run` or its job,
+/// `None` when it did neither.
+fn job_failure(outcome: &GraphOutcome, run: &GraphRun) -> Why {
+    match outcome {
+        GraphOutcome::Failed(_) => Some(run.failure_code()),
+        GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => {
+            (run.owes() && run.owed_tries() >= OWED_TRIES_MAX).then_some("unrecorded_spend")
+        }
+        GraphOutcome::Continue | GraphOutcome::RetryAt { .. } => None,
+    }
+}
 
 /// What `process` did with one lease. `Stepped`: the run moved and was
 /// saved. `Unchanged`: it was waiting or final, nothing saved. `Lost`:
@@ -397,6 +413,8 @@ impl Runner {
     /// unsaved, at most five tries in a row once branch work ran, unless
     /// the run still owes a cost; an error no retry fixes fails the job.
     ///
+    /// Outside any trace scope, a claim that logs has its own log trace.
+    ///
     /// Runs the step on its own task, inside the caller's trace scope:
     /// dropping this future no longer cancels it, so the in-flight call's
     /// spend is still saved and recorded and the lease stays renewed until
@@ -426,7 +444,14 @@ impl Runner {
         };
         let runner = self.clone();
         let lease = lease.clone();
-        let scope = troupekit_trace::current();
+        let log = match troupekit_trace::current() {
+            Some(_) => None,
+            None => open_log("host-runner"),
+        };
+        let scope = match &log {
+            Some(log) => log.enter(troupekit_trace::current),
+            None => troupekit_trace::current(),
+        };
         let step = {
             let runner = runner.clone();
             let lease = lease.clone();
@@ -436,10 +461,14 @@ impl Runner {
                 None => tokio::spawn(task),
             }
         };
-        let supervisor = tokio::spawn(async move {
+        let supervised = async move {
             let _claim = claim;
             runner.supervise(step, &lease).await
-        });
+        };
+        let supervisor = match log {
+            Some(log) => tokio::spawn(log.in_scope(supervised)),
+            None => tokio::spawn(supervised),
+        };
         match supervisor.await {
             Ok(result) => result,
             Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),
@@ -458,6 +487,13 @@ impl Runner {
             Ok(result) => result,
             Err(e) if e.is_panic() => {
                 let mut text = format!("the step panicked: {}", panic_text(e.into_panic()));
+                trace!(
+                    level: Level::Error,
+                    Trace::Graphs,
+                    "graph.job_panicked",
+                    run = lease.run_id.to_string(),
+                    reason = "panic",
+                );
                 if let Some(owed) = self.name_debt(lease.run_id, &text).await {
                     text = owed;
                 }
@@ -488,15 +524,17 @@ impl Runner {
 
     async fn process_traced(&self, lease: &Lease) -> Result<Processed, HostError> {
         let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
-        let result = span.instrument(self.process_leased(lease)).await;
+        let mut why = None;
+        let result = span.instrument(self.process_leased(lease, &mut why)).await;
         match &result {
             Ok(Processed::Stepped(_)) => span.record("outcome", "stepped"),
             Ok(Processed::Unchanged(_)) => span.record("outcome", "unchanged"),
             Ok(Processed::Lost) => span.record("outcome", "lost"),
-            Err(e) => {
-                span.fail("job failed");
-                span.record("error", troupekit_trace::content(e.to_string()));
-            }
+            Err(e) => span.record("error", troupekit_trace::content(e.to_string())),
+        }
+        if let Some(reason) = why.or_else(|| result.as_ref().err().map(HostError::code)) {
+            span.fail("job failed");
+            span.record("reason", reason);
         }
         result
     }
@@ -505,7 +543,7 @@ impl Runner {
     /// job without stepping, because every claim that ended by lease expiry
     /// counts and may have paid again; a run that owes gets
     /// `OWED_TRIES_MAX` more claims, then fails naming its debt.
-    async fn process_leased(&self, lease: &Lease) -> Result<Processed, HostError> {
+    async fn process_leased(&self, lease: &Lease, why: &mut Why) -> Result<Processed, HostError> {
         if !self.queue.renews() {
             let error = match self.queue.renew(lease, self.lease_ms).await {
                 Err(e) => e,
@@ -545,18 +583,8 @@ impl Runner {
             PAID_STORE_FAILURES_MAX
         };
         if lease.attempts > claims_max {
-            let base = format!(
-                "the job was claimed {} times without ending; it is not run again",
-                lease.attempts
-            );
-            let error = if owed {
-                let tries = lease.attempts - PAID_STORE_FAILURES_MAX + 1;
-                owed_error(&run, tries, Some(&base))
-            } else {
-                base
-            };
-            self.fail_job(lease, &error, CLAIM_CAP_FIXED_TEXT).await?;
-            return Err(CoreError::Store(error).into());
+            *why = Some("claim_cap");
+            return Err(self.claim_capped(lease, &run, owed).await);
         }
         if let Err(e) = self.apply_limits(&mut run).await {
             return Err(self.store_failed(lease, e).await);
@@ -637,11 +665,31 @@ impl Runner {
             Err(CoreError::Conflict { .. }) => return Ok(Processed::Lost),
             Err(e) => return Err(e.into()),
         }
+        *why = job_failure(&outcome, &run);
         Ok(if moved {
             Processed::Stepped(outcome)
         } else {
             Processed::Unchanged(outcome)
         })
+    }
+
+    /// Fails the job on `lease`, claimed past its cap, without stepping
+    /// `run`, naming its debt when `owed`. Output: the error.
+    async fn claim_capped(&self, lease: &Lease, run: &GraphRun, owed: bool) -> HostError {
+        let base = format!(
+            "the job was claimed {} times without ending; it is not run again",
+            lease.attempts
+        );
+        let error = if owed {
+            let tries = lease.attempts - PAID_STORE_FAILURES_MAX + 1;
+            owed_error(run, tries, Some(&base))
+        } else {
+            base
+        };
+        match self.fail_job(lease, &error, CLAIM_CAP_FIXED_TEXT).await {
+            Ok(()) => CoreError::Store(error).into(),
+            Err(failed) => failed.into(),
+        }
     }
 
     async fn store_failed(&self, lease: &Lease, e: CoreError) -> HostError {

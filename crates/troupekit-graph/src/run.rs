@@ -11,7 +11,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use troupekit_agent::budget::PeriodHold;
-use troupekit_agent::persona::{SavedTrace, open_trace};
+use troupekit_agent::io::AgentIo;
+use troupekit_agent::persona::{RunLog, SavedTrace, open_trace};
 use troupekit_agent::{
     AgentRun, AgentTool, Budget, DelegateSettings, DelegationTools, Limits, Persona, RunState,
     StepOutcome, compile_output,
@@ -23,9 +24,10 @@ use troupekit_core::join::join_all;
 use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId, check_record_op};
 use troupekit_tools::{
-    HeldRoom, OwedEntry, StopFlag, ToolContext, ToolError, ToolRegistry, fence_untrusted,
+    HeldRoom, OwedEntry, StopFlag, ToolContext, ToolError, ToolOutput, ToolRegistry,
+    fence_untrusted,
 };
-use troupekit_trace::{Span, Trace, TraceSpec, content, trace, trace_span};
+use troupekit_trace::{Level, Span, Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized graph run of a 0.1 workflow.
 /// A run of a flow that uses a 0.5 feature writes `GRAPH_FORMAT_FLOW` (2).
@@ -78,6 +80,14 @@ impl Stop {
             Stop::Cancelled => "cancelled".into(),
         }
     }
+
+    /// Returns the fixed code of this stop for trace records.
+    fn code(&self) -> &'static str {
+        match self {
+            Stop::TimeLimit { .. } => "time_limit",
+            Stop::Cancelled => "cancelled",
+        }
+    }
 }
 
 /// Why a run failed inside a step. `Tool`: a tool node's call failed on a
@@ -96,6 +106,17 @@ enum Failure {
 }
 
 impl Failure {
+    /// Returns the fixed code of this kind of failure for trace records.
+    fn code(self) -> &'static str {
+        match self {
+            Failure::Final => "failed",
+            Failure::Tool => "tool_failed",
+            Failure::Transient => "retries_exhausted",
+            Failure::Child => "subflow_failed",
+            Failure::Host => "host",
+        }
+    }
+
     fn of_error(error: &str) -> Failure {
         let subflow = error
             .strip_prefix("node `")
@@ -136,6 +157,90 @@ struct CallKey {
 struct ToolFailure {
     message: String,
     transient: bool,
+    reason: &'static str,
+}
+
+/// What a tool node's call returns: the output or failure, the spend, the
+/// refused entries and the room handed over.
+type ToolRun = (
+    Result<Value, ToolFailure>,
+    Usage,
+    Vec<Owed>,
+    Option<HeldRoom>,
+);
+
+/// The code of the node failure that failed the run, for trace records. It
+/// is never saved and takes no part in comparing runs.
+#[derive(Debug, Clone, Default)]
+struct Why(Option<&'static str>);
+
+impl PartialEq for Why {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// Returns why the first branch of `works` that failed did so, `None` when
+/// no branch failed.
+fn first_failure(works: &[Work], branches: &[Branch]) -> Option<&'static str> {
+    works.iter().zip(branches).find_map(|(work, b)| {
+        let child = match &b.at {
+            At::Agent { run, .. } => Some(run.failure_code()),
+            At::Flow { run } => Some(run.failure_code()),
+            At::Enter | At::Human { .. } | At::Joined | At::Left => None,
+        };
+        match work {
+            Work::Idle => None,
+            Work::Tool(result, _) => result.as_ref().err().map(|f| f.reason),
+            Work::Agent(outcome) => child.filter(|_| matches!(outcome, StepOutcome::Failed(_))),
+            Work::Flow(outcome) => child.filter(|_| matches!(outcome, GraphOutcome::Failed(_))),
+        }
+    })
+}
+
+/// Marks a `graph.step` span failed for `reason`.
+fn fail_step(span: &mut Span, reason: &'static str) {
+    span.fail("step failed");
+    span.record("reason", reason);
+}
+
+/// Steps a branch's agent run under its `graph.step` span.
+async fn step_agent(run: &mut AgentRun, io: &dyn AgentIo, mut span: Span) -> StepOutcome {
+    let outcome = span.instrument(run.step(io)).await;
+    if matches!(outcome, StepOutcome::Failed(_)) {
+        fail_step(&mut span, run.failure_code());
+    }
+    outcome
+}
+
+/// Makes a tool node's call under its `graph.step` span.
+async fn step_tool(mut span: Span, call: impl Future<Output = ToolRun>) -> ToolRun {
+    let done = span.instrument(call).await;
+    if let Err(failure) = &done.0 {
+        fail_step(&mut span, failure.reason);
+    }
+    done
+}
+
+/// Records on a tool node's `tool.call` span how its call ended, failed
+/// with a fixed reason when it did not succeed, and ends the span.
+fn end_tool_span(mut span: Span, result: &Result<ToolOutput, ToolError>) {
+    match result {
+        Ok(out) if span.is_enabled() => {
+            if out.is_error {
+                span.fail("tool returned an error");
+                span.record("reason", "tool_error");
+            }
+            span.record("is_error", out.is_error);
+            span.record("output", content(out.content.as_str()));
+        }
+        Ok(_) => {}
+        Err(e) => {
+            span.fail("tool call failed");
+            span.record("reason", e.code());
+            span.record("error", content(e.to_string()));
+        }
+    }
 }
 
 /// What one `step` did. `Continue`: step again now. `RetryAt`: a transient
@@ -598,6 +703,8 @@ pub struct GraphRun {
     active_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<Stop>,
+    #[serde(skip)]
+    why: Why,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     failure: Option<Failure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -650,6 +757,8 @@ pub struct GraphRun {
     owed_guards: OwedGuards,
     #[serde(skip)]
     stop: GraphStop,
+    #[serde(skip)]
+    log: RunLog,
 }
 
 /// The stop flag a host gives a graph run, handed to its agent nodes, tool
@@ -872,6 +981,7 @@ impl GraphRun {
             rooms: Rooms::default(),
             owed_guards: OwedGuards::default(),
             stop: GraphStop::default(),
+            log: RunLog::default(),
             caps_read: false,
             seq: 0,
             steps: 0,
@@ -879,6 +989,7 @@ impl GraphRun {
             active_ms: 0,
             stopped: None,
             failure: None,
+            why: Why::default(),
             trace: None,
             flow: None,
             marks: None,
@@ -1020,6 +1131,21 @@ impl GraphRun {
         self.stopped.as_ref()
     }
 
+    /// Returns the fixed code of why the run failed, for trace records.
+    #[doc(hidden)]
+    pub fn failure_code(&self) -> &'static str {
+        if let Some(stop) = &self.stopped {
+            stop.code()
+        } else if self.steps > u64::from(self.workflow.max_steps) {
+            "max_steps"
+        } else if self.retries > self.workflow.max_retries {
+            "retries_exhausted"
+        } else {
+            let kind = || self.failure.map_or("failed", Failure::code);
+            self.why.0.unwrap_or_else(kind)
+        }
+    }
+
     /// Stops the run for `why`: it becomes `failed` and takes no step until
     /// `retry`, so it calls no model; recovered branch results stay pending
     /// for the retried step. A durable change for the next save.
@@ -1097,6 +1223,7 @@ impl GraphRun {
         }
         self.stopped = None;
         self.failure = None;
+        self.why = Why::default();
         self.retries = 0;
         self.active_ms = 0;
         self.time_limit_ms = time_limit_ms;
@@ -2092,6 +2219,10 @@ impl GraphRun {
     /// Without a store of its own, the step binds agent and flow runs to
     /// their parent through the store `io.checkpoints()` returns, and a
     /// refusal there ends the step as `GraphOutcome::Failed`.
+    ///
+    /// A step outside every scope also feeds the process log at
+    /// [`LogLevel::for_process`](troupekit_trace::LogLevel::for_process),
+    /// under one trace per run and process.
     pub async fn step(&mut self, io: &dyn GraphIo) -> GraphOutcome {
         self.marks = None;
         self.step_with(io, None)
@@ -2493,12 +2624,16 @@ impl GraphRun {
     /// Runs `step_with_once`, under the run's trace spec when it has one and
     /// can work: the step nests in an active scope that has a sink, keeping content only
     /// when both the scope and the spec keep it, or writes its own file.
-    /// Returns what `step_with_once` returns.
+    /// Returns what `step_with_once` returns. With no scope current the
+    /// run's log tracer is entered first.
     async fn step_with(
         &mut self,
         io: &dyn GraphIo,
         store: Option<&dyn CheckpointStore>,
     ) -> Result<GraphOutcome, GraphError> {
+        if let Some(log) = self.log.tracer(&self.workflow.name) {
+            return log.in_scope(self.step_with(io, store)).await;
+        }
         let working = matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
         let Some(spec) = self.trace().filter(|_| working) else {
             return self.step_with_once(io, store).await;
@@ -2968,6 +3103,7 @@ impl GraphRun {
             return Err(e);
         }
         self.child_ids(true, seen);
+        self.why = Why(first_failure(&results, &self.branches));
         Ok(self.apply(io, results).await)
     }
 
@@ -2998,8 +3134,10 @@ impl GraphRun {
             }
             let Some(i) = live.iter().position(|s| *s == slot) else {
                 trace!(
+                    level: Level::Error,
                     Trace::Graphs,
                     "graph.kept_dropped",
+                    reason = "kept_write_unmatched",
                     node = node.as_str(),
                     step = self.steps,
                     nth = u64::try_from(slot.nth).unwrap_or(u64::MAX),
@@ -3767,7 +3905,7 @@ impl GraphRun {
                 && matches!(&node.kind, NodeKind::Tool { tool }
                     if io.agent().tools().get(tool).is_some_and(|t| t.needs_held_room()));
             let taken = match held {
-                true if run_spent => Ok(Some(Err("run"))),
+                true if run_spent => Ok(Some(Err(troupekit_agent::budget::spent_run()))),
                 true if starved || tool_cap > 0 => {
                     let amount = if starved { 0 } else { tool_cap };
                     troupekit_agent::budget::hold_room(&self.limits, amount, ledger).await
@@ -3878,7 +4016,7 @@ impl GraphRun {
                             let nio = NodeIo::new(em, &node.id, persona)
                                 .with_tools(regs.get(&node.id).map(|r| r.as_ref()));
                             let span = graph_step_span(&node.id, "agent", step);
-                            let outcome = span.instrument(run.step(&nio)).await;
+                            let outcome = step_agent(run, &nio, span).await;
                             let finished =
                                 AgentDone::of(&outcome).filter(|_| keep).map(|outcome| {
                                     Finished::Agent {
@@ -3912,7 +4050,7 @@ impl GraphRun {
                                 ctx,
                                 held.as_ref().and_then(PeriodHold::stored),
                             );
-                            let (result, spent, refused, room) = span.instrument(call).await;
+                            let (result, spent, refused, room) = step_tool(span, call).await;
                             match held {
                                 Some(held) if refused.is_empty() => {
                                     release_hold(io.agent().ledger(), held).await
@@ -5121,12 +5259,7 @@ async fn call_tool(
     state: &Map<String, Value>,
     ctx: ToolContext,
     hold: Option<u64>,
-) -> (
-    Result<Value, ToolFailure>,
-    Usage,
-    Vec<Owed>,
-    Option<HeldRoom>,
-) {
+) -> ToolRun {
     let ToolNode { node, tool, item } = target;
     let idem = ctx.idempotency_key.clone();
     let args = match reads(workflow, state, &node.reads, item) {
@@ -5135,6 +5268,7 @@ async fn call_tool(
             let failure = ToolFailure {
                 message,
                 transient: false,
+                reason: "missing_input",
             };
             return (Err(failure), Usage::default(), Vec::new(), None);
         }
@@ -5149,7 +5283,7 @@ async fn call_tool(
         call_id: key.clone(),
         name: tool.to_string(),
     });
-    let mut span = trace_span!(
+    let span = trace_span!(
         Trace::Tools,
         "tool.call",
         name = tool,
@@ -5159,21 +5293,7 @@ async fn call_tool(
     );
     let call = io.agent().tools().call(tool, Value::Object(args), &ctx);
     let result = span.instrument(call).await;
-    match &result {
-        Ok(out) if span.is_enabled() => {
-            if out.is_error {
-                span.fail("tool returned an error");
-            }
-            span.record("is_error", out.is_error);
-            span.record("output", content(out.content.as_str()));
-        }
-        Ok(_) => {}
-        Err(e) => {
-            span.fail("tool call failed");
-            span.record("error", content(e.to_string()));
-        }
-    }
-    drop(span);
+    end_tool_span(span, &result);
     em.emit(EventBody::ToolCallFinished {
         call_id: key,
         is_error: !matches!(&result, Ok(o) if !o.is_error),
@@ -5229,8 +5349,10 @@ async fn call_tool(
         Ok(out) => Err(ToolFailure {
             message: format!("tool `{tool}` failed: {}", out.content),
             transient: false,
+            reason: "tool_error",
         }),
         Err(e) => Err(ToolFailure {
+            reason: e.code(),
             message: format!("tool `{tool}`: {e}"),
             transient: matches!(e, ToolError::Failed(_) | ToolError::Http(_)),
         }),
@@ -5243,9 +5365,11 @@ async fn call_tool(
 async fn release_hold(ledger: &dyn troupekit_core::store::UsageLedger, hold: PeriodHold) {
     if let Err(e) = hold.release(ledger).await {
         trace!(
+            level: Level::Error,
             Trace::Budget,
             "budget.release",
             ok = false,
+            reason = e.code(),
             error = content(e.to_string())
         );
     }

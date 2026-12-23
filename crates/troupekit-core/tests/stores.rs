@@ -341,6 +341,12 @@ async fn inmem_checkpoints_emit_store_spans() {
         .map(|r| r["ok"].as_bool().unwrap())
         .collect();
     assert_eq!(oks, [true, false, true]);
+    let refused = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["ok"] == false)
+        .unwrap();
+    assert_eq!(refused["level"], "error", "{refused}");
+    assert_eq!(refused["fields"]["reason"], "conflict", "{refused}");
 }
 
 async fn save_steps(s: &InMemCheckpoints, run: RunId, steps: u64) {

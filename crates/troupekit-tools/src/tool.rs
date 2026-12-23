@@ -326,6 +326,25 @@ pub enum ToolError {
     Failed(String),
 }
 
+impl ToolError {
+    /// Returns the fixed code of this error for trace records, which holds
+    /// none of its text. A tool's own failure is `tool_error`.
+    #[doc(hidden)]
+    pub fn code(&self) -> &'static str {
+        match self {
+            ToolError::InvalidArgs(_) => "invalid_args",
+            ToolError::UnknownTool(_) => "unknown_tool",
+            ToolError::DuplicateTool(_) => "duplicate_tool",
+            ToolError::InvalidSpec(_) => "invalid_spec",
+            ToolError::Config(_) => "config",
+            ToolError::Blocked(_) => "blocked",
+            ToolError::Http(_) => "http",
+            ToolError::Decode(_) => "decode",
+            ToolError::Failed(_) => "tool_error",
+        }
+    }
+}
+
 impl From<HttpError> for ToolError {
     fn from(e: HttpError) -> Self {
         match e.kind {

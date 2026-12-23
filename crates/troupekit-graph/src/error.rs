@@ -56,3 +56,26 @@ pub enum GraphError {
     #[error(transparent)]
     Store(#[from] CoreError),
 }
+
+impl GraphError {
+    /// Returns the fixed code of this error for trace records, which holds
+    /// none of its text.
+    #[doc(hidden)]
+    pub fn code(&self) -> &'static str {
+        match self {
+            GraphError::Workflow(_) => "workflow",
+            GraphError::Setup(_) => "setup",
+            GraphError::Checkpoint(_) => "checkpoint",
+            GraphError::Resume(_) => "resume",
+            GraphError::Agent(e) => match e {
+                AgentError::Persona(_) => "persona",
+                AgentError::NotFound(_) => "persona_not_found",
+                AgentError::Source(_) => "persona_source",
+                AgentError::Setup(_) => "setup",
+                AgentError::Checkpoint(_) => "checkpoint",
+                AgentError::Store(e) => e.code(),
+            },
+            GraphError::Store(e) => e.code(),
+        }
+    }
+}

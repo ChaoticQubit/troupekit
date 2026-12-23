@@ -1,3 +1,4 @@
+mod address;
 mod anthropic;
 mod catalog;
 mod common;

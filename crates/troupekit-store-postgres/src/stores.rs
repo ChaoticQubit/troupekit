@@ -8,9 +8,17 @@ use troupekit_core::message::Message;
 use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, MemoryLog,
 };
-use troupekit_trace::{Trace, trace_span};
+use troupekit_trace::{Span, Trace, content, trace_span};
 
 const STATE_DEPTH_MAX: usize = 127;
+
+/// Marks `span` failed with the fixed text `what`, records the code of `e`
+/// as `reason` and keeps the text of `e` as content.
+fn fail_span(span: &mut Span, what: &'static str, e: &CoreError) {
+    span.fail(what);
+    span.record("reason", e.code());
+    span.record("error", content(e.to_string()));
+}
 
 /// Converts a caller's `u64` to a Postgres `bigint`.
 /// Input: the value and its name for the message.
@@ -227,7 +235,7 @@ impl CheckpointStore for PgStore {
         );
         let result = span.instrument(self.save_checkpoint(cp, bytes)).await;
         if let Err(e) = &result {
-            span.fail(e.to_string());
+            fail_span(&mut span, "checkpoint save failed", e);
         }
         result
     }
@@ -244,7 +252,7 @@ impl CheckpointStore for PgStore {
         match &result {
             Ok(Some(cp)) => span.record("found_step", cp.step),
             Ok(None) => span.record("found", false),
-            Err(e) => span.fail(e.to_string()),
+            Err(e) => fail_span(&mut span, "checkpoint load failed", e),
         }
         result
     }
@@ -717,5 +725,37 @@ impl BlobStore for PgStore {
             Some(row) => row.try_get(0).map_err(pg),
             None => Err(CoreError::NotFound(path.to_string())),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use troupekit_trace::{MemorySink, Tracer};
+
+    #[tokio::test]
+    async fn a_failed_store_span_says_why_without_its_error_text() {
+        let sink = std::sync::Arc::new(MemorySink::default());
+        let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+        let error = CoreError::Store("/home/planted/secrets.db sk-planted-0000".into());
+        tracer
+            .in_scope(async {
+                let mut span = trace_span!(Trace::Store, "checkpoint.save");
+                fail_span(&mut span, "checkpoint save failed", &error);
+            })
+            .await;
+        drop(tracer);
+        let lines = sink.lines().join("\n");
+        assert!(!lines.contains("planted"), "{lines}");
+        let records: Vec<Value> = sink
+            .lines()
+            .iter()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let end = records.iter().find(|r| r["t"] == "end").unwrap();
+        assert_eq!(end["level"], "error", "{lines}");
+        assert_eq!(end["err"], "checkpoint save failed", "{lines}");
+        assert_eq!(end["fields"]["reason"], "store", "{lines}");
+        assert!(end["fields"]["error"]["bytes"].is_u64(), "{lines}");
     }
 }

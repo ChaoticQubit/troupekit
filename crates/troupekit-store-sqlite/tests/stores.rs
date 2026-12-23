@@ -1293,3 +1293,101 @@ async fn a_failed_key_insert_rolls_the_spend_hold_back() {
     let next = store.hold(&[("a", 100)], 100).await.unwrap();
     assert!(matches!(next, Hold::Held(_)), "{next:?}");
 }
+
+const PLANTED_PATH: &str = "/home/planted/secrets.db";
+const PLANTED_KEY: &str = "sk-planted-0000";
+
+fn breaks(path: &std::path::Path, sql: &str) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(sql).unwrap();
+}
+
+/// Asserts that the failed `name` span has `reason` and that no line of
+/// `sink` holds the planted text of `error`.
+fn assert_withheld(sink: &troupekit_trace::MemorySink, name: &str, what: &str, error: &CoreError) {
+    let text = error.to_string();
+    assert!(
+        text.contains(PLANTED_PATH) && text.contains(PLANTED_KEY),
+        "{text}"
+    );
+    let records = trace_records(sink);
+    let start = named(&records, name);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == start["span"])
+        .unwrap();
+    assert_eq!(end["level"], "error", "{end}");
+    assert_eq!(end["err"], what, "{end}");
+    assert_eq!(end["fields"]["reason"], "store", "{end}");
+    let lines = sink.lines().join("\n");
+    assert!(!lines.contains(PLANTED_PATH), "{lines}");
+    assert!(!lines.contains(PLANTED_KEY), "{lines}");
+}
+
+fn refuse_inserts(table: &str) -> String {
+    format!(
+        "CREATE TRIGGER refuse BEFORE INSERT ON {table} \
+         BEGIN SELECT RAISE(ABORT, '{PLANTED_PATH} {PLANTED_KEY}'); END"
+    )
+}
+
+#[tokio::test]
+async fn a_failed_checkpoint_save_says_why_without_its_error_text() {
+    use troupekit_trace::{MemorySink, Tracer};
+    let t = temp();
+    let s = t.open().await;
+    breaks(&t.path, &refuse_inserts("checkpoint"));
+    let sink = std::sync::Arc::new(MemorySink::default());
+    let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+    let error = tracer.in_scope(s.save(cp(RunId::new(), 0))).await;
+    drop(tracer);
+    let error = error.unwrap_err();
+    assert_withheld(&sink, "checkpoint.save", "checkpoint save failed", &error);
+}
+
+#[tokio::test]
+async fn a_failed_checkpoint_load_says_why_without_its_error_text() {
+    use troupekit_trace::{MemorySink, Tracer};
+    let t = temp();
+    let s = t.open().await;
+    let gone = format!("\"{PLANTED_PATH} {PLANTED_KEY}\"");
+    breaks(
+        &t.path,
+        &format!(
+            "DROP TABLE checkpoint; \
+             CREATE TABLE {gone} (run_id TEXT, step INTEGER, state_json BLOB); \
+             CREATE VIEW checkpoint AS SELECT * FROM {gone}; \
+             PRAGMA legacy_alter_table = ON; \
+             DROP TABLE {gone};"
+        ),
+    );
+    let sink = std::sync::Arc::new(MemorySink::default());
+    let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+    let error = tracer.in_scope(s.latest(RunId::new())).await;
+    drop(tracer);
+    let error = error.unwrap_err();
+    assert_withheld(&sink, "checkpoint.latest", "checkpoint load failed", &error);
+}
+
+#[tokio::test]
+async fn a_failed_vector_upsert_says_why_without_its_error_text() {
+    use troupekit_core::store::{VectorRecord, VectorStore};
+    use troupekit_store_sqlite::VectorSettings;
+    use troupekit_trace::{MemorySink, Tracer};
+    let t = temp();
+    let s = t.open().await;
+    let vectors = s.vectors("docs", VectorSettings::new(4)).await.unwrap();
+    breaks(&t.path, &refuse_inserts("chunk"));
+    let record = VectorRecord {
+        id: "a".into(),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        text: "a".into(),
+        meta: Default::default(),
+    };
+    let sink = std::sync::Arc::new(MemorySink::default());
+    let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+    let error = tracer.in_scope(vectors.upsert(vec![record])).await;
+    drop(tracer);
+    let error = error.unwrap_err();
+    assert_withheld(&sink, "vectors.upsert", "vector upsert failed", &error);
+}
