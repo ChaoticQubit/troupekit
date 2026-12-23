@@ -202,9 +202,10 @@ impl Tracer {
     /// Inside an active scope of another tracer the trace id and parents of
     /// that scope go on, both tracers' secrets are removed, and the log takes
     /// the lower of their levels. Where only one of the two has a sink, the
-    /// sink and its categories are that one's. Where both have one, the outer
-    /// sink stays and the categories are added up. This tracer's content
-    /// setting wins when it has one.
+    /// sink, its categories and its content setting are that one's; a tracer
+    /// entered without a sink can still withhold content with
+    /// [`TracerBuilder::content`]. Where both have one, the outer sink stays,
+    /// the categories are added up and this tracer's content setting wins.
     pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
         self.scope_ctx().enter(f)
     }
@@ -236,7 +237,7 @@ impl TracerBuilder {
     }
 
     /// Keeps (`true`) or withholds content values in the sink. Unset means
-    /// withheld, or the outer scope's value.
+    /// withheld, or the value of an outer scope that has a sink.
     pub fn content(mut self, content: bool) -> TracerBuilder {
         self.content = Some(content);
         self
@@ -435,15 +436,18 @@ impl Ctx {
 
     fn merge(&self, other: &Inner) -> Ctx {
         let (outer, union) = (&*self.inner, self.inner.categories.union(other.categories));
-        let content = if other.content_set {
+        let replaced = if other.content_set {
             other.content
         } else {
             outer.content
         };
-        let categories = match (&outer.sink, &other.sink) {
-            (Some(_), None) => outer.categories,
-            (None, Some(_)) => other.categories,
-            _ => union,
+        let (categories, content) = match (&outer.sink, &other.sink) {
+            (Some(_), None) => (
+                outer.categories,
+                outer.content && (other.content || !other.content_set),
+            ),
+            (None, Some(_)) => (other.categories, other.content),
+            _ => (union, replaced),
         };
         let mut scrub = self.inner.scrub.clone();
         scrub.extend(other.scrub.iter().cloned());
@@ -480,12 +484,15 @@ impl Ctx {
         self.inner.categories
     }
 
-    /// Returns whether this scope keeps content.
+    /// Returns whether this scope's sink keeps content; `false` without a
+    /// sink, as the log never keeps it.
     pub fn content(&self) -> bool {
-        self.inner.content
+        self.inner.sink.is_some() && self.inner.content
     }
 
-    pub(crate) fn has_sink(&self) -> bool {
+    /// Returns whether this scope writes to a sink. A scope that only feeds
+    /// the log gets one by entering a tracer that has it.
+    pub fn has_sink(&self) -> bool {
         self.inner.sink.is_some()
     }
 

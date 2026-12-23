@@ -229,6 +229,44 @@ fn selected(placement: &str) {
     write_lines(&sink);
 }
 
+/// The sink's lines of a tracer built with `inner` inside one built with
+/// `outer`, after a prompt as an event and as a span field.
+fn prompted(outer: Option<bool>, outer_sinks: bool, inner: Option<bool>) -> String {
+    let sink = Arc::new(MemorySink::default());
+    let build = |content: Option<bool>, sinks: bool| {
+        let mut builder = Tracer::builder();
+        if let Some(content) = content {
+            builder = builder.content(content);
+        }
+        builder = if sinks {
+            builder.sink(sink.clone())
+        } else {
+            builder.log(LogLevel::Debug)
+        };
+        builder.build().unwrap()
+    };
+    let around = build(outer, outer_sinks);
+    let within = build(inner, !outer_sinks);
+    around.enter(|| {
+        within.enter(|| {
+            let _span = trace_span!(Trace::Models, "model.call", ask = content(PROMPT));
+            trace!(Trace::Models, "model.note", ask = content(PROMPT));
+        });
+    });
+    drop((around, within));
+    sink.lines().join("\n")
+}
+
+fn contents() {
+    let kept = |lines: String| lines.matches(PROMPT).count();
+    assert_eq!(kept(prompted(None, false, Some(true))), 2);
+    assert_eq!(kept(prompted(Some(true), false, None)), 0);
+    assert_eq!(kept(prompted(Some(true), true, None)), 2);
+    assert_eq!(kept(prompted(Some(true), true, Some(false))), 0);
+    assert_eq!(kept(prompted(Some(false), true, Some(true))), 0);
+    assert_eq!(kept(prompted(None, true, Some(true))), 0);
+}
+
 fn scopes() {
     let sink = Arc::new(MemorySink::default());
     let filed = Tracer::builder()
@@ -244,9 +282,14 @@ fn scopes() {
         .unwrap();
     assert_eq!(logged.categories(), TraceSet::none().with(Trace::Laws));
     logged.enter(|| {
+        let scope = current().unwrap();
+        assert!(!scope.has_sink() && !scope.content());
         assert!(enabled(Trace::Tools));
+        let nested = scope.nest(TraceSet::none().with(Trace::Budget), Some(true));
+        assert!(!nested.has_sink() && !nested.content());
         filed.enter(|| {
             let merged = current().unwrap();
+            assert!(merged.has_sink());
             assert_eq!(merged.categories(), agents());
             trace!(Trace::Tools, "tool.note");
         });
@@ -254,6 +297,7 @@ fn scopes() {
     filed.enter(|| {
         logged.enter(|| {
             let merged = current().unwrap();
+            assert!(merged.has_sink() && !merged.content());
             assert_eq!(merged.categories(), agents());
             assert!(enabled(Trace::Tools));
         });
@@ -429,6 +473,7 @@ fn child() {
         }
         "env-off" => assert_eq!(LogLevel::from_env(), Some(LogLevel::Off)),
         "alone" | "beside" | "within" => selected(&case),
+        "contents" => contents(),
         "scopes" => scopes(),
         "switched" => switched(),
         "lost" => lost_to_the_log(),
@@ -990,6 +1035,15 @@ fn a_trace_file_is_the_same_with_the_log_on_off_or_around_it() {
     );
     assert_eq!(alone[0]["categories"], serde_json::json!(["agents"]));
     fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn content_follows_the_tracer_that_owns_the_sink() {
+    let dir = scratch_dir("log-contents");
+    run("contents", &dir);
+    let text = log_text(&dir);
+    assert!(!text.contains("planted"), "{text}");
+    fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
