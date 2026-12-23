@@ -137,8 +137,8 @@ impl Spend {
         let path = match std::env::var_os(SPEND_DB).map(PathBuf::from) {
             Some(path) => {
                 assert!(
-                    path.is_absolute(),
-                    "{SPEND_DB} must be an absolute path, got {}",
+                    path.is_absolute() && path.to_str().is_none_or(|p| p == p.trim()),
+                    "{SPEND_DB} must be an absolute path with no surrounding whitespace, got {}",
                     path.display()
                 );
                 path

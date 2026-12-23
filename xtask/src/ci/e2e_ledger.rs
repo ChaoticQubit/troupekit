@@ -138,7 +138,7 @@ pub(crate) fn run_key(raw: std::ffi::OsString) -> Result<String, String> {
 
 /// The e2e ledger named by the environment. Input: the raw `E2E_SPEND_DB` and
 /// `E2E_RUN_KEY`. Output: None when neither is set, the path and key when both
-/// are valid, or why not: exactly one set, an empty or relative path, or a bad key.
+/// are valid, or why not: exactly one set, an empty, padded or relative path, or a bad key.
 pub(crate) fn env_target(
     path: Option<std::ffi::OsString>,
     key: Option<std::ffi::OsString>,
@@ -151,6 +151,9 @@ pub(crate) fn env_target(
     };
     if path.is_empty() {
         return Err("E2E_SPEND_DB is empty".to_string());
+    }
+    if path.to_str().is_some_and(|p| p != p.trim()) {
+        return Err("E2E_SPEND_DB must not start or end with whitespace".to_string());
     }
     if !std::path::Path::new(&path).is_absolute() {
         return Err(format!(
@@ -785,6 +788,19 @@ mod env_tests {
             let why = env_target(os(raw), os("run-1")).unwrap_err();
             assert!(
                 why.contains("E2E_SPEND_DB") && why.contains("absolute") && why.contains(raw),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_padded_path_is_refused_naming_the_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db").display().to_string();
+        for raw in [format!("{path} "), format!("{path}\n"), format!(" {path}")] {
+            let why = env_target(os(&raw), os("run-1")).unwrap_err();
+            assert!(
+                why.contains("E2E_SPEND_DB") && why.contains("whitespace"),
                 "{why}"
             );
         }

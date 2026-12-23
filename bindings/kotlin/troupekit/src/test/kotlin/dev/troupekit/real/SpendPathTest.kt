@@ -14,6 +14,14 @@ class SpendPathTest {
     }
 
     @Test
+    fun aPaddedLedgerPathIsRefused() {
+        val absolute = java.io.File("spend.db").absolutePath
+        for (path in listOf("$absolute ", "$absolute\n", " $absolute")) {
+            assertEquals("E2E_SPEND_DB must not start or end with whitespace, got '$path'", spendPathError(path))
+        }
+    }
+
+    @Test
     fun anAbsoluteLedgerPathIsAccepted() {
         assertNull(spendPathError(java.io.File("spend.db").absolutePath))
     }

@@ -18,8 +18,8 @@ const PYTHON_DIR: &str = "crates/troupekit-py/tests/real";
 const KOTLIN_DIR: &str = "bindings/kotlin/troupekit/src/realTest";
 const SWIFT_DIR: &str = "bindings/swift/TestsReal/TroupekitRealTests";
 
-const PYTHON_PIN: &str = "ec7897d2303b10dc68ebdf66d7b1d41f984a6b682e5b21b3dcae6ef7872e5718";
-const KOTLIN_PIN: &str = "ecff4d4b8ff802d43b6234bb7b3763af598743a3c9de97cfeefaa1f8317d23c3";
+const PYTHON_PIN: &str = "78885cea5824359de3b4b8fc53811986a4d25da47290c5055b393490fac792b4";
+const KOTLIN_PIN: &str = "ea33bc29af8a2f067cb131a6424a8970ff8ec440393971906483e9dadb783ff9";
 
 const SWIFT_PIN: &str = "d1ce9a7982c27aa292d2e8026ec8d32b95b578470d39eea6122af84c932e4046";
 

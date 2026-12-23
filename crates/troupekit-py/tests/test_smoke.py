@@ -19,11 +19,20 @@ def test_version_is_exported():
     assert value == troupekit._troupekit.version()
 
 
-def test_real_suite_refuses_a_relative_spend_ledger_path(monkeypatch):
-    """The paid Python rows never open a ledger under the working directory.
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [
+        ("spend.db", "E2E_SPEND_DB must be an absolute path, got spend.db"),
+        (__file__ + " ", "E2E_SPEND_DB must not start or end with whitespace"),
+        (__file__ + "\n", "E2E_SPEND_DB must not start or end with whitespace"),
+        (" " + __file__, "E2E_SPEND_DB must not start or end with whitespace"),
+    ],
+)
+def test_real_suite_refuses_an_ambiguous_spend_ledger_path(monkeypatch, path, reason):
+    """The paid Python rows open only the file every other language opens.
 
-    Input: the real-suite `capped` helper with a model key and a relative
-    `E2E_SPEND_DB`. Output: passes when it fails before the builder gets a
+    Input: the real-suite `capped` helper with a model key and a relative or
+    padded `E2E_SPEND_DB`. Output: passes when it fails before the builder gets a
     ledger.
     """
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
@@ -31,7 +40,7 @@ def test_real_suite_refuses_a_relative_spend_ledger_path(monkeypatch):
     for name in ("GITHUB_ACTIONS", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_TEMP"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setenv("E2E_SPEND_DB", "spend.db")
+    monkeypatch.setenv("E2E_SPEND_DB", path)
     monkeypatch.setenv("E2E_RUN_KEY", "1-1")
     import test_real_model
 
@@ -42,6 +51,6 @@ def test_real_suite_refuses_a_relative_spend_ledger_path(monkeypatch):
             ledgers.append(args)
             return self
 
-    with pytest.raises(pytest.fail.Exception, match="E2E_SPEND_DB must be an absolute path, got spend.db"):
+    with pytest.raises(pytest.fail.Exception, match=reason):
         test_real_model.capped(Builder())
     assert ledgers == []

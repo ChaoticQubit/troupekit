@@ -48,6 +48,7 @@ internal fun githubIdentityError(env: Map<String, String>, path: String, runKey:
  * each working directory would open its own ledger with its own cap.
  */
 internal fun spendPathError(path: String): String? {
+    if (path != path.trim()) return "E2E_SPEND_DB must not start or end with whitespace, got '$path'"
     if (java.io.File(path).isAbsolute) return null
     return "E2E_SPEND_DB must be an absolute path, got $path"
 }
@@ -57,12 +58,12 @@ internal fun spendPathError(path: String): String? {
  * Input: an agent builder. Output: the builder with the ledger attached at
  * the 5 USD e2e cap. Fails, never skips, when a model key is set and
  * `E2E_SPEND_DB` or `E2E_RUN_KEY` is missing, empty or, under GitHub
- * Actions, not the run's own, or `E2E_SPEND_DB` is relative; without a key it returns the builder, as
+ * Actions, not the run's own, or `E2E_SPEND_DB` is relative or padded; without a key it returns the builder, as
  * nothing can spend.
  */
 internal fun capped(builder: AgentBuilder): AgentBuilder {
     if (System.getenv(MODEL_KEY_ENV).isNullOrBlank()) return builder
-    val path = System.getenv("E2E_SPEND_DB")?.trim().orEmpty()
+    val path = System.getenv("E2E_SPEND_DB").orEmpty()
     val runKey = System.getenv("E2E_RUN_KEY")?.trim().orEmpty()
     check(path.isNotEmpty() && runKey.isNotEmpty()) {
         "E2E_SPEND_DB and E2E_RUN_KEY are required with a model key: a paid run must record in the e2e ledger"
