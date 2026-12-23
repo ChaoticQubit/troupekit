@@ -13,9 +13,8 @@ pub(crate) const FIELD_BYTES_MAX: usize = 16 * 1024;
 pub(crate) const FIELDS_MAX: usize = 32;
 pub(crate) const NAME_BYTES_MAX: usize = 64;
 const REDACTED: &str = "[redacted]";
-const DENIED_NAMES: [&str; 25] = [
+const DENIED_NAMES: [&str; 21] = [
     "authorization",
-    "api_key",
     "apikey",
     "token",
     "secret",
@@ -24,21 +23,18 @@ const DENIED_NAMES: [&str; 25] = [
     "passwd",
     "passphrase",
     "credential",
-    "private_key",
     "privatekey",
-    "access_key",
     "accesskey",
     "bearer",
     "jwt",
     "signature",
-    "session_key",
     "sessionkey",
     "pwd",
     "passcode",
-    "connection_string",
-    "ssh_key",
-    "signing_key",
-    "encryption_key",
+    "connectionstring",
+    "sshkey",
+    "signingkey",
+    "encryptionkey",
 ];
 
 /// A field value after redaction, ready for the JSON writer.
@@ -251,19 +247,15 @@ pub(crate) fn scrub_cut(text: &str, secrets: &[&str]) -> (String, bool) {
 }
 
 /// Returns whether a field named `name` must never show a string value.
-/// ASCII case-insensitive, and `-` counts as `_`, so `X-Api-Key` matches.
+/// ASCII case-insensitive, and `_` and `-` are skipped, so `X-Api-Key` and
+/// `apiKey` match.
 pub(crate) fn is_denied(name: &str) -> bool {
     let folded: String = name
         .chars()
-        .map(|c| {
-            if c == '-' {
-                '_'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        })
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
         .collect();
-    assert_eq!(folded.len(), name.len());
+    assert!(folded.len() <= name.len());
     DENIED_NAMES.iter().any(|denied| folded.contains(denied))
 }
 
@@ -416,7 +408,7 @@ fn may_hold_userinfo(authority: &str, relative: bool, path: &str, dropped: &str)
     let Some(port) = port_of(host) else {
         return true;
     };
-    if host.contains('%') && !host.starts_with('[') {
+    if !relative && host.contains('%') && !host.starts_with('[') {
         return true;
     }
     let has_at = |text: &str| text.contains('@') || text.contains("%40");

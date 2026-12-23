@@ -179,6 +179,11 @@ fn common_secret_field_names_are_redacted() {
         "ssh_key",
         "Signing-Key",
         "encryption_key",
+        "connectionString",
+        "ConnectionString",
+        "sshKey",
+        "signingKey",
+        "encryptionKey",
     ];
     let kept = ["session", "session_id", "key", "private", "passed", "owner"];
     tracer.enter(|| {
@@ -234,6 +239,11 @@ fn assert_urls(cases: &[(&str, &str)]) {
     for (input, expected) in cases {
         assert_eq!(url_for_trace(input), *expected, "{input}");
     }
+}
+
+#[test]
+fn url_for_trace_keeps_a_percent_encoded_root_relative_path() {
+    assert_urls(&[("/reports%20daily/items?view=all", "/reports%20daily/items")]);
 }
 
 #[test]
