@@ -56,7 +56,7 @@ pub mod view;
 pub use category::{Trace, TraceSet};
 pub use error::TraceError;
 pub use level::Level;
-pub use log::LogLevel;
+pub use log::{LogLevel, set_log_dir};
 pub use redact::url_for_trace;
 pub use sink::{CallbackSink, JsonlOptions, JsonlSink, MemorySink, TraceSink, default_trace_path};
 pub use span::Span;
