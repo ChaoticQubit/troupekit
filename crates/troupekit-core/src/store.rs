@@ -743,8 +743,9 @@ pub trait UsageLedger: Send + Sync {
     /// keeps, are stored under this id. With `None` they are stored under
     /// the ledger's address, which a later ledger can reuse: that ledger
     /// then counts the hold as its own, refusing calls that fit its caps,
-    /// and a graph tool can run without taking a store hold. Defaults to
-    /// `None`.
+    /// and a graph tool can run without taking a store hold. A wrapper that
+    /// forwards this id forwards [`keeps_holds`](UsageLedger::keeps_holds)
+    /// too, or its callers wait for each other. Defaults to `None`.
     fn instance_id(&self) -> Option<u64> {
         None
     }
@@ -752,6 +753,9 @@ pub trait UsageLedger: Send + Sync {
     /// Returns whether [`hold`](UsageLedger::hold) keeps holds in the
     /// ledger's own store.
     ///
+    /// Return `true` only when `hold` checks the caps and holds in one step
+    /// and never answers [`Hold::Unsupported`]: admissions then do not wait
+    /// for each other in this process, and one that gets that answer fails.
     /// A scoping wrapper over such a ledger can take its own
     /// [`instance_id`](UsageLedger::instance_id), since the store counts
     /// the holds of every wrapper together. Defaults to `false`.

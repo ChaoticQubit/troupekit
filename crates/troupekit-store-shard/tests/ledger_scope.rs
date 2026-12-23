@@ -1442,23 +1442,24 @@ async fn another_tenants_route_never_leaves_paid_spend_unwritten() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_stalled_write_of_one_tenant_does_not_hold_up_anothers_route() {
-    for own_scopes in [false, true] {
+async fn a_stalled_write_of_one_route_does_not_hold_up_another() {
+    type Wrap = fn(&Arc<Gate>) -> Arc<dyn UsageLedger>;
+    let ledgers: [(Wrap, bool); 3] = [
+        (|gate| for_tenant(gate, "acme"), false),
+        (|gate| scoped(gate, "acme"), true),
+        (|gate| gate.clone(), true),
+    ];
+    for (ledger, answers) in ledgers {
         let gate = Gate::open().await;
         let globex = named_route("globex", "", gate.clone());
-        let acme = if own_scopes {
-            scoped(&gate, "acme")
-        } else {
-            for_tenant(&gate, "acme")
-        };
-        let acme = named_route("acme", DAY_CAP, acme);
+        let acme = named_route("acme", DAY_CAP, ledger(&gate));
         let stalled = ask(&globex);
         gate.writing.acquire().await.unwrap().forget();
         let answered = tokio::time::timeout(Duration::from_secs(20), ask(&acme))
             .await
             .expect("acme waited on the write of globex")
             .unwrap();
-        assert_eq!(answered, own_scopes);
+        assert_eq!(answered, answers);
         gate.writes.close();
         assert!(stalled.await.unwrap());
     }
@@ -1477,8 +1478,21 @@ fn period_cap(key: &str, max_usd_micros: u64) -> Limits {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_tenants_queued_admissions_do_not_delay_another_tenant() {
     let gate = Gate::open().await;
-    let acme = for_tenant(&gate, "acme");
-    let globex = for_tenant(&gate, "globex");
+    let (acme, globex) = (for_tenant(&gate, "acme"), for_tenant(&gate, "globex"));
+    queued_admissions_do_not_delay_another(&gate, acme, globex).await;
+}
+
+#[tokio::test]
+async fn queued_admissions_on_one_store_do_not_delay_another() {
+    let gate = Gate::open().await;
+    queued_admissions_do_not_delay_another(&gate, gate.clone(), gate.clone()).await;
+}
+
+async fn queued_admissions_do_not_delay_another(
+    gate: &Gate,
+    acme: Arc<dyn UsageLedger>,
+    globex: Arc<dyn UsageLedger>,
+) {
     let queued: Vec<_> = (0..100)
         .map(|_| {
             let acme = acme.clone();
@@ -1499,6 +1513,30 @@ async fn one_tenants_queued_admissions_do_not_delay_another_tenant() {
     for job in queued {
         assert!(job.await.unwrap());
     }
+}
+
+#[tokio::test]
+async fn a_ledger_that_says_it_keeps_holds_and_keeps_none_admits_nothing() {
+    struct Claims(InMemoryLedger);
+
+    #[async_trait]
+    impl UsageLedger for Claims {
+        fn keeps_holds(&self) -> bool {
+            true
+        }
+
+        async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+            self.0.period_total(key).await
+        }
+
+        async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+            self.0.record(key, usage).await
+        }
+    }
+
+    let ledger = Claims(InMemoryLedger::default());
+    let refused = hold_room(&period_cap("goal", 1_000), 1, &ledger).await;
+    assert!(matches!(refused, Err(CoreError::Store(_))), "{refused:?}");
 }
 
 #[tokio::test]

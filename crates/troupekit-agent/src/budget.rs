@@ -617,7 +617,8 @@ pub(crate) async fn admit(
 }
 
 /// Runs `work` while holding the ledger's turn when `limits` has a period
-/// layer, and bounds the wait for the turn plus `work` by the ledger's
+/// layer and the ledger keeps no holds of its own, since a store that does
+/// checks and holds in one step. Bounds the wait for the turn plus `work` by the ledger's
 /// `admission_timeout`. The turn is released when `work` ends. Returns the
 /// work's result, or a ledger error past the timeout.
 async fn in_turn<T>(
@@ -629,7 +630,7 @@ async fn in_turn<T>(
     let periodic = limits.scope.is_some() || limits.user.is_some();
     let limit = ledger.admission_timeout();
     let done = within(limit, async {
-        let _turn = if periodic {
+        let _turn = if periodic && !ledger.keeps_holds() {
             Some(Turn::take(id).await)
         } else {
             None
@@ -693,6 +694,11 @@ async fn admit_in_turn(
                 }
                 let layer = period_crossed(limits, estimate, ledger, id).await;
                 return Ok(Err(layer.ok().flatten().unwrap_or(held_name)));
+            }
+            Hold::Unsupported if ledger.keeps_holds() => {
+                return Err(CoreError::Store(
+                    "the usage ledger says it keeps holds and kept none".into(),
+                ));
             }
             Hold::Unsupported => {}
         }
