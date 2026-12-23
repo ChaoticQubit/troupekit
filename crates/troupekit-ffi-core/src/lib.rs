@@ -78,6 +78,37 @@ pub use runtime::{RuntimeSettings, init};
 pub use store::{SqliteOptions, StoreDurability, StoreKey};
 pub use stream::RunStream;
 
+/// Names the folder of the process log.
+///
+/// Call this before the first agent or graph is built. A non-empty
+/// `TROUPEKIT_LOG_DIR` wins: the call then succeeds and changes nothing.
+/// The folder is set once for the process, and nothing is created until the
+/// first record. It does not turn the log on.
+///
+/// On iOS and Android nothing is written without a folder. On iOS, pass a
+/// folder inside the app's Application Support folder and exclude it from
+/// backup. On Android, pass a folder inside `context.noBackupFilesDir`.
+/// Keep the folder private to the app, because the log names tools, agents
+/// and models.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidArgument`] for an empty path, for a relative path
+/// that cannot be made absolute, and when the process already has another
+/// folder, or wrote its first record on a phone without one. The message
+/// never holds the path.
+///
+/// # Examples
+///
+/// ```no_run
+/// troupekit_ffi_core::set_log_dir("/data/app/no_backup/troupekit".into())?;
+/// # Ok::<(), troupekit_ffi_core::FfiError>(())
+/// ```
+pub fn set_log_dir(path: String) -> Result<(), FfiError> {
+    troupekit_trace::set_log_dir(path)
+        .map_err(|error| FfiError::new(ErrorCode::InvalidArgument, error.to_string()))
+}
+
 /// Returns the troupekit version this library was built from.
 ///
 /// This is the workspace package version, for example `0.1.0`, which
