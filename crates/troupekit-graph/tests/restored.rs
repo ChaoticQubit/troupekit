@@ -207,7 +207,7 @@ async fn crashed(node: &str, io: &Io, store: &Store) -> (GraphRun, BranchWrite) 
 }
 
 /// The first object under `value` that is a saved run holding `key`.
-fn find<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Value> {
+pub(crate) fn find<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Value> {
     if value.get(key).is_some() && value.get("run_id").is_some() {
         return Some(value);
     }
@@ -297,7 +297,7 @@ async fn check_the_trace_settings_of_restored_agents_in_kept_results() {
 }
 
 /// Saved entries owing each of `costs` micro-USD, without holds.
-fn owed(costs: &[u64]) -> Value {
+pub(crate) fn owed(costs: &[u64]) -> Value {
     let entry = |&cost: &u64| {
         let usage = Usage {
             cost_usd_micros: cost,
@@ -367,10 +367,7 @@ async fn a_refused_graph_that_owes_names_the_whole_debt_once() {
             }
             let why = refusal(&bad);
             assert!(why.contains(reason), "{why}");
-            let named = format!(
-                "; {count} owed entries of {sum} micro-USD, one for each call and \
-                 ledger key, are not recorded"
-            );
+            let named = listed(count, sum);
             assert!(why.ends_with(&named), "{why}");
             assert_eq!(why.matches("owed entries").count(), 1, "{why}");
             assert!(!why.contains("PLANTED"), "{why}");
@@ -411,10 +408,87 @@ async fn a_refused_kept_result_that_owes_names_its_debt_once() {
         let Err(GraphError::Checkpoint(why)) = out else {
             panic!("{node}: {out:?}");
         };
-        let named = "a tool step without a call; 2 owed entries of 50 micro-USD, \
-                     one for each call and ledger key, are not recorded";
-        assert!(why.ends_with(named), "{node}: {why}");
+        let named = format!("a tool step without a call{}", listed(2, 50));
+        assert!(why.ends_with(&named), "{node}: {why}");
         assert_eq!(why.matches("owed entries").count(), 1, "{why}");
         assert!(!why.contains("PLANTED"), "{why}");
     }
+}
+
+/// Puts `writes` in place of the kept writes of the step after `cp`, restores
+/// and returns what the restore or the step is refused with.
+async fn refused_step(cp: Checkpoint, writes: &[(u32, &str, Value)], io: &Io) -> String {
+    let store = Store::default();
+    let (id, step) = (cp.run_id, cp.step + 1);
+    for step in 0..=cp.step {
+        let at = Checkpoint { step, ..cp.clone() };
+        store.save(at).await.unwrap();
+    }
+    for (branch, node, value) in writes {
+        let write = BranchWrite::new(*branch, *node, value.clone());
+        store.save_branch(id, step, write).await.unwrap();
+    }
+    let out = match GraphRun::restore(&store, id).await {
+        Ok(mut run) => run.step_durable(io, &store).await,
+        Err(e) => Err(e),
+    };
+    match out {
+        Err(GraphError::Checkpoint(why)) => why,
+        out => panic!("not refused: {out:?}"),
+    }
+}
+
+fn listed(count: usize, sum: u64) -> String {
+    format!(
+        "; this checkpoint lists {count} owed entries of {sum} micro-USD, one for each \
+         call and ledger key"
+    )
+}
+
+fn kept_tool(costs: &[u64]) -> Value {
+    json!({"kind": "tool", "output": null, "usage": Usage::default(), "owed": owed(costs)})
+}
+
+#[tokio::test]
+async fn a_refused_kept_write_names_the_debt_of_the_whole_step_once() {
+    let (io, _model, gates) = setup();
+    let store = Store::default();
+    let (run, write) = crashed(KEPT_AGENT, &io, &store).await;
+    let mut cp = store.latest(run.run_id()).await.unwrap().unwrap();
+    cp.state["owed"] = owed(&[1]);
+    let mut bad = write.write().clone();
+    let agent = find(&mut bad, "spec").unwrap();
+    agent["state"] = json!({"state": "call_tools", "calls": []});
+    agent["unrecorded"] = owed(&[2]);
+    let mut other = write.write().clone();
+    find(&mut other, "spec").unwrap()["spec"]["system"] = json!("another");
+    find(&mut other, "spec").unwrap()["unrecorded"] = owed(&[2]);
+    for (kept, why) in [
+        (bad, "a tool step without a call"),
+        (other, "it is not this branch's agent run"),
+    ] {
+        let writes = [(0, "a", kept), (1, "b", kept_tool(&[4]))];
+        let out = refused_step(cp.clone(), &writes, &io).await;
+        assert!(out.contains(why), "{out}");
+        assert!(out.ends_with(&listed(3, 7)), "{out}");
+        assert_eq!(out.matches("owed entries").count(), 1, "{out}");
+    }
+    let unread = [(0, "a", json!({"kind": "nope"}))];
+    let out = refused_step(cp, &unread, &io).await;
+    assert!(out.ends_with(&listed(1, 1)), "{out}");
+    drop(gates);
+}
+
+#[tokio::test]
+async fn a_refused_kept_write_names_the_debt_of_a_live_neighbour() {
+    let (io, _model, _gates) = setup();
+    let mut cp = mid_run(&io).await;
+    cp.state["owed"] = owed(&[2]);
+    cp.state.pointer_mut(AGENT).unwrap()["unrecorded"] = owed(&[1]);
+    cp.state.pointer_mut(CHILD_AGENT).unwrap()["unrecorded"] = owed(&[8]);
+    let writes = [(0, "a", kept_tool(&[4]))];
+    let out = refused_step(cp, &writes, &io).await;
+    assert!(out.contains("its kind does not fit"), "{out}");
+    assert!(out.ends_with(&listed(4, 15)), "{out}");
+    assert_eq!(out.matches("owed entries").count(), 1, "{out}");
 }

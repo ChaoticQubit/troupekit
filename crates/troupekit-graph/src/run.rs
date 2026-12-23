@@ -411,6 +411,21 @@ enum Finished {
     },
 }
 
+impl Finished {
+    /// The cost of every entry this kept result still owes.
+    fn costs(&self) -> Vec<u64> {
+        match self {
+            Finished::Tool { owed, .. } => owed.iter().map(|o| o.usage.cost_usd_micros).collect(),
+            Finished::Agent { run, .. } => run
+                .owed()
+                .into_iter()
+                .map(|o| o.1.cost_usd_micros)
+                .collect(),
+            Finished::Flow { run, .. } => run.debts().into_iter().map(|d| d.1).collect(),
+        }
+    }
+}
+
 /// The event `seq` range one restored attempt of a step emits from, kept
 /// as a branch write of node `SEQ_NODE` before the attempt emits anything.
 /// Each attempt owns `[from, from + SEQ_STRIDE)`, so a later restore starts
@@ -581,6 +596,13 @@ struct Marks {
     done: BTreeMap<Slot, Finished>,
 }
 
+/// The boxed future of `GraphRun::check_kept`, which calls itself.
+type CheckedKept<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<BTreeMap<usize, Finished>, GraphError>> + Send + 'a,
+    >,
+>;
+
 /// Which branch a kept write belongs to, stable across settle, restore and
 /// step bumps: its node, its map item when it is one, and how many earlier
 /// branches share both. Branch indices move when a settled branch fans out.
@@ -744,6 +766,8 @@ pub struct GraphRun {
     made: Vec<RunId>,
     #[serde(skip)]
     worked: bool,
+    #[serde(skip)]
+    restored: bool,
     #[serde(skip)]
     caps_read: bool,
     #[serde(default, skip_serializing_if = "no_tries")]
@@ -1004,6 +1028,7 @@ impl GraphRun {
             gone: Vec::new(),
             made: Vec::new(),
             worked: false,
+            restored: false,
             split: None,
             parent: None,
             recovered: Vec::new(),
@@ -2263,6 +2288,7 @@ impl GraphRun {
             )));
         }
         sources.push(step);
+        let owed: Vec<u64> = run.debts().into_iter().map(|d| d.1).collect();
         let mut done = BTreeMap::new();
         let mut origins = Vec::new();
         let mut ranges: Vec<u64> = Vec::new();
@@ -2271,10 +2297,8 @@ impl GraphRun {
             let mut kept = BTreeMap::new();
             for w in store.branch_writes(run_id, source).await? {
                 let bad = |m: String| {
-                    GraphError::Checkpoint(format!(
-                        "branch write {} of step {source}: {m}",
-                        w.branch()
-                    ))
+                    let at = format!("branch write {} of step {source}", w.branch());
+                    owing(GraphError::Checkpoint(format!("{at}: {m}")), &owed)
                 };
                 let index = usize::try_from(w.branch()).map_err(|e| bad(e.to_string()))?;
                 if w.node() == SEQ_NODE {
@@ -2336,7 +2360,9 @@ impl GraphRun {
             });
         }
         run.made = made.into_iter().collect();
-        run.mark_children(store).await?;
+        run.mark_children(store)
+            .await
+            .map_err(|e| owing(e, &owed))?;
         Ok(run)
     }
 
@@ -2432,8 +2458,9 @@ impl GraphRun {
     /// flow: that child runs again. The children the dropped attempt made
     /// join `child_writes`, so the save drops their writes. Kept results of
     /// the child runs this run holds are dropped the same way, at any depth,
-    /// and each such child moves on by one step, so a refused kept write
-    /// inside a child step also has this escape. Returns the run and the
+    /// and each such child moves on by one step, as does each child run that
+    /// can make child runs, so a refused kept write inside a child step also
+    /// has this escape. Returns the run and the
     /// node of each dropped result, as `node` for this run and
     /// `node/child node` for a child's; the step stays put when both are
     /// empty.
@@ -2563,9 +2590,9 @@ impl GraphRun {
     /// Takes the kept results the next step of each child run this run
     /// holds would apply, at any depth, and moves each child whose results
     /// it took on by one step, so `child_writes` drops them after the save
-    /// and no restore reads them again. A moved child that makes child runs
-    /// of its own skips its child ids ahead, as the parent does, so the
-    /// re-run never reads rows of a grandchild the cut step began. A child's
+    /// and no restore reads them again. A child that can make child runs
+    /// moves on too and skips its child ids ahead, as the parent does, so
+    /// the re-run never reads rows of a grandchild the cut step began. A child's
     /// own children are dropped first, so the child's kept copy of a
     /// grandchild counts only the usage that grandchild does not hold yet.
     /// Returns the dropped nodes as `parent node/child node` paths, or the
@@ -2578,22 +2605,20 @@ impl GraphRun {
             };
             let nested = child.drop_child_marks()?;
             let mut dropped = Vec::new();
-            if let Some(m) = child.marks.take() {
+            let marks = child.marks.take();
+            let skips = child.makes_children_next();
+            if marks.is_some() || skips {
                 let next = child.steps + 1;
-                assert_eq!(m.step, next, "a child's marks are for its next step");
                 let id = child.run_id;
-                child.agents = child.agents.checked_add(CHILD_STRIDE).ok_or_else(|| {
-                    GraphError::Checkpoint(format!("run {id} made too many agent runs"))
-                })?;
-                child.keep_dropped_usage(&m.done)?;
-                dropped.extend(m.done.into_keys().map(|slot| slot.node));
-                let makes_children = child
-                    .workflow
-                    .nodes
-                    .iter()
-                    .any(|n| matches!(child.flow_kind(&n.id), Some(FlowKind::Flow { .. })));
-                if makes_children {
-                    let id = child.run_id;
+                if let Some(m) = marks {
+                    assert_eq!(m.step, next, "a child's marks are for its next step");
+                    child.agents = child.agents.checked_add(CHILD_STRIDE).ok_or_else(|| {
+                        GraphError::Checkpoint(format!("run {id} made too many agent runs"))
+                    })?;
+                    child.keep_dropped_usage(&m.done)?;
+                    dropped.extend(m.done.into_keys().map(|slot| slot.node));
+                }
+                if skips {
                     child.children = child.children.checked_add(CHILD_STRIDE).ok_or_else(|| {
                         GraphError::Checkpoint(format!("run {id} made too many child runs"))
                     })?;
@@ -2613,6 +2638,16 @@ impl GraphRun {
             out.extend(dropped.into_iter().map(|n| format!("{}/{n}", b.node)));
         }
         Ok(out)
+    }
+
+    /// Whether this run still has a step to run and can make child runs.
+    fn makes_children_next(&self) -> bool {
+        matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed)
+            && self
+                .workflow
+                .nodes
+                .iter()
+                .any(|n| matches!(self.flow_kind(&n.id), Some(FlowKind::Flow { .. })))
     }
 
     /// Runs `step_with_once` under the scope `step_scope` picks, and returns
@@ -2712,6 +2747,7 @@ impl GraphRun {
             }
         }
         let reserve = self.reserve.take();
+        self.restored = reserve.as_ref().is_some_and(|r| r.step == self.steps + 1);
         self.recovered.clear();
         match (reserve, store) {
             (Some(r), Some(store)) if r.step == self.steps + 1 => {
@@ -3091,10 +3127,12 @@ impl GraphRun {
             return Ok(GraphOutcome::Failed(e));
         }
         let carry = marks.clone();
-        let done = match marks {
-            Some(m) => self.check_marks(m.done)?,
-            None => BTreeMap::new(),
-        };
+        let done = marks.map(|m| m.done).unwrap_or_default();
+        let mut owed = self.step_debt(&done);
+        let done = self
+            .check_kept(io, store, done, &mut owed)
+            .await
+            .map_err(|e| owing(e, &owed))?;
         let period =
             troupekit_agent::budget::period_room(&self.limits, io.agent().ledger()).await?;
         let holds = match self.hold_tools(io, &done, period).await? {
@@ -3169,10 +3207,7 @@ impl GraphRun {
                 (Finished::Tool { .. }, At::Enter) => {}
                 (Finished::Agent { run: kept, .. }, At::Agent { run: current, .. }) => {
                     let (k, c) = (kept.checkpoint(), current.checkpoint());
-                    kept.check_loaded().map_err(|e| {
-                        let owed = kept.owed().into_iter().map(|o| o.1.cost_usd_micros);
-                        bad(with_debt(e.to_string(), owed))
-                    })?;
+                    kept.check_loaded().map_err(|e| bad(e.to_string()))?;
                     let caps = |cp: &Checkpoint| {
                         serde_json::from_value::<Limits>(cp.state["limits"].clone()).ok()
                     };
@@ -3195,8 +3230,7 @@ impl GraphRun {
                 }
                 (Finished::Flow { run: kept, .. }, At::Flow { run: current }) => {
                     child_key_of(kept).map_err(|e| bad(e.to_string()))?;
-                    loaded_shape(kept, 0)
-                        .map_err(|m| bad(with_debt(m, kept.debts().into_iter().map(|d| d.1))))?;
+                    loaded_shape(kept, 0).map_err(bad)?;
                     if kept.run_id == current.run_id
                         && (kept.workflow != current.workflow || kept.flow != current.flow)
                     {
@@ -3224,6 +3258,101 @@ impl GraphRun {
             out.insert(i, finished);
         }
         Ok(out)
+    }
+
+    /// The cost of every entry owed by the step that applies `done`: this
+    /// run's own, each kept result's, and each live branch's that no kept
+    /// result replaces.
+    fn step_debt(&self, done: &BTreeMap<Slot, Finished>) -> Vec<u64> {
+        let own = self.owed.iter().map(|o| o.usage.cost_usd_micros);
+        let mut out: Vec<u64> = own.collect();
+        for (slot, b) in slots(&self.branches).into_iter().zip(&self.branches) {
+            match (&b.at, done.get(&slot)) {
+                (At::Agent { .. }, Some(Finished::Agent { .. }))
+                | (At::Flow { .. }, Some(Finished::Flow { .. })) => {}
+                (At::Agent { run, .. }, _) => {
+                    out.extend(run.owed().into_iter().map(|o| o.1.cost_usd_micros))
+                }
+                (At::Flow { run }, _) => out.extend(run.debts().into_iter().map(|d| d.1)),
+                _ => {}
+            }
+        }
+        out.extend(done.values().flat_map(Finished::costs));
+        out
+    }
+
+    /// Checks the kept results `done` of this step with `check_marks`, then,
+    /// with a `store`, those of every child run a branch of the step is about
+    /// to step, at any depth, so a refusal comes before any branch starts and
+    /// pays. Adds to `owed` the debt of child results that `debts` does not
+    /// list. Returns this run's kept results by branch index.
+    fn check_kept<'a>(
+        &'a self,
+        io: &'a dyn GraphIo,
+        store: Option<&'a dyn CheckpointStore>,
+        done: BTreeMap<Slot, Finished>,
+        owed: &'a mut Vec<u64>,
+    ) -> CheckedKept<'a> {
+        Box::pin(async move {
+            let done = self.check_marks(done)?;
+            let Some(store) = store else {
+                return Ok(done);
+            };
+            let workers = self.workers();
+            for (i, b) in self.branches.iter().enumerate() {
+                let At::Flow { run: child } = &b.at else {
+                    continue;
+                };
+                let steps_it = workers[i]
+                    && !done.contains_key(&i)
+                    && matches!(
+                        child.status,
+                        GraphStatus::Queued | GraphStatus::Checkpointed
+                    )
+                    && child.steps < u64::from(child.workflow.max_steps);
+                if steps_it && (self.restored || child.marks.is_some()) {
+                    child
+                        .check_next_step(io, store, self.restored, owed)
+                        .await?;
+                }
+            }
+            Ok(done)
+        })
+    }
+
+    /// Settles a copy of this child run as its next step would, loads the kept
+    /// results of the child runs that settle makes, and checks what the step
+    /// would apply. A copy that cannot settle is left for the step to report.
+    async fn check_next_step(
+        &self,
+        io: &dyn GraphIo,
+        store: &dyn CheckpointStore,
+        restored: bool,
+        owed: &mut Vec<u64>,
+    ) -> Result<(), GraphError> {
+        let mut next = self.clone();
+        next.steps += 1;
+        next.restored = restored;
+        let mut had = BTreeSet::new();
+        next.child_ids(false, &mut had);
+        if next.settle(io).await != Ok(false) {
+            return Ok(());
+        }
+        next.adopt_children(store).await?;
+        for b in &mut next.branches {
+            if let At::Flow { run } = &mut b.at
+                && !had.contains(&run.run_id)
+            {
+                mark_child(run, &b.node, store, true).await?;
+                owed.extend(run.debts().into_iter().map(|d| d.1));
+            }
+        }
+        let marks = next.marks.take().filter(|m| m.step == next.steps);
+        let done = marks.map(|m| m.done).unwrap_or_default();
+        let kept_runs = done.values().filter(|f| matches!(f, Finished::Flow { .. }));
+        owed.extend(kept_runs.flat_map(Finished::costs));
+        next.check_kept(io, Some(store), done, owed).await?;
+        Ok(())
     }
 
     async fn apply(&mut self, io: &dyn GraphIo, results: Vec<Work>) -> GraphOutcome {
@@ -4902,9 +5031,17 @@ fn with_debt(why: String, micros: impl Iterator<Item = u64>) -> String {
     match entries {
         0 => why,
         _ => format!(
-            "{why}; {entries} owed entries of {sum} micro-USD, one for each call and \
-             ledger key, are not recorded"
+            "{why}; this checkpoint lists {entries} owed entries of {sum} micro-USD, one \
+             for each call and ledger key"
         ),
+    }
+}
+
+/// Adds the debt `owed` to a `Checkpoint` refusal; other errors pass as is.
+fn owing(e: GraphError, owed: &[u64]) -> GraphError {
+    match e {
+        GraphError::Checkpoint(why) => GraphError::Checkpoint(with_debt(why, owed.iter().copied())),
+        other => other,
     }
 }
 

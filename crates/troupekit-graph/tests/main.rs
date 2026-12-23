@@ -2,6 +2,7 @@ mod flow;
 mod fork;
 mod golden;
 mod graph_io;
+mod kept_child;
 mod owed;
 mod parallel;
 mod patterns;
