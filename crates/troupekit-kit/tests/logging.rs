@@ -11,11 +11,11 @@ use troupekit::prelude::{LogLevel, Trace};
 use troupekit::{
     Agent, BuiltAgent, BuiltGraph, Graph, KitError, Storage, TeamMode, Tool, ToolContext, tool,
 };
-use troupekit_core::error::ProviderErrorKind;
+use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_providers::{CompletionResponse, Model, StopReason};
-use troupekit_trace::{content, trace};
+use troupekit_trace::{MemorySink, TraceSet, Tracer, content, trace};
 
 const CASE: &str = "TROUPEKIT_TEST_KIT_LOG_CASE";
 const KEY_VAR: &str = "TROUPEKIT_TEST_KIT_LOG_KEY";
@@ -295,7 +295,7 @@ async fn crowd(keys: &str) {
     crowded(graph, keys).build().await.unwrap();
 }
 
-async fn overfull() {
+fn overfull_graph() -> Graph {
     let key = planted_key("crowd", 1037);
     let holder = echo("holder")
         .api_key(secret(&key))
@@ -304,8 +304,77 @@ async fn overfull() {
     let graph = Graph::new("overfull")
         .agent("holder", holder)
         .agent("stop", failing("stop"));
-    let built = Box::pin(crowded(graph, "distinct").build()).await.unwrap();
+    crowded(graph, "distinct")
+}
+
+async fn overfull() {
+    let built = Box::pin(overfull_graph().build()).await.unwrap();
     assert!(Box::pin(built.run("go")).await.is_err());
+}
+
+async fn overfull_inside(scope: &str) {
+    let builder = match scope {
+        "quiet" => Tracer::builder(),
+        "unlisted" => Tracer::builder()
+            .categories([Trace::Tools].into_iter().collect::<TraceSet>())
+            .sink(Arc::new(MemorySink::default())),
+        other => panic!("unknown scope {other}"),
+    };
+    let tracer = builder.log(LogLevel::Off).build().unwrap();
+    tracer
+        .in_scope(Box::pin(overfull_graph().build()))
+        .await
+        .unwrap();
+}
+
+#[derive(Deserialize, troupekit::JsonSchema)]
+struct Carried {
+    ask: Value,
+}
+
+async fn hand_on(note: String) -> String {
+    let turns = vec![("add", json!({"a": 1, "b": 2}))];
+    let agent = echo("mid")
+        .model_client(in_turn(turns))
+        .tool(leak(note))
+        .trace([Trace::Agents, Trace::Models, Trace::Tools])
+        .trace_content(true)
+        .trace_file("mid.jsonl");
+    Box::pin(agent.run("hi")).await.unwrap().to_string()
+}
+
+async fn carried() {
+    let refusing = FnModel::new("fake/m", |_| {
+        let message = format!("Incorrect API key provided: {KEY}");
+        Err(ProviderError::new(ProviderErrorKind::Auth, message))
+    });
+    let inner = echo("deep")
+        .retries(0)
+        .model_client(Arc::new(refusing))
+        .api_key(secret(KEY));
+    let inner = inner.build().await.unwrap();
+    let ask = tool("ask", "Asks", move |_: InnerArgs| {
+        let inner = inner.clone();
+        async move { inner.run("go").await.unwrap_err().to_string() }
+    });
+    let tenant = tool("tenant", "Tenant", |args: Carried| async move {
+        Box::pin(hand_on(args.ask.to_string())).await
+    });
+    let graph = Graph::new("shared")
+        .logging(false)
+        .step("ask", ask)
+        .approval("ok", "Ship?")
+        .step("tenant", tenant)
+        .edge("ask", "ok")
+        .edge("ok", "tenant")
+        .checkpoints(Storage::sqlite("runs.db"));
+    let built = graph.build().await.unwrap();
+    let Err(KitError::Paused { run_id, .. }) = Box::pin(built.run_with("go")).await else {
+        panic!("no pause");
+    };
+    Box::pin(built.answer(run_id, "ok", json!(true)))
+        .await
+        .unwrap();
 }
 
 const TENANTS: usize = 70;
@@ -447,6 +516,8 @@ async fn run_case(case: &str) {
         "nested" => nested().await,
         "crowd" => crowd(ops).await,
         "overfull" => Box::pin(overfull()).await,
+        "overfull-inside" => Box::pin(overfull_inside(ops)).await,
+        "carried" => Box::pin(carried()).await,
         "tenants" if ops == "agent" => Box::pin(shared_quiet_agent()).await,
         "tenants" => Box::pin(shared_quiet_graph()).await,
         "members" => {
@@ -801,6 +872,16 @@ fn a_leaders_log_setting_holds_while_its_members_are_built() {
             let built = log.contains(&format!("\"owner\":\"{name}\""));
             assert_eq!(built, logged, "[{ops}] {name}: {log}");
         }
+    }
+}
+
+#[test]
+fn a_member_follows_a_leader_without_a_log_setting_while_it_is_built() {
+    let ran = child_log("members:/on", None);
+    let log = ran.log();
+    for name in ["mid", "deep", "coworker"] {
+        let built = log.contains(&format!("\"owner\":\"{name}\""));
+        assert!(!built, "{name}: {log}");
     }
 }
 
@@ -1193,4 +1274,35 @@ fn a_graph_with_more_keys_than_can_be_scrubbed_is_not_logged() {
         .filter(|r| r["t"] != "header" && r["t"] != "footer" && r["name"] != "log.unavailable")
         .collect();
     assert!(others.is_empty(), "{others:#?}");
+}
+
+#[test]
+fn the_over_limit_warning_is_written_when_the_scope_around_does_not_take_it() {
+    for scope in ["quiet", "unlisted"] {
+        let ran = child_log(&format!("overfull-inside:{scope}"), Some("info"));
+        for text in [ran.stderr.clone(), ran.log()] {
+            let warnings = text.matches("log.unavailable").count();
+            assert_eq!(warnings, 1, "{scope}: {text}");
+        }
+    }
+}
+
+#[test]
+fn an_error_text_kept_over_an_approval_pause_has_the_model_key_replaced() {
+    let ran = child_log("carried", Some("info"));
+    let mut unread = vec![ran.dir.path().to_path_buf()];
+    let mut with_key = Vec::new();
+    while let Some(dir) = unread.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                unread.push(path);
+            } else if String::from_utf8_lossy(&fs::read(&path).unwrap()).contains(KEY) {
+                with_key.push(path);
+            }
+        }
+    }
+    assert!(with_key.is_empty(), "{with_key:#?}");
+    assert!(!ran.stderr.contains(KEY));
+    assert!(ran.file("mid.jsonl").contains("[redacted]"));
 }
