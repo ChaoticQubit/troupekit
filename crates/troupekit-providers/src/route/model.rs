@@ -185,12 +185,14 @@ impl Reservation<'_> {
 /// Ends the store hold `id`, tracing a failure; the hold then expires in
 /// the store, which refuses more than it must until then.
 async fn release_hold(ledger: &dyn UsageLedger, id: u64) {
-    if ledger.release(id).await.is_err() {
+    if let Err(e) = ledger.release(id).await {
         trace!(
+            level: Level::Error,
             Trace::Laws,
             "law.check",
             law = "route_hold_released",
             held = false,
+            reason = e.code(),
         );
     }
 }
@@ -205,7 +207,14 @@ impl Drop for Reservation<'_> {
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let ledger = Arc::clone(&self.shared.ledger);
-            runtime.spawn(async move { release_hold(ledger.as_ref(), id).await });
+            let scope = troupekit_trace::current();
+            runtime.spawn(async move {
+                let release = release_hold(ledger.as_ref(), id);
+                match scope {
+                    Some(scope) => scope.in_scope(release).await,
+                    None => release.await,
+                }
+            });
         }
         if self.amount == 0 {
             return;
@@ -655,15 +664,17 @@ impl RoutedModel {
         let shared = Arc::clone(&self.shared);
         let scope = troupekit_trace::current();
         let write = tokio::spawn(async move {
-            let io = Arc::clone(&shared.pool.ledger_io).lock_owned().await;
-            let parked = write_parked(&shared);
+            let settle = async move {
+                let io = Arc::clone(&shared.pool.ledger_io).lock_owned().await;
+                write_parked(&shared).await;
+                drop(io);
+                if free {
+                    release_hold(shared.ledger.as_ref(), id).await;
+                }
+            };
             match scope {
-                Some(scope) => scope.in_scope(parked).await,
-                None => parked.await,
-            }
-            drop(io);
-            if free {
-                release_hold(shared.ledger.as_ref(), id).await;
+                Some(scope) => scope.in_scope(settle).await,
+                None => settle.await,
             }
         });
         drop(held);
@@ -722,13 +733,15 @@ type ParkedSnapshot = (Vec<(String, Usage)>, Vec<(u64, String, Usage)>);
 
 /// Traces a parked write that failed and stays parked:
 /// `law.check route_spend_recorded held=false`, with `usage`'s cost.
-fn trace_unwritten(usage: Usage) {
+fn trace_unwritten(usage: Usage, error: &CoreError) {
     trace!(
+        level: Level::Error,
         Trace::Laws,
         "law.check",
         law = "route_spend_recorded",
         held = false,
         owed_usd_micros = usage.cost_usd_micros,
+        reason = error.code(),
     );
 }
 
@@ -748,8 +761,8 @@ async fn write_parked(shared: &Shared) {
         (loose, owed.held.clone())
     };
     for (id, key, usage) in held {
-        if shared.ledger.record_held(&key, usage, id).await.is_err() {
-            trace_unwritten(usage);
+        if let Err(e) = shared.ledger.record_held(&key, usage, id).await {
+            trace_unwritten(usage, &e);
             continue;
         }
         {
@@ -770,8 +783,8 @@ async fn write_parked(shared: &Shared) {
         release_hold(shared.ledger.as_ref(), id).await;
     }
     for (key, usage) in loose {
-        if shared.ledger.record(&key, usage).await.is_err() {
-            trace_unwritten(usage);
+        if let Err(e) = shared.ledger.record(&key, usage).await {
+            trace_unwritten(usage, &e);
             continue;
         }
         let mut owed = shared
