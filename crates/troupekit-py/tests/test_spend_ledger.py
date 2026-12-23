@@ -134,7 +134,7 @@ class RecordingBuilder:
         return self
 
 
-def test_real_suite_ledger_holds_spend_for_the_whole_e2e_job(monkeypatch):
+def test_real_suite_ledger_holds_spend_for_the_whole_e2e_job(monkeypatch, tmp_path):
     """The paid Python rows hold their spend as long as the e2e job may run.
 
     Input: the real-suite `capped` helper with a model key and a ledger path.
@@ -145,7 +145,7 @@ def test_real_suite_ledger_holds_spend_for_the_whole_e2e_job(monkeypatch):
     for name in ("GITHUB_ACTIONS", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "RUNNER_TEMP"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
-    monkeypatch.setenv("E2E_SPEND_DB", "/tmp/e2e-spend.db")
+    monkeypatch.setenv("E2E_SPEND_DB", str(tmp_path / "e2e-spend.db"))
     monkeypatch.setenv("E2E_RUN_KEY", "1-1")
     import test_real_model
 

@@ -18,7 +18,7 @@ const PYTHON_DIR: &str = "crates/troupekit-py/tests/real";
 const KOTLIN_DIR: &str = "bindings/kotlin/troupekit/src/realTest";
 const SWIFT_DIR: &str = "bindings/swift/TestsReal/TroupekitRealTests";
 
-const PYTHON_PIN: &str = "8d62a182bf5f35a5a88630e4cb6f21cab5254f70388419234bcb435a148227a4";
+const PYTHON_PIN: &str = "ec7897d2303b10dc68ebdf66d7b1d41f984a6b682e5b21b3dcae6ef7872e5718";
 const KOTLIN_PIN: &str = "ff4c9aeee564461561a05eff4a62038faf7b6ee729a7719b2fc57bcbd8bb20e8";
 
 const SWIFT_PIN: &str = "d1ce9a7982c27aa292d2e8026ec8d32b95b578470d39eea6122af84c932e4046";
@@ -534,6 +534,8 @@ fn python_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
             "\"E2E_SPEND_DB\"",
             "\"E2E_RUN_KEY\"",
             "pytest.fail(\"E2E_SPEND_DB",
+            "if not os.path.isabs(path.strip()):",
+            "pytest.fail(f\"E2E_SPEND_DB must be an absolute path",
             "github_identity_error(path, run_key)",
             "pytest.fail(why)",
             "return builder.spend_ledger(path.strip(), run_key.strip(), LEDGER_CAP_USD_MICROS, hold_ms=LEDGER_HOLD_MS)",
@@ -1777,6 +1779,25 @@ fn the_python_helper_refuses_decoy_holds_and_calls() {
             PY_FILE,
             call,
             format!("{call}\n    {weak}"),
+        ),
+    ];
+    refused("python", &tree, minutes, python_helper, &edits);
+}
+
+#[test]
+fn the_python_helper_refuses_a_ledger_path_that_may_be_relative() {
+    let tree = read_tree(PYTHON_DIR);
+    let minutes = job_timeout(WORKFLOW, "e2e").unwrap();
+    python_helper(&tree, minutes).unwrap();
+    let check = "if not os.path.isabs(path.strip()):";
+    let fail = "pytest.fail(f\"E2E_SPEND_DB must be an absolute path";
+    let edits: Vec<Edit> = vec![
+        ("no check", PY_FILE, check, "if False:".to_string()),
+        (
+            "a skip",
+            PY_FILE,
+            fail,
+            fail.replace("pytest.fail", "pytest.skip"),
         ),
     ];
     refused("python", &tree, minutes, python_helper, &edits);
