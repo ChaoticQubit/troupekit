@@ -1092,3 +1092,14 @@ async fn t3_a_kept_hold_still_counts_after_the_tenant_has_no_running_job() {
     );
     std::mem::forget(runner);
 }
+
+#[tokio::test]
+async fn a_tenant_ledger_forwards_the_ledger_id_of_its_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("id.db")).await.unwrap();
+    let store = Arc::new(store);
+    let id = store.instance_id();
+    assert!(id.is_some(), "the store has a ledger id");
+    let tenant = TenantLedger::for_tenant(store, "acme").unwrap();
+    assert_eq!(tenant.instance_id(), id);
+}

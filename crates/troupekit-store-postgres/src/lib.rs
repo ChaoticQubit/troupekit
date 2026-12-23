@@ -27,6 +27,7 @@ use tokio_postgres::{Client, Config, IsolationLevel, NoTls, Row, Transaction};
 use troupekit_core::clock::Clock;
 use troupekit_core::error::CoreError;
 use troupekit_core::secret::Secret;
+use troupekit_core::store::next_ledger_id;
 
 pub use tls::Tls;
 pub use vectors::{PgVectorSettings, PgVectors, VectorMode};
@@ -307,6 +308,7 @@ impl PgStoreBuilder {
             .map_err(|_| CoreError::Store("postgres: cannot build the connection pool".into()))?;
         let store = PgStore {
             inner: Arc::new(Inner {
+                ledger_id: next_ledger_id(),
                 pool,
                 schema: format!("\"{}\"", self.schema),
                 schema_name: self.schema,
@@ -459,6 +461,7 @@ fn valid_schema(name: &str) -> bool {
 }
 
 struct Inner {
+    ledger_id: u64,
     pool: Pool,
     schema: String,
     schema_name: String,

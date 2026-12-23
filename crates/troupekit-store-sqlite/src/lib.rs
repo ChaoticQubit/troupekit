@@ -59,6 +59,7 @@ use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::CoreError;
 #[cfg(any(feature = "sqlcipher", feature = "sqlcipher-system"))]
 use troupekit_core::secret::Secret;
+use troupekit_core::store::next_ledger_id;
 pub use troupekit_index::{HnswParams, IndexKind, Quantization};
 pub use vectors::{OpenReport, SqliteVectors, VectorSettings};
 
@@ -284,6 +285,7 @@ impl SqliteStoreBuilder {
             .unwrap_or_else(join_failed)?;
         Ok(SqliteStore {
             inner: Arc::new(Inner {
+                ledger_id: next_ledger_id(),
                 conn: Mutex::new(conn),
                 clock: self.clock,
                 limits: self.limits,
@@ -446,6 +448,7 @@ fn join_failed<T>(e: tokio::task::JoinError) -> Result<T, CoreError> {
 }
 
 struct Inner {
+    ledger_id: u64,
     conn: Mutex<Connection>,
     clock: Arc<dyn Clock>,
     limits: Limits,

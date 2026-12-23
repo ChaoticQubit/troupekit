@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Saved state of a run after one step.
@@ -692,6 +693,25 @@ pub fn check_record_op(op: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Returns a ledger id no earlier call in this process returned, from 1 up.
+///
+/// A ledger takes one when it is built and returns it from
+/// [`UsageLedger::instance_id`]; clones of the ledger keep it.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_core::store::next_ledger_id;
+///
+/// let first = next_ledger_id();
+/// assert!(first >= 1);
+/// assert!(next_ledger_id() > first);
+/// ```
+pub fn next_ledger_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Spend totals per key for the current period, kept by the host (for
 /// example one row per goal and month). `period_total` returns millionths
 /// of a US dollar spent so far; `record` adds one call's usage. A record
@@ -716,12 +736,15 @@ pub trait UsageLedger: Send + Sync {
     /// Returns an error when the backend fails.
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
 
-    /// Returns an id no other ledger value of this process ever had, or
-    /// `None`.
+    /// Returns an id no other ledger of this process ever had, or `None`.
     ///
-    /// A host that keeps in-process holds past a ledger's life, as a panic
-    /// does, keys them by this id; with `None` it falls back to the ledger's
-    /// address, which a later ledger can reuse. Defaults to `None`.
+    /// A ledger takes its id from [`next_ledger_id`] when it is built and
+    /// its clones return the same one. In-process holds, as one a panic
+    /// keeps, are stored under this id. With `None` they are stored under
+    /// the ledger's address, which a later ledger can reuse: that ledger
+    /// then counts the hold as its own, refusing calls that fit its caps,
+    /// and a graph tool can run without taking a store hold. Defaults to
+    /// `None`.
     fn instance_id(&self) -> Option<u64> {
         None
     }

@@ -6,15 +6,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
-use troupekit_core::store::Hold;
 pub use troupekit_core::store::PeriodLimit;
+use troupekit_core::store::{Hold, next_ledger_id};
 use troupekit_providers::{CompletionRequest, Price, RESEND_NOTE_BYTES};
 use troupekit_trace::{Level, Trace, content, trace, trace_span};
 
@@ -139,8 +138,6 @@ pub struct InMemoryLedger {
     id: u64,
 }
 
-static NEXT_LEDGER_ID: AtomicU64 = AtomicU64::new(0);
-
 impl Default for InMemoryLedger {
     fn default() -> Self {
         InMemoryLedger::with_clock(Arc::new(SystemClock))
@@ -160,7 +157,7 @@ impl InMemoryLedger {
             totals: Mutex::default(),
             ops: Mutex::default(),
             clock,
-            id: NEXT_LEDGER_ID.fetch_add(1, Ordering::Relaxed),
+            id: next_ledger_id(),
         }
     }
 
@@ -1303,6 +1300,13 @@ mod tests {
                 Some("scope_held")
             );
         }
+    }
+
+    #[test]
+    fn an_in_memory_ledger_takes_its_id_from_the_shared_counter() {
+        let before = next_ledger_id();
+        let id = InMemoryLedger::default().instance_id().unwrap();
+        assert!(before < id && id < next_ledger_id());
     }
 
     #[tokio::test]

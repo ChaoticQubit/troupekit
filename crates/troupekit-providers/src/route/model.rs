@@ -13,25 +13,40 @@ use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{Hold, UsageLedger, check_record_op};
+use troupekit_core::store::{Hold, UsageLedger, check_record_op, next_ledger_id};
 use troupekit_trace::{Level, Span, Trace, trace, trace_span};
 
 const DAY_MS: i64 = 86_400_000;
 
 /// The router's own spend per key for the current day, used when no
 /// ledger is given. A total above `i64::MAX` is refused, never clamped.
-#[derive(Default)]
-struct DayLedger(Mutex<HashMap<String, u64>>);
+struct DayLedger {
+    totals: Mutex<HashMap<String, u64>>,
+    id: u64,
+}
+
+impl Default for DayLedger {
+    fn default() -> Self {
+        DayLedger {
+            totals: Mutex::default(),
+            id: next_ledger_id(),
+        }
+    }
+}
 
 #[async_trait]
 impl UsageLedger for DayLedger {
+    fn instance_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
-        let totals = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let totals = self.totals.lock().unwrap_or_else(|p| p.into_inner());
         Ok(totals.get(key).copied().unwrap_or(0))
     }
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
-        let mut totals = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut totals = self.totals.lock().unwrap_or_else(|p| p.into_inner());
         let total = totals.get(key).copied().unwrap_or(0);
         let sum = total
             .checked_add(usage.cost_usd_micros)
@@ -1514,6 +1529,13 @@ mod tests {
         let refused = ledger.record("day", spend(1)).await;
         assert!(matches!(refused, Err(CoreError::Store(_))), "{refused:?}");
         assert_eq!(ledger.period_total("day").await.unwrap(), most);
+    }
+
+    #[test]
+    fn each_day_ledger_has_its_own_id() {
+        let (first, second) = (DayLedger::default(), DayLedger::default());
+        assert!(first.instance_id().is_some());
+        assert_ne!(first.instance_id(), second.instance_id());
     }
 
     #[test]

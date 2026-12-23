@@ -1463,3 +1463,14 @@ async fn the_log_at_info_holds_only_a_failed_save() {
     assert_eq!(failed["err"], "checkpoint save failed", "{failed}");
     assert_eq!(failed["fields"]["reason"], "conflict", "{failed}");
 }
+
+#[tokio::test]
+async fn clones_of_one_store_share_a_ledger_id_and_two_opened_stores_do_not() {
+    let temp = temp();
+    let first = temp.open().await;
+    let second = temp.open().await;
+    let id = first.instance_id();
+    assert!(id.is_some_and(|id| id > 0), "{id:?}");
+    assert_eq!(first.clone().instance_id(), id);
+    assert_ne!(second.instance_id(), id);
+}
