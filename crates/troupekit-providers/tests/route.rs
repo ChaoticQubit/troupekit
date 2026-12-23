@@ -1101,6 +1101,100 @@ async fn parked_spend_is_written_by_the_next_read() {
     );
 }
 
+/// A ledger that holds every call and fails every `record_held` while
+/// `down`. Counts the writes tried and keeps the hold id and cost of each
+/// write that landed.
+#[derive(Default)]
+struct UnwritingLedger {
+    down: std::sync::atomic::AtomicBool,
+    holds: AtomicUsize,
+    tries: AtomicUsize,
+    written: Mutex<Vec<(u64, u64)>>,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for UnwritingLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.written.lock().unwrap().iter().map(|w| w.1).sum())
+    }
+
+    async fn record(&self, _: &str, _: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        unreachable!("held spend is written with record_held")
+    }
+
+    async fn hold(
+        &self,
+        _: &[(&str, u64)],
+        _: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        let id = self.holds.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn record_held(
+        &self,
+        _: &str,
+        usage: Usage,
+        hold: u64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.tries.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Err(troupekit_core::error::CoreError::Store("disk full".into()));
+        }
+        let mut written = self.written.lock().unwrap();
+        written.push((hold, usage.cost_usd_micros));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_pass_of_failed_writes_is_one_record_and_each_charge_is_written_once() {
+    let ledger = Arc::new(UnwritingLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    let costs: Vec<u64> = (1..=20).map(|n| 39_500 + n * 1_000).collect();
+    let steps = costs.iter().map(|c| Step::Reply(*c)).collect();
+    let (cloud, _) = scripted("cloud", steps);
+    let (local, _) = scripted(
+        "local",
+        vec![Step::Reply(0), Step::Reply(0), Step::Reply(0)],
+    );
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    for _ in &costs {
+        assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    }
+    let sum: u64 = costs.iter().sum();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    let tried = ledger.tries.load(Ordering::SeqCst);
+    let reply = tracer.in_scope(model.complete(&req())).await.unwrap();
+    assert_eq!(text(&reply), "local", "the parked spend reaches the cap");
+    drop(tracer);
+    assert_eq!(ledger.tries.load(Ordering::SeqCst) - tried, 20, "one pass");
+    let laws: Vec<_> = traced_records(&sink)
+        .into_iter()
+        .filter(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_spend_recorded")
+        .collect();
+    assert_eq!(laws.len(), 1, "one record for the pass");
+    assert_eq!(laws[0]["level"], "error");
+    assert_eq!(laws[0]["fields"]["held"], false);
+    assert_eq!(laws[0]["fields"]["failed"], 20);
+    assert_eq!(laws[0]["fields"]["owed_usd_micros"], sum);
+    assert_eq!(laws[0]["fields"]["reason"], "store");
+    ledger.down.store(false, Ordering::SeqCst);
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "local");
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "local");
+    let mut written = ledger.written.lock().unwrap().clone();
+    written.sort_unstable();
+    let expected: Vec<(u64, u64)> = (1..).zip(costs).collect();
+    assert_eq!(written, expected, "each charge is written once");
+}
+
 /// A remote model that signals when a call starts and answers only once
 /// released, so a test can hold one call in flight.
 #[derive(Default)]

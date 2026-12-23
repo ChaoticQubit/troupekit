@@ -731,23 +731,44 @@ impl RoutedModel {
 /// hold id, hold key and spend.
 type ParkedSnapshot = (Vec<(String, Usage)>, Vec<(u64, String, Usage)>);
 
-/// Traces a parked write that failed and stays parked:
-/// `law.check route_spend_recorded held=false`, with `usage`'s cost.
-fn trace_unwritten(usage: Usage, error: &CoreError) {
-    trace!(
-        level: Level::Error,
-        Trace::Laws,
-        "law.check",
-        law = "route_spend_recorded",
-        held = false,
-        owed_usd_micros = usage.cost_usd_micros,
-        reason = error.code(),
-    );
+/// The parked writes that failed in one pass of `write_parked`: their
+/// number, the spend they hold and the reason of the first.
+#[derive(Default)]
+struct Unwritten {
+    failed: u64,
+    owed_usd_micros: u64,
+    reason: Option<&'static str>,
+}
+
+impl Unwritten {
+    /// Counts one failed write of `usage`, which stays parked.
+    fn add(&mut self, usage: Usage, error: &CoreError) {
+        self.failed += 1;
+        self.owed_usd_micros = self.owed_usd_micros.saturating_add(usage.cost_usd_micros);
+        self.reason.get_or_insert(error.code());
+    }
+
+    /// Traces the pass, when a write of it failed:
+    /// `law.check route_spend_recorded held=false`.
+    fn trace(self) {
+        let Some(reason) = self.reason else { return };
+        trace!(
+            level: Level::Error,
+            Trace::Laws,
+            "law.check",
+            law = "route_spend_recorded",
+            held = false,
+            failed = self.failed,
+            owed_usd_micros = self.owed_usd_micros,
+            reason = reason,
+        );
+    }
 }
 
 /// Writes every parked amount in `shared` to its ledger, under the ledger
 /// lock. An amount leaves only after its write succeeds; a failed write
-/// stays parked for the next read or charge and is traced. Held spend is
+/// stays parked for the next read or charge, and a pass with failures is
+/// traced once. Held spend is
 /// written with `record_held` under its hold's key, at most once, then its
 /// hold is released; loose spend with `record` per key. Output: none.
 async fn write_parked(shared: &Shared) {
@@ -760,9 +781,10 @@ async fn write_parked(shared: &Shared) {
         let loose = owed.loose.iter().map(|(k, u)| (k.clone(), *u)).collect();
         (loose, owed.held.clone())
     };
+    let mut unwritten = Unwritten::default();
     for (id, key, usage) in held {
         if let Err(e) = shared.ledger.record_held(&key, usage, id).await {
-            trace_unwritten(usage, &e);
+            unwritten.add(usage, &e);
             continue;
         }
         {
@@ -784,7 +806,7 @@ async fn write_parked(shared: &Shared) {
     }
     for (key, usage) in loose {
         if let Err(e) = shared.ledger.record(&key, usage).await {
-            trace_unwritten(usage, &e);
+            unwritten.add(usage, &e);
             continue;
         }
         let mut owed = shared
@@ -812,6 +834,7 @@ async fn write_parked(shared: &Shared) {
             owed.loose.remove(&key);
         }
     }
+    unwritten.trace();
 }
 
 impl RoutedModel {
