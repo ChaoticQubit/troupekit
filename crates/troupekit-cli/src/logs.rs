@@ -10,8 +10,8 @@ use std::time::Duration;
 use crate::args::LogsArgs;
 
 use files::{
-    Found, Identity, Key, cannot, current_user, follows, key_of, log_files, newest, open_regular,
-    several_traces, successors,
+    Found, Identity, Key, admit, cannot, current_user, follows, key_of, log_files, newest,
+    open_regular, reading, several_traces, successors,
 };
 use text::{Lines, Printer, REASON_CHARS_MAX, clean};
 
@@ -19,7 +19,9 @@ const LIST_TRIES_MAX: usize = 16;
 const POLL: Duration = Duration::from_millis(250);
 
 /// Runs one `troupekit logs` call, writing records to stdout. A closed
-/// stdout ends it successfully. Returns a message for exit code 1.
+/// stdout ends it successfully. Returns a message for exit code 1. A folder
+/// the call does not name shows only this user's and root's files. Systems
+/// other than Unix have no owner check.
 pub fn run(call: &LogsArgs) -> Result<(), String> {
     let named = call.path.clone().or_else(|| {
         std::env::var_os("TROUPEKIT_LOG_DIR")
@@ -27,19 +29,21 @@ pub fn run(call: &LogsArgs) -> Result<(), String> {
             .map(PathBuf::from)
     });
     let place = named.unwrap_or_else(|| PathBuf::from("logs"));
+    let me = current_user().map_err(|e| format!("cannot tell the current user: {e}"))?;
     let Opened {
         dir,
         path,
         key,
         mut file,
-    } = find(&place, call.path.is_some())?;
-    announce(&path);
+        other,
+    } = find(&place, call.path.is_some(), me)?;
+    announce(&path, other);
     let several =
         several_traces(&mut file).map_err(|e| format!("cannot read {}: {e}", shown_path(&path)))?;
     let mut printer = Printer::new(call.level, several);
     let mut out = BufWriter::new(io::stdout().lock());
     let result = if call.follow {
-        follow(&dir, (file, path, key), &mut printer, &mut out)
+        follow(&dir, (file, path, key), other, &mut printer, &mut out)
     } else {
         print_once(file, &mut printer, &mut out).map_err(cannot("show", &path))
     };
@@ -56,27 +60,32 @@ struct Opened {
     path: PathBuf,
     key: Option<Key>,
     file: File,
+    other: Option<u32>,
 }
 
 /// Opens the file `place` names, or the newest log in it. Only a file the
 /// user named may have a name of another shape.
-fn find(place: &Path, by_user: bool) -> Result<Opened, String> {
+fn find(place: &Path, by_user: bool, me: u32) -> Result<Opened, String> {
     if by_user && place.is_file() {
         let parent = place.parent().filter(|p| !p.as_os_str().is_empty());
-        let (file, _) = open_regular(place)
+        let (file, metadata) = open_regular(place)
             .map_err(cannot("read", place))
             .map_err(|e| e.to_string())?;
+        let owner = Identity::of(&metadata).owner;
+        let other = admit(owner, me, by_user, place).map_err(|e| e.to_string())?;
         return Ok(Opened {
             dir: parent.unwrap_or(Path::new(".")).to_path_buf(),
             path: place.to_path_buf(),
             key: place.file_name().and_then(|n| n.to_str()).and_then(key_of),
             file,
+            other,
         });
     }
-    let me = current_user().map_err(|e| format!("cannot tell the current user: {e}"))?;
-    match open_newest(|| log_files(place, |_| true), place, me).map_err(|e| e.to_string())? {
+    let list = || log_files(place, |_| true);
+    match open_newest(list, place, me, by_user).map_err(|e| e.to_string())? {
         Some((found, file)) => Ok(Opened {
             dir: place.to_path_buf(),
+            other: admit(found.identity.owner, me, by_user, place).map_err(|e| e.to_string())?,
             path: found.path,
             key: Some(found.key),
             file,
@@ -94,6 +103,7 @@ fn open_newest(
     mut list: impl FnMut() -> io::Result<Vec<Found>>,
     place: &Path,
     me: u32,
+    by_user: bool,
 ) -> io::Result<Option<(Found, File)>> {
     for _ in 0..LIST_TRIES_MAX {
         let files = match list() {
@@ -111,6 +121,7 @@ fn open_newest(
         let Some(found) = newest(files.into_iter(), me) else {
             return Ok(None);
         };
+        admit(found.identity.owner, me, by_user, place)?;
         match open_regular(&found.path) {
             Ok((file, metadata)) if Identity::of(&metadata) == found.identity => {
                 return Ok(Some((found, file)));
@@ -129,9 +140,8 @@ fn shown_path(path: &Path) -> String {
 }
 
 /// Names on stderr a file that is read, so a wrong one is seen.
-fn announce(path: &Path) {
-    let path = clean(&path.display().to_string(), usize::MAX);
-    let _ = writeln!(io::stderr(), "troupekit: reading {path}");
+fn announce(path: &Path, other: Option<u32>) {
+    let _ = writeln!(io::stderr(), "{}", reading(path, other));
 }
 
 fn print_once(file: File, printer: &mut Printer, out: &mut impl Write) -> io::Result<()> {
@@ -147,6 +157,7 @@ fn print_once(file: File, printer: &mut Printer, out: &mut impl Write) -> io::Re
 fn follow(
     dir: &Path,
     (mut file, mut path, mut key): (File, PathBuf, Option<Key>),
+    other: Option<u32>,
     printer: &mut Printer,
     out: &mut impl Write,
 ) -> io::Result<()> {
@@ -166,7 +177,7 @@ fn follow(
         listed.map_err(cannot("list", dir))?;
         match open_next(&mut waiting, key.as_ref())? {
             Some((next_file, next)) => {
-                announce(&next.path);
+                announce(&next.path, other);
                 (file, path, key) = (next_file, next.path, Some(next.key));
                 lines = Lines::default();
             }
@@ -246,7 +257,7 @@ mod tests {
             }
             Ok(vec![file])
         };
-        let opened = open_newest(list, tmp.path(), 501).unwrap();
+        let opened = open_newest(list, tmp.path(), 501, true).unwrap();
         assert_eq!(opened.map(|(found, _)| found.path), Some(kept));
     }
 
@@ -276,7 +287,7 @@ mod tests {
             files
         };
         let me = current_user().unwrap();
-        assert!(open_newest(list, tmp.path(), me).unwrap().is_none());
+        assert!(open_newest(list, tmp.path(), me, false).unwrap().is_none());
         assert_eq!(listings, 2);
     }
 
@@ -310,8 +321,32 @@ mod tests {
             Ok(files)
         };
         let me = current_user().unwrap();
-        assert!(open_newest(list, tmp.path(), me).is_err());
+        assert!(open_newest(list, tmp.path(), me, false).is_err());
         assert_eq!(listings, LIST_TRIES_MAX);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_log_of_another_user_is_refused_unless_it_was_named() {
+        let tmp = tempfile::tempdir().unwrap();
+        let log = tmp
+            .path()
+            .join("troupekit-20260101T000000.000000Z-7-0.jsonl");
+        std::fs::write(&log, "").unwrap();
+        let owner = Identity::of(&std::fs::metadata(&log).unwrap()).owner;
+        if owner == 0 {
+            return;
+        }
+        let other = owner + 1;
+        let refused = find(tmp.path(), false, other).err().unwrap();
+        assert!(
+            refused.contains(&format!("owned by user {owner};")),
+            "{refused}"
+        );
+        for named in [tmp.path(), &log] {
+            let opened = find(named, true, other).unwrap();
+            assert_eq!(opened.other, Some(owner), "{named:?}");
+        }
     }
 
     #[test]

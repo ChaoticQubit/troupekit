@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::shown_path;
-use super::text::{Lines, time, trace_of};
+use super::text::{Lines, clean, time, trace_of};
 
 const DAY_US: u64 = 86_400 * 1_000_000;
 const TRACE_SCAN_BYTES_MAX: u64 = 16 << 20;
@@ -134,11 +134,31 @@ pub(super) fn current_user() -> io::Result<u32> {
     Ok(0)
 }
 
+/// Says whether a file of `owner` found at `place` may be shown to the user
+/// `me`: `Some(owner)` when it is another user's and `by_user` asked for it.
+/// Fails for another user's file when the user named no place.
+pub(super) fn admit(owner: u32, me: u32, by_user: bool, place: &Path) -> io::Result<Option<u32>> {
+    let other = (owner != me && owner != 0).then_some(owner);
+    match other {
+        Some(owner) if !by_user => Err(io::Error::other(format!(
+            "not reading {}: its log is owned by user {owner}; pass the path to read it anyway",
+            shown_path(place)
+        ))),
+        _ => Ok(other),
+    }
+}
+
+/// Returns the stderr line naming the file that is read, and its owner when
+/// it is `other` than this user and root.
+pub(super) fn reading(path: &Path, other: Option<u32>) -> String {
+    let path = clean(&path.display().to_string(), usize::MAX);
+    let owner = other.map_or(String::new(), |user| format!(" (owned by user {user})"));
+    format!("troupekit: reading {path}{owner}")
+}
+
 /// Picks the newest file of the user `me` or of root, and another user's
-/// only when there is none, so a name planted in a shared folder does not
-/// take the log's place. Only numeric owner ids are compared, those of the
-/// files with the process's own and with 0; the folder's owner plays no part.
-/// Systems other than Unix have no owner check.
+/// only when there is none, which [`admit`] then judges. Only numeric owner
+/// ids are compared; the folder's owner plays no part.
 pub(super) fn newest(files: impl Iterator<Item = Found>, me: u32) -> Option<Found> {
     let trusted = |found: &Found| found.identity.owner == me || found.identity.owner == 0;
     files.max_by(|a, b| (trusted(a), &a.key).cmp(&(trusted(b), &b.key)))
@@ -265,6 +285,31 @@ mod tests {
     fn a_stamp_may_be_at_most_a_day_ahead() {
         let new_year_us = 1_767_225_600_000_000;
         assert_eq!(latest_stamp(new_year_us), "20260102T000000");
+    }
+
+    #[test]
+    fn another_users_log_is_shown_only_when_it_was_named() {
+        let place = Path::new("shared");
+        for owner in [501, 0] {
+            assert_eq!(admit(owner, 501, false, place).unwrap(), None);
+            assert_eq!(admit(owner, 501, true, place).unwrap(), None);
+        }
+        assert_eq!(admit(502, 501, true, place).unwrap(), Some(502));
+        let refused = admit(502, 501, false, place).unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            "not reading shared: its log is owned by user 502; pass the path to read it anyway"
+        );
+    }
+
+    #[test]
+    fn the_line_naming_a_file_says_when_another_user_owns_it() {
+        let path = Path::new("a.jsonl");
+        assert_eq!(reading(path, None), "troupekit: reading a.jsonl");
+        assert_eq!(
+            reading(path, Some(502)),
+            "troupekit: reading a.jsonl (owned by user 502)"
+        );
     }
 
     #[cfg(unix)]
