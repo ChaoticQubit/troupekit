@@ -90,6 +90,10 @@ pub trait CheckpointStore: Send + Sync {
     /// `run_id`. Returns true when the write is durable. The default keeps
     /// whole steps only and returns false, so the engine knows the branch
     /// will run again after a crash.
+    ///
+    /// A store that keeps branch writes must accept every `u32` branch index
+    /// and give it back unchanged: the engine also writes under indexes near
+    /// [`u32::MAX`].
     async fn save_branch(
         &self,
         run_id: RunId,

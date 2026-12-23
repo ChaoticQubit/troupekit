@@ -1,4 +1,4 @@
-use crate::{BYTEA, INT4, INT8, PgStore, TEXT, pg};
+use crate::{BYTEA, INT8, PgStore, TEXT, pg};
 use async_trait::async_trait;
 use serde_json::Value;
 use tokio_postgres::{IsolationLevel, Transaction};
@@ -415,9 +415,7 @@ impl CheckpointStore for PgStore {
         }
         let s = self.schema();
         let run = run_id.to_string();
-        let branch = i32::try_from(write.branch()).map_err(|_| {
-            CoreError::Store(format!("branch index {} is above i32::MAX", write.branch()))
-        })?;
+        let branch = i64::from(write.branch());
         let node = write.node().to_string();
         let mut client = self.client().await?;
         let tx = self
@@ -436,7 +434,7 @@ impl CheckpointStore for PgStore {
                     "INSERT INTO {s}.branch_write (run_id, step, branch, node, write) VALUES ($1, $2, $3, $4, $5) \
                      ON CONFLICT (run_id, step, branch) DO NOTHING"
                 ),
-                &[(&run, TEXT), (&step_sql, INT8), (&branch, INT4), (&node, TEXT), (&bytes, BYTEA)],
+                &[(&run, TEXT), (&step_sql, INT8), (&branch, INT8), (&node, TEXT), (&bytes, BYTEA)],
             )
             .await
             .map_err(pg)?;
@@ -448,7 +446,7 @@ impl CheckpointStore for PgStore {
         let kept = tx
             .query_typed_one(
                 &format!("SELECT node, write FROM {s}.branch_write WHERE run_id = $1 AND step = $2 AND branch = $3"),
-                &[(&run, TEXT), (&step_sql, INT8), (&branch, INT4)],
+                &[(&run, TEXT), (&step_sql, INT8), (&branch, INT8)],
             )
             .await
             .map_err(pg)?;
@@ -481,7 +479,7 @@ impl CheckpointStore for PgStore {
             .await?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            let branch: i32 = row.try_get(0).map_err(pg)?;
+            let branch: i64 = row.try_get(0).map_err(pg)?;
             let node: String = row.try_get(1).map_err(pg)?;
             let bytes: Vec<u8> = row.try_get(2).map_err(pg)?;
             let branch =

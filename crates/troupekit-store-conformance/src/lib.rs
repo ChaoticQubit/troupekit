@@ -2,6 +2,9 @@
 //! test file implements `StoreFactory` and calls `run`; each case opens a
 //! fresh, empty store, runs against the real database through the store
 //! traits only, and runs only where the factory declares its capability.
+//!
+//! A store that keeps branch writes is held to every `u32` branch index:
+//! each comes back unchanged and lowest first.
 
 use async_trait::async_trait;
 use std::collections::BTreeSet;
