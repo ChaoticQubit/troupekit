@@ -1,6 +1,7 @@
 use crate::agent::Agent;
 use crate::error::KitError;
 use crate::graph::{Graph, Node};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -87,8 +88,9 @@ impl TraceConfig {
             return Ok(None);
         }
         let mut builder = Tracer::builder().name(name);
-        for secret in secrets {
-            builder = builder.scrub(secret.expose());
+        let distinct: BTreeSet<&str> = secrets.iter().map(Secret::expose).collect();
+        for secret in distinct {
+            builder = builder.scrub(secret);
         }
         if let Some(level) = log {
             builder = builder.log(level);
@@ -466,5 +468,14 @@ mod tests {
         config.set_categories(TraceSet::all());
         config.sink = Some(Arc::new(troupekit_trace::MemorySink::default()));
         assert!(config.open("o", "n", &secrets).is_err());
+    }
+
+    #[test]
+    fn a_repeated_secret_is_counted_once() {
+        let mut config = TraceConfig::default();
+        config.set_categories(TraceSet::all());
+        config.sink = Some(Arc::new(troupekit_trace::MemorySink::default()));
+        let secrets = vec![Secret::new("k".to_string()).unwrap(); 1025];
+        assert!(matches!(config.open("o", "n", &secrets), Ok(Some(_))));
     }
 }

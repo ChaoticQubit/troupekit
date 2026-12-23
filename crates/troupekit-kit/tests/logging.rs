@@ -269,6 +269,20 @@ async fn brings_graph(kind: &str, lead: Agent) {
     let _ = built.run("hi").await;
 }
 
+async fn crowd(keys: &str) {
+    let mut graph = Graph::new("crowd").logging(true).law("ok");
+    for s in 0..17 {
+        let mut part = Graph::new(format!("part-{s}"));
+        for a in 0..61 {
+            let n = if keys == "shared" { 0 } else { s * 61 + a };
+            let agent = echo(&format!("a{s}-{a}")).api_key(secret(&planted_key("crowd", n)));
+            part = part.agent(format!("a{a}"), agent);
+        }
+        graph = graph.subgraph(format!("s{s}"), part);
+    }
+    graph.build().await.unwrap();
+}
+
 async fn run_case(case: &str) {
     let (kind, ops) = case.split_once(':').unwrap_or((case, ""));
     match kind {
@@ -332,6 +346,7 @@ async fn run_case(case: &str) {
             second.run("hi").await.unwrap();
         }
         "nested" => nested().await,
+        "crowd" => crowd(ops).await,
         "brings" => {
             let (_, count) = BRINGS.iter().find(|(kind, _)| *kind == ops).unwrap();
             brings(ops, *count).await;
@@ -615,4 +630,13 @@ fn the_key_of_everything_an_agent_brings_stays_out_of_the_trace_file_and_the_log
         }
     }
     assert!(leaks.is_empty(), "{leaks:#?}");
+}
+
+#[test]
+fn agents_that_share_one_key_do_not_fill_the_secret_limit() {
+    let ran = child_log("crowd:shared", None);
+    let log = ran.log();
+    assert!(log.contains("law.load"), "no log of the build");
+    assert!(!log.contains("log.unavailable"));
+    assert!(!log.contains("sk-planted"), "a planted key was written");
 }
