@@ -50,7 +50,7 @@ use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, JobState, Lease,
     MemoryLog,
 };
-use troupekit_trace::{Trace, Value, point};
+use troupekit_trace::{Level, Trace, content, trace};
 
 /// Most shards one `Sharded` holds.
 pub const MAX_SHARDS: usize = 1024;
@@ -123,6 +123,9 @@ fn check_name(what: &str, name: &str) -> Result<(), CoreError> {
 
 /// One backend of a `Sharded` store: its name and the four stores it
 /// keeps. Cheap to clone.
+///
+/// Shard names appear in the process log and in traces, with content off
+/// too, so a name must not hold anything private, such as a customer's name.
 #[derive(Clone)]
 pub struct Shard {
     name: String,
@@ -1025,10 +1028,13 @@ impl JobQueue for Sharded {
                     }
                 }
                 Err(e) => {
-                    point(
+                    trace!(
+                        level: Level::Error,
                         Trace::Store,
                         "shard_claim_failed",
-                        vec![("shard", Value::from(self.name(index).to_string()))],
+                        shard = self.name(index),
+                        reason = e.code(),
+                        error = content(e.to_string()),
                     );
                     first_error.get_or_insert(e);
                 }

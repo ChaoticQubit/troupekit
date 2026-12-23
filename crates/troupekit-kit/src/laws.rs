@@ -1,7 +1,7 @@
 use crate::error::KitError;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use troupekit_trace::{Trace, trace};
+use troupekit_trace::{Trace, content, trace};
 
 const MAX_LAW_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_INLINE_LAW_BYTES: usize = 64 * 1024;
@@ -80,7 +80,7 @@ impl Laws {
                 "law.load",
                 owner = owner,
                 source = "file",
-                path = shown,
+                path = content(shown),
                 auto = auto,
             );
         }

@@ -1364,3 +1364,98 @@ async fn a_tenant_view_refuses_a_keyless_adoption_of_a_derived_child_it_owns() {
             .unwrap();
     }
 }
+
+const PLANTED: [&str; 2] = ["/home/planted/secrets.db", "sk-planted-0000"];
+const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+
+/// Opens every shard but `s1`, which fails with the planted text.
+struct DeadShard(Opener);
+
+#[async_trait]
+impl ShardOpener for DeadShard {
+    async fn open(&self, name: &str) -> Result<Shard, CoreError> {
+        if name == "s1" {
+            return Err(CoreError::Store(PLANTED.join(" ")));
+        }
+        self.0.open(name).await
+    }
+}
+
+/// Runs test `name` again in a child process, where `work` runs with the log
+/// on, and returns the log and the trace it left. `None` in the child.
+async fn logged(name: &str, work: impl Future<Output = ()>) -> Option<[String; 2]> {
+    use troupekit_trace::{LogLevel, MemorySink, Tracer};
+    if let Some(dir) = std::env::var_os(LOG_CHILD).map(std::path::PathBuf::from) {
+        let sink = Arc::new(MemorySink::default());
+        let tracer = Tracer::builder()
+            .log(LogLevel::Warn)
+            .sink(sink.clone())
+            .build()
+            .unwrap();
+        tracer.in_scope(work).await;
+        drop(tracer);
+        std::fs::write(dir.join("trace"), sink.lines().join("\n")).unwrap();
+        return None;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(LOG_CHILD, dir.path())
+        .env("TROUPEKIT_LOG_DIR", dir.path().join("logs"))
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+    let log = std::fs::read_dir(dir.path().join("logs"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    Some([log, trace])
+}
+
+#[tokio::test]
+async fn a_dead_shard_is_logged_while_a_healthy_one_gives_a_lease() {
+    let work = async {
+        let opener = DeadShard(Opener {
+            clock: Arc::new(FixedClock::new(START_MS)),
+            no_renew: &[],
+        });
+        let names = vec!["s0".to_string(), "s1".to_string()];
+        let store = Sharded::open_lazy(names, Arc::new(opener), 2, Router::Hash)
+            .await
+            .unwrap();
+        let mut queued = false;
+        for _ in 0..64 {
+            queued |= store.enqueue(RunId::new(), START_MS).await.is_ok();
+        }
+        assert!(queued, "no run reached shard s0");
+        let leases = store.claim_due(100, 1_000).await.unwrap();
+        assert!(!leases.is_empty());
+    };
+    let name = "a_dead_shard_is_logged_while_a_healthy_one_gives_a_lease";
+    let Some(outputs) = logged(name, work).await else {
+        return;
+    };
+    for out in &outputs {
+        for needle in PLANTED {
+            assert!(!out.contains(needle), "{needle} in {out}");
+        }
+        let failed: Vec<serde_json::Value> = out
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .filter(|r: &serde_json::Value| r["name"] == "shard_claim_failed")
+            .collect();
+        assert_eq!(failed.len(), 1, "{out}");
+        assert_eq!(failed[0]["level"], "error", "{out}");
+        assert_eq!(failed[0]["fields"]["shard"], "s1", "{out}");
+        assert_eq!(failed[0]["fields"]["reason"], "store", "{out}");
+    }
+}

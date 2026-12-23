@@ -654,6 +654,7 @@ impl Tool for KitTool {
             Ok(text) => span.record("output_bytes", text.len()),
             Err(e) => {
                 span.fail("memory tool failed");
+                span.record("reason", e.code());
                 span.record("error", content(e.to_string()));
             }
         }
