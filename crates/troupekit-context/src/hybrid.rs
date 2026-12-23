@@ -254,6 +254,7 @@ pub async fn hybrid_search(
         Ok(hits) => span.record("hits", hits.len()),
         Err(e) => {
             span.fail("knowledge search failed");
+            span.record("reason", e.code());
             span.record("error", content(e.to_string()));
         }
     }

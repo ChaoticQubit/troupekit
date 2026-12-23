@@ -901,3 +901,145 @@ async fn remember_emits_memory_span_without_fact_text() {
         }
     }
 }
+
+const PLANTED: [&str; 2] = ["/home/planted/secrets.db", "sk-planted-0000"];
+const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+
+struct PlantedBlobs;
+
+#[async_trait::async_trait]
+impl BlobStore for PlantedBlobs {
+    async fn put(&self, _: &str, _: Vec<u8>) -> Result<(), CoreError> {
+        Err(CoreError::Store(PLANTED.join(" ")))
+    }
+
+    async fn get(&self, _: &str) -> Result<Vec<u8>, CoreError> {
+        Err(CoreError::Store(PLANTED.join(" ")))
+    }
+}
+
+struct PlantedEmbedder;
+
+#[async_trait::async_trait]
+impl Embedder for PlantedEmbedder {
+    fn dims(&self) -> usize {
+        DIMS
+    }
+
+    async fn embed(&self, _: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        Err(ContextError::Embed(PLANTED.join(" ")))
+    }
+}
+
+/// Runs test `name` again in a child process, where `work` runs with the log
+/// on, and returns the log and the trace it left. `None` in the child.
+async fn logged(name: &str, work: impl Future<Output = ()>) -> Option<[String; 2]> {
+    use troupekit_trace::{LogLevel, MemorySink, Tracer};
+    if let Some(dir) = std::env::var_os(LOG_CHILD).map(std::path::PathBuf::from) {
+        let sink = Arc::new(MemorySink::default());
+        let tracer = Tracer::builder()
+            .log(LogLevel::Warn)
+            .sink(sink.clone())
+            .build()
+            .unwrap();
+        tracer.in_scope(work).await;
+        drop(tracer);
+        std::fs::write(dir.join("trace"), sink.lines().join("\n")).unwrap();
+        return None;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(LOG_CHILD, dir.path())
+        .env("TROUPEKIT_LOG_DIR", dir.path().join("logs"))
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+    let log = std::fs::read_dir(dir.path().join("logs"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    Some([log, trace])
+}
+
+/// Asserts that `out` holds none of the planted text and one error record
+/// with each of `reasons` under the failure text beside it.
+fn assert_withheld(out: &str, reasons: &[(&str, &str)]) {
+    for needle in PLANTED {
+        assert!(!out.contains(needle), "{needle} in {out}");
+    }
+    let records: Vec<Value> = out
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    for (what, reason) in reasons {
+        let end = records.iter().find(|r| r["err"] == *what);
+        let end = end.unwrap_or_else(|| panic!("no `{what}` in {out}"));
+        assert_eq!(end["level"], "error", "{end}");
+        assert_eq!(end["fields"]["reason"], *reason, "{end}");
+    }
+}
+
+#[tokio::test]
+async fn a_failed_search_ingest_or_memory_tool_says_why_without_its_error_text() {
+    use troupekit_context::chunk::ChunkConfig;
+    use troupekit_context::hybrid::{HybridConfig, hybrid_search};
+    use troupekit_context::ingest::{Document, Origin, ingest};
+    let name = "tools::a_failed_search_ingest_or_memory_tool_says_why_without_its_error_text";
+    let work = async {
+        let w = world().await;
+        let cfg = HybridConfig::default();
+        let base = Filter::default();
+        let found = hybrid_search(
+            w.vectors.as_ref(),
+            w.vectors.as_ref(),
+            &PlantedEmbedder,
+            "refund",
+            &["docs"],
+            &base,
+            &cfg,
+        );
+        assert!(found.await.is_err());
+        let doc = Document {
+            scope: "docs".into(),
+            source: "notes.md".into(),
+            text: "notes".into(),
+            at_ms: 0,
+            origin: Origin::Internal,
+            meta: BTreeMap::new(),
+        };
+        let chunks = ChunkConfig {
+            max_tokens: 64,
+            overlap_tokens: 8,
+        };
+        let done = ingest(w.vectors.as_ref(), &PlantedEmbedder, &doc, &chunks).await;
+        assert!(done.is_err());
+        let kit = w.builder("u1", "s1").blobs(Arc::new(PlantedBlobs));
+        let tools = registry(&kit.build().unwrap());
+        let ctx = ToolContext::default();
+        let answer = tools.call(READ_SESSION_SUMMARY, json!({}), &ctx).await;
+        let text = answer.unwrap_err().to_string();
+        assert!(PLANTED.iter().all(|n| text.contains(n)), "{text}");
+    };
+    let Some(outputs) = logged(name, work).await else {
+        return;
+    };
+    for out in &outputs {
+        assert_withheld(
+            out,
+            &[
+                ("knowledge search failed", "embed"),
+                ("knowledge ingest failed", "embed"),
+                ("memory tool failed", "tool_error"),
+            ],
+        );
+    }
+}

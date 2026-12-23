@@ -15,3 +15,16 @@ pub enum ContextError {
     #[error("embedding failed: {0}")]
     Embed(String),
 }
+
+impl ContextError {
+    /// Returns the fixed code of this error for trace records, which holds
+    /// none of its text.
+    #[doc(hidden)]
+    pub fn code(&self) -> &'static str {
+        match self {
+            ContextError::Core(e) => e.code(),
+            ContextError::Invalid(_) => "invalid_input",
+            ContextError::Embed(_) => "embed",
+        }
+    }
+}
