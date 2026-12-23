@@ -73,6 +73,26 @@ async fn fresh(url: &str) -> PgStore {
     builder(url, &fresh_schema()).open().await.unwrap()
 }
 
+#[tokio::test]
+async fn a_store_with_its_socket_settings_in_the_url_works() {
+    let Some(url) = url("a_store_with_its_socket_settings_in_the_url_works") else {
+        return;
+    };
+    let join = if url.contains('?') { '&' } else { '?' };
+    let settings = "keepalives_idle=20&keepalives_interval=2&keepalives_retries=4\
+                    &tcp_user_timeout=40";
+    for url in [url.clone(), format!("{url}{join}{settings}")] {
+        let store = fresh(&url).await;
+        let hold = store.hold(&[("k", 10)], 4).await.unwrap();
+        let Hold::Held(id) = hold else {
+            panic!("the hold was refused");
+        };
+        assert_eq!(store.held("k").await.unwrap(), 4);
+        store.release(id).await.unwrap();
+        assert_eq!(store.held("k").await.unwrap(), 0);
+    }
+}
+
 /// Runs `sql` on the test server with a plain driver connection.
 async fn raw(url: &str, sql: &str) {
     let (client, conn) = tokio_postgres::connect(url, NoTls).await.unwrap();

@@ -47,6 +47,13 @@ const POOL_SIZE_DEFAULT: usize = 8;
 const POOL_SIZE_MAX: usize = 1024;
 const STATEMENT_TIMEOUT_MS_DEFAULT: u32 = 30_000;
 const CONNECT_TIMEOUT_MS_DEFAULT: u32 = 10_000;
+const KEEPALIVE_IDLE_S: u64 = 30;
+const KEEPALIVE_INTERVAL_S: u64 = 3;
+const KEEPALIVE_RETRIES: u32 = 10;
+const TCP_USER_TIMEOUT_S: u64 = 60;
+const _: () = assert!(
+    KEEPALIVE_IDLE_S + KEEPALIVE_INTERVAL_S * KEEPALIVE_RETRIES as u64 == TCP_USER_TIMEOUT_S
+);
 const SCHEMA_DEFAULT: &str = "troupekit";
 const SCHEMA_NAME_MAX: usize = 63;
 const APPLICATION_NAME: &str = "troupekit";
@@ -255,6 +262,28 @@ impl PgStoreBuilder {
     /// creates the schema when missing, refuses a foreign or newer schema
     /// and migrates an older one. Needs a tokio runtime. Output: the store,
     /// or `CoreError::Store` whose text holds no credential or host.
+    ///
+    /// What is bounded: a wait for a free pooled connection and the opening
+    /// of one, each by `connect_timeout_ms`; a statement the server runs, by
+    /// `statement_timeout_ms`; and a TCP server or network that has gone
+    /// away, by these socket settings:
+    ///
+    /// - `keepalives_idle` 30 s, `keepalives_interval` 3 s and
+    ///   `keepalives_retries` 10, so a silent connection with nothing left
+    ///   to send is dropped after about 60 s. Windows does not get the
+    ///   retry count from the driver and uses its own.
+    /// - `tcp_user_timeout` 60 s, on Linux only, so data the peer never
+    ///   acknowledges drops the connection after about 60 s. On macOS and
+    ///   Windows no bound is promised for that case.
+    ///
+    /// A value in the URL wins. The URL gives each in seconds, so
+    /// `tcp_user_timeout` is not in the milliseconds libpq uses. The driver
+    /// cannot tell `keepalives_idle=7200`, its own default, from no value,
+    /// and ignores 0 for the idle time, the interval and `tcp_user_timeout`.
+    /// `keepalives=0` turns the probes off. Unix sockets get none of these.
+    ///
+    /// Not bounded: a proxy or pooler that keeps the connection alive and
+    /// never answers.
     pub async fn open(self) -> Result<PgStore, CoreError> {
         validate(&self)?;
         let mut config = self.config()?;
@@ -331,7 +360,25 @@ impl PgStoreBuilder {
         }
         config.application_name(APPLICATION_NAME);
         config.connect_timeout(Duration::from_millis(u64::from(self.connect_timeout_ms)));
+        bound_dead_peer(&mut config);
         Ok(config)
+    }
+}
+
+/// Sets each socket setting that notices a dead peer, unless the URL set it.
+/// The idle time has no unset state, so the driver's default counts as unset.
+fn bound_dead_peer(config: &mut Config) {
+    if config.get_keepalives_idle() == Config::new().get_keepalives_idle() {
+        config.keepalives_idle(Duration::from_secs(KEEPALIVE_IDLE_S));
+    }
+    if config.get_keepalives_interval().is_none() {
+        config.keepalives_interval(Duration::from_secs(KEEPALIVE_INTERVAL_S));
+    }
+    if config.get_keepalives_retries().is_none() {
+        config.keepalives_retries(KEEPALIVE_RETRIES);
+    }
+    if config.get_tcp_user_timeout().is_none() {
+        config.tcp_user_timeout(Duration::from_secs(TCP_USER_TIMEOUT_S));
     }
 }
 
@@ -725,6 +772,43 @@ mod tests {
             assert!(msg.contains(needle), "{needle}: {msg}");
         }
         assert!(valid_schema("troupekit") && valid_schema("_t1") && valid_schema(&"a".repeat(63)));
+    }
+
+    fn built(url: &str) -> Config {
+        PgStore::builder()
+            .url(Secret::new(url.into()).unwrap())
+            .config()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_config_notices_a_dead_peer_within_a_minute() {
+        let url = built("postgres://u@db.example.com/app");
+        let setters = PgStore::builder()
+            .host("db.example.com")
+            .user("u")
+            .config()
+            .unwrap();
+        for c in [url, setters] {
+            assert!(c.get_keepalives());
+            assert_eq!(c.get_keepalives_idle(), Duration::from_secs(30));
+            assert_eq!(c.get_keepalives_interval(), Some(Duration::from_secs(3)));
+            assert_eq!(c.get_keepalives_retries(), Some(10));
+            assert_eq!(c.get_tcp_user_timeout(), Some(&Duration::from_secs(60)));
+        }
+    }
+
+    #[test]
+    fn socket_settings_from_the_url_are_kept() {
+        let c = built(
+            "postgres://u@db.example.com/app?keepalives_idle=600&keepalives_interval=7\
+             &keepalives_retries=2&tcp_user_timeout=90",
+        );
+        assert_eq!(c.get_keepalives_idle(), Duration::from_secs(600));
+        assert_eq!(c.get_keepalives_interval(), Some(Duration::from_secs(7)));
+        assert_eq!(c.get_keepalives_retries(), Some(2));
+        assert_eq!(c.get_tcp_user_timeout(), Some(&Duration::from_secs(90)));
+        assert!(!built("postgres://u@db.example.com/app?keepalives=0").get_keepalives());
     }
 
     #[tokio::test]
