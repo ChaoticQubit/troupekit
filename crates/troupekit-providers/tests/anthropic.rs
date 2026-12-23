@@ -1056,7 +1056,7 @@ fn usage_splits_cache_writes_with_and_without_the_aggregate() {
 fn usage_bills_unlabelled_cache_writes_as_one_hour() {
     let five = "ephemeral_5m_input_tokens";
     let hour = "ephemeral_1h_input_tokens";
-    let cases: [(Value, [u64; 3], [u64; 3]); 10] = [
+    let cases: [(Value, [u64; 3], [u64; 3]); 11] = [
         (json!({five: 0, hour: 15}), [80, 40, 40], [55, 15, 15]),
         (json!({five: 15, hour: 0}), [80, 40, 25], [55, 15, 0]),
         (json!({five: 15}), [80, 40, 25], [55, 15, 0]),
@@ -1067,6 +1067,7 @@ fn usage_bills_unlabelled_cache_writes_as_one_hour() {
         (json!({five: 0, hour: 0}), [80, 40, 40], [40, 0, 0]),
         (json!({five: MAX}), [MAX, MAX, 0], [MAX, MAX, 0]),
         (json!({hour: MAX}), [MAX, MAX, MAX], [MAX, MAX, MAX]),
+        (json!({five: MAX, hour: 15}), [MAX, MAX, 15], [MAX, MAX, 15]),
     ];
     for (split, with_aggregate, without) in cases {
         let usage = with(full_usage(), "cache_creation", Some(split.clone()));
