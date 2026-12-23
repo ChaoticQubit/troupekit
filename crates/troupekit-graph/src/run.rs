@@ -456,7 +456,7 @@ const CHILD_BRANCH: u32 = 1 << 31;
 /// count the child was made with, from which `restore` derives its id,
 /// so a write can only name a child this run would make; `restore` skips
 /// one that names any other.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct MadeChild {
     node: String,
@@ -765,7 +765,7 @@ pub struct GraphRun {
     #[serde(skip)]
     gone: Vec<RunId>,
     #[serde(skip)]
-    made: Vec<RunId>,
+    made: Vec<MadeChild>,
     #[serde(skip)]
     worked: bool,
     /// The `CHILD_NODE` rows of the next step, as `mark_child` read them,
@@ -2321,7 +2321,7 @@ impl GraphRun {
                         .checked_sub(run.children)
                         .is_some_and(|d| d < CHILD_STRIDE);
                     if subflow && ahead {
-                        made.insert(child_id(run_id, &child.node, child.nth));
+                        made.insert((child.nth, child.node));
                     }
                     continue;
                 }
@@ -2364,7 +2364,10 @@ impl GraphRun {
                 done,
             });
         }
-        run.made = made.into_iter().collect();
+        run.made = made
+            .into_iter()
+            .map(|(nth, node)| MadeChild { node, nth })
+            .collect();
         run.mark_children(store)
             .await
             .map_err(|e| owing(e, &owed))?;
@@ -2460,15 +2463,17 @@ impl GraphRun {
     /// subflow nodes also moves on, and its child count skips ahead, so a
     /// child its next step makes gets a new id and never reads a kept write
     /// of a child the dropped attempt made, such as one from a changed
-    /// flow: that child runs again. The children the dropped attempt made
-    /// join `child_writes`, so the save drops their writes. Kept results of
-    /// the child runs this run holds are dropped the same way, at any depth,
-    /// and each such child moves on by one step, as does each child run that
-    /// can make child runs, so a refused kept write inside a child step also
-    /// has this escape. Returns the run and the
-    /// node of each dropped result, as `node` for this run and
-    /// `node/child node` for a child's; the step stays put when both are
-    /// empty.
+    /// flow: that child runs again. Kept results of the child runs this run
+    /// holds are dropped the same way, at any depth, and each child whose
+    /// cut step kept a result or made a child run moves on by one step, so a
+    /// refused kept write inside a child step also has this escape. A child
+    /// run the dropped attempt made, at any depth, joins `child_writes`, so
+    /// the save drops its writes. The usage and debts of every dropped
+    /// result stay with the run, those of a made child run too; a kept write
+    /// of a made child run that does not decode is named and dropped with
+    /// nothing to count. Returns the run and the node of each dropped
+    /// result, as `node` for this run and `node/child node` for a child's;
+    /// the step stays put when both are empty.
     pub async fn restore_dropping_kept(
         store: &dyn CheckpointStore,
         run_id: RunId,
@@ -2484,8 +2489,13 @@ impl GraphRun {
                 .nodes
                 .iter()
                 .any(|n| matches!(run.flow_kind(&n.id), Some(FlowKind::Flow { .. })));
+        let made = std::mem::take(&mut run.made);
+        let mut gone = Vec::new();
+        let skipped = run.drop_made(store, made, &mut gone).await?;
         let marks = run.marks.take();
-        let child_dropped = run.drop_child_marks()?;
+        let mut child_dropped = run.drop_child_marks()?;
+        child_dropped.extend(skipped);
+        run.gone = gone;
         if marks.is_none() && child_dropped.is_empty() && !makes_children {
             return Ok((run, Vec::new()));
         }
@@ -2494,7 +2504,6 @@ impl GraphRun {
             run.children = run.children.checked_add(CHILD_STRIDE).ok_or_else(|| {
                 GraphError::Checkpoint(format!("run {run_id} made too many child runs"))
             })?;
-            run.gone = std::mem::take(&mut run.made);
         }
         run.agents = run.agents.checked_add(CHILD_STRIDE).ok_or_else(|| {
             GraphError::Checkpoint(format!("run {run_id} made too many agent runs"))
@@ -2510,6 +2519,7 @@ impl GraphRun {
         dropped.extend(child_dropped);
         if let Some(r) = run.reserve.as_mut().filter(|r| r.step == next) {
             r.step += 1;
+            r.branch = u32::MAX;
         }
         run.recovered.clear();
         run.steps = next;
@@ -2592,12 +2602,121 @@ impl GraphRun {
         Ok(())
     }
 
+    /// The child runs the cut next step of this run made, from the rows
+    /// `mark_child` read; a row that does not decode names none.
+    fn cut_made(&self) -> Vec<MadeChild> {
+        let next = self.steps + 1;
+        let Some((_, rows)) = self.cut.as_ref().filter(|c| c.0 == next) else {
+            return Vec::new();
+        };
+        let ahead = |m: &MadeChild| {
+            let past = m.nth.checked_sub(self.children);
+            past.is_some_and(|d| d < CHILD_STRIDE)
+        };
+        rows.values()
+            .filter_map(|row| MadeChild::deserialize(row).ok())
+            .filter(ahead)
+            .collect()
+    }
+
+    /// Keeps the usage and debts of every kept result of the child runs in
+    /// `made`, which the cut step of this run made and no checkpoint holds,
+    /// and of the runs they made, after doing the same for each child run
+    /// this run holds. A run whose kept result this run or a made run also
+    /// holds is counted there. Adds the id of every such run to `gone` and
+    /// returns the node path of each counted result, or the store error.
+    fn drop_made<'a>(
+        &'a mut self,
+        store: &'a dyn CheckpointStore,
+        made: Vec<MadeChild>,
+        gone: &'a mut Vec<RunId>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Vec<String>, GraphError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for b in &mut self.branches {
+                let At::Flow { run: child } = &mut b.at else {
+                    continue;
+                };
+                let inner = child.cut_made();
+                let below = child.drop_made(store, inner, gone).await?;
+                out.extend(below.into_iter().map(|n| format!("{}/{n}", b.node)));
+            }
+            let copied = self.next_marks().map(|m| flow_ids(m.done.values()));
+            let copied = copied.unwrap_or_default();
+            let parent = self.run_id;
+            let mut queue: Vec<_> = made
+                .into_iter()
+                .map(|m| (parent, m, String::new(), true))
+                .collect();
+            queue.reverse();
+            while let Some((parent, made, above, counted)) = queue.pop() {
+                let id = child_id(parent, &made.node, made.nth);
+                let counted = counted && !copied.contains(&id);
+                store
+                    .adopt_child(parent, Some(&child_key(&made.node, made.nth)), id)
+                    .await
+                    .map_err(GraphError::Store)?;
+                gone.push(id);
+                let path = format!("{above}{}/", made.node);
+                let rows = store.branch_writes(id, 1).await?;
+                let kept: Vec<_> = rows
+                    .iter()
+                    .filter(|w| w.node() != SEQ_NODE && w.node() != CHILD_NODE)
+                    .map(|w| (w.node(), decode_kept(w).ok().map(|k| k.1)))
+                    .collect();
+                let copies = flow_ids(kept.iter().filter_map(|k| k.1.as_ref()));
+                for row in rows.iter().filter(|w| w.node() == CHILD_NODE) {
+                    let Ok(next) = MadeChild::deserialize(row.write()) else {
+                        continue;
+                    };
+                    let inside = copies.contains(&child_id(id, &next.node, next.nth));
+                    queue.push((id, next, path.clone(), counted && !inside));
+                }
+                for (node, finished) in kept.into_iter().filter(|_| counted) {
+                    if let Some(finished) = finished {
+                        self.keep_unheld(&finished);
+                    }
+                    out.push(format!("{path}{node}"));
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Adds to the run total what `finished`, a kept result of a run no
+    /// checkpoint holds, spent, and keeps owed what it owes.
+    fn keep_unheld(&mut self, finished: &Finished) {
+        let before = self.usage();
+        let spent = match finished {
+            Finished::Tool { usage, owed, .. } => {
+                self.owed.extend(owed.iter().cloned());
+                *usage
+            }
+            Finished::Agent { run, .. } => {
+                self.owed
+                    .extend(run.owed_entries().into_iter().map(Owed::from));
+                run.usage()
+            }
+            Finished::Flow { run, .. } => {
+                let mut run = run.clone();
+                self.owed
+                    .extend(run.take_owed(&mut OwedGuards::default(), &mut Vec::new()));
+                run.usage()
+            }
+        };
+        self.usage += spent;
+        check_kept_usage(&before, &self.usage());
+    }
+
     /// Takes the kept results the next step of each child run this run
     /// holds would apply, at any depth, and moves each child whose results
-    /// it took on by one step, so `child_writes` drops them after the save
-    /// and no restore reads them again. A child that can make child runs
-    /// moves on too and skips its child ids ahead, as the parent does, so
-    /// the re-run never reads rows of a grandchild the cut step began. A child's
+    /// it took, or whose cut step made a child run, on by one step, so
+    /// `child_writes` drops them after the save and no restore reads them
+    /// again. Such a child that can make child runs also skips its child
+    /// ids ahead, as the parent does, so the re-run never reads rows of a
+    /// grandchild the cut step began. A child's
     /// own children are dropped first, so the child's kept copy of a
     /// grandchild counts only the usage that grandchild does not hold yet.
     /// Returns the dropped nodes as `parent node/child node` paths, or the
@@ -2611,8 +2730,9 @@ impl GraphRun {
             let nested = child.drop_child_marks()?;
             let mut dropped = Vec::new();
             let marks = child.marks.take();
-            let skips = child.makes_children_next();
-            if marks.is_some() || skips {
+            let noted = child.cut.as_ref().is_some_and(|c| c.0 == child.steps + 1);
+            let skips = (marks.is_some() || noted) && child.makes_children_next();
+            if marks.is_some() || noted {
                 let next = child.steps + 1;
                 let id = child.run_id;
                 if let Some(m) = marks {
@@ -2627,7 +2747,6 @@ impl GraphRun {
                     child.children = child.children.checked_add(CHILD_STRIDE).ok_or_else(|| {
                         GraphError::Checkpoint(format!("run {id} made too many child runs"))
                     })?;
-                    child.gone = std::mem::take(&mut child.made);
                 }
                 if let Some(r) = child.reserve.as_mut().filter(|r| r.step == next) {
                     r.step += 1;
@@ -5278,6 +5397,15 @@ async fn mark_child(
         });
     }
     Ok(())
+}
+
+/// The ids of the child runs `kept` holds the finished step of.
+fn flow_ids<'a>(kept: impl Iterator<Item = &'a Finished>) -> BTreeSet<RunId> {
+    kept.filter_map(|f| match f {
+        Finished::Flow { run, .. } => Some(run.run_id),
+        _ => None,
+    })
+    .collect()
 }
 
 /// Removes and returns what the agent or child flow run at `at` owes, per

@@ -1411,10 +1411,10 @@ async fn changed_child_flow(
         finish(&mut run, &old, &store).await
     } else {
         let (mut run, dropped) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
-        let expected: Vec<String> = if keep_parent {
-            vec!["f".into()]
-        } else {
-            Vec::new()
+        let expected: Vec<String> = match (keep_parent, keep_child) {
+            (true, _) => vec!["f".into()],
+            (false, true) => vec!["f/k".into()],
+            (false, false) => Vec::new(),
         };
         assert_eq!(dropped, expected);
         store.save(run.checkpoint()).await.unwrap();

@@ -1,0 +1,356 @@
+use serde_json::{Map, Value, json};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use troupekit_agent::{Limits, PeriodLimit};
+use troupekit_core::ids::RunId;
+use troupekit_core::store::{BranchWrite, CheckpointStore};
+use troupekit_graph::{Flow, GraphError, GraphIo, GraphOutcome, GraphRun};
+use troupekit_store_sqlite::SqliteStore;
+
+use crate::kept_child::{Io, agent, flow, join, neighbour, rewrite, setup, spent, subflow, tool};
+use crate::pending::Store;
+use crate::restored::{find, owed};
+
+/// Subflow levels, outermost first; a true lead runs a tool before the
+/// level's work, so that level's child run is saved before the cut step.
+fn levels(leads: &[bool]) -> Vec<(String, String)> {
+    let mut nodes = vec![tool("s"), subflow("k1"), neighbour(), join()];
+    let mut edges = vec![("s", "a"), ("a", "j"), ("b", "j"), ("j", "e")];
+    let waits: Vec<String> = (0..leads.iter().filter(|l| **l).count())
+        .map(|i| format!("p{i}"))
+        .collect();
+    let mut last = "s";
+    for p in &waits {
+        nodes.push(tool(p));
+        edges.push((last, p));
+        last = p;
+    }
+    edges.push((last, "b"));
+    let parent = flow("parent", "untracked = ['y']\n", "s", &nodes, &edges);
+    let mut out = vec![("parent".to_string(), parent)];
+    for (i, lead) in leads.iter().enumerate() {
+        let name = format!("k{}", i + 1);
+        let (work, id) = if i + 1 == leads.len() {
+            (agent("k", "out"), "k")
+        } else {
+            (subflow(&format!("k{}", i + 2)), "a")
+        };
+        let (mut nodes, mut edges, mut start) = (vec![work], vec![(id, "e")], id);
+        if *lead {
+            nodes.push(tool("l"));
+            edges.push(("l", id));
+            start = "l";
+        }
+        let text = flow(&name, "", start, &nodes, &edges);
+        out.push((name, text));
+    }
+    out
+}
+
+fn shapes() -> Vec<Vec<bool>> {
+    (1..=3)
+        .flat_map(|d| (0..1 << d).map(move |m| (0..d).map(|i| m >> i & 1 == 1).collect()))
+        .collect()
+}
+
+async fn start(io: &Io, text: &str, store: &dyn CheckpointStore) -> GraphRun {
+    let parent = Flow::parse("test/parent.toml", text).unwrap();
+    let user = PeriodLimit {
+        key: "user:u".into(),
+        max_usd_micros: 1_000_000,
+    };
+    let limits = Limits {
+        user: Some(user),
+        ..Limits::default()
+    };
+    let run = GraphRun::start(parent, Map::new(), limits, io)
+        .await
+        .unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    run
+}
+
+async fn step_saved(run: &mut GraphRun, io: &Io, store: &dyn CheckpointStore) {
+    let out = run.step_durable(io, store).await.unwrap();
+    assert_eq!(out, GraphOutcome::Continue);
+    store.save(run.checkpoint()).await.unwrap();
+}
+
+/// Every run below `id` a flow of `depth` levels can have made.
+fn below(id: RunId, depth: usize) -> Vec<RunId> {
+    let mut at = id;
+    (0..depth)
+        .map(|_| {
+            at = RunId::derived(at, "a:child:0");
+            at
+        })
+        .collect()
+}
+
+async fn rows(store: &dyn CheckpointStore, ids: &[RunId]) -> usize {
+    let mut found = 0;
+    for &id in ids {
+        for step in 0..8 {
+            found += store.branch_writes(id, step).await.unwrap().len();
+        }
+    }
+    found
+}
+
+/// The newest step run `id` keeps a write for.
+async fn newest(store: &dyn CheckpointStore, id: RunId) -> Option<u64> {
+    for step in (1..8).rev() {
+        if !store.branch_writes(id, step).await.unwrap().is_empty() {
+            return Some(step);
+        }
+    }
+    None
+}
+
+/// The parent of `levels` cut down to its subflow, so its first step makes
+/// the first child run.
+fn made(leads: &[bool]) -> Vec<(String, String)> {
+    let mut out = levels(leads);
+    out[0].1 = flow("parent", "", "a", &[subflow("k1")], &[("a", "e")]);
+    out
+}
+
+/// Runs `saved` steps and one more that pays agent `k` and loses its save,
+/// with that step's kept writes of the nodes in `lost`, after making the
+/// kept result of `k` and each kept child run above it owe 20 and 30.
+/// Returns the run id.
+async fn cut(
+    io: &Io,
+    store: &dyn CheckpointStore,
+    (saved, depth): (usize, usize),
+    lost: &[&str],
+) -> RunId {
+    let mut run = start(io, &io.1[0].1, store).await;
+    let id = run.run_id();
+    for _ in 0..saved {
+        step_saved(&mut run, io, store).await;
+    }
+    run.step_durable(io, store).await.unwrap();
+    let mut ids = vec![id];
+    ids.extend(below(id, depth));
+    for at in ids {
+        let Some(step) = newest(store, at).await else {
+            continue;
+        };
+        rewrite(store, (at, step), |_, node, write| {
+            if node == "k" {
+                find(write, "spec").unwrap()["unrecorded"] = owed(&[20, 30]);
+            } else if node == "a" {
+                find(write, "branches").unwrap()["owed"] = owed(&[20, 30]);
+            }
+            (!lost.contains(&node)).then(|| node.to_string())
+        })
+        .await;
+    }
+    id
+}
+
+async fn finish(run: &mut GraphRun, io: &Io, store: &dyn CheckpointStore) {
+    for _ in 0..20 {
+        match run.step_durable(io, store).await.unwrap() {
+            GraphOutcome::Continue => store.save(run.checkpoint()).await.unwrap(),
+            GraphOutcome::Done(_) => return store.save(run.checkpoint()).await.unwrap(),
+            out => panic!("{out:?}"),
+        }
+    }
+    panic!("the run never ended");
+}
+
+async fn save_dropped(run: &GraphRun, store: &dyn CheckpointStore) {
+    store.save(run.checkpoint()).await.unwrap();
+    store
+        .drop_branch_writes(run.run_id(), run.kept_writes_from())
+        .await
+        .unwrap();
+    for (child, under) in run.child_writes() {
+        store.drop_branch_writes(child, under).await.unwrap();
+    }
+}
+
+async fn ledger(io: &Io, key: &str) -> u64 {
+    io.agent().ledger().period_total(key).await.unwrap()
+}
+
+async fn every_debt_of_a_dropped_result_is_recorded(
+    open: impl AsyncFn() -> Box<dyn CheckpointStore>,
+) {
+    let mut wrong = Vec::new();
+    let held = shapes()
+        .into_iter()
+        .map(|l| (1 + l.iter().filter(|w| **w).count(), l, false));
+    let new = (1..=3).map(|d| (0, vec![false; d], true));
+    for (saved, leads, top) in held.chain(new) {
+        for lost in [&["a"][..], &[]] {
+            let flows = if top { made(&leads) } else { levels(&leads) };
+            let (io, _model, _gates) = setup(flows);
+            let store = open().await;
+            let id = cut(&io, &*store, (saved, leads.len()), lost).await;
+            let children = below(id, leads.len());
+            let paid = spent(&io).await;
+            let before = rows(&*store, &children).await;
+            let (mut run, names) = GraphRun::restore_dropping_kept(&*store, id).await.unwrap();
+            let owes: u64 = run.debts().iter().map(|d| d.1).sum();
+            let total = run.usage().cost_usd_micros;
+            let path = format!("{}k", "a/".repeat(leads.len()));
+            let named = if lost.is_empty() {
+                names.iter().any(|n| n == "a")
+            } else {
+                names == [path]
+            };
+            let kept = rows(&*store, &children).await;
+            save_dropped(&run, &*store).await;
+            let left = rows(&*store, &children).await;
+            finish(&mut run, &io, &*store).await;
+            let recorded = ledger(&io, "user:PLANTED").await;
+            let got = (owes, total, named, kept, left, recorded);
+            let want = (50, paid, true, before, 0, 50);
+            if got != want {
+                wrong.push(format!(
+                    "{leads:?} top {top} lost {lost:?}: {got:?} want {want:?} {names:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[tokio::test]
+async fn a_dropped_step_keeps_every_debt_and_cost() {
+    every_debt_of_a_dropped_result_is_recorded(async || Box::new(Store::default()) as _).await;
+}
+
+#[tokio::test]
+async fn sqlite_keeps_every_debt_and_cost_of_a_dropped_step() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = AtomicUsize::new(0);
+    every_debt_of_a_dropped_result_is_recorded(async || {
+        let file = format!("{}.db", made.fetch_add(1, Ordering::SeqCst));
+        Box::new(SqliteStore::open(dir.path().join(file)).await.unwrap()) as _
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_bad_row_of_a_skipped_run_does_not_stop_the_drop() {
+    let (io, _model, _gates) = setup(levels(&[false, false]));
+    let store = Store::default();
+    let id = cut(&io, &store, (1, 2), &["a"]).await;
+    let skipped = below(id, 2);
+    let bad = BranchWrite::new(7, "zz", json!({"kind": "nope"}));
+    store.save_branch(skipped[1], 1, bad).await.unwrap();
+    let (mut run, names) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(names, ["a/a/k", "a/a/zz"]);
+    assert_eq!(run.debts().iter().map(|d| d.1).sum::<u64>(), 50);
+    save_dropped(&run, &store).await;
+    assert_eq!(rows(&store, &skipped).await, 0);
+    finish(&mut run, &io, &store).await;
+}
+
+/// The saved child run of the only subflow branch of `run`.
+fn saved_child(run: &GraphRun) -> Value {
+    let mut state = run.checkpoint().state;
+    find(&mut state, "branches").unwrap()[0]["at"]["run"].clone()
+}
+
+/// The flows of `levels`, `depth` subflows deep, with the first child run
+/// limited to `max` steps.
+fn limited(depth: usize, max: u32) -> Vec<(String, String)> {
+    let mut flows = levels(&vec![true; depth]);
+    flows[1].1 = flows[1]
+        .1
+        .replace("[state]", &format!("max_steps = {max}\n[state]"));
+    flows
+}
+
+async fn ends(run: &mut GraphRun, io: &dyn GraphIo, store: &dyn CheckpointStore) -> bool {
+    loop {
+        match run.step_durable(io, store).await.unwrap() {
+            GraphOutcome::Continue => store.save(run.checkpoint()).await.unwrap(),
+            out => return matches!(out, GraphOutcome::Done(_)),
+        }
+    }
+}
+
+/// The fewest steps the first child run of `limited` ends within.
+async fn needs(depth: usize, open: &impl AsyncFn() -> Box<dyn CheckpointStore>) -> u32 {
+    for max in 1..10 {
+        let (io, _model, _gates) = setup(limited(depth, max));
+        let store = open().await;
+        let mut run = start(&io, &io.1[0].1, &*store).await;
+        if ends(&mut run, &io, &*store).await {
+            return max;
+        }
+    }
+    panic!("the child never ended");
+}
+
+async fn an_unbegun_child_keeps_its_steps(open: impl AsyncFn() -> Box<dyn CheckpointStore>) {
+    for depth in 1..=3 {
+        let max = needs(depth, &open).await;
+        let (io, _model, _gates) = setup(limited(depth, max));
+        let store = open().await;
+        let mut run = start(&io, &io.1[0].1, &*store).await;
+        step_saved(&mut run, &io, &*store).await;
+        step_saved(&mut run, &io, &*store).await;
+        let saved = saved_child(&run);
+        let (mut run, names) = GraphRun::restore_dropping_kept(&*store, run.run_id())
+            .await
+            .unwrap();
+        assert!(names.is_empty(), "depth {depth}: {names:?}");
+        let steps = &saved_child(&run)["steps"];
+        assert_eq!(steps, &saved["steps"], "depth {depth}");
+        save_dropped(&run, &*store).await;
+        assert!(ends(&mut run, &io, &*store).await, "depth {depth}");
+    }
+}
+
+#[tokio::test]
+async fn a_child_the_cut_step_never_began_keeps_its_step_count() {
+    an_unbegun_child_keeps_its_steps(async || Box::new(Store::default()) as _).await;
+}
+
+#[tokio::test]
+async fn sqlite_keeps_the_step_count_of_a_child_never_begun() {
+    let dir = tempfile::tempdir().unwrap();
+    let made = AtomicUsize::new(0);
+    an_unbegun_child_keeps_its_steps(async || {
+        let file = format!("{}.db", made.fetch_add(1, Ordering::SeqCst));
+        Box::new(SqliteStore::open(dir.path().join(file)).await.unwrap()) as _
+    })
+    .await;
+}
+
+async fn a_dropped_run_is_restored_after_a_crash(store: &dyn CheckpointStore) {
+    for depth in 1..=3 {
+        let (io, _model, _gates) = setup(levels(&vec![false; depth]));
+        let mut run = start(&io, &io.1[0].1, store).await;
+        let id = run.run_id();
+        step_saved(&mut run, &io, store).await;
+        let mut crashed = GraphRun::restore(store, id).await.unwrap();
+        crashed.step_durable(&io, store).await.unwrap();
+        let (mut run, _) = GraphRun::restore_dropping_kept(store, id).await.unwrap();
+        save_dropped(&run, store).await;
+        run.step_durable(&io, store).await.unwrap();
+        for attempt in 0..3 {
+            let mut run = GraphRun::restore(store, id).await.unwrap();
+            let out: Result<GraphOutcome, GraphError> = run.step_durable(&io, store).await;
+            assert!(out.is_ok(), "depth {depth}, attempt {attempt}: {out:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_run_dropped_on_one_branch_is_stored_again() {
+    a_dropped_run_is_restored_after_a_crash(&Store::default()).await;
+}
+
+#[tokio::test]
+async fn sqlite_stores_a_run_dropped_on_one_branch_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("run.db")).await.unwrap();
+    a_dropped_run_is_restored_after_a_crash(&store).await;
+}

@@ -30,29 +30,35 @@ const PRICE: Price = Price {
     cache_write_usd_micros_per_mtok: None,
 };
 
-fn tool(id: &str) -> String {
+pub(crate) fn tool(id: &str) -> String {
     format!("[[nodes]]\nid = '{id}'\nkind = 'tool'\ntool = 's'\n")
 }
 
 /// The neighbour: a tool whose write is never kept.
-fn neighbour() -> String {
+pub(crate) fn neighbour() -> String {
     "[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n".to_string()
 }
 
-fn agent(id: &str, writes: &str) -> String {
+pub(crate) fn agent(id: &str, writes: &str) -> String {
     format!(
         "[[nodes]]\nid = '{id}'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = '{writes}'\n"
     )
 }
 
-fn subflow(name: &str) -> String {
+pub(crate) fn subflow(name: &str) -> String {
     format!(
         "[[nodes]]\nid = 'a'\nkind = 'flow'\nflow = '{name}'\nreturns = 'out'\nwrites = 'out'\n"
     )
 }
 
 /// A flow of `nodes` and `edges`, plus an end node `e`.
-fn flow(name: &str, head: &str, start: &str, nodes: &[String], edges: &[(&str, &str)]) -> String {
+pub(crate) fn flow(
+    name: &str,
+    head: &str,
+    start: &str,
+    nodes: &[String],
+    edges: &[(&str, &str)],
+) -> String {
     let edges: String = edges
         .iter()
         .map(|(from, to)| format!("[[edges]]\nfrom = '{from}'\nto = '{to}'\n"))
@@ -67,7 +73,7 @@ fn router(id: &str) -> String {
     format!("[[nodes]]\nid = '{id}'\nkind = 'router'\ncondition = 'pick()'\n")
 }
 
-fn join() -> String {
+pub(crate) fn join() -> String {
     "[[nodes]]\nid = 'j'\nkind = 'join'\n".to_string()
 }
 
@@ -75,7 +81,7 @@ fn join() -> String {
 /// With `lead`, a tool step runs before the agent in the innermost flow and
 /// before the neighbour, so every child run is in the checkpoint of the step
 /// that is cut. Output: each flow's name and text, the parent first.
-fn flows(depth: usize, lead: bool) -> Vec<(String, String)> {
+pub(crate) fn flows(depth: usize, lead: bool) -> Vec<(String, String)> {
     let mut nodes = vec![tool("s"), subflow("f1"), neighbour(), join()];
     let mut edges = vec![("s", "a"), ("a", "j"), ("b", "j"), ("j", "e")];
     if lead {
@@ -143,7 +149,7 @@ struct Asked {
     conditions: Arc<AtomicUsize>,
 }
 
-struct Io(SimpleGraphIo, Vec<(String, String)>, Asked);
+pub(crate) struct Io(SimpleGraphIo, pub(crate) Vec<(String, String)>, Asked);
 
 #[async_trait]
 impl GraphIo for Io {
@@ -182,7 +188,7 @@ fn asks_once(req: &CompletionRequest) -> Result<CompletionResponse, ProviderErro
     Ok(reply)
 }
 
-fn setup(flows: Vec<(String, String)>) -> (Io, Arc<FnModel>, GatedTool) {
+pub(crate) fn setup(flows: Vec<(String, String)>) -> (Io, Arc<FnModel>, GatedTool) {
     let gates = GatedTool::new();
     let mut tools = ToolRegistry::new();
     for name in ["s", "b"] {
@@ -214,7 +220,7 @@ fn setup(flows: Vec<(String, String)>) -> (Io, Arc<FnModel>, GatedTool) {
     (Io(graph, flows, asked), model, gates)
 }
 
-async fn spent(io: &Io) -> u64 {
+pub(crate) async fn spent(io: &Io) -> u64 {
     io.agent().ledger().period_total("user:u").await.unwrap()
 }
 
@@ -248,7 +254,7 @@ fn child<'a>(run: &'a mut Value, node: &str) -> &'a mut Value {
 }
 
 /// Keeps the writes of `run` at `step` that `change` does not remove.
-async fn rewrite(
+pub(crate) async fn rewrite(
     store: &dyn CheckpointStore,
     (run, step): (RunId, u64),
     change: impl Fn(u32, &str, &mut Value) -> Option<String>,
