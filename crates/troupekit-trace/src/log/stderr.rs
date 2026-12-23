@@ -235,6 +235,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
 
     #[test]
     fn each_process_of_a_chain_gets_its_own_writer() {
@@ -284,18 +285,24 @@ mod tests {
         own
     }
 
-    /// Waits until `out` has seen no write for a while, and returns their
-    /// number. A thread that never stops writing ends the wait after 2 s.
-    fn writes_once_quiet(out: &Scripted) -> usize {
-        let mut seen = usize::MAX;
-        for _ in 0..10 {
-            if seen == out.writes.load(Ordering::SeqCst) {
-                break;
-            }
-            seen = out.writes.load(Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(200));
+    /// Waits until `done`, which a loaded machine may reach late.
+    fn wait_until(done: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !done() {
+            assert!(started.elapsed() < Duration::from_secs(30), "not done");
+            thread::sleep(Duration::from_millis(5));
         }
-        seen
+    }
+
+    /// Whether the writer is done with `lines` lines and waits for another
+    /// before it tries its notice again.
+    fn holds_after(own: &Writer, lines: u64) -> bool {
+        let state = locked(&own.state);
+        state.done == lines && state.held
+    }
+
+    fn kept(out: &Scripted) -> String {
+        String::from_utf8(locked(&out.kept).clone()).unwrap()
     }
 
     #[test]
@@ -307,7 +314,9 @@ mod tests {
         let own = writing_to(out.clone());
         own.hand_over("one", QUEUED_MAX);
         own.hand_over("two", QUEUED_MAX);
-        let writes = writes_once_quiet(&out);
+        wait_until(|| holds_after(own, 2));
+        thread::sleep(Duration::from_millis(100));
+        let writes = out.writes.load(Ordering::SeqCst);
         assert!(writes <= 4, "{writes} writes for two lines");
         assert_eq!(locked(&own.state).dropped, 2);
     }
@@ -318,11 +327,11 @@ mod tests {
         locked(&out.script).extend([None, None]);
         let own = writing_to(out.clone());
         own.hand_over("one", QUEUED_MAX);
-        assert_eq!(writes_once_quiet(&out), 2);
+        wait_until(|| holds_after(own, 1));
+        assert_eq!(out.writes.load(Ordering::SeqCst), 2);
         own.hand_over("two", QUEUED_MAX);
-        writes_once_quiet(&out);
-        let kept = String::from_utf8(locked(&out.kept).clone()).unwrap();
-        assert_eq!(kept, "two\ntroupekit: lines left out of stderr: 1\n");
+        let all = "two\ntroupekit: lines left out of stderr: 1\n";
+        wait_until(|| kept(&out) == all);
     }
 
     #[test]
@@ -331,9 +340,8 @@ mod tests {
         locked(&out.script).extend([Some(2), None]);
         let own = writing_to(out.clone());
         own.hand_over("first", QUEUED_MAX);
-        writes_once_quiet(&out);
-        let kept = String::from_utf8(locked(&out.kept).clone()).unwrap();
-        assert_eq!(kept, "fi\ntroupekit: lines left out of stderr: 1\n");
+        let all = "fi\ntroupekit: lines left out of stderr: 1\n";
+        wait_until(|| kept(&out) == all);
     }
 
     #[test]
