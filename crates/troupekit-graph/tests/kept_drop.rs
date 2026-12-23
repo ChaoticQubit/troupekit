@@ -115,14 +115,15 @@ fn made(leads: &[bool]) -> Vec<(String, String)> {
 }
 
 /// Runs `saved` steps and one more that pays agent `k` and loses its save,
-/// with that step's kept writes of the nodes in `lost`, after making the
-/// kept result of `k` and each kept child run above it owe 20 and 30.
+/// after making the kept result of `k` and each kept child run above it owe
+/// 20 and 30. The kept child runs of the `lost` outer levels are lost, and
+/// with `spoil` the kept result of `k` is one a restored step refuses.
 /// Returns the run id.
 async fn cut(
     io: &Io,
     store: &dyn CheckpointStore,
     (saved, depth): (usize, usize),
-    lost: &[&str],
+    (lost, spoil): (usize, bool),
 ) -> RunId {
     let mut run = start(io, &io.1[0].1, store).await;
     let id = run.run_id();
@@ -132,17 +133,21 @@ async fn cut(
     run.step_durable(io, store).await.unwrap();
     let mut ids = vec![id];
     ids.extend(below(id, depth));
-    for at in ids {
+    for (level, at) in ids.into_iter().enumerate() {
         let Some(step) = newest(store, at).await else {
             continue;
         };
         rewrite(store, (at, step), |_, node, write| {
             if node == "k" {
-                find(write, "spec").unwrap()["unrecorded"] = owed(&[20, 30]);
+                let agent = find(write, "spec").unwrap();
+                agent["unrecorded"] = owed(&[20, 30]);
+                if spoil {
+                    agent["state"] = json!({"state": "call_tools", "calls": []});
+                }
             } else if node == "a" {
                 find(write, "branches").unwrap()["owed"] = owed(&[20, 30]);
             }
-            (!lost.contains(&node)).then(|| node.to_string())
+            (node != "a" || level >= lost).then(|| node.to_string())
         })
         .await;
     }
@@ -184,22 +189,23 @@ async fn every_debt_of_a_dropped_result_is_recorded(
         .map(|l| (1 + l.iter().filter(|w| **w).count(), l, false));
     let new = (1..=3).map(|d| (0, vec![false; d], true));
     for (saved, leads, top) in held.chain(new) {
-        for lost in [&["a"][..], &[]] {
+        let depth = leads.len();
+        for (lost, spoil) in (0..=depth).flat_map(|n| [(n, false), (n, true)]) {
             let flows = if top { made(&leads) } else { levels(&leads) };
             let (io, _model, _gates) = setup(flows);
             let store = open().await;
-            let id = cut(&io, &*store, (saved, leads.len()), lost).await;
-            let children = below(id, leads.len());
+            let id = cut(&io, &*store, (saved, depth), (lost, spoil)).await;
+            let children = below(id, depth);
             let paid = spent(&io).await;
             let before = rows(&*store, &children).await;
             let (mut run, names) = GraphRun::restore_dropping_kept(&*store, id).await.unwrap();
             let owes: u64 = run.debts().iter().map(|d| d.1).sum();
             let total = run.usage().cost_usd_micros;
-            let path = format!("{}k", "a/".repeat(leads.len()));
-            let named = if lost.is_empty() {
-                names.iter().any(|n| n == "a")
-            } else {
-                names == [path]
+            let path = format!("{}k", "a/".repeat(depth));
+            let named = match lost {
+                0 => names.iter().any(|n| n == "a"),
+                n if n >= depth => names == [path],
+                _ => !names.is_empty(),
             };
             let kept = rows(&*store, &children).await;
             save_dropped(&run, &*store).await;
@@ -210,7 +216,7 @@ async fn every_debt_of_a_dropped_result_is_recorded(
             let want = (50, paid, true, before, 0, 50);
             if got != want {
                 wrong.push(format!(
-                    "{leads:?} top {top} lost {lost:?}: {got:?} want {want:?} {names:?}"
+                    "{leads:?} top {top} lost {lost} spoil {spoil}: {got:?} want {want:?} {names:?}"
                 ));
             }
         }
@@ -238,7 +244,7 @@ async fn sqlite_keeps_every_debt_and_cost_of_a_dropped_step() {
 async fn a_bad_row_of_a_skipped_run_does_not_stop_the_drop() {
     let (io, _model, _gates) = setup(levels(&[false, false]));
     let store = Store::default();
-    let id = cut(&io, &store, (1, 2), &["a"]).await;
+    let id = cut(&io, &store, (1, 2), (2, false)).await;
     let skipped = below(id, 2);
     let bad = BranchWrite::new(7, "zz", json!({"kind": "nope"}));
     store.save_branch(skipped[1], 1, bad).await.unwrap();
@@ -253,7 +259,15 @@ async fn a_bad_row_of_a_skipped_run_does_not_stop_the_drop() {
 /// The saved child run of the only subflow branch of `run`.
 fn saved_child(run: &GraphRun) -> Value {
     let mut state = run.checkpoint().state;
-    find(&mut state, "branches").unwrap()[0]["at"]["run"].clone()
+    let branches = find(&mut state, "branches").unwrap()["branches"].take();
+    let held = branches
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|b| b["node"] == "a");
+    let child = held.unwrap()["at"]["run"].clone();
+    assert!(child["steps"].is_u64(), "{child}");
+    child
 }
 
 /// The flows of `levels`, `depth` subflows deep, with the first child run
