@@ -488,6 +488,7 @@ impl Opened for WrappedFile {
     async fn handle(&self) -> Result<Stores, CoreError> {
         let store = SqliteStore::builder(&self.path)
             .clock(self.clock.clone())
+            .busy_timeout_ms(60_000)
             .open()
             .await?;
         let ledger = TenantLedger::new(Arc::new(store), |_| true);
@@ -1029,6 +1030,10 @@ async fn queue_plan(sharded: &Sharded, io: &dyn GraphIo) -> RunId {
     id
 }
 
+/// The panic keeps its hold for the life of the process, under the address
+/// of the tenant wrapper, since [`NoHold`] has no instance id. The runner,
+/// which keeps that wrapper, is never freed, so no ledger of a later test
+/// can get the address and count the hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3_a_kept_hold_still_counts_after_the_tenant_has_no_running_job() {
     let clock = Arc::new(FixedClock::new(1_000_000));
@@ -1085,4 +1090,5 @@ async fn t3_a_kept_hold_still_counts_after_the_tenant_has_no_running_job() {
         "{:?}",
         run.status()
     );
+    std::mem::forget(runner);
 }
