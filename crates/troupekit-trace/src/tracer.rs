@@ -286,8 +286,11 @@ impl TracerBuilder {
     /// its own file, which counts toward the 200. The log always withholds
     /// content, also with [`TracerBuilder::content`], and removes the secrets
     /// of [`TracerBuilder::scrub`]. Warnings and errors also go to stderr, one
-    /// line each. A log that cannot be written is reported once on stderr and
-    /// never fails the caller.
+    /// line each. A warning waits for stderr only for a short time. When nobody
+    /// reads it, lines that no longer fit a short queue are dropped from
+    /// stderr, never from the log file, and a later line says how many. Lines
+    /// still queued when the program ends are lost. A log that cannot be
+    /// written is reported once on stderr and never fails the caller.
     ///
     /// On Unix `./logs` is refused, and the log reported as unavailable, when
     /// it is a symlink, belongs to a user other than this one or root, or is
@@ -295,8 +298,7 @@ impl TracerBuilder {
     /// `set_log_dir` is used as it is, so it must not be writable by untrusted
     /// users. On Unix only
     /// files of this process's user are counted or deleted. The working folder
-    /// must not belong to, or be writable by, untrusted users. A child forked
-    /// while another thread writes to stderr can block on Rust's stderr lock.
+    /// must not belong to, or be writable by, untrusted users.
     ///
     /// A process file size limit, such as `ulimit -f`, can end the program
     /// when a write passes it. In a program that takes its level from
