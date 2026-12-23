@@ -2186,6 +2186,14 @@ async fn saving_run() {
     let records = trace_records(&file);
     assert!(named(&records, "checkpoint.save").len() > 2, "{records:?}");
     assert_eq!(named(&records, "checkpoint.latest").len(), 1);
+    let laws = named(&records, "law.check");
+    for law in [
+        "step_stays_within_max_steps",
+        "step_keeps_model_calls_within_max_turns",
+    ] {
+        let found = laws.iter().any(|r| r["fields"]["law"] == law);
+        assert!(found, "{law}: {records:?}");
+    }
 }
 
 /// Runs `name` in a child at `level` and returns the records of its log.
@@ -2198,14 +2206,19 @@ fn log_records_at(name: &str, level: &str) -> Vec<Value> {
 }
 
 #[tokio::test]
-async fn the_log_at_info_leaves_out_saves_that_worked() {
+async fn the_log_at_info_leaves_out_saves_and_laws_that_held() {
     if child_dir().is_some() {
         return saving_run().await;
     }
-    let name = "run::the_log_at_info_leaves_out_saves_that_worked";
+    let name = "run::the_log_at_info_leaves_out_saves_and_laws_that_held";
+    let held = |records: &[Value]| {
+        let laws = named(records, "law.check");
+        laws.iter().filter(|r| r["fields"]["held"] == true).count()
+    };
     let debug = log_records_at(name, "debug");
     assert!(named(&debug, "checkpoint.save").len() > 2, "{debug:?}");
     assert_eq!(named(&debug, "checkpoint.latest").len(), 1);
+    assert!(held(&debug) > 1, "{debug:?}");
     let info = log_records_at(name, "info");
     assert!(!named(&info, "model.call").is_empty(), "{info:?}");
     let saves = named(&info, "checkpoint.save");
@@ -2218,4 +2231,5 @@ async fn the_log_at_info_leaves_out_saves_that_worked() {
     assert_eq!(failed["err"], "step conflict", "{failed}");
     assert_eq!(failed["fields"]["reason"], "conflict", "{failed}");
     assert_eq!(named(&info, "checkpoint.latest").len(), 0, "{info:?}");
+    assert_eq!(held(&info), 0, "{info:?}");
 }

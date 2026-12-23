@@ -2003,6 +2003,7 @@ impl AgentRun {
     async fn call_model(&mut self, io: &dyn AgentIo, used: &mut Usage) -> StepOutcome {
         let held = self.model_calls < self.spec.max_turns;
         trace!(
+            level: if held { Level::Debug } else { Level::Info },
             Trace::Laws,
             "law.check",
             law = "step_keeps_model_calls_within_max_turns",
