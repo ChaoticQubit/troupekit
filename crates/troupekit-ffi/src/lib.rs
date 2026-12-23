@@ -60,3 +60,27 @@ pub fn version() -> String {
 pub fn init(settings: RuntimeSettings) -> Result<(), TroupekitError> {
     Ok(troupekit_ffi_core::init(settings.into())?)
 }
+
+/// Names the folder of the process log, exported to Swift and Kotlin.
+///
+/// Call this before the first agent or graph is built. A non-empty
+/// `TROUPEKIT_LOG_DIR` wins: the call then succeeds and changes nothing.
+/// The folder is set once for the process, and nothing is created until the
+/// first record. It does not turn the log on.
+///
+/// On iOS and Android nothing is written without a folder. On iOS, pass a
+/// folder inside the app's Application Support folder and exclude it from
+/// backup. On Android, pass a folder inside `context.noBackupFilesDir`.
+/// Keep the folder private to the app, because the log names tools, agents
+/// and models.
+///
+/// # Errors
+///
+/// The errors of `troupekit_ffi_core::set_log_dir`, as
+/// `TroupekitError::Failure` with the code as a number: an empty path, a
+/// path that cannot be made absolute, or another folder already in use.
+/// The message never holds the path.
+#[uniffi::export]
+pub fn set_log_dir(path: String) -> Result<(), TroupekitError> {
+    Ok(troupekit_ffi_core::set_log_dir(path)?)
+}

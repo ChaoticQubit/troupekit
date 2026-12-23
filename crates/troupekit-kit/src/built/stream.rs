@@ -711,9 +711,9 @@ impl BuiltAgent {
             return Err(KitError::config(&inner.persona.name, m));
         }
         settings.check(&inner.persona.name)?;
-        let traced = inner.trace.clone();
+        let scope = inner.trace.scope();
         let mut span = open_root(
-            traced.as_ref(),
+            inner.trace.traced.as_ref(),
             Trace::Agents,
             "agent.run",
             &inner.persona.name,
@@ -734,7 +734,7 @@ impl BuiltAgent {
             store.save(run.checkpoint()).await?;
             Ok::<_, KitError>((run, store, claim))
         };
-        let (mut run, store, claim) = match in_trace(traced.clone(), span.instrument(setup)).await {
+        let (mut run, store, claim) = match in_trace(scope.clone(), span.instrument(setup)).await {
             Ok(ready) => ready,
             Err(err) => {
                 span.fail("run did not start");
@@ -746,7 +746,7 @@ impl BuiltAgent {
         let agent = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = in_trace(traced, async move {
+        let task = in_trace(scope, async move {
             let _claim = claim;
             let lessor = agent.clone();
             let work = Box::pin(

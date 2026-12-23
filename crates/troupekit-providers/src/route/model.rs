@@ -175,7 +175,7 @@ impl Reservation<'_> {
     /// to expire, which only blocks spend.
     async fn release_ledger_hold(&mut self) {
         if let Some((id, _)) = self.ledger_hold {
-            release_hold(self.shared, id).await;
+            release_hold(self.shared.ledger.as_ref(), id).await;
             self.ledger_hold = None;
         }
         assert!(self.ledger_hold.is_none());
@@ -184,8 +184,8 @@ impl Reservation<'_> {
 
 /// Ends the store hold `id`, tracing a failure; the hold then expires in
 /// the store, which refuses more than it must until then.
-async fn release_hold(shared: &Shared, id: u64) {
-    if shared.ledger.release(id).await.is_err() {
+async fn release_hold(ledger: &dyn UsageLedger, id: u64) {
+    if ledger.release(id).await.is_err() {
         trace!(
             Trace::Laws,
             "law.check",
@@ -205,16 +205,7 @@ impl Drop for Reservation<'_> {
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let ledger = Arc::clone(&self.shared.ledger);
-            runtime.spawn(async move {
-                if ledger.release(id).await.is_err() {
-                    trace!(
-                        Trace::Laws,
-                        "law.check",
-                        law = "route_hold_released",
-                        held = false,
-                    );
-                }
-            });
+            runtime.spawn(async move { release_hold(ledger.as_ref(), id).await });
         }
         if self.amount == 0 {
             return;
@@ -672,7 +663,7 @@ impl RoutedModel {
             }
             drop(io);
             if free {
-                release_hold(&shared, id).await;
+                release_hold(shared.ledger.as_ref(), id).await;
             }
         });
         drop(held);
@@ -776,7 +767,7 @@ async fn write_parked(shared: &Shared) {
             );
             owed.check();
         }
-        release_hold(shared, id).await;
+        release_hold(shared.ledger.as_ref(), id).await;
     }
     for (key, usage) in loose {
         if shared.ledger.record(&key, usage).await.is_err() {

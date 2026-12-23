@@ -472,8 +472,8 @@ impl AgentBuilder {
     /// the default for now. A log that cannot be written never fails `build`
     /// or a run.
     ///
-    /// On a phone the working folder cannot be written, so set
-    /// `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+    /// A phone app also has to name the folder, with
+    /// [`set_log_dir`](crate::set_log_dir) before the first agent or graph is
     /// built.
     pub fn log_level(self: &Arc<Self>, level: LogLevel) -> Arc<Self> {
         self.update(|agent| Ok(agent.log_level(level.into())))

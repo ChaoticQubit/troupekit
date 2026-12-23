@@ -1229,6 +1229,71 @@ async fn a_debt_hold_expires_once_its_last_key_is_recorded() {
     assert_eq!(store.held("user:8").await.unwrap(), 0);
 }
 
+fn hold_keys(conn: &rusqlite::Connection, id: u64) -> Vec<String> {
+    conn.prepare("SELECT ledger_key FROM usage_hold_key WHERE hold = ?1 ORDER BY ledger_key")
+        .unwrap()
+        .query_map([i64::try_from(id).unwrap()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn rows(conn: &rusqlite::Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_spend_hold_writes_one_row_for_each_distinct_key() {
+    let t = temp();
+    let store = t.open().await;
+    let conn = rusqlite::Connection::open(&t.path).unwrap();
+    let caps = [("b", 100), ("a", 100), ("b", 100), ("", 100)];
+    let Hold::Held(held) = store.hold(&caps, 30).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    assert_eq!(hold_keys(&conn, held), ["", "a", "b"]);
+    let debt = store
+        .hold_debt(&["b", "a", "b", ""], 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hold_keys(&conn, debt), ["", "a", "b"]);
+    for key in ["", "a", "b"] {
+        assert_eq!(store.held(key).await.unwrap(), 37);
+    }
+    let Hold::Held(bare) = store.hold(&[], 30).await.unwrap() else {
+        panic!("no cap to cross");
+    };
+    let bare_debt = store.hold_debt(&[], 7).await.unwrap().unwrap();
+    assert!(hold_keys(&conn, bare).is_empty());
+    assert!(hold_keys(&conn, bare_debt).is_empty());
+    assert_eq!(rows(&conn, "usage_hold"), 4);
+}
+
+#[tokio::test]
+async fn a_failed_key_insert_rolls_the_spend_hold_back() {
+    let t = temp();
+    let store = t.open().await;
+    let conn = rusqlite::Connection::open(&t.path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER no_bad_key BEFORE INSERT ON usage_hold_key \
+         WHEN NEW.ledger_key = 'bad' BEGIN SELECT RAISE(ABORT, 'no bad key'); END",
+    )
+    .unwrap();
+    let held = store.hold(&[("bad", 100), ("a", 100)], 30).await;
+    assert!(matches!(held, Err(CoreError::Store(_))), "{held:?}");
+    let debt = store.hold_debt(&["bad", "a"], 7).await;
+    assert!(matches!(debt, Err(CoreError::Store(_))), "{debt:?}");
+    assert_eq!(rows(&conn, "usage_hold"), 0);
+    assert_eq!(rows(&conn, "usage_hold_key"), 0);
+    assert_eq!(store.held("a").await.unwrap(), 0);
+    let next = store.hold(&[("a", 100)], 100).await.unwrap();
+    assert!(matches!(next, Hold::Held(_)), "{next:?}");
+}
+
 const PLANTED_PATH: &str = "/home/planted/secrets.db";
 const PLANTED_KEY: &str = "sk-planted-0000";
 

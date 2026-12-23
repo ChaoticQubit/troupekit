@@ -3,7 +3,7 @@ use crate::error::TraceError;
 use crate::level::Level;
 use crate::log::{self, LogLevel};
 use crate::record::{self, Counts, Pass};
-use crate::redact::{self, Clean, Policy};
+use crate::redact::{self, Clean, LEARNED_MAX, Learned, Policy};
 use crate::sink::TraceSink;
 use crate::switch;
 use crate::value::{Value, cut_to};
@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,16 +32,18 @@ pub(crate) struct Shared {
     pub(crate) trace_id: u64,
     pub(crate) name: String,
     pub(crate) started_us: u64,
-    logged: AtomicBool,
+    /// The generation of the log that got the header last, 0 for none.
+    headed: AtomicU32,
     /// What the log dropped or cut.
     log_counts: Counts,
+    learned: Learned,
 }
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if self.logged.load(Ordering::Relaxed) {
-            log::write(&record::footer(self.trace_id, &self.log_counts));
-        }
+        log::write_closing(&self.headed, || {
+            record::footer(self.trace_id, &self.log_counts)
+        });
     }
 }
 
@@ -99,6 +101,15 @@ impl Inner {
             sink,
             log_min,
         }
+    }
+}
+
+impl Inner {
+    /// What a record of this scope removes: the secrets of the scope and
+    /// those its trace has learned since from tracers entered inside it.
+    pub(crate) fn secrets(&self) -> Vec<&str> {
+        let own = self.scrub.iter().map(String::as_str);
+        own.chain(self.shared.learned.iter()).collect()
     }
 }
 
@@ -196,16 +207,17 @@ impl Tracer {
     /// Returns the result of `f`.
     ///
     /// Inside an active scope of another tracer the trace id and parents of
-    /// that scope go on, both tracers' secrets are removed, and the log takes
-    /// the lower of their levels. A sink's records have the trace id of its
+    /// that scope go on, both tracers' secrets are removed, from then on also
+    /// from what outer scopes write, and the log takes the lower of their
+    /// levels. A sink's records have the trace id of its
     /// header: where only this tracer has a sink, that is this tracer's id,
     /// while the log's records keep the outer one. Where only one of the two
     /// has a sink, the sink, its categories and its content setting are that
     /// one's; a tracer
     /// entered without a sink can still withhold content with
     /// [`TracerBuilder::content`]. Where both have one, the outer sink stays,
-    /// the categories are added up and this tracer's content setting wins when
-    /// it has one.
+    /// the categories are added up and content is kept only when the outer
+    /// scope keeps it and this tracer does not refuse it.
     pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
         self.scope_ctx().enter(f)
     }
@@ -237,7 +249,8 @@ impl TracerBuilder {
     }
 
     /// Keeps (`true`) or withholds content values in the sink. Unset means
-    /// withheld, or the value of an outer scope that has a sink.
+    /// withheld, or the value of an outer scope that has a sink. Inside such a
+    /// scope `true` cannot turn content on; see [`Tracer::enter`].
     pub fn content(mut self, content: bool) -> TracerBuilder {
         self.content = Some(content);
         self
@@ -256,9 +269,15 @@ impl TracerBuilder {
     /// The log takes every category at or above `level`, whatever
     /// [`TracerBuilder::categories`] says, and adds nothing to the sink.
     ///
-    /// The log is one per process, shared by every tracer: JSON lines in
-    /// `./logs`, or the folder in `TROUPEKIT_LOG_DIR`, opened on the first
-    /// record. A file holds at most 16 MiB. The oldest of the log's own
+    /// The log is one per process, shared by every tracer: JSON lines in the
+    /// folder in `TROUPEKIT_LOG_DIR`, else the one given to
+    /// [`set_log_dir`](crate::set_log_dir), else `./logs`, opened on the first
+    /// record. iOS and Android have no `./logs`: there no record is written,
+    /// to a file or to stderr, until a folder is named, and a process whose
+    /// first record comes before that keeps no log. A later
+    /// `set_log_dir` then returns an error.
+    ///
+    /// A file holds at most 16 MiB. The oldest of the log's own
     /// files are deleted to keep them near 128 MiB and near 200 files; a
     /// file a process still writes is not deleted. A file a killed process
     /// left empty, or cut off before the log's name in its first line, stays
@@ -272,8 +291,9 @@ impl TracerBuilder {
     ///
     /// On Unix `./logs` is refused, and the log reported as unavailable, when
     /// it is a symlink, belongs to a user other than this one or root, or is
-    /// writable by everyone. A folder named by `TROUPEKIT_LOG_DIR` is used as
-    /// it is, so it must not be writable by untrusted users. On Unix only
+    /// writable by everyone. A folder named by `TROUPEKIT_LOG_DIR` or
+    /// `set_log_dir` is used as it is, so it must not be writable by untrusted
+    /// users. On Unix only
     /// files of this process's user are counted or deleted. The working folder
     /// must not belong to, or be writable by, untrusted users. A child forked
     /// while another thread writes to stderr can block on Rust's stderr lock.
@@ -302,8 +322,23 @@ impl TracerBuilder {
 
     /// Adds a secret value, such as an API key, replaced by `[redacted]`
     /// in every record of this tracer's scope and of the scopes entered
-    /// inside it, not in the records of an outer scope. An empty value is
-    /// ignored. More than 1024 secrets make [`TracerBuilder::build`] fail.
+    /// inside it. An empty value is ignored. More than 1024 secrets make
+    /// [`TracerBuilder::build`] fail.
+    ///
+    /// A tracer entered inside another one's scope also has its secrets
+    /// removed from every record that trace writes from then on, in outer
+    /// scopes too. Records written before keep them. The secrets that one
+    /// entry brings and that the scope around did not have make one group.
+    /// A secret under 8 bytes is not learned, so that a key such as `o` cannot
+    /// blank that letter in everyone's records: it is removed only in its own
+    /// tracer's scope and the scopes entered inside it.
+    ///
+    /// The outer trace remembers up to 64 groups for its whole life. A server
+    /// that runs work for many users should enter one tracer per request and
+    /// not one around all of them, because the list can fill up and is then no
+    /// longer complete. A further group is removed only inside its own scope,
+    /// and the outer scope writes one `trace.secrets_full` warning to its sink
+    /// and its log.
     pub fn scrub(mut self, secret: &str) -> TracerBuilder {
         if !secret.is_empty() {
             self.scrub.push(secret.to_owned());
@@ -325,7 +360,8 @@ impl TracerBuilder {
     }
 
     /// Builds the tracer and writes the header record to its sink. The log
-    /// gets the header with the first record it keeps.
+    /// gets the header with the first record it keeps, and the log of a forked
+    /// child with the first one it keeps there.
     ///
     /// # Errors
     ///
@@ -351,14 +387,16 @@ impl TracerBuilder {
             return Err(TraceError::InsideSink);
         }
         assert_ne!(self.trace_id, 0);
-        let name = cut_to(&redact::scrub(&self.name, &self.scrub), NAME_BYTES_MAX).to_owned();
+        let own: Vec<&str> = self.scrub.iter().map(String::as_str).collect();
+        let name = cut_to(&redact::scrub(&self.name, &own), NAME_BYTES_MAX).to_owned();
         assert!(name.len() <= NAME_BYTES_MAX);
         let shared = Arc::new(Shared {
             trace_id: self.trace_id,
             name,
             started_us: record::now_us(),
-            logged: AtomicBool::new(false),
+            headed: AtomicU32::new(0),
             log_counts: Counts::default(),
+            learned: Learned::new(),
         });
         let output = self.sink.map(|sink| {
             Arc::new(Output {
@@ -451,11 +489,17 @@ impl Ctx {
                 outer.content && (other.content || !other.content_set),
             ),
             (None, Some(_)) => (other.categories, other.content),
-            _ => (union, replaced),
+            (Some(_), Some(_)) => (union, outer.content && replaced),
+            (None, None) => (union, replaced),
         };
         let mut scrub = self.inner.scrub.clone();
         let mut known: HashSet<&str> = self.inner.scrub.iter().map(String::as_str).collect();
-        scrub.extend(other.scrub.iter().filter(|s| known.insert(s)).cloned());
+        let mut brought = other.secrets();
+        brought.retain(|&secret| known.insert(secret));
+        scrub.extend(brought.iter().map(|&secret| secret.to_owned()));
+        if self.inner.shared.learned.add(brought) {
+            self.warn_secrets_full();
+        }
         let inner = Inner::new(
             self.inner.shared.clone(),
             categories,
@@ -619,7 +663,7 @@ impl Ctx {
             };
             record::header(&self.inner, TraceSet::all(), pass)
         };
-        log::write_headed(&self.inner.shared.logged, header, line);
+        log::write_headed(&self.inner.shared.headed, header, line);
     }
 
     /// Shows a kept warning or error on stderr. The reason is `err`, or else
@@ -634,8 +678,9 @@ impl Ctx {
         if level < Level::Warn || !self.logs(level) {
             return;
         }
+        let secrets = self.inner.secrets();
         let policy = Policy {
-            secrets: &self.inner.scrub,
+            secrets: &secrets,
             content: false,
         };
         let plain = |key: &str| {
@@ -646,11 +691,28 @@ impl Ctx {
             }
         };
         let reason = match err {
-            Some(err) => Some(redact::scrub_cut(err, &self.inner.scrub).0),
+            Some(err) => Some(redact::scrub_cut(err, &secrets).0),
             None => plain("reason").or_else(|| plain("error")),
         };
-        let name = redact::scrub(name, &self.inner.scrub);
+        let name = redact::scrub(name, &secrets);
         log::alert(level, &name, reason.as_deref());
+    }
+
+    /// Says once, as a warning of this scope in its sink and its log, that
+    /// the trace holds no more secrets. Stderr gets it only with the log.
+    fn warn_secrets_full(&self) {
+        const NAME: &str = "trace.secrets_full";
+        let reason = format!(
+            "more than {LEARNED_MAX} groups of secrets from inner tracers; \
+             the rest are removed only inside their own scopes"
+        );
+        let fields = vec![("reason", Value::from(reason))];
+        let outputs = (self.has_sink(), self.logs(Level::Warn));
+        let ts_us = record::now_us();
+        self.alert(Level::Warn, NAME, None, fields.iter().map(|(k, v)| (*k, v)));
+        self.emit(outputs, false, fields, |pass, fields| {
+            record::event(self, pass, Trace::Laws, Level::Warn, NAME, ts_us, fields)
+        });
     }
 
     pub(crate) fn flush(&self) {

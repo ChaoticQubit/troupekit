@@ -1,7 +1,7 @@
 use crate::common;
 
 use common::*;
-use serde_json::json;
+use serde_json::{Value, json};
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_providers::request::{CompletionRequest, Delta, StopReason};
@@ -879,4 +879,240 @@ fn a_write_only_reply_with_a_huge_five_minute_write_costs_u64_max() {
             "cache_creation": {"ephemeral_5m_input_tokens": u64::MAX}}});
     let reply = fold_all(&decode_body(Protocol::Anthropic, &body).unwrap());
     assert_eq!(opus_5_5().reply_cost_usd_micros(&reply), u64::MAX);
+}
+
+const MAX: u64 = u64::MAX;
+
+type Counts = [Option<u64>; 5];
+
+/// Asserts the usage delta of `usage` (`None` leaves the key out) on both
+/// the whole-body path and a fresh stream decoder. The counts are input,
+/// output, cache read, cache write and 1-hour cache write.
+fn assert_usage(label: &str, usage: Option<Value>, counts: Counts) {
+    let mut body = json!({"content": []});
+    let mut message = json!({});
+    if let Some(usage) = usage {
+        body["usage"] = usage.clone();
+        message["usage"] = usage;
+    }
+    let [input, output, read, write, write_1h] = counts;
+    let expected = Delta::Usage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: read,
+        cache_write_tokens: write,
+        cache_write_1h_tokens: write_1h,
+    };
+    let whole = decode_body(Protocol::Anthropic, &body).unwrap();
+    let event = json!({"type": "message_start", "message": message});
+    let streamed = Decoder::new(Protocol::Anthropic).event(&event).unwrap();
+    assert_eq!(whole[0], streamed[0], "paths differ: {label}");
+    assert_eq!(whole[0], expected, "{label}");
+}
+
+/// A usage object with all four counts and no cache-write split.
+fn full_usage() -> Value {
+    json!({"input_tokens": 10, "output_tokens": 20,
+        "cache_read_input_tokens": 30, "cache_creation_input_tokens": 40})
+}
+
+/// `object` with `key` set to `value`, or removed for `None`.
+fn with(mut object: Value, key: &str, value: Option<Value>) -> Value {
+    let map = object.as_object_mut().unwrap();
+    match value {
+        Some(value) => map.insert(key.to_owned(), value),
+        None => map.remove(key),
+    };
+    object
+}
+
+/// Every way a count can be absent or not a `u64`.
+fn not_counts() -> Vec<Option<Value>> {
+    let too_big = serde_json::from_str("18446744073709551616").unwrap();
+    let values = [
+        json!(null),
+        json!("7"),
+        json!(-1),
+        json!(1.0),
+        json!(1.5),
+        json!(true),
+        json!({}),
+        json!([7]),
+        too_big,
+    ];
+    std::iter::once(None)
+        .chain(values.into_iter().map(Some))
+        .collect()
+}
+
+#[test]
+fn usage_drops_a_count_that_is_missing_or_not_a_u64() {
+    let cases: [(&str, Counts); 4] = [
+        (
+            "input_tokens",
+            [Some(70), Some(20), Some(30), Some(40), Some(40)],
+        ),
+        (
+            "output_tokens",
+            [Some(80), None, Some(30), Some(40), Some(40)],
+        ),
+        (
+            "cache_read_input_tokens",
+            [Some(50), Some(20), None, Some(40), Some(40)],
+        ),
+        (
+            "cache_creation_input_tokens",
+            [Some(40), Some(20), Some(30), None, None],
+        ),
+    ];
+    for (key, counts) in cases {
+        for value in not_counts() {
+            let label = format!("{key} = {value:?}");
+            assert_usage(&label, Some(with(full_usage(), key, value)), counts);
+        }
+    }
+}
+
+#[test]
+fn usage_keeps_zero_and_saturates_huge_counts() {
+    let cases: [(&str, u64, Counts); 8] = [
+        (
+            "input_tokens",
+            0,
+            [Some(70), Some(20), Some(30), Some(40), Some(40)],
+        ),
+        (
+            "output_tokens",
+            0,
+            [Some(80), Some(0), Some(30), Some(40), Some(40)],
+        ),
+        (
+            "cache_read_input_tokens",
+            0,
+            [Some(50), Some(20), Some(0), Some(40), Some(40)],
+        ),
+        (
+            "cache_creation_input_tokens",
+            0,
+            [Some(40), Some(20), Some(30), Some(0), Some(0)],
+        ),
+        (
+            "input_tokens",
+            MAX,
+            [Some(MAX), Some(20), Some(30), Some(40), Some(40)],
+        ),
+        (
+            "output_tokens",
+            MAX,
+            [Some(80), Some(MAX), Some(30), Some(40), Some(40)],
+        ),
+        (
+            "cache_read_input_tokens",
+            MAX,
+            [Some(MAX), Some(20), Some(MAX), Some(40), Some(40)],
+        ),
+        (
+            "cache_creation_input_tokens",
+            MAX,
+            [Some(MAX), Some(20), Some(30), Some(MAX), Some(MAX)],
+        ),
+    ];
+    for (key, value, counts) in cases {
+        let usage = with(full_usage(), key, Some(json!(value)));
+        assert_usage(&format!("{key} = {value}"), Some(usage), counts);
+    }
+    let usage = json!({"input_tokens": MAX, "output_tokens": MAX,
+        "cache_read_input_tokens": MAX, "cache_creation_input_tokens": MAX,
+        "cache_creation": {"ephemeral_5m_input_tokens": MAX, "ephemeral_1h_input_tokens": MAX}});
+    assert_usage("everything huge", Some(usage), [Some(MAX); 5]);
+}
+
+#[test]
+fn usage_splits_cache_writes_with_and_without_the_aggregate() {
+    let plain = [Some(80), Some(20), Some(30), Some(40), Some(40)];
+    let none = [Some(40), Some(20), Some(30), None, None];
+    for split in [
+        json!(null),
+        json!(0),
+        json!(-1),
+        json!(MAX),
+        json!("x"),
+        json!([]),
+        json!([1]),
+        json!(true),
+    ] {
+        let usage = with(full_usage(), "cache_creation", Some(split.clone()));
+        assert_usage(&format!("split {split}"), Some(usage.clone()), plain);
+        let bare = with(usage, "cache_creation_input_tokens", None);
+        assert_usage(&format!("split {split}, no aggregate"), Some(bare), none);
+    }
+    let usage = with(full_usage(), "cache_creation", Some(json!({})));
+    assert_usage("empty split", Some(usage.clone()), plain);
+    let bare = with(usage, "cache_creation_input_tokens", None);
+    assert_usage("empty split, no aggregate", Some(bare), none);
+}
+
+#[test]
+fn usage_bills_unlabelled_cache_writes_as_one_hour() {
+    let five = "ephemeral_5m_input_tokens";
+    let hour = "ephemeral_1h_input_tokens";
+    let cases: [(Value, [u64; 3], [u64; 3]); 11] = [
+        (json!({five: 0, hour: 15}), [80, 40, 40], [55, 15, 15]),
+        (json!({five: 15, hour: 0}), [80, 40, 25], [55, 15, 0]),
+        (json!({five: 15}), [80, 40, 25], [55, 15, 0]),
+        (json!({hour: 15}), [80, 40, 40], [55, 15, 15]),
+        (json!({five: 10, hour: 5}), [80, 40, 30], [55, 15, 5]),
+        (json!({five: 25, hour: 15}), [80, 40, 15], [80, 40, 15]),
+        (json!({five: 35, hour: 15}), [90, 50, 15], [90, 50, 15]),
+        (json!({five: 0, hour: 0}), [80, 40, 40], [40, 0, 0]),
+        (json!({five: MAX}), [MAX, MAX, 0], [MAX, MAX, 0]),
+        (json!({hour: MAX}), [MAX, MAX, MAX], [MAX, MAX, MAX]),
+        (json!({five: MAX, hour: 15}), [MAX, MAX, 15], [MAX, MAX, 15]),
+    ];
+    for (split, with_aggregate, without) in cases {
+        let usage = with(full_usage(), "cache_creation", Some(split.clone()));
+        let bare = with(usage.clone(), "cache_creation_input_tokens", None);
+        for (usage, [input, write, write_1h]) in [(usage, with_aggregate), (bare, without)] {
+            let counts = [Some(input), Some(20), Some(30), Some(write), Some(write_1h)];
+            assert_usage(&format!("split {split}: {usage}"), Some(usage), counts);
+        }
+    }
+}
+
+#[test]
+fn usage_ignores_a_split_count_that_is_missing_or_not_a_u64() {
+    let cases = [
+        ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens", 40),
+        ("ephemeral_1h_input_tokens", "ephemeral_5m_input_tokens", 25),
+    ];
+    for (bad, good, write_1h) in cases {
+        for value in not_counts() {
+            let split = with(json!({good: 15}), bad, value.clone());
+            let usage = with(full_usage(), "cache_creation", Some(split));
+            let counts = [Some(80), Some(20), Some(30), Some(40), Some(write_1h)];
+            assert_usage(&format!("{bad} = {value:?}"), Some(usage), counts);
+        }
+    }
+}
+
+#[test]
+fn usage_ignores_unknown_fields_and_a_usage_that_is_not_an_object() {
+    let mut usage = full_usage();
+    usage["service_tier"] = json!("standard");
+    usage["server_tool_use"] = json!({"web_search_requests": 3});
+    usage["cache_creation"] = json!({"ephemeral_5m_input_tokens": 25,
+        "ephemeral_1h_input_tokens": 15, "ephemeral_2h_input_tokens": 99});
+    let counts = [Some(80), Some(20), Some(30), Some(40), Some(15)];
+    assert_usage("unknown fields", Some(usage), counts);
+    assert_usage("usage absent", None, [None; 5]);
+    for usage in [
+        json!(null),
+        json!("x"),
+        json!(7),
+        json!(true),
+        json!([]),
+        json!({}),
+    ] {
+        assert_usage(&format!("usage {usage}"), Some(usage), [None; 5]);
+    }
 }

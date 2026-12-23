@@ -3,9 +3,10 @@ use std::process::Command;
 use std::sync::{Arc, Mutex};
 use troupekit_ffi_core::{
     AgentBuilder, ErrorCode, GraphBuilder, HostError, HostModel, HostModelCaps, HostReply,
-    HostRequest, LogLevel, TokenSink, TraceListener,
+    HostRequest, LogLevel, TokenSink, TraceListener, set_log_dir,
 };
 
+const DIR_CASE: &str = "TROUPEKIT_TEST_FFI_LOG_DIR_CASE";
 const KEY: &str = "sk-trace-test-7f3a9c1e5b2d4f60";
 const CASE: &str = "TROUPEKIT_TEST_FFI_LOG_CASE";
 const PROMPT: &str = "planted prompt about the merger";
@@ -359,4 +360,84 @@ fn a_failed_run_is_logged_at_error() {
         );
         assert!(!log.contains(PROMPT), "{kind}: {log}");
     }
+}
+
+fn refused(path: &str) -> String {
+    let error = set_log_dir(path.to_owned()).expect_err("refused");
+    assert_eq!(error.code, ErrorCode::InvalidArgument);
+    assert!(
+        !error.message.contains("planted-folder"),
+        "{}",
+        error.message
+    );
+    error.message
+}
+
+#[test]
+fn log_dir_child() {
+    let Ok(case) = std::env::var(DIR_CASE) else {
+        return;
+    };
+    let folder = |name: &str| {
+        let path = std::env::current_dir().unwrap().join(name);
+        path.into_os_string().into_string().unwrap()
+    };
+    match case.as_str() {
+        "writes" => {
+            set_log_dir(folder("planted-folder")).expect("the first folder is taken");
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(run_case("agent:on"));
+        }
+        "empty" => assert!(refused("").contains("empty")),
+        "second" => {
+            set_log_dir(folder("planted-folder")).expect("the first folder is taken");
+            set_log_dir(folder("planted-folder")).expect("the same folder again");
+            refused(&folder("planted-folder-other"));
+        }
+        other => panic!("unknown case {other}"),
+    }
+    std::fs::write("ran", "").unwrap();
+}
+
+fn log_dir_case(case: &str) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "trace::log_dir_child", "--test-threads=1"])
+        .current_dir(dir.path())
+        .env(DIR_CASE, case)
+        .env_remove("TROUPEKIT_LOG_DIR")
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "{case}: {stdout}");
+    assert!(
+        dir.path().join("ran").exists(),
+        "{case}: the child did not run"
+    );
+    dir
+}
+
+#[test]
+fn set_log_dir_names_the_folder_of_the_log() {
+    let dir = log_dir_case("writes");
+    let log: String = std::fs::read_dir(dir.path().join("planted-folder"))
+        .expect("the named folder is written")
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    assert!(log.contains("agent.run\""), "{log}");
+    assert!(!dir.path().join("logs").exists());
+}
+
+#[test]
+fn set_log_dir_refuses_an_empty_path() {
+    log_dir_case("empty");
+}
+
+#[test]
+fn set_log_dir_refuses_a_second_folder() {
+    log_dir_case("second");
 }

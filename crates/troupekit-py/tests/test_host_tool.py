@@ -475,6 +475,11 @@ import stub_server
 import troupekit
 
 kind, calls, marker = sys.argv[2], sys.argv[3], sys.argv[4]
+if len(sys.argv) > 5:
+    import pathlib
+
+    named = pathlib.Path(sys.argv[5]) if sys.argv[6] == "Path" else sys.argv[5]
+    troupekit.set_log_dir(named)
 server, state, base_url = stub_server.start([marker])
 
 
@@ -506,20 +511,25 @@ server.shutdown()
 """
 
 
-def child_log(tmp_path, kind, calls, variable=None):
+def child_log(tmp_path, kind, calls, variable=None, named_as=None):
     """Runs one logged agent or graph in a Python child process.
 
     Input: a scratch folder, `agent` or `graph`, the builder calls joined by
     commas and an optional `TROUPEKIT_LOG` value. Output: the text of every
-    log file the child wrote into its `TROUPEKIT_LOG_DIR`, maybe empty.
+    log file the child wrote into its `TROUPEKIT_LOG_DIR`, maybe empty. With
+    `named_as` set to `str` or `Path`, that variable is unset and the child
+    names the folder with `set_log_dir` instead.
     """
     env = {name: value for name, value in os.environ.items() if name != "TROUPEKIT_LOG"}
     env["TROUPEKIT_LOG_DIR"] = str(tmp_path / "log")
     if variable is not None:
         env["TROUPEKIT_LOG"] = variable
+    named = []
+    if named_as is not None:
+        named = [env.pop("TROUPEKIT_LOG_DIR"), named_as]
     tests = str(pathlib.Path(__file__).parent)
     child = subprocess.run(
-        [sys.executable, "-c", LOG_CHILD, tests, kind, calls, LOG_MARKER],
+        [sys.executable, "-c", LOG_CHILD, tests, kind, calls, LOG_MARKER, *named],
         cwd=tmp_path,
         env=env,
         capture_output=True,
@@ -562,6 +572,70 @@ def test_logging_off_writes_nothing(tmp_path, kind, calls, variable):
     the log folder holds no record.
     """
     assert child_log(tmp_path, kind, calls, variable) == ""
+
+
+@pytest.mark.parametrize("named_as", ["str", "Path"])
+def test_set_log_dir_names_the_folder_of_the_log(tmp_path, named_as):
+    """A run writes to the folder `set_log_dir` named, given as either type.
+
+    Input: a `str` or a `pathlib.Path`. Output: passes when the run's record
+    is in that folder.
+    """
+    log = child_log(tmp_path, "agent", "on", named_as=named_as)
+    assert 'agent.run"' in log, log
+
+
+LOG_DIR_REFUSALS = """
+import pathlib
+import sys
+
+import troupekit
+
+case, first = sys.argv[1], sys.argv[2]
+
+
+def refused(path):
+    try:
+        troupekit.set_log_dir(path)
+    except troupekit.TroupekitError as error:
+        assert error.code == int(troupekit.ErrorCode.InvalidArgument)
+        assert "planted-folder" not in error.message + str(error)
+        return error.message
+    raise AssertionError("the folder was accepted")
+
+
+if case == "empty":
+    assert "empty" in refused("")
+elif case == "second":
+    troupekit.set_log_dir(first)
+    troupekit.set_log_dir(pathlib.Path(first))
+    refused(first + "-other")
+elif case == "not-utf8":
+    assert "UTF-8" in refused(first + "\\udcff")
+else:
+    raise AssertionError(case)
+print("ran")
+"""
+
+
+@pytest.mark.parametrize("case", ["empty", "second", "not-utf8"])
+def test_set_log_dir_refuses_a_wrong_folder(tmp_path, case):
+    """An empty, second or non-UTF-8 folder is refused without its path.
+
+    Input: a case name. Output: passes when a child process gets
+    `InvalidArgument` and the message does not hold the path.
+    """
+    hidden = {"TROUPEKIT_LOG", "TROUPEKIT_LOG_DIR"}
+    child = subprocess.run(
+        [sys.executable, "-c", LOG_DIR_REFUSALS, case, str(tmp_path / "planted-folder")],
+        cwd=tmp_path,
+        env={name: value for name, value in os.environ.items() if name not in hidden},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip() == "ran"
 
 
 @pytest.mark.parametrize("builder", [troupekit.AgentBuilder, troupekit.GraphBuilder])

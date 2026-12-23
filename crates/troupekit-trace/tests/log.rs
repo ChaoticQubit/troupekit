@@ -1,4 +1,8 @@
 use crate::support::scratch_dir;
+#[cfg(unix)]
+use crate::switch::first_stuck_child;
+#[cfg(unix)]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -406,6 +410,134 @@ fn shared_sink(at_once: bool) {
     write_lines(&sink);
 }
 
+/// The outer tracer of this thread learns `SECRET-B` from the tracer entered
+/// inside its open span, and writes it again after that scope ended.
+fn learned() {
+    let sink = Arc::new(MemorySink::default());
+    let outer = Tracer::builder()
+        .sink(sink.clone())
+        .log(LogLevel::Info)
+        .build()
+        .unwrap();
+    let inner = Tracer::builder()
+        .scrub("SECRET-B")
+        .log(LogLevel::Info)
+        .build()
+        .unwrap();
+    outer.enter(|| {
+        let mut span = trace_span!(Trace::Tools, "tool.call");
+        let failed: Result<(), &str> =
+            span.enter(|| inner.enter(|| Err("refused SECRET-B by the peer")));
+        span.record("note", "used SECRET-B");
+        span.record("SECRET-B", 1u64);
+        span.fail(failed.unwrap_err());
+        drop(span);
+        trace!(level: Level::Warn, Trace::Tools, "drop.SECRET-B", reason = "kept SECRET-B");
+    });
+    let lines = sink.lines().join("\n");
+    assert!(!lines.contains("SECRET-B"), "{lines}");
+    for kept in [
+        "\"err\":\"refused [redacted] by the peer\"",
+        "\"note\":\"used [redacted]\"",
+        "\"[redacted]\":1",
+        "\"name\":\"drop.[redacted]\"",
+        "\"reason\":\"kept [redacted]\"",
+    ] {
+        assert!(lines.contains(kept), "no {kept} in {lines}");
+    }
+}
+
+/// The log's header is written after the trace learned the secret its name
+/// holds.
+fn learned_name() {
+    let outer = logger("run SECRET-C", LogLevel::Info);
+    let inner = Tracer::builder()
+        .scrub("SECRET-C")
+        .log(LogLevel::Info)
+        .build()
+        .unwrap();
+    outer.enter(|| {
+        inner.enter(|| ());
+        trace!(Trace::Tools, "tool.result");
+    });
+}
+
+/// Enters inside `outer` a tracer with `count` secrets named after `prefix`.
+fn enter_with_secrets(outer: &Tracer, prefix: &str, count: usize) {
+    let mut builder = Tracer::builder().log(LogLevel::Info);
+    for n in 0..count {
+        builder = builder.scrub(&format!("{prefix}-{n:04}"));
+    }
+    let inner = builder.build().unwrap();
+    let last = format!("{prefix}-{:04}", count - 1);
+    outer.enter(|| {
+        for _ in 0..2 {
+            inner.enter(|| trace!(Trace::Tools, "tool.inner", key = last.as_str()));
+        }
+    });
+}
+
+fn overflowed() {
+    let outer = logger("full", LogLevel::Info);
+    for group in 0..66 {
+        enter_with_secrets(&outer, &format!("GROUP{group:02}"), 2);
+    }
+}
+
+/// An outer tracer with no log meets one group more than it holds.
+fn overflowed_without_a_log() {
+    let build = |secret: &str, sink: Arc<MemorySink>| {
+        let builder = Tracer::builder().scrub(secret).sink(sink);
+        builder.build().unwrap()
+    };
+    let sink = Arc::new(MemorySink::new(256));
+    build("outer-only", sink.clone()).enter(|| {
+        for group in 0..65 {
+            let inner = build(&format!("group-{group:04}"), Arc::new(MemorySink::new(4)));
+            inner.enter(|| ());
+        }
+    });
+    let lines = sink.lines().join("\n");
+    assert_eq!(lines.matches("trace.secrets_full").count(), 1, "{lines}");
+}
+
+/// Logs a step of a run, forks, and only frees the run in the child.
+#[cfg(unix)]
+fn forked_free() {
+    let tracer = logger("freed", LogLevel::Info);
+    flood(&tracer, 1);
+    let held = Cell::new(Some(tracer));
+    assert_eq!(first_stuck_child(1, || drop(held.take())), None);
+}
+
+/// The child logs a run of its own and frees one it never stepped there.
+#[cfg(unix)]
+fn forked_other() {
+    let tracer = logger("inherited", LogLevel::Info);
+    flood(&tracer, 1);
+    let held = Cell::new(Some(tracer));
+    let child = || {
+        flood(&logger("own", LogLevel::Info), 1);
+        drop(held.take());
+    };
+    assert_eq!(first_stuck_child(1, child), None);
+}
+
+/// Steps one run before a fork and twice in the child.
+#[cfg(unix)]
+fn forked_step() {
+    let tracer = logger("stepped", LogLevel::Info);
+    flood(&tracer, 1);
+    let held = Cell::new(Some(tracer));
+    let child = || {
+        if let Some(tracer) = held.take() {
+            flood(&tracer, 1);
+            flood(&tracer, 1);
+        }
+    };
+    assert_eq!(first_stuck_child(1, child), None);
+}
+
 #[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
@@ -534,7 +666,17 @@ fn child() {
         "lost" => lost_to_the_log(),
         "race" => race(),
         "slow" => slow_sink(),
+        "learned" => learned(),
+        "learned-name" => learned_name(),
+        "overflow" => overflowed(),
+        "overflow-sink" => overflowed_without_a_log(),
         "replay" => replays(),
+        #[cfg(unix)]
+        "forked-free" => forked_free(),
+        #[cfg(unix)]
+        "forked-other" => forked_other(),
+        #[cfg(unix)]
+        "forked-step" => forked_step(),
         "in-turn" => shared_sink(false),
         "at-once" => shared_sink(true),
         other => panic!("unknown case {other}"),
@@ -586,6 +728,64 @@ fn a_folder_the_log_did_not_make_gets_no_gitignore() {
     run("one", &dir);
     assert_eq!(log_files(&dir).len(), 1);
     assert!(!dir.join(".gitignore").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Each record of each log file, oldest file first, as its kind and, for a
+/// header, its name.
+#[cfg(unix)]
+fn records(dir: &Path) -> Vec<Vec<String>> {
+    let record = |line: &str| match field(line, "t") {
+        "header" => format!("header {}", field(line, "name")),
+        kind => kind.to_owned(),
+    };
+    log_files(dir)
+        .iter()
+        .map(|path| {
+            fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(record)
+                .collect()
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_forked_child_that_only_frees_a_run_starts_no_file() {
+    let dir = scratch_dir("log-forked-free");
+    run("forked-free", &dir);
+    let parent = ["header troupekit-log", "header freed", "event", "footer"];
+    assert_eq!(records(&dir), [parent]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_forked_child_writes_no_footer_of_a_run_its_file_lacks() {
+    let dir = scratch_dir("log-forked-other");
+    run("forked-other", &dir);
+    let parent = [
+        "header troupekit-log",
+        "header inherited",
+        "event",
+        "footer",
+    ];
+    let child = ["header troupekit-log", "header own", "event", "footer"];
+    assert_eq!(records(&dir), [parent, child]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_stepped_in_a_forked_child_is_headed_in_both_files() {
+    let dir = scratch_dir("log-forked-step");
+    run("forked-step", &dir);
+    let top = ["header troupekit-log", "header stepped", "event"];
+    let parent = [&top[..], &["footer"]].concat();
+    let child = [&top[..], &["event", "footer"]].concat();
+    assert_eq!(records(&dir), [parent, child]);
     fs::remove_dir_all(dir).unwrap();
 }
 
@@ -733,6 +933,60 @@ fn a_planted_secret_reaches_neither_the_log_nor_stderr() {
     assert!(text.contains("[redacted]") && stderr.contains("[redacted]"));
     assert!(!text.contains(SECRET), "{text}");
     assert!(!stderr.contains(SECRET), "{stderr}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_secret_of_an_inner_tracer_stays_out_of_the_outer_records() {
+    let dir = scratch_dir("log-learned");
+    let stderr = run("learned", &dir);
+    let text = log_text(&dir);
+    assert!(!text.contains("SECRET-B"), "{text}");
+    assert!(!stderr.contains("SECRET-B"), "{stderr}");
+    assert!(text.contains("\"err\":\"refused [redacted] by the peer\""));
+    assert!(text.contains("\"reason\":\"kept [redacted]\""));
+    assert!(stderr.contains("error tool.call: refused [redacted] by the peer"));
+    assert!(stderr.contains("warn drop.[redacted]: kept [redacted]"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_log_header_written_late_removes_a_learned_secret_from_the_name() {
+    let dir = scratch_dir("log-learned-name");
+    run("learned-name", &dir);
+    let text = log_text(&dir);
+    assert!(text.contains("\"name\":\"run [redacted]\""), "{text}");
+    assert!(!text.contains("SECRET-C"), "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn more_learned_secrets_than_fit_warn_once_and_stay_out_of_the_inner_scope() {
+    let dir = scratch_dir("log-overflow");
+    let stderr = run("overflow", &dir);
+    let warnings: Vec<&str> = stderr.lines().collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(
+        warnings[0].contains("warn trace.secrets_full: "),
+        "{stderr}"
+    );
+    let text = log_text(&dir);
+    let logged = text.matches("\"name\":\"trace.secrets_full\"").count();
+    assert_eq!(logged, 1, "{text}");
+    assert_eq!(
+        text.matches("\"key\":\"[redacted]\"").count(),
+        132,
+        "{text}"
+    );
+    assert!(!text.contains("GROUP") && !stderr.contains("GROUP"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_full_list_warns_a_scope_without_a_log_only_in_its_sink() {
+    let dir = scratch_dir("log-overflow-sink");
+    let stderr = run("overflow-sink", &dir);
+    assert_eq!(stderr, "");
     fs::remove_dir_all(dir).unwrap();
 }
 

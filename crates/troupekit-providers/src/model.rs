@@ -12,7 +12,7 @@ use std::sync::Arc;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::secret::Secret;
-use troupekit_trace::{Span, Trace, trace_span, url_for_trace};
+use troupekit_trace::{Span, Trace, content, split_origin, trace_span, url_for_trace};
 
 /// Largest reply body or stream, in bytes, a model reads before failing
 /// with `Decode`.
@@ -493,14 +493,29 @@ impl HttpStats {
 }
 
 impl HttpModel {
+    /// Opens the `model.http` span. The address path is content, because
+    /// some gateways carry a key in it; a lone `/` is no path.
     fn http_span(&self, stream: bool) -> Span {
-        trace_span!(
-            Trace::Models,
-            "model.http",
-            model = self.id.as_str(),
-            url = url_for_trace(&self.endpoint.base_url),
-            stream = stream,
-        )
+        let clean = url_for_trace(&self.endpoint.base_url);
+        let (origin, path) = split_origin(&clean);
+        let model = self.id.as_str();
+        match path {
+            "" | "/" => trace_span!(
+                Trace::Models,
+                "model.http",
+                model = model,
+                url = origin,
+                stream = stream,
+            ),
+            _ => trace_span!(
+                Trace::Models,
+                "model.http",
+                model = model,
+                url = origin,
+                path = content(path),
+                stream = stream,
+            ),
+        }
     }
 
     async fn complete_http(

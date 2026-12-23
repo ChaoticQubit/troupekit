@@ -302,3 +302,60 @@ async fn lease_counts_from_after_the_write_lock_wait() {
         })
     );
 }
+
+fn assert_overflow(err: CoreError) {
+    assert!(
+        matches!(&err, CoreError::Store(m)
+            if m == "lease of 9223372036854775807 ms overflows the clock"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn claim_due_refuses_a_lease_past_the_clock() {
+    let t = Temp::new();
+    let q = t.open().await;
+    let run = RunId::new();
+    q.enqueue(run, 0).await.unwrap();
+    let held = q.claim_due(1, 500).await.unwrap().remove(0);
+    t.clock.advance(500);
+    let before = job(&q, run).await;
+    assert_overflow(q.claim_due(1, i64::MAX).await.unwrap_err());
+    assert_eq!(job(&q, run).await, before);
+    let next = q.claim_due(1, 500).await.unwrap().remove(0);
+    assert_eq!(next.token, held.token + 1);
+    assert_eq!(next.attempts, held.attempts + 1);
+}
+
+#[tokio::test]
+async fn claim_refuses_a_lease_past_the_clock() {
+    let t = Temp::new();
+    let q = t.open().await;
+    let (run, unknown) = (RunId::new(), RunId::new());
+    let (held, _) = q.claim(run, 500).await.unwrap().unwrap();
+    t.clock.advance(500);
+    let before = job(&q, run).await;
+    assert_overflow(q.claim(run, i64::MAX).await.unwrap_err());
+    assert_overflow(q.claim(unknown, i64::MAX).await.unwrap_err());
+    assert_eq!(job(&q, run).await, before);
+    assert_eq!(job(&q, unknown).await, None);
+    let (next, _) = q.claim(run, 500).await.unwrap().unwrap();
+    assert_eq!(next.token, held.token + 1);
+    assert_eq!(next.attempts, held.attempts);
+}
+
+#[tokio::test]
+async fn renew_refuses_a_lease_past_the_clock() {
+    let t = Temp::new();
+    let q = t.open().await;
+    let run = RunId::new();
+    q.enqueue(run, 0).await.unwrap();
+    let held = q.claim_due(1, 500).await.unwrap().remove(0);
+    let before = job(&q, run).await;
+    assert_overflow(q.renew(&held, i64::MAX).await.unwrap_err());
+    assert_eq!(job(&q, run).await, before);
+    t.clock.advance(500);
+    let next = q.claim_due(1, 500).await.unwrap().remove(0);
+    assert_eq!(next.token, held.token + 1);
+    assert_eq!(next.attempts, held.attempts + 1);
+}
