@@ -147,3 +147,61 @@ fn rejects_broken_delta_sequences() {
         ProviderErrorKind::Decode
     );
 }
+
+fn thinking(index: u32, block: serde_json::Value) -> Delta {
+    Delta::ReasoningStarted { index, block }
+}
+
+fn thought(index: u32, text: &str) -> Delta {
+    Delta::ReasoningDelta {
+        index,
+        text: text.into(),
+    }
+}
+
+fn signed(index: u32, signature: &str) -> Delta {
+    Delta::ReasoningSignature {
+        index,
+        signature: signature.into(),
+    }
+}
+
+#[test]
+fn reasoning_parts_of_a_finished_reply_are_unchanged() {
+    let r = fold(&[
+        thinking(0, json!({"type": "redacted_thinking", "data": "x"})),
+        thinking(1, json!({"type": "thinking"})),
+        thought(1, ""),
+        thinking(2, json!({"type": "thinking", "thinking": "Pre "})),
+        thinking(3, json!({"type": "thinking", "thinking": ""})),
+        signed(2, "early"),
+        thought(2, "a"),
+        thought(3, "c\u{e9}"),
+        text("mid"),
+        thought(2, "b"),
+        thought(3, "d"),
+        signed(3, "late"),
+        stop(StopReason::EndTurn),
+    ])
+    .unwrap();
+    assert_eq!(
+        serde_json::to_string(&r.message).unwrap(),
+        r#"{"role":"assistant","parts":[{"type":"reasoning","text":"","block":{"data":"x","type":"redacted_thinking"}},{"type":"reasoning","text":"","block":{"thinking":"","type":"thinking"}},{"type":"reasoning","text":"Pre ab","block":{"signature":"early","thinking":"Pre ab","type":"thinking"}},{"type":"reasoning","text":"céd","block":{"signature":"late","thinking":"céd","type":"thinking"}},{"type":"text","text":"mid"}]}"#
+    );
+}
+
+#[test]
+fn a_cut_off_reasoning_reply_fails_the_same_way() {
+    let mut f = Fold::new();
+    f.push(&thinking(0, json!({"type": "thinking"}))).unwrap();
+    f.push(&thought(0, "half")).unwrap();
+    let unknown = f.push(&thought(9, "x")).unwrap_err();
+    assert_eq!(unknown.to_string(), "Decode: reasoning for unknown block 9");
+    let unsigned = f.push(&signed(9, "x")).unwrap_err();
+    assert_eq!(unsigned.to_string(), unknown.to_string());
+    assert_eq!(f.usage(), Usage::default());
+    assert_eq!(
+        f.finish().unwrap_err().to_string(),
+        "Network: reply ended before a stop reason"
+    );
+}
