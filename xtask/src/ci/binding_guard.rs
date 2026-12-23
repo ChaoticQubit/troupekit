@@ -7,8 +7,8 @@
 //! `.github/workflows/e2e.yml` or a helper must bump a pin in this file,
 //! and that bump is reviewed. The pins are the control against deliberate
 //! edits (disguised side effects, computed names, lexing tricks). The text
-//! checks on timeouts, holds and the job-local ledger catch honest mistakes
-//! in a reviewed change.
+//! checks on timeouts, holds, the job-local ledger, relative ledger paths and
+//! cancelled runs catch honest mistakes in a reviewed change.
 
 use std::path::{Path, PathBuf};
 
@@ -23,7 +23,7 @@ const KOTLIN_PIN: &str = "ecff4d4b8ff802d43b6234bb7b3763af598743a3c9de97cfeefaa1
 
 const SWIFT_PIN: &str = "d1ce9a7982c27aa292d2e8026ec8d32b95b578470d39eea6122af84c932e4046";
 
-const WORKFLOW_PIN: &str = "d55806d20856b5a796904ad5f3f5b7b77f3e1d4ab232dd98a7cb4137c99289c5";
+const WORKFLOW_PIN: &str = "1cb7be83a14e9ff8a7a19d03ba0147479d09a82e960440de794a84a10444bf9e";
 
 const WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
 
@@ -871,62 +871,144 @@ fn swift_workflow(workflow: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The `e2e` job's steps that may start after an earlier step failed and that
-/// call a paid model or reserve money for one.
-const SPENDING_STEPS: [&str; 5] = [
-    "encrypted store rows",
-    "swift binding rows reserve",
-    "python binding rows",
-    "kotlin binding rows",
-    "examples",
+/// The only `if:` lines a paid job's step may carry.
+const STEP_IFS: [&str; 2] = ["${{ !cancelled() }}", "env.E2E_RECORD == 'true'"];
+
+const E2E_IF: &str = r####"    if: >-
+      !cancelled() && needs.binding-guard.result == 'success' && needs.changes.outputs.code != 'false' &&
+      (github.event_name != 'pull_request' ||
+       (startsWith(github.head_ref, 'release/') &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+"####;
+
+const SWIFT_IF: &str = r####"    if: >-
+      (github.event_name != 'pull_request' ||
+       (startsWith(github.head_ref, 'release/') &&
+        !startsWith(github.base_ref, 'release/') &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+"####;
+
+/// The steps that only test offline, record or scan, so their `if:` is free.
+const AFTER_SPEND_STEPS: [(&str, &str); 5] = [
+    ("e2e", "ledger reader test"),
+    ("e2e", "release assertions row"),
+    ("e2e", "results file"),
+    ("e2e", "scan results, recordings and summary for secrets"),
+    ("swift", "scan results and recordings for secrets"),
 ];
 
-/// The steps that only test offline, record or scan what was already spent,
-/// so they may still run after a cancel; artifact uploads may too.
-const AFTER_SPEND_STEPS: [&str; 5] = [
-    "ledger reader test",
-    "release assertions row",
-    "results file",
-    "scan results, recordings and summary for secrets",
-    "scan results and recordings for secrets",
+/// What the paid steps run.
+const PAID_COMMANDS: [&str; 6] = [
+    "troupekit-e2e",
+    "record-each",
+    "xtask run-examples",
+    "pytest",
+    "gradlew",
+    "swift test",
 ];
 
-const NOT_CANCELLED_IF: &str = "\n        if: ${{ !cancelled() }}\n";
+const TRAPPED_RUN: &str = "\n        run: |\n          trap 'exit 130' INT TERM\n";
 
-fn starts_after_cancel(text: &str) -> bool {
-    text.contains("always()") || text.replace("!cancelled()", "").contains("cancelled()")
+fn is_paid(step: &str) -> bool {
+    let step = step.replace("run-examples --check", "");
+    PAID_COMMANDS.iter().any(|command| step.contains(command))
 }
 
-/// A cancelled run starts no new spend. Input: the workflow. Output: an error
-/// when a job or a step of `e2e` or `swift` may start after a cancel and is
-/// not on the after-spend list, or a spending step is not held by
-/// `!cancelled()`.
+fn has_allowed_conditions(step: &str) -> bool {
+    let lines: Vec<&str> = step.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.iter().enumerate().all(|(at, line)| {
+        let keys = ["        if:", "      - if:"];
+        let Some(value) = keys.iter().find_map(|key| line.strip_prefix(key)) else {
+            return true;
+        };
+        let folded = lines
+            .get(at + 1)
+            .is_some_and(|next| next.starts_with("         "));
+        !folded && STEP_IFS.contains(&value.trim())
+    })
+}
+
+fn is_upload(step: &str) -> bool {
+    let keys = ["      - uses:", "        uses:"];
+    step.lines().any(|line| {
+        let value = keys.iter().find_map(|key| line.strip_prefix(key));
+        value.is_some_and(|v| v.trim().starts_with("actions/upload-artifact@"))
+    })
+}
+
+fn job_condition(header: &str) -> String {
+    let mut lines = header.lines().skip_while(|l| !l.starts_with("    if:"));
+    let first = lines.next();
+    let rest = lines.take_while(|l| l.trim().is_empty() || l.starts_with("     "));
+    first
+        .into_iter()
+        .chain(rest)
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+fn paid_job(name: &str, job: &str) -> Result<(), String> {
+    let wanted = if name == "e2e" { E2E_IF } else { SWIFT_IF };
+    if job_condition(header(job)) != wanted {
+        return Err(format!(
+            "the {name} job condition changed: another one may start it after a cancel"
+        ));
+    }
+    for step in steps_of(job) {
+        let title = step.trim().lines().next().unwrap_or("");
+        let why = if step.contains("uses: ./") {
+            "a local action, whose steps no check reads"
+        } else if AFTER_SPEND_STEPS.contains(&(name, step_name(step))) {
+            if !is_paid(step) {
+                continue;
+            }
+            "it may run after a cancel, so it must run no paid model"
+        } else if !is_upload(step) && !has_allowed_conditions(step) {
+            "its `if:` is not on the allow list, so it may start after a cancel"
+        } else if is_paid(step) && !step.contains(TRAPPED_RUN) {
+            "a paid `run:` block must open with `trap 'exit 130' INT TERM`"
+        } else {
+            continue;
+        };
+        return Err(format!("{name} step `{title}`: {why}"));
+    }
+    Ok(())
+}
+
+/// A cancelled run starts no new paid step: both paid jobs have their exact
+/// condition, each step an allowed `if:` unless it only follows the spend,
+/// each paid block the trap, and no other job can spend. The error names the
+/// job or step and why. `WORKFLOW_PIN` catches every other edit.
 fn cancel_workflow(workflow: &str) -> Result<(), String> {
+    let mut named = Vec::new();
     for name in ["e2e", "swift"] {
         let job = job_block(workflow, name)?;
-        if starts_after_cancel(header(job)) {
-            return Err(format!("the {name} job may start after a cancel"));
-        }
-        for step in steps_of(job) {
-            let listed = step.starts_with("      - uses: actions/upload-artifact@")
-                || AFTER_SPEND_STEPS.contains(&step_name(step));
-            if !listed && starts_after_cancel(step) {
-                return Err(format!(
-                    "a step of the {name} job may start after a cancel: `{}`",
-                    step.trim().lines().next().unwrap_or("")
-                ));
-            }
+        paid_job(name, job)?;
+        named.extend(steps_of(job).into_iter().map(|s| (name, step_name(s))));
+    }
+    for (job, step) in AFTER_SPEND_STEPS {
+        let found: Vec<&str> = named.iter().filter(|n| n.1 == step).map(|n| n.0).collect();
+        if found != [job] {
+            return Err(format!(
+                "the step `{step}` must occur once, in the {job} job, found in {found:?}"
+            ));
         }
     }
-    let steps = steps_of(job_block(workflow, "e2e")?);
-    for name in SPENDING_STEPS {
-        let held = steps
-            .iter()
-            .any(|s| step_name(s) == name && s.contains(NOT_CANCELLED_IF));
-        if !held {
-            return Err(format!(
-                "`{name}` must run with `if: ${{{{ !cancelled() }}}}`"
-            ));
+    let jobs = workflow.split("\njobs:").nth(1).unwrap_or("");
+    let ids = jobs
+        .lines()
+        .filter_map(|l| l.strip_prefix("  ")?.split_once(':'));
+    for (id, _) in ids.filter(|(id, _)| !id.starts_with([' ', '#'])) {
+        if id == "e2e" || id == "swift" {
+            continue;
+        }
+        let block = job_block(workflow, id)?;
+        for held in ["environment:", "_API_KEY", "secrets: inherit"] {
+            if block.contains(held) {
+                return Err(format!(
+                    "the {id} job holds `{held}`: only the checked jobs may spend"
+                ));
+            }
         }
     }
     Ok(())
@@ -1585,51 +1667,188 @@ fn the_workflow_pins_the_ledger_identity_and_gates_the_paid_job_on_the_guard() {
     assert!(gate_workflow(&secret).is_err(), "a secret in the guard job");
 }
 
+const NOT_ON_THE_ALLOW_LIST: [&str; 17] = [
+    "always()",
+    "Always()",
+    "always ()",
+    "${{ always( ) }}",
+    "${{ cancelled() }}",
+    "${{ !failure() }}",
+    "${{ !success() }}",
+    "${{ success() || !success() }}",
+    "${{ success() || true }}",
+    "${{ !cancelled() || true }}",
+    "${{ !cancelled() || steps.suite.outcome == 'failure' }}",
+    "${{ !cancelled() || env.E2E_RECORD == 'true' }}",
+    "${{ !!cancelled() }}",
+    "${{ !(!cancelled()) }}",
+    "${{ failure() || steps.suite.outcome == 'cancelled' }}",
+    ">-\n          always()",
+    "env.E2E_RECORD == 'true'\n\n          || always()",
+];
+
+const BEFORE_READER: &str = "      - name: ledger reader test\n";
+const BEFORE_SWIFT_ROWS: &str = "      - name: swift real-model rows\n";
+
+fn stops(what: &str, from: &str, to: &str, reason: &str) {
+    assert!(WORKFLOW.contains(from), "{what}: `{from}`");
+    let why = cancel_workflow(&WORKFLOW.replacen(from, to, 1)).expect_err(what);
+    assert!(why.contains(reason), "{what}: {why}");
+}
+
 #[test]
-fn a_cancelled_run_starts_no_new_spend() {
+fn a_condition_outside_the_allow_list_is_refused() {
     cancel_workflow(WORKFLOW).unwrap();
-    let wider = "${{ !cancelled() || steps.suite.outcome == 'failure' }}";
-    let widened = WORKFLOW.replacen("${{ !cancelled() }}", wider, 1);
-    let why = cancel_workflow(&widened).unwrap_err();
-    assert!(why.contains("must run with"), "{why}");
-    let steps = steps_of(job_block(WORKFLOW, "e2e").unwrap());
-    for name in SPENDING_STEPS {
-        let step = steps.iter().find(|s| step_name(s) == name).expect(name);
-        for bad in ["always()", "${{ cancelled() || success() }}"] {
-            let edited = step.replacen("${{ !cancelled() }}", bad, 1);
-            assert!(
-                cancel_workflow(&WORKFLOW.replacen(step, &edited, 1)).is_err(),
-                "{name} with `if: {bad}`"
-            );
+    for bad in NOT_ON_THE_ALLOW_LIST {
+        let step = format!("      - name: one more\n        if: {bad}\n        run: echo\n");
+        let suite = format!("        id: suite\n        if: {bad}\n");
+        let swift = format!("{BEFORE_SWIFT_ROWS}        if: {bad}\n");
+        for (from, to) in [
+            (BEFORE_READER, format!("{step}{BEFORE_READER}")),
+            ("        id: suite\n", suite),
+            (BEFORE_SWIFT_ROWS, swift),
+        ] {
+            stops(bad, from, &to, "allow list");
         }
     }
-    for (what, from, to) in [
-        (
-            "an e2e job that always runs",
+    let first_key = format!("      - if: always()\n        run: echo\n{BEFORE_READER}");
+    stops("`if:` first", BEFORE_READER, &first_key, "allow list");
+    for bad in [
+        "always()",
+        "Always()",
+        "!failure()",
+        "(!cancelled() || true)",
+    ] {
+        let to = format!("{bad} && needs.binding-guard");
+        stops(
+            bad,
             "!cancelled() && needs.binding-guard",
-            "always() && needs.binding-guard",
+            &to,
+            "job condition",
+        );
+    }
+    for bad in ["!success() ||", "always() ||", "Always() ||"] {
+        let from = "    needs: e2e\n    if: >-\n      (";
+        stops(
+            bad,
+            from,
+            &format!("    needs: e2e\n    if: >-\n      {bad} ("),
+            "job condition",
+        );
+    }
+}
+
+#[test]
+fn spend_outside_the_checked_steps_is_refused() {
+    let before = |step: &str| format!("{step}{BEFORE_READER}");
+    for (what, step, reason) in [
+        (
+            "a second results file",
+            "      - name: results file\n        if: always()\n        run: echo\n",
+            "once",
         ),
         (
-            "a new step that always runs",
-            "      - name: every example is listed\n",
-            "      - name: one more paid row\n        if: always()\n        run: cargo test\n      - name: every example is listed\n",
+            "a local action",
+            "      - uses: ./.github/actions/paid\n",
+            "local action",
         ),
         (
-            "a swift row that always runs",
-            "      - name: swift real-model rows\n",
-            "      - name: swift real-model rows\n        if: always()\n",
+            "a new paid step",
+            "      - name: one more\n        run: cargo test -p troupekit-e2e\n",
+            "trap",
+        ),
+    ] {
+        stops(what, BEFORE_READER, &before(step), reason);
+    }
+    let reused =
+        format!("{BEFORE_READER}        if: always()\n        run: echo\n{BEFORE_SWIFT_ROWS}");
+    stops(
+        "an e2e name in swift",
+        BEFORE_SWIFT_ROWS,
+        &reused,
+        "allow list",
+    );
+    for (from, paid) in [
+        (
+            "cargo test -p xtask --locked --features ledger ci::e2e_ledger",
+            "cargo test -p troupekit-e2e",
         ),
         (
-            "a swift job that always runs",
+            "target/debug/xtask scan-secrets",
+            "target/debug/xtask run-examples; target/debug/xtask scan-secrets",
+        ),
+        ("touch \"$E2E_RESULTS\"", "python -m pytest"),
+        (
+            "cargo xtask scan-secrets",
+            "swift test; cargo xtask scan-secrets",
+        ),
+    ] {
+        stops(paid, from, paid, "no paid model");
+    }
+    let mobile = "    uses: ./.github/workflows/mobile.yml\n";
+    stops(
+        "inherited secrets",
+        mobile,
+        &format!("{mobile}    secrets: inherit\n"),
+        "the mobile job",
+    );
+    for held in [
+        "    environment: e2e\n",
+        "    env:\n      K: ${{ secrets.ANTHROPIC_API_KEY }}\n",
+    ] {
+        let job = format!(
+            "  extra:\n    if: always()\n{held}    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n  mobile:\n"
+        );
+        stops("a new job", "  mobile:\n", &job, "the extra job");
+    }
+}
+
+#[test]
+fn every_paid_block_opens_with_the_trap() {
+    const TRAP: &str = "          trap 'exit 130' INT TERM\n";
+    let traps: Vec<usize> = WORKFLOW.match_indices(TRAP).map(|(at, _)| at).collect();
+    assert_eq!(traps.len(), 6, "one per paid block");
+    for at in traps {
+        let edited = format!("{}{}", &WORKFLOW[..at], &WORKFLOW[at + TRAP.len()..]);
+        let why = cancel_workflow(&edited).unwrap_err();
+        assert!(why.contains("trap"), "{why}");
+    }
+}
+
+#[test]
+fn edits_that_start_nothing_after_a_cancel_pass() {
+    let step =
+        |lines: &str| format!("      - name: one more\n{lines}        run: echo\n{BEFORE_READER}");
+    let (unconditional, held) = (step(""), step("        if: ${{ !cancelled() }}\n"));
+    let recording = step("        if: env.E2E_RECORD == 'true'\n");
+    for (from, to) in [
+        (BEFORE_READER, unconditional.as_str()),
+        (BEFORE_READER, held.as_str()),
+        (BEFORE_READER, recording.as_str()),
+        (
+            "- uses: actions/upload-artifact@",
+            "- name: keep\n        uses: actions/upload-artifact@",
+        ),
+        (
+            "          if [ \"$E2E_RECORD\" = true ]; then\n",
+            "          # always()\n          if [ \"$E2E_RECORD\" = true ]; then\n",
+        ),
+        (
+            "      - name: examples\n        id: examples\n",
+            "      - id: examples\n        name: examples\n",
+        ),
+        (
             "    needs: e2e\n",
             "    needs: e2e\n    continue-on-error: ${{ always() }}\n",
         ),
+        (
+            "      - name: encrypted store rows\n        if: ${{ !cancelled() }}\n",
+            "      - name: encrypted store rows\n",
+        ),
     ] {
-        assert!(WORKFLOW.contains(from), "{what}: `{from}`");
-        assert!(
-            cancel_workflow(&WORKFLOW.replacen(from, to, 1)).is_err(),
-            "{what}"
-        );
+        assert!(WORKFLOW.contains(from), "`{from}`");
+        cancel_workflow(&WORKFLOW.replacen(from, to, 1))
+            .unwrap_or_else(|why| panic!("`{to}`: {why}"));
     }
 }
 

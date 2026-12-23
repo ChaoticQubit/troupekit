@@ -186,6 +186,7 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
+          trap 'exit 130' INT TERM
           if [ "$E2E_RECORD" = true ]; then
             target/debug/xtask record-each "$E2E_RECORD_DIR/e2e" cargo -- -p troupekit-e2e --features llama --locked --test e2e
           else
@@ -196,6 +197,7 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
+          trap 'exit 130' INT TERM
           if [ "$E2E_RECORD" = true ]; then
             target/debug/xtask record "$E2E_RECORD_DIR/e2e" cipher::encrypted_store_keeps_the_run_unreadable_at_rest -- \
               cargo test -p troupekit-e2e --features cipher --locked --test e2e -- --exact cipher::encrypted_store_keeps_the_run_unreadable_at_rest --nocapture
@@ -214,6 +216,7 @@ jobs:
           PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
           PYTHONDONTWRITEBYTECODE: '1'
         run: |
+          trap 'exit 130' INT TERM
           target/debug/xtask build-wheel "$RUNNER_TEMP/dist"
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/python" -m pip install --quiet "$RUNNER_TEMP"/dist/troupekit-*-abi3-*.whl "pytest==9.2.0"
@@ -235,6 +238,7 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
         run: |
+          trap 'exit 130' INT TERM
           set -eu
           cargo build -p troupekit-ffi --release --locked
           test -f bindings/kotlin/troupekit/src/main/kotlin/dev/troupekit/troupekit_ffi.kt
@@ -255,7 +259,9 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-        run: target/debug/xtask run-examples
+        run: |
+          trap 'exit 130' INT TERM
+          target/debug/xtask run-examples
       - name: ledger reader test
         if: always()
         run: cargo test -p xtask --locked --features ledger ci::e2e_ledger
@@ -373,6 +379,7 @@ jobs:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           E2E_SWIFT_RESERVED: ${{ needs.e2e.outputs.swift_reserved }}
         run: |
+          trap 'exit 130' INT TERM
           export E2E_RESULTS="$RUNNER_TEMP/e2e-results-swift.jsonl"
           if [ "$E2E_RECORD" = true ]; then
             status=0
