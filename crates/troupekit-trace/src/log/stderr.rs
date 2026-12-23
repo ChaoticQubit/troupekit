@@ -29,7 +29,7 @@ const QUEUED_MAX: usize = 256;
 /// again. Each such try that fails doubles the next wait, up to [`RETRY_MAX`].
 const RETRY: Duration = SECOND;
 /// The longest wait between two tries of a refused notice.
-const RETRY_MAX: Duration = Duration::from_secs(60);
+const RETRY_MAX: Duration = Duration::from_secs(4);
 /// The queue's limit for a notice said once, which it therefore never drops.
 const UNBOUNDED: usize = usize::MAX;
 /// The most bytes of a record's line with its newline. A pipe takes that many
@@ -136,9 +136,10 @@ fn cut(line: &str) -> Cow<'_, str> {
 
 /// Like [`say`], for a notice that stands in no file: it is not cut, and the
 /// queue's limit does not drop it, and a stderr that takes nothing of it gets
-/// it again with the next line, or by itself at growing gaps. One taken in part counts as left out, so it
-/// does not hold up the lines behind it. The caller says each such notice once in a process, or
-/// once for each process's log, which bounds how many can wait.
+/// it again with the next line, or by itself at growing gaps. One taken in
+/// part counts as left out, so it does not hold up the lines behind it. The
+/// caller says each such notice once in a process, or once for each process's
+/// log, which bounds how many can wait.
 pub(super) fn say_once(line: &str) {
     assert!(!line.contains('\n'), "a line stays one line");
     writer(&FIRST, process_id()).hand_over(line, UNBOUNDED);
