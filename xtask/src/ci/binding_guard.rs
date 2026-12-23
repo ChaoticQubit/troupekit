@@ -1001,13 +1001,12 @@ fn action(step: &str) -> Option<&str> {
     value.map(str::trim)
 }
 
-/// Whether the word `secrets`, in any case, stands outside a `- name:` or
-/// `name:` line. `-` is part of a word, so `scan-secrets` does not count.
+/// Whether the word `secrets`, in any case, stands outside a step title, a
+/// `- name:` line. `-` is part of a word, so `scan-secrets` does not count.
 fn reads_secrets(text: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     text.lines()
-        .map(|line| line.trim_start().trim_start_matches("- "))
-        .filter(|line| !line.starts_with("name:"))
+        .filter(|line| !line.trim_start().starts_with("- name:"))
         .flat_map(|line| line.split(|c| !word(c)))
         .any(|w| w.eq_ignore_ascii_case("secrets"))
 }
@@ -2055,6 +2054,11 @@ fn every_way_to_read_a_secret_counts_as_a_key() {
     }
     let unkeyed = "      - name: scan for secrets\n        run: cargo xtask scan-secrets\n";
     assert!(!reads_secrets(unkeyed), "a name is not a key");
+    let named = "        env:\n          name: ${{ secrets.ANTHROPIC_API_KEY }}\n";
+    assert!(
+        reads_secrets(named),
+        "a variable called name can hold a key"
+    );
 }
 
 #[test]
