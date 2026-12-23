@@ -356,6 +356,56 @@ fn lost_to_the_log() {
     write_lines(&sink);
 }
 
+/// A run, a step under it and a note under that, with `meet` called while
+/// both spans are open.
+fn run_and_step(names: [&'static str; 3], meet: impl Fn()) {
+    let [run, step, note] = names;
+    let run = trace_span!(Trace::Agents, run);
+    run.enter(|| {
+        meet();
+        let step = trace_span!(Trace::Agents, step);
+        step.enter(|| {
+            meet();
+            trace!(Trace::Agents, note);
+        });
+    });
+}
+
+/// One sink tracer entered inside two log-only tracers.
+fn shared_sink(at_once: bool) {
+    let sink = Arc::new(MemorySink::default());
+    let tracer = Tracer::builder()
+        .name("built")
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    let meet = Barrier::new(2);
+    let graph = |name: &str, names: [&'static str; 3]| {
+        logger(name, LogLevel::Info).enter(|| {
+            tracer.enter(|| {
+                run_and_step(names, || {
+                    if at_once {
+                        meet.wait();
+                    }
+                });
+            });
+        });
+    };
+    let left = ["left.run", "left.step", "left.note"];
+    let right = ["right.run", "right.step", "right.note"];
+    if at_once {
+        std::thread::scope(|scope| {
+            scope.spawn(|| graph("left", left));
+            scope.spawn(|| graph("right", right));
+        });
+    } else {
+        graph("left", left);
+        graph("right", right);
+    }
+    drop(tracer);
+    write_lines(&sink);
+}
+
 #[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
@@ -485,6 +535,8 @@ fn child() {
         "race" => race(),
         "slow" => slow_sink(),
         "replay" => replays(),
+        "in-turn" => shared_sink(false),
+        "at-once" => shared_sink(true),
         other => panic!("unknown case {other}"),
     }
 }
@@ -1103,4 +1155,54 @@ fn what_only_the_log_lost_is_not_in_the_sinks_footer() {
     let counts = (field(footer, "dropped"), field(footer, "truncated"));
     assert_eq!(counts, ("1", "1"), "{footer}");
     fs::remove_dir_all(dir).unwrap();
+}
+
+/// Every node of the trace file the case `case` wrote, as its name and its
+/// parent's name, after checking that the viewer took every line.
+fn named_parents(case: &str) -> Vec<(String, String)> {
+    let dir = scratch_dir(&format!("log-{case}"));
+    run(case, &dir);
+    let sunk = fs::read_to_string(dir.join("sink.txt")).unwrap();
+    let tree = read_jsonl(sunk.as_bytes(), ViewLimits::default()).unwrap();
+    assert_eq!(
+        (tree.bad_lines(), tree.unmatched_ends(), tree.open_spans()),
+        (0, 0, 0),
+        "{sunk}"
+    );
+    let name = |index: &usize| tree.node(*index).name().to_owned();
+    let mut found: Vec<(String, String)> = tree
+        .roots()
+        .iter()
+        .map(|root| (name(root), String::new()))
+        .collect();
+    for parent in tree.nodes() {
+        let children = parent.children().iter();
+        found.extend(children.map(|child| (name(child), parent.name().to_owned())));
+    }
+    found.sort();
+    fs::remove_dir_all(dir).unwrap();
+    found
+}
+
+const BOTH_GRAPHS: [(&str, &str); 6] = [
+    ("left.note", "left.step"),
+    ("left.run", ""),
+    ("left.step", "left.run"),
+    ("right.note", "right.step"),
+    ("right.run", ""),
+    ("right.step", "right.run"),
+];
+
+#[test]
+fn one_sink_in_two_logging_graphs_in_turn_repeats_no_span_id() {
+    let found = named_parents("in-turn");
+    let found: Vec<(&str, &str)> = found.iter().map(|(n, p)| (&**n, &**p)).collect();
+    assert_eq!(found, BOTH_GRAPHS);
+}
+
+#[test]
+fn one_sink_in_two_logging_graphs_at_once_repeats_no_span_id() {
+    let found = named_parents("at-once");
+    let found: Vec<(&str, &str)> = found.iter().map(|(n, p)| (&**n, &**p)).collect();
+    assert_eq!(found, BOTH_GRAPHS);
 }
