@@ -102,7 +102,7 @@ pub mod prelude {
     };
     #[cfg(feature = "knowledge")]
     pub use crate::{AgentMemory, Knowledge};
-    pub use troupekit_trace::Trace;
+    pub use troupekit_trace::{LogLevel, Trace};
 }
 
 #[cfg(feature = "local")]

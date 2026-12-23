@@ -12,6 +12,7 @@ mod knowledge;
 mod laws;
 #[cfg(feature = "local")]
 mod local;
+mod logging;
 mod macros_agent;
 mod macros_tool;
 #[cfg(feature = "knowledge")]
