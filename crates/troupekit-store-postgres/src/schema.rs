@@ -130,7 +130,10 @@ ALTER TABLE {s}.job ADD COLUMN held_done boolean NOT NULL DEFAULT false
 ";
 
 const STEP_6: &str = "
-ALTER TABLE {s}.branch_write ALTER COLUMN branch TYPE bigint;
+ALTER TABLE {s}.branch_write
+    ALTER COLUMN branch TYPE bigint,
+    DROP CONSTRAINT branch_write_branch_check,
+    ADD CONSTRAINT branch_write_branch_check CHECK (branch BETWEEN 0 AND 4294967295);
 ";
 
 const APPLICATION: &str = "troupekit";
@@ -308,6 +311,45 @@ mod tests {
             .unwrap();
     }
 
+    async fn branch_checks(client: &Client, schema: &str) -> Vec<String> {
+        client
+            .query(
+                &format!(
+                    "SELECT conname::text FROM pg_constraint \
+                     WHERE contype = 'c' AND conrelid = '{schema}.branch_write'::regclass \
+                     AND pg_get_constraintdef(oid) LIKE '%branch%' ORDER BY conname"
+                ),
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    async fn assert_branch_is_held_to_u32(client: &Client, schema: &str) {
+        for outside in [-1_i64, i64::from(u32::MAX) + 1] {
+            let refused = client
+                .execute(
+                    &format!(
+                        "UPDATE {schema}.branch_write SET branch = {outside} WHERE branch = 0"
+                    ),
+                    &[],
+                )
+                .await
+                .expect_err(&format!("branch {outside} was accepted"));
+            assert_eq!(
+                refused.code(),
+                Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)
+            );
+        }
+        assert_eq!(
+            branch_checks(client, schema).await,
+            ["branch_write_branch_check"]
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_schema_with_integer_branches_keeps_its_rows_and_takes_every_u32() {
         let case = "a_schema_with_integer_branches_keeps_its_rows_and_takes_every_u32";
@@ -327,9 +369,15 @@ mod tests {
             .as_nanos();
         let schema = format!("t_upgrade_{}_{nanos}", std::process::id());
         let run = RunId::new();
-        let (client, conn) = tokio_postgres::connect(&url, NoTls).await.unwrap();
+        let (client, conn) = tokio_postgres::connect(&url, NoTls)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: cannot connect to TROUPEKIT_PG_URL"));
         let task = tokio::spawn(conn);
         schema_before(&client, &schema, run).await;
+        assert_eq!(
+            branch_checks(&client, &schema).await,
+            ["branch_write_branch_check"]
+        );
 
         let store = PgStore::builder()
             .url(Secret::new(url).unwrap())
@@ -346,17 +394,8 @@ mod tests {
         want.push(BranchWrite::new(u32::MAX, "c", 3.into()));
         assert!(store.save_branch(run, 1, want[2].clone()).await.unwrap());
         assert_eq!(store.branch_writes(run, 1).await.unwrap(), want);
-        let negative = client
-            .execute(
-                &format!("UPDATE {schema}.branch_write SET branch = -1"),
-                &[],
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(
-            negative.code(),
-            Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)
-        );
+        assert_branch_is_held_to_u32(&client, &schema).await;
+        assert_eq!(store.branch_writes(run, 1).await.unwrap(), want);
         drop(client);
         task.await.unwrap().unwrap();
     }
