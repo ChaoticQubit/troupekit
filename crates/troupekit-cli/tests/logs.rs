@@ -605,3 +605,22 @@ fn logs_follow_lists_again_when_a_successor_disappears() {
     }
     assert!(follower.next().ends_with("tools kept"));
 }
+
+#[cfg(unix)]
+#[test]
+fn logs_follow_reads_every_successor_of_one_listing_before_the_next() {
+    let tmp = tempfile::tempdir().unwrap();
+    let many: Vec<String> = (0..20_000).map(|_| event(1, "info", "many")).collect();
+    let first = write(tmp.path(), &part(1), &many);
+    write(tmp.path(), &part(2), &[event(1, "info", "two")]);
+    write(tmp.path(), &part(3), &[event(1, "info", "three")]);
+    let follower = Follower::new(&first);
+    assert!(follower.next().ends_with("tools many"));
+    mode(tmp.path(), 0o300);
+    let (rest, err) = follower.failed();
+    mode(tmp.path(), 0o700);
+    assert!(err.contains("troupekit: cannot list "), "{err}");
+    assert_eq!(rest.len(), many.len() - 1 + 2);
+    assert!(rest[many.len() - 1].ends_with("tools two"));
+    assert!(rest[many.len()].ends_with("tools three"));
+}

@@ -444,7 +444,8 @@ fn print_once(file: File, printer: &mut Printer, out: &mut impl Write) -> io::Re
 }
 
 /// Prints the file, then whatever is appended to it or to the files the same
-/// process rolls over to. Returns only on an error.
+/// process rolls over to. The folder is listed again only when the last
+/// listing is used up. Returns only on an error.
 fn follow(
     dir: &Path,
     (mut file, mut path, mut key): (File, PathBuf, Option<Key>),
@@ -452,29 +453,51 @@ fn follow(
     out: &mut impl Write,
 ) -> io::Result<()> {
     let mut lines = Lines::default();
+    let mut waiting = VecDeque::new();
     loop {
         let owner = owner_of(&file.metadata().map_err(cannot("read", &path))?);
-        let listed = key.as_ref().map(|key| {
-            log_files(dir).map(|files| successors(files.into_iter(), key, owner).pop_front())
-        });
+        let listed = match &key {
+            Some(key) if waiting.is_empty() => {
+                log_files(dir).map(|files| waiting = successors(files.into_iter(), key, owner))
+            }
+            _ => Ok(()),
+        };
         lines
             .read(&mut file, |line| printer.line(line, out))
             .and_then(|()| out.flush())
             .map_err(cannot("show", &path))?;
         printer.report_skipped();
-        let next = listed.transpose().map_err(cannot("list", dir))?.flatten();
-        match next.map(|next| (open_regular(&next.path), next)) {
-            Some((Ok((next_file, metadata)), next)) if owner_of(&metadata) == owner => {
+        listed.map_err(cannot("list", dir))?;
+        match open_next(&mut waiting, key.as_ref(), owner)? {
+            Some((next_file, next)) => {
                 announce(&next.path);
                 (file, path, key) = (next_file, next.path, Some(next.key));
                 lines = Lines::default();
             }
-            Some((Err(e), next)) if e.kind() != io::ErrorKind::NotFound => {
-                return Err(cannot("read", &next.path)(e));
-            }
-            _ => std::thread::sleep(POLL),
+            None => std::thread::sleep(POLL),
         }
     }
+}
+
+/// Opens the first of `waiting` that still carries on from `key` and belongs
+/// to `owner`. A file that is gone ends the listing, so it is made again.
+fn open_next(
+    waiting: &mut VecDeque<Found>,
+    key: Option<&Key>,
+    owner: u32,
+) -> io::Result<Option<(File, Found)>> {
+    while let Some(next) = waiting.pop_front() {
+        if !key.is_some_and(|key| follows(&next.key, key)) {
+            continue;
+        }
+        match open_regular(&next.path) {
+            Ok((file, metadata)) if owner_of(&metadata) == owner => return Ok(Some((file, next))),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => waiting.clear(),
+            Err(e) => return Err(cannot("read", &next.path)(e)),
+        }
+    }
+    Ok(None)
 }
 
 /// What the `end` record of a span does not repeat.
