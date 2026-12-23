@@ -593,6 +593,7 @@ mod tests {
             assert!(sizes.iter().sum::<u64>() <= 3000, "{sizes:?}");
         }
         assert_eq!(names(&dir).len(), 3);
+        drop(files);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
