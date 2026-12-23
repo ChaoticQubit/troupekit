@@ -5,7 +5,7 @@ use troupekit_core::error::CoreError;
 /// The migration steps, in order. Step `i` moves a schema from version `i`
 /// to `i + 1`. `{s}` stands for the quoted schema name. A released step is
 /// never edited: a change is a new step at the end.
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4, STEP_5];
+pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3, STEP_4, STEP_5, STEP_6];
 
 const STEP_1: &str = "
 CREATE TABLE {s}.checkpoint (
@@ -127,6 +127,13 @@ ALTER TABLE {s}.job ADD COLUMN held_error text
     CHECK (held_error IS NULL OR (private AND state = 'leased'));
 ALTER TABLE {s}.job ADD COLUMN held_done boolean NOT NULL DEFAULT false
     CHECK (NOT held_done OR (private AND state = 'leased' AND held_error IS NULL));
+";
+
+const STEP_6: &str = "
+ALTER TABLE {s}.branch_write
+    ALTER COLUMN branch TYPE bigint,
+    DROP CONSTRAINT branch_write_branch_check,
+    ADD CONSTRAINT branch_write_branch_check CHECK (branch BETWEEN 0 AND 4294967295);
 ";
 
 const APPLICATION: &str = "troupekit";
@@ -270,4 +277,126 @@ pub(crate) async fn migrate(store: &PgStore) -> Result<u32, CoreError> {
         tx.commit().await.map_err(pg)?;
     }
     unreachable!("each pass raises the version, so the loop returns by pass STEPS.len() + 1")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tokio_postgres::{Client, NoTls};
+    use troupekit_core::ids::RunId;
+    use troupekit_core::secret::Secret;
+    use troupekit_core::store::{BranchWrite, CheckpointStore};
+
+    const STEPS_BEFORE_BIGINT_BRANCH: usize = 5;
+
+    async fn schema_before(client: &Client, schema: &str, run: RunId) {
+        let steps = STEPS[..STEPS_BEFORE_BIGINT_BRANCH]
+            .concat()
+            .replace("{s}", schema);
+        client
+            .batch_execute(&format!(
+                "CREATE SCHEMA {schema}; \
+                 CREATE TABLE {schema}.troupekit_meta (key text PRIMARY KEY, value text NOT NULL); \
+                 INSERT INTO {schema}.troupekit_meta VALUES \
+                     ('application', '{APPLICATION}'), \
+                     ('schema_version', '{STEPS_BEFORE_BIGINT_BRANCH}'); \
+                 {steps} \
+                 INSERT INTO {schema}.run_head (run_id, next_step) VALUES ('{run}', 0); \
+                 INSERT INTO {schema}.branch_write (run_id, step, branch, node, write) VALUES \
+                     ('{run}', 1, 2147483647, 'b', '2'), ('{run}', 1, 0, 'a', '1');"
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn branch_checks(client: &Client, schema: &str) -> Vec<String> {
+        client
+            .query(
+                &format!(
+                    "SELECT conname::text FROM pg_constraint \
+                     WHERE contype = 'c' AND conrelid = '{schema}.branch_write'::regclass \
+                     AND pg_get_constraintdef(oid) LIKE '%branch%' ORDER BY conname"
+                ),
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect()
+    }
+
+    async fn assert_branch_is_held_to_u32(client: &Client, schema: &str) {
+        for outside in [-1_i64, i64::from(u32::MAX) + 1] {
+            let refused = client
+                .execute(
+                    &format!(
+                        "UPDATE {schema}.branch_write SET branch = {outside} WHERE branch = 0"
+                    ),
+                    &[],
+                )
+                .await
+                .expect_err(&format!("branch {outside} was accepted"));
+            assert_eq!(
+                refused.code(),
+                Some(&tokio_postgres::error::SqlState::CHECK_VIOLATION)
+            );
+        }
+        assert_eq!(
+            branch_checks(client, schema).await,
+            ["branch_write_branch_check"]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_schema_with_integer_branches_keeps_its_rows_and_takes_every_u32() {
+        let case = "a_schema_with_integer_branches_keeps_its_rows_and_takes_every_u32";
+        let Ok(url) = std::env::var("TROUPEKIT_PG_URL") else {
+            assert!(
+                std::env::var_os("TROUPEKIT_PG_REQUIRED").is_none(),
+                "{case}: TROUPEKIT_PG_REQUIRED is set but TROUPEKIT_PG_URL is not"
+            );
+            std::io::stderr()
+                .write_all(format!("SKIP {case}: TROUPEKIT_PG_URL is not set\n").as_bytes())
+                .unwrap();
+            return;
+        };
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let schema = format!("t_upgrade_{}_{nanos}", std::process::id());
+        let run = RunId::new();
+        let (client, conn) = tokio_postgres::connect(&url, NoTls)
+            .await
+            .unwrap_or_else(|_| panic!("{case}: cannot connect to TROUPEKIT_PG_URL"));
+        let task = tokio::spawn(conn);
+        schema_before(&client, &schema, run).await;
+        assert_eq!(
+            branch_checks(&client, &schema).await,
+            ["branch_write_branch_check"]
+        );
+
+        let store = PgStore::builder()
+            .url(Secret::new(url).unwrap())
+            .schema(&schema)
+            .open()
+            .await
+            .unwrap();
+
+        let mut want = vec![
+            BranchWrite::new(0, "a", 1.into()),
+            BranchWrite::new(i32::MAX.unsigned_abs(), "b", 2.into()),
+        ];
+        assert_eq!(store.branch_writes(run, 1).await.unwrap(), want);
+        want.push(BranchWrite::new(u32::MAX, "c", 3.into()));
+        assert!(store.save_branch(run, 1, want[2].clone()).await.unwrap());
+        assert_eq!(store.branch_writes(run, 1).await.unwrap(), want);
+        assert_branch_is_held_to_u32(&client, &schema).await;
+        assert_eq!(store.branch_writes(run, 1).await.unwrap(), want);
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
 }

@@ -43,6 +43,11 @@ pub(crate) fn cases() -> Vec<Case> {
             body: branch_writes,
         },
         Case {
+            name: "branch_writes_take_every_u32_index",
+            needs: &[Cap::Checkpoints, Cap::BranchWrites],
+            body: every_branch_index,
+        },
+        Case {
             name: "fork_links_list_each_child_once",
             needs: &[Cap::Checkpoints, Cap::Forks],
             body: fork_links,
@@ -252,6 +257,35 @@ fn branch_writes(opened: &dyn Opened) -> CaseFuture<'_> {
         ensure!(
             ok(s.drop_branch_writes(run, 2).await, "drop_branch_writes")? == 2,
             "drop did not delete 2 writes"
+        );
+        ensure!(
+            ok(s.branch_writes(run, 1).await, "branch_writes")?.is_empty(),
+            "dropped writes are still listed"
+        );
+        Ok(())
+    })
+}
+
+fn every_branch_index(opened: &dyn Opened) -> CaseFuture<'_> {
+    Box::pin(async move {
+        let s = store(opened).await?;
+        let run = RunId::new();
+        ok(s.save(cp(run, 0)).await, "save")?;
+        let top = i32::MAX.unsigned_abs();
+        let in_order = [0, top, top + 1, u32::MAX]
+            .map(|branch| BranchWrite::new(branch, "a", json!({ "branch": branch })));
+        for write in in_order.iter().rev() {
+            ensure!(
+                ok(s.save_branch(run, 1, write.clone()).await, "save_branch")?,
+                "branch {} was not kept",
+                write.branch()
+            );
+        }
+        let kept = ok(s.branch_writes(run, 1).await, "branch_writes")?;
+        ensure!(kept == in_order, "branch writes are {kept:?}");
+        ensure!(
+            ok(s.drop_branch_writes(run, 2).await, "drop_branch_writes")? == 4,
+            "drop did not delete 4 writes"
         );
         ensure!(
             ok(s.branch_writes(run, 1).await, "branch_writes")?.is_empty(),

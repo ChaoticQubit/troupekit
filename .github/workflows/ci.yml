@@ -559,7 +559,7 @@ jobs:
         run: |
           cargo xtask no-warnings cargo test -p troupekit-kit --features postgres --locked --lib storage
           cargo xtask no-warnings cargo test -p troupekit-kit --features postgres --locked --test postgres_pools
-          cargo xtask no-warnings cargo test -p troupekit --features postgres --locked --test main builder::
+          cargo xtask no-warnings cargo test -p troupekit --features postgres --locked --test main -- builder:: postgres_restore::
       - name: postgres log
         if: ${{ failure() && steps.gate.outputs.run == 'true' }}
         run: docker logs pg
