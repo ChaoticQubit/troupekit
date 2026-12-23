@@ -64,6 +64,7 @@ fn _troupekit(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<records::RunResult>()?;
     module.add_class::<records::TeamMode>()?;
     module.add_class::<records::Reducer>()?;
+    module.add_class::<records::LogLevel>()?;
     module.add_class::<records::Checkpoint>()?;
     module.add_class::<records::ForkLink>()?;
     module.add_class::<records::QuestionRoute>()?;

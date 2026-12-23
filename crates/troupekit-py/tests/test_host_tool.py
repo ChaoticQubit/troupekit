@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -463,3 +464,114 @@ def test_blocked_transport_chunk_lets_other_python_threads_run():
         pytest.fail(f"the child deadlocked for {RUN_SECONDS_MAX} s")
     assert child.returncode == 0, child.stderr
     assert child.stdout.strip().splitlines()[-1] == str(FLOOD_CHUNKS)
+
+
+LOG_MARKER = "planted-prompt-7f3a"
+LOG_CHILD = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import stub_server
+import troupekit
+
+kind, calls, marker = sys.argv[2], sys.argv[3], sys.argv[4]
+server, state, base_url = stub_server.start([marker])
+
+
+def configure(builder):
+    for call in calls.split(",") if calls else []:
+        if call == "on":
+            builder = builder.logging(True)
+        elif call == "off":
+            builder = builder.logging(False)
+        else:
+            builder = builder.log_level(getattr(troupekit.LogLevel, call))
+    return builder
+
+
+agent = (
+    troupekit.AgentBuilder("logged")
+    .model("stub/stub-model")
+    .catalog_toml(stub_server.catalog_for(base_url))
+    .instructions(marker)
+    .trace_content(True)
+)
+if kind == "agent":
+    handle = configure(agent).build()
+else:
+    handle = configure(troupekit.GraphBuilder("pair").agent("a", agent).trace_content(True)).build()
+assert marker in handle.run(marker)
+assert marker in str(state.body(0))
+server.shutdown()
+"""
+
+
+def child_log(tmp_path, kind, calls, variable=None):
+    """Runs one logged agent or graph in a Python child process.
+
+    Input: a scratch folder, `agent` or `graph`, the builder calls joined by
+    commas and an optional `TROUPEKIT_LOG` value. Output: the text of every
+    log file the child wrote into its `TROUPEKIT_LOG_DIR`, maybe empty.
+    """
+    env = {name: value for name, value in os.environ.items() if name != "TROUPEKIT_LOG"}
+    env["TROUPEKIT_LOG_DIR"] = str(tmp_path / "log")
+    if variable is not None:
+        env["TROUPEKIT_LOG"] = variable
+    tests = str(pathlib.Path(__file__).parent)
+    child = subprocess.run(
+        [sys.executable, "-c", LOG_CHILD, tests, kind, calls, LOG_MARKER],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert child.returncode == 0, child.stderr
+    assert not (tmp_path / "logs").exists()
+    return "".join(path.read_text(encoding="utf-8") for path in (tmp_path / "log").glob("*.jsonl"))
+
+
+@pytest.mark.parametrize("kind", ["agent", "graph"])
+@pytest.mark.parametrize(
+    ("calls", "run_logged"),
+    [("on", True), ("Info", True), ("Debug", True), ("Warn", False), ("Error", False)],
+)
+def test_log_level_decides_what_is_written(tmp_path, kind, calls, run_logged):
+    """The chosen level decides whether a successful run is logged.
+
+    Input: an agent or graph with one logging call. Output: passes when the
+    run's record is there only at `Info` or `Debug`, and no record holds the
+    planted prompt although `trace_content` is on.
+    """
+    log = child_log(tmp_path, kind, calls)
+    records = [json.loads(line) for line in log.splitlines()]
+    assert (f'{kind}.run"' in log) is run_logged, log
+    assert bool(records) is run_logged, log
+    assert LOG_MARKER not in log
+
+
+@pytest.mark.parametrize("kind", ["agent", "graph"])
+@pytest.mark.parametrize(
+    ("calls", "variable"),
+    [("", None), ("off", None), ("Off", None), ("on,off", None), ("Debug", "off")],
+)
+def test_logging_off_writes_nothing(tmp_path, kind, calls, variable):
+    """No call, a switch to off and `TROUPEKIT_LOG=off` all write nothing.
+
+    Input: an agent or graph, its calls and the variable. Output: passes when
+    the log folder holds no record.
+    """
+    assert child_log(tmp_path, kind, calls, variable) == ""
+
+
+@pytest.mark.parametrize("builder", [troupekit.AgentBuilder, troupekit.GraphBuilder])
+@pytest.mark.parametrize("level", ["info", 3, None])
+def test_wrong_log_level_raises_troupekit_error(builder, level):
+    """A value that is no `LogLevel` is refused as an invalid argument.
+
+    Input: a builder and a wrong level. Output: passes when `log_level` raises
+    `TroupekitError` with code `ErrorCode.InvalidArgument`.
+    """
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        builder("wrong").log_level(level)
+    assert excinfo.value.code == int(troupekit.ErrorCode.InvalidArgument)

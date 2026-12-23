@@ -1,6 +1,6 @@
 use crate::block::{Cancel, flag, wait, wait_or_cancel};
 use crate::host::{PyModel, PyTool, PyTraceListener, PyTransport};
-use crate::records::{Checkpoint, Progress, RunResult, TeamMode};
+use crate::records::{Checkpoint, Progress, RunResult, TeamMode, log_level_of};
 use crate::records::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use pyo3::prelude::*;
@@ -155,6 +155,36 @@ impl AgentBuilder {
 
     fn trace_content(&self, on: bool) -> Self {
         AgentBuilder(self.0.trace_content(on))
+    }
+
+    /// Turns the process-wide log on at `LogLevel.Info`, or off. The same as
+    /// `log_level`; the last call of either wins. The log is off by default
+    /// for now. `log_level` says what it holds and where it goes.
+    ///
+    /// A graph does not read this setting of a node's agent; set it on the
+    /// graph.
+    fn logging(&self, on: bool) -> Self {
+        AgentBuilder(self.0.logging(on))
+    }
+
+    /// Turns the process-wide log on at `level`, a `LogLevel`, or off with
+    /// `LogLevel.Off`. The last call of this or `logging` wins. Any other
+    /// value raises `TroupekitError`.
+    ///
+    /// The log holds one JSON line per record of every trace category at or
+    /// above `level`, whatever `trace` lists: runs, model calls, tool calls
+    /// and failures. Prompts, replies and tool text are withheld, also with
+    /// `trace_content` on, and keys are removed. Warnings and errors also go
+    /// to stderr.
+    ///
+    /// It is one log per process, in `./logs` or the folder named by
+    /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+    /// code says; otherwise the code wins over the variable. Without a call,
+    /// a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
+    /// the default for now. A log that cannot be written never fails `build`
+    /// or a run.
+    fn log_level(&self, level: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(AgentBuilder(self.0.log_level(log_level_of(level)?)))
     }
 
     fn trace_jsonl(&self, path: String) -> Self {
