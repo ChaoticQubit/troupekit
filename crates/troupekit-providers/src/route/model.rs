@@ -13,7 +13,7 @@ use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::store::{Hold, UsageLedger};
-use troupekit_trace::{Span, Trace, trace, trace_span};
+use troupekit_trace::{Level, Span, Trace, trace, trace_span};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -1234,10 +1234,12 @@ fn held_cap() -> ProviderError {
 
 fn trace_fallback(target: &BoundTarget, err: &ProviderError) {
     trace!(
+        level: Level::Warn,
         Trace::Routing,
         "route.fallback",
         from = target.id(),
         on_device = target.is_on_device(),
+        reason = err.kind.code(),
         kind = format!("{:?}", err.kind),
     );
 }
@@ -1264,7 +1266,12 @@ impl RouteStats {
             return;
         }
         span.record("plan", self.plan.as_str());
-        span.record("reason", self.reason.as_str());
+        let chose_by = if error.is_some() {
+            "plan_reason"
+        } else {
+            "reason"
+        };
+        span.record(chose_by, self.reason.as_str());
         if let Some(signals) = &self.signals {
             if let Some(online) = signals.online {
                 span.record("online", online);
@@ -1289,6 +1296,7 @@ impl RouteStats {
         }
         if let Some(e) = error {
             span.fail("no route target answered");
+            span.record("reason", e.kind.code());
             span.record("kind", format!("{:?}", e.kind));
         }
     }

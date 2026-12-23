@@ -1,3 +1,6 @@
+use crate::common::{
+    PLANTED_KEY, PLANTED_PROMPT, assert_failures, child_tracer, traced_and_logged,
+};
 use troupekit_providers::route::{NetworkMode, RouteError, RoutePolicy, Thermal};
 
 const FULL: &str = r#"
@@ -3784,4 +3787,53 @@ async fn a_call_across_midnight_is_recorded_under_the_day_it_was_admitted() {
         yesterday, 1_000_000,
         "the first call is under its admission day"
     );
+}
+
+fn planted_target(status: u16) -> Arc<dyn Model> {
+    let endpoint = troupekit_providers::model::Endpoint {
+        protocol: troupekit_providers::wire::Protocol::OpenAi,
+        base_url: format!("https://gw.test/{PLANTED_KEY}/v1"),
+        auth: troupekit_providers::wire::AuthStyle::Bearer,
+        quirks: Default::default(),
+    };
+    let reply = troupekit_providers::transport::Scripted::body(status, PLANTED_PROMPT);
+    let transport = troupekit_providers::transport::ScriptedTransport::new(vec![reply]);
+    let key = troupekit_core::secret::Secret::new(PLANTED_KEY.into()).unwrap();
+    let model = troupekit_providers::model::HttpModel::new(
+        "vendor/m-1",
+        "m-1",
+        endpoint,
+        Some(key),
+        Arc::new(transport),
+    );
+    Arc::new(model.unwrap())
+}
+
+#[tokio::test]
+async fn a_route_with_no_answer_says_why_the_last_target_failed() {
+    let test = "route::a_route_with_no_answer_says_why_the_last_target_failed";
+    if let Some(seen) = traced_and_logged(test) {
+        assert_failures(
+            &seen,
+            "model.http",
+            &[("error", "server"), ("error", "auth")],
+        );
+        assert_failures(&seen, "route.fallback", &[("warn", "server")]);
+        assert_failures(&seen, "route.decide", &[("error", "auth")]);
+        let ended = seen
+            .0
+            .iter()
+            .find(|r| r["t"] == "end" && r["level"] == "error" && !r["fields"]["plan"].is_null());
+        assert_eq!(
+            ended.expect("route.decide ends")["fields"]["plan_reason"],
+            ""
+        );
+        return;
+    }
+    let model = routed(pair_policy(""), planted_target(401), planted_target(500));
+    let request = CompletionRequest::user(PLANTED_PROMPT, 16);
+    child_tracer()
+        .in_scope(model.complete(&request))
+        .await
+        .unwrap_err();
 }
