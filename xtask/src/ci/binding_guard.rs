@@ -534,6 +534,8 @@ fn python_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
             "\"E2E_SPEND_DB\"",
             "\"E2E_RUN_KEY\"",
             "pytest.fail(\"E2E_SPEND_DB",
+            "if path != path.strip():",
+            "pytest.fail(f\"E2E_SPEND_DB must not start or end with whitespace",
             "if not os.path.isabs(path.strip()):",
             "pytest.fail(f\"E2E_SPEND_DB must be an absolute path",
             "github_identity_error(path, run_key)",
@@ -601,7 +603,10 @@ fn kotlin_helper(files: &Files, job_minutes: u32) -> Result<(), String> {
     let absolute = section(text, "fun spendPathError(")?;
     in_order(
         absolute,
-        &["if (java.io.File(path).isAbsolute) return null"],
+        &[
+            "if (path != path.trim()) return",
+            "if (java.io.File(path).isAbsolute) return null",
+        ],
     )?;
     let identity = section(text, "fun githubIdentityError(")?;
     in_order(
@@ -975,43 +980,32 @@ fn paid_job(name: &str, job: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// A cancelled run starts no new paid step: both paid jobs have their exact
-/// condition, each step an allowed `if:` unless it only follows the spend,
-/// each paid block the trap, and no other job can spend. The error names the
-/// job or step and why. `WORKFLOW_PIN` catches every other edit.
+/// A cancelled run starts no new paid step: the paid jobs keep their exact
+/// conditions, allowed `if:` lines and the trap, and no text outside them
+/// names an environment or a secret. The error names the step or line and
+/// why. `WORKFLOW_PIN` catches every other edit.
 fn cancel_workflow(workflow: &str) -> Result<(), String> {
-    let mut named = Vec::new();
-    for name in ["e2e", "swift"] {
-        let job = job_block(workflow, name)?;
-        paid_job(name, job)?;
-        named.extend(steps_of(job).into_iter().map(|s| (name, step_name(s))));
-    }
+    let (e2e, swift) = (job_block(workflow, "e2e")?, job_block(workflow, "swift")?);
+    paid_job("e2e", e2e)?;
+    paid_job("swift", swift)?;
     for (job, step) in AFTER_SPEND_STEPS {
-        let found: Vec<&str> = named.iter().filter(|n| n.1 == step).map(|n| n.0).collect();
-        if found != [job] {
+        let line = format!("\n      - name: {step}\n");
+        let found = (e2e.matches(&line).count(), swift.matches(&line).count());
+        if found != if job == "e2e" { (1, 0) } else { (0, 1) } {
             return Err(format!(
-                "the step `{step}` must occur once, in the {job} job, found in {found:?}"
+                "the step `{step}` must occur once, in the {job} job"
             ));
         }
     }
-    let jobs = workflow.split("\njobs:").nth(1).unwrap_or("");
-    let ids = jobs
-        .lines()
-        .filter_map(|l| l.strip_prefix("  ")?.split_once(':'));
-    for (id, _) in ids.filter(|(id, _)| !id.starts_with([' ', '#'])) {
-        if id == "e2e" || id == "swift" {
-            continue;
-        }
-        let block = job_block(workflow, id)?;
-        for held in ["environment:", "_API_KEY", "secrets: inherit"] {
-            if block.contains(held) {
-                return Err(format!(
-                    "the {id} job holds `{held}`: only the checked jobs may spend"
-                ));
-            }
-        }
+    let rest = workflow.replacen(e2e, "", 1).replacen(swift, "", 1);
+    let held = ["environment:", "secrets.", "secrets:"];
+    match rest.lines().find(|l| held.iter().any(|h| l.contains(h))) {
+        Some(line) => Err(format!(
+            "`{}` is outside the checked jobs, so it may spend",
+            line.trim()
+        )),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 const RUN_KEY_LINE: &str = "      E2E_RUN_KEY: ${{ github.run_id }}-${{ github.run_attempt }}\n";
@@ -1786,20 +1780,18 @@ fn spend_outside_the_checked_steps_is_refused() {
         stops(paid, from, paid, "no paid model");
     }
     let mobile = "    uses: ./.github/workflows/mobile.yml\n";
-    stops(
-        "inherited secrets",
-        mobile,
-        &format!("{mobile}    secrets: inherit\n"),
-        "the mobile job",
-    );
+    let inherit = format!("{mobile}    secrets: inherit\n");
+    stops("inherited secrets", mobile, &inherit, "outside");
+    let key = "  K: ${{ secrets.ANTHROPIC_API_KEY }}\n";
+    let workflow_env = format!("env:\n{key}");
+    stops("a workflow key", "env:\n", &workflow_env, "outside");
     for held in [
-        "    environment: e2e\n",
-        "    env:\n      K: ${{ secrets.ANTHROPIC_API_KEY }}\n",
+        "    environment: e2e\n".to_string(),
+        format!("    env:\n    {key}"),
     ] {
-        let job = format!(
-            "  extra:\n    if: always()\n{held}    runs-on: ubuntu-latest\n    steps:\n      - run: echo\n  mobile:\n"
-        );
-        stops("a new job", "  mobile:\n", &job, "the extra job");
+        let job =
+            format!("  extra:\n    if: always()\n{held}    runs-on: ubuntu-latest\n  mobile:\n");
+        stops("a new job", "  mobile:\n", &job, "outside");
     }
 }
 
@@ -2129,6 +2121,12 @@ fn the_python_helper_refuses_a_ledger_path_that_may_be_relative() {
     let edits: Vec<Edit> = vec![
         ("no check", PY_FILE, check, "if False:".to_string()),
         (
+            "padding",
+            PY_FILE,
+            "if path != path.strip():",
+            "if False:".to_string(),
+        ),
+        (
             "a skip",
             PY_FILE,
             fail,
@@ -2149,6 +2147,12 @@ fn the_kotlin_helper_refuses_a_ledger_path_that_may_be_relative() {
             KT_FILE,
             "    check(relative == null) { relative.orEmpty() }\n",
             String::new(),
+        ),
+        (
+            "padding",
+            KT_FILE,
+            "if (path != path.trim())",
+            "if (false)".to_string(),
         ),
         (
             "a rule that accepts every path",
