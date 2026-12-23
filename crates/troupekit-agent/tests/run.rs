@@ -4374,9 +4374,16 @@ async fn the_log_names_a_model_only_when_its_id_is_valid() {
         let log = log_at(name, dir.path(), "debug");
         assert!(!log.contains("PLANTED"), "{log}");
         assert!(log.contains("\"model\":\"host/own\""), "{log}");
+        let several = "\"model\":\"openai/a,anthropic/b\"";
+        assert!(log.contains(several), "{log}");
         return;
     };
-    for id in ["host/own", "PLANTED model"] {
+    for id in [
+        "host/own",
+        "openai/a,anthropic/b",
+        "PLANTED model",
+        "openai/a,PLANTED b",
+    ] {
         let model = Arc::new(Named(FakeModel::new(vec![text("done")]), id));
         let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
         io.clock = Arc::new(FixedClock::new(1_000));
