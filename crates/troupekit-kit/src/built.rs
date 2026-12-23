@@ -279,9 +279,10 @@ impl BuiltAgent {
         self
     }
 
-    pub(crate) fn with_bare(mut self, bare: Option<troupekit_trace::Tracer>) -> Self {
+    pub(crate) fn with_bare(mut self, bare: Tracing) -> Self {
         let inner = Arc::get_mut(&mut self.inner).expect("a fresh BuiltAgent is not shared");
-        inner.trace.bare = bare;
+        let traced = inner.trace.traced.take();
+        inner.trace = Tracing { traced, ..bare };
         self
     }
 

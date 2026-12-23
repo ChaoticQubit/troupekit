@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use troupekit::prelude::{LogLevel, Trace};
-use troupekit::{Agent, Graph, KitError, Storage, TeamMode, Tool, ToolContext, tool};
+use troupekit::{Agent, BuiltAgent, Graph, KitError, Storage, TeamMode, Tool, ToolContext, tool};
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_graph::testing::{FnModel, text_reply};
@@ -397,6 +397,7 @@ async fn run_case(case: &str) {
         "enter" => Box::pin(enter(ops)).await,
         "quiet-inside" => quiet_inside().await,
         "batch-scope" => batch_scope().await,
+        "told" => Box::pin(told(ops)).await,
         other => panic!("unknown case {other}"),
     }
 }
@@ -932,4 +933,90 @@ fn a_batch_inside_a_traced_scope_records_in_it() {
     assert!(ran.log().contains("from the batch"), "not in the log");
     let file = ran.file("trace.jsonl");
     assert!(file.contains("from the batch"), "not in the trace file");
+}
+
+fn in_turn(turns: Vec<(&'static str, Value)>) -> Arc<dyn Model> {
+    Arc::new(FnModel::new("fake/m", move |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .filter(|p| matches!(p, ContentPart::ToolResult { .. }))
+            .count();
+        let Some((name, arguments)) = turns.get(answered) else {
+            return text_reply("done", 10);
+        };
+        let call = ContentPart::ToolCall {
+            id: format!("c{answered}"),
+            name: (*name).into(),
+            arguments: arguments.clone(),
+        };
+        Ok(CompletionResponse {
+            message: Message::new(Role::Assistant, vec![call]).unwrap(),
+            usage: Default::default(),
+            stop: StopReason::ToolUse,
+        })
+    }))
+}
+
+fn asking(built: BuiltAgent, batched: bool) -> impl Tool + 'static {
+    tool("ask", "Asks the finished agent", move |args: InnerArgs| {
+        let built = built.clone();
+        async move {
+            if !batched {
+                return built.run(args.input).await.unwrap();
+            }
+            let runs = built.batch([args.input], 1).await.unwrap();
+            format!("{} runs", runs.len())
+        }
+    })
+}
+
+async fn finished_agent(traced: bool) -> BuiltAgent {
+    let mut finished = keyed("finished", 0).agent_tool(keyed("finished", 1));
+    if traced {
+        finished = finished.tracing(true).trace_file("member.jsonl");
+    }
+    Box::pin(finished.build()).await.unwrap()
+}
+
+fn leader_of(how: &str, built: BuiltAgent) -> Agent {
+    let keys = [planted_key("finished", 0), planted_key("finished", 1)].join(" ");
+    let first = match how {
+        "tool" | "traced-tool" => ("m0", json!({"task": "go"})),
+        _ => ("ask", json!({"input": "go"})),
+    };
+    let turns = vec![first, ("add", json!({"a": 1, "b": 2}))];
+    let lead = echo("lead").model_client(in_turn(turns)).tool(leak(keys));
+    let lead = match how {
+        "tool" | "traced-tool" => lead.tool(built),
+        _ => lead.tool(asking(built, how == "batch")),
+    };
+    watched(lead)
+}
+
+async fn told(how: &str) {
+    let built = Box::pin(finished_agent(how == "traced-tool")).await;
+    Box::pin(leader_of(how, built).run("hi")).await.unwrap();
+}
+
+#[test]
+fn a_finished_agent_tells_the_scope_around_it_its_keys() {
+    let mut leaks = Vec::new();
+    for how in ["tool", "traced-tool", "closure", "batch"] {
+        let ran = child_log(&format!("told:{how}"), None);
+        let outputs = [("log", ran.log()), ("trace file", ran.file("trace.jsonl"))];
+        for (output, text) in outputs {
+            assert!(
+                text.contains("\"probe\""),
+                "{how}: no probe in the {output}"
+            );
+            for n in 0..2 {
+                if text.contains(&planted_key("finished", n)) {
+                    leaks.push(format!("{how}: key {n} in the {output}"));
+                }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
 }

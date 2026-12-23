@@ -538,7 +538,7 @@ impl Agent {
         floor.map_err(|m| KitError::config(&self.name, m))?;
         let keys = crate::trace::model_keys(crate::trace::Brought::Agent(&self));
         let traced = self.trace.open(&self.name, &self.name, &keys)?;
-        let bare = self.trace.bare(&self.name)?;
+        let bare = self.trace.bare(&self.name, &keys)?;
         let built = match traced {
             Some(t) => {
                 let tracer = t.tracer.clone();

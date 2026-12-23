@@ -231,7 +231,7 @@ impl Graph {
         check_lease_ms(self.lease_ms).map_err(|m| KitError::config(&owner, m))?;
         let keys = crate::trace::model_keys(crate::trace::Brought::Graph(&self));
         let traced = self.trace.open(&owner, &self.name, &keys)?;
-        let bare = self.trace.bare(&owner)?;
+        let bare = self.trace.bare(&owner, &[])?;
         let built = match traced {
             Some(t) => {
                 let tracer = t.tracer.clone();
@@ -361,7 +361,10 @@ impl Graph {
                 lasts,
                 laws,
                 tasks: pattern.is_some_and(|p| p.tasks),
-                trace: crate::trace::Tracing { traced, bare: None },
+                trace: crate::trace::Tracing {
+                    traced,
+                    ..Default::default()
+                },
                 busy: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 queue,
                 lease_ms: self.lease_ms,
@@ -1080,9 +1083,10 @@ impl BuiltGraph {
         crate::trace::path_of(&self.inner.trace.traced)
     }
 
-    fn with_bare(mut self, bare: Option<troupekit_trace::Tracer>) -> Self {
+    fn with_bare(mut self, bare: crate::trace::Tracing) -> Self {
         let inner = Arc::get_mut(&mut self.inner).expect("a fresh BuiltGraph is not shared");
-        inner.trace.bare = bare;
+        let traced = inner.trace.traced.take();
+        inner.trace = crate::trace::Tracing { traced, ..bare };
         self
     }
 

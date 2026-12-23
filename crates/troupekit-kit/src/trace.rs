@@ -9,7 +9,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::secret::Secret;
 use troupekit_trace::{
     JsonlSink, Level, LogLevel, Span, Trace, TraceError, TraceSet, TraceSink, Tracer,
-    default_trace_path, trace, trace_span,
+    TracerBuilder, default_trace_path, trace, trace_span,
 };
 
 const DEFAULT_LOG_LEVEL: LogLevel = LogLevel::Off;
@@ -33,6 +33,7 @@ pub(crate) struct Traced {
 pub(crate) struct Tracing {
     pub traced: Option<Traced>,
     pub bare: Option<Tracer>,
+    pub quiet: bool,
 }
 
 impl Tracing {
@@ -44,8 +45,8 @@ impl Tracing {
     }
 
     pub(crate) fn bare_scope(&self) -> Option<Tracer> {
-        let outermost = troupekit_trace::current().is_none();
-        self.bare.clone().filter(|_| outermost)
+        let wanted = self.quiet || troupekit_trace::current().is_some();
+        self.bare.clone().filter(|_| wanted)
     }
 }
 
@@ -104,14 +105,20 @@ impl TraceConfig {
         }
     }
 
-    pub(crate) fn bare(&self, owner: &str) -> Result<Option<Tracer>, KitError> {
-        if self.log != Some(LogLevel::Off) {
-            return Ok(None);
+    pub(crate) fn bare(&self, owner: &str, keys: &[Secret]) -> Result<Tracing, KitError> {
+        let quiet = self.log == Some(LogLevel::Off);
+        if !quiet && keys.is_empty() {
+            return Ok(Tracing::default());
         }
-        let tracer = Tracer::builder().name(owner).log(LogLevel::Off).build();
-        tracer
-            .map(Some)
-            .map_err(|e| KitError::config(owner, format!("tracer: {e}")))
+        let tracer = scrubbing(owner, keys)
+            .log(LogLevel::Off)
+            .build()
+            .map_err(|e| KitError::config(owner, format!("tracer: {e}")))?;
+        Ok(Tracing {
+            traced: None,
+            bare: Some(tracer),
+            quiet,
+        })
     }
 
     pub(crate) fn open(
@@ -126,11 +133,7 @@ impl TraceConfig {
         if categories.is_none() && log.is_none() {
             return Ok(None);
         }
-        let mut builder = Tracer::builder().name(name);
-        let distinct: BTreeSet<&str> = secrets.iter().map(Secret::expose).collect();
-        for secret in distinct {
-            builder = builder.scrub(secret);
-        }
+        let mut builder = scrubbing(name, secrets);
         if let Some(level) = log {
             builder = builder.log(level);
         }
@@ -163,6 +166,15 @@ impl TraceConfig {
         );
         Ok(Some(Traced { tracer, path }))
     }
+}
+
+fn scrubbing(name: &str, secrets: &[Secret]) -> TracerBuilder {
+    let mut builder = Tracer::builder().name(name);
+    let distinct: BTreeSet<&str> = secrets.iter().map(Secret::expose).collect();
+    for secret in distinct {
+        builder = builder.scrub(secret);
+    }
+    builder
 }
 
 fn warn_log_unavailable(error: &TraceError) {
@@ -356,9 +368,14 @@ impl Agent {
     ///
     /// Either way, and in the log too, the model API keys are scrubbed: the
     /// agent's own and those of every member and of every member's members.
-    /// The key of a finished [`BuiltAgent`](crate::BuiltAgent) passed as a
-    /// tool is not removed. A key held inside a tool closure, an embedder, a
-    /// store or a model client is not known here.
+    ///
+    /// A finished [`BuiltAgent`](crate::BuiltAgent) that runs inside another
+    /// trace, as a tool, in a tool closure or in a host, first tells that
+    /// trace its keys and those of its members. They are removed from what
+    /// that trace writes from then on, not from earlier records. The trace
+    /// keeps no key under 8 bytes, and keys for at most 64 such groups; past
+    /// that it warns once. A key that a tool closure, an embedder, a store or
+    /// a model client holds itself is not known here.
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self
@@ -468,10 +485,15 @@ impl Graph {
     /// spans. Default off: spans then hold only byte counts.
     ///
     /// Either way, and in the log too, the model API keys are scrubbed: those
-    /// of every agent node, in subgraphs too. The key of a finished
-    /// [`BuiltAgent`](crate::BuiltAgent) passed as a tool is not removed. A
-    /// key held inside a tool closure, an embedder, a store or a model client
-    /// is not known here.
+    /// of every agent node, in subgraphs too.
+    ///
+    /// A finished [`BuiltAgent`](crate::BuiltAgent) that a tool or a step
+    /// runs first tells the graph's trace its keys and those of its members.
+    /// They are removed from what the trace writes from then on, not from
+    /// earlier records; the limits of
+    /// [`Agent::trace_content`](crate::Agent::trace_content) apply. A key
+    /// that a tool closure, an embedder, a store or a model client holds
+    /// itself is not known here.
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self
