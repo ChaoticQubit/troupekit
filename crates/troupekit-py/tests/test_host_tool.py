@@ -586,7 +586,6 @@ def test_set_log_dir_names_the_folder_of_the_log(tmp_path, named_as):
 
 
 LOG_DIR_REFUSALS = """
-import os
 import pathlib
 import sys
 
@@ -612,7 +611,7 @@ elif case == "second":
     troupekit.set_log_dir(pathlib.Path(first))
     refused(first + "-other")
 elif case == "not-utf8":
-    assert "UTF-8" in refused(os.fsdecode(os.fsencode(first) + bytes([255])))
+    assert "UTF-8" in refused(first + "\\udcff")
 else:
     raise AssertionError(case)
 print("ran")
