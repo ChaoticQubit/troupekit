@@ -1,4 +1,5 @@
 mod stderr;
+mod waits;
 
 use crate::error::TraceError;
 use crate::level::Level;
