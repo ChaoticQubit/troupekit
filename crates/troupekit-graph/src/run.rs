@@ -196,6 +196,10 @@ enum At {
         run_cap: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         share: Option<u64>,
+        /// The key the agent run id was derived with. A branch without one
+        /// comes from a checkpoint written before 0.5 when its run id is random.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
     Human {
         data: Map<String, Value>,
@@ -339,7 +343,31 @@ struct MadeChild {
 /// Returns the run id of the child that run `parent` makes at subflow
 /// node `node` with child count `nth`.
 fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
-    RunId::derived(parent, &format!("{node}:child:{nth}"))
+    RunId::derived(parent, &child_key(node, nth))
+}
+
+/// Returns the key `child`, a flow child of a run, was derived with: the
+/// key it kept. A child made or forked here has one; a checkpoint a store
+/// returns may not.
+///
+/// # Errors
+///
+/// Returns `GraphError::Checkpoint` naming the child run when it has none.
+fn child_key_of(child: &GraphRun) -> Result<&str, GraphError> {
+    child.key.as_deref().ok_or_else(|| {
+        GraphError::Checkpoint(format!("child run {} has no derivation key", child.run_id))
+    })
+}
+
+/// Returns whether `id` is a version 8 id, the shape `RunId::derived` makes
+/// and `RunId::new` (version 7) never does.
+fn is_derived(id: RunId) -> bool {
+    id.to_bytes()[6] >> 4 == 8
+}
+
+/// Returns the key `child_id` derives the child id with.
+fn child_key(node: &str, nth: u64) -> String {
+    format!("{node}:child:{nth}")
 }
 
 /// Returns the run id of the agent run that run `parent` makes at agent
@@ -349,7 +377,12 @@ fn child_id(parent: RunId, node: &str, nth: u64) -> RunId {
 /// matches it; `restore_dropping_kept` skips the count ahead, so the re-run
 /// makes a new one.
 fn agent_id(parent: RunId, node: &str, nth: u64) -> RunId {
-    RunId::derived(parent, &format!("{node}:agent:{nth}"))
+    RunId::derived(parent, &agent_key(node, nth))
+}
+
+/// Returns the key `agent_id` derives the agent run id with.
+fn agent_key(node: &str, nth: u64) -> String {
+    format!("{node}:agent:{nth}")
 }
 const SEQ_STRIDE: u64 = 1 << 32;
 const MAX_SEQ_RANGES: usize = 1 << 16;
@@ -581,6 +614,8 @@ pub struct GraphRun {
     children: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     agents: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    key: Option<String>,
     #[serde(skip)]
     marks: Option<Marks>,
     #[serde(skip)]
@@ -860,6 +895,7 @@ impl GraphRun {
             recovered: Vec::new(),
             children: 0,
             agents: 0,
+            key: None,
         })
     }
 
@@ -1346,6 +1382,7 @@ impl GraphRun {
 
     fn rekey(&mut self, run_id: RunId) -> Result<(), GraphError> {
         self.run_id = run_id;
+        self.key = None;
         self.steps = 0;
         self.seq = 0;
         self.parent = None;
@@ -1363,8 +1400,18 @@ impl GraphRun {
         for (i, b) in self.branches.iter_mut().enumerate() {
             b.call = None;
             match &mut b.at {
-                At::Agent { run, .. } => **run = run.fork(),
-                At::Flow { run } => run.rekey(RunId::derived(run_id, &format!("fork:{i}")))?,
+                At::Agent { run, key, .. } => {
+                    let id = agent_id(run_id, &b.node, self.agents);
+                    *key = Some(agent_key(&b.node, self.agents));
+                    self.agents = self.agents.checked_add(1).ok_or_else(|| {
+                        GraphError::Checkpoint(format!("run {run_id} made too many agent runs"))
+                    })?;
+                    **run = run.fork().with_run_id(id);
+                }
+                At::Flow { run } => {
+                    run.rekey(RunId::derived(run_id, &format!("fork:{i}")))?;
+                    run.key = Some(format!("fork:{i}"));
+                }
                 _ => {}
             }
         }
@@ -2017,6 +2064,7 @@ impl GraphRun {
                 call_cap,
                 run_cap,
                 share,
+                ..
             } = &mut self.branches[i].at
             else {
                 unreachable!("budget pauses happen in agent and subflow branches");
@@ -2041,6 +2089,9 @@ impl GraphRun {
     /// resolved before and after. Waiting and final runs change nothing.
     /// With a trace spec the step nests in the active scope, keeping content
     /// only when both the scope and the spec keep it, or writes its file.
+    /// Without a store of its own, the step binds agent and flow runs to
+    /// their parent through the store `io.checkpoints()` returns, and a
+    /// refusal there ends the step as `GraphOutcome::Failed`.
     pub async fn step(&mut self, io: &dyn GraphIo) -> GraphOutcome {
         self.marks = None;
         self.step_with(io, None)
@@ -2164,6 +2215,60 @@ impl GraphRun {
         Ok(run)
     }
 
+    /// Binds each child run and agent run this run holds, and the same of
+    /// their children, to the owner of its parent in `store` before its
+    /// first read or write, so a derived id never lands on a shard its
+    /// parent does not live on. Each is bound from the key its branch kept.
+    /// An agent branch without a key comes from a checkpoint written before
+    /// 0.5; the store binds its run id with no key, since the id's bytes are
+    /// the tenant's data and only the store knows who owns a run. Returns
+    /// the store error, or `GraphError::Checkpoint` for a flow child that
+    /// kept no key and for an agent run with a derived id that kept none.
+    fn adopt_children<'a>(
+        &'a self,
+        store: &'a dyn CheckpointStore,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GraphError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            for b in &self.branches {
+                match &b.at {
+                    At::Flow { run: child } => {
+                        store
+                            .adopt_child(self.run_id, Some(child_key_of(child)?), child.run_id)
+                            .await
+                            .map_err(GraphError::Store)?;
+                        child.adopt_children(store).await?;
+                    }
+                    At::Agent {
+                        run,
+                        key: Some(key),
+                        ..
+                    } => {
+                        store
+                            .adopt_child(self.run_id, Some(key), run.run_id())
+                            .await
+                            .map_err(GraphError::Store)?;
+                    }
+                    At::Agent { run, key: None, .. } if is_derived(run.run_id()) => {
+                        return Err(GraphError::Checkpoint(format!(
+                            "agent run {} of run {} is derived but has no derivation key",
+                            run.run_id(),
+                            self.run_id
+                        )));
+                    }
+                    At::Agent { run, key: None, .. } => {
+                        store
+                            .adopt_child(self.run_id, None, run.run_id())
+                            .await
+                            .map_err(GraphError::Store)?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(())
+        })
+    }
+
     /// Loads the kept branch writes of each child run this run holds, for
     /// the child step it runs next, and the same for their children, so a
     /// crash inside a durable child step never runs that child's finished
@@ -2178,6 +2283,10 @@ impl GraphRun {
                 let At::Flow { run: child } = &mut b.at else {
                     continue;
                 };
+                store
+                    .adopt_child(self.run_id, Some(child_key_of(child)?), child.run_id)
+                    .await
+                    .map_err(GraphError::Store)?;
                 mark_child(child, &b.node, store, false).await?;
                 child.mark_children(store).await?;
             }
@@ -2280,12 +2389,13 @@ impl GraphRun {
                             .extend(kept.owed_entries().into_iter().map(Owed::from));
                     }
                     match i.map(|i| &mut self.branches[i].at) {
-                        Some(At::Agent { run: current, .. })
-                            if kept.run_id() == current.run_id() =>
-                        {
+                        Some(At::Agent {
+                            run: current, key, ..
+                        }) if kept.run_id() == current.run_id() => {
                             let _settled = current.take_owed();
                             let past = usage_past(kept.usage(), current.usage());
                             let id = agent_id(run_id, &slot.node, agents);
+                            *key = Some(agent_key(&slot.node, agents));
                             agents = agents.checked_add(1).ok_or_else(|| {
                                 GraphError::Checkpoint(format!(
                                     "run {run_id} made too many agent runs"
@@ -2498,6 +2608,9 @@ impl GraphRun {
         let mut outcome = self
             .work(io, &em, store, marks, &mut seen, &mut carried)
             .await?;
+        if let Some(store) = store {
+            self.adopt_children(store).await?;
+        }
         if carried {
             assert!(
                 self.marks
@@ -2776,8 +2889,14 @@ impl GraphRun {
         let base = self.children;
         let settled = self.settle(io).await;
         self.child_ids(true, seen);
+        if let (Ok(false), None, Some(shared)) = (&settled, store, io.checkpoints())
+            && let Err(e) = self.adopt_children(shared.as_ref()).await
+        {
+            return Ok(GraphOutcome::Failed(e.to_string()));
+        }
         if let (Ok(false), Some(store)) = (&settled, store) {
             let (run_id, step, made) = (self.run_id, self.steps, base..self.children);
+            self.adopt_children(store).await?;
             for b in &mut self.branches {
                 if let At::Flow { run: child } = &mut b.at {
                     if had.contains(&child.run_id) {
@@ -2920,6 +3039,8 @@ impl GraphRun {
                     );
                 }
                 (Finished::Flow { run: kept, .. }, At::Flow { run: current }) => {
+                    child_key_of(kept).map_err(|e| bad(e.to_string()))?;
+                    loaded_shape(kept, 0).map_err(bad)?;
                     if kept.run_id == current.run_id
                         && (kept.workflow != current.workflow || kept.flow != current.flow)
                     {
@@ -4091,6 +4212,7 @@ impl GraphRun {
                         .await
                         .map_err(|e| fail(e.to_string()))?;
                     child.run_id = child_id(self.run_id, &node.id, self.children);
+                    child.key = Some(child_key(&node.id, self.children));
                     self.children = self
                         .children
                         .checked_add(1)
@@ -4188,6 +4310,7 @@ impl GraphRun {
                             &node.id,
                             self.agents,
                         ));
+                        let key = agent_key(&node.id, self.agents);
                         self.agents = self
                             .agents
                             .checked_add(1)
@@ -4200,6 +4323,7 @@ impl GraphRun {
                             call_cap,
                             run_cap,
                             share,
+                            key: Some(key),
                         };
                     }
                 }
@@ -4607,7 +4731,33 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
                 b.node
             ));
         }
+        if let At::Agent {
+            run: agent,
+            key: Some(key),
+            ..
+        } = &b.at
+            && RunId::derived(run.run_id, key) != agent.run_id()
+        {
+            return Err(format!(
+                "node `{}`: key `{key}` does not derive agent run {} of run {}",
+                b.node,
+                agent.run_id(),
+                run.run_id
+            ));
+        }
         if let At::Flow { run: child } = &b.at {
+            let Some(key) = child.key.as_deref() else {
+                return Err(format!(
+                    "node `{}`: child run {} of run {} has no derivation key",
+                    b.node, child.run_id, run.run_id
+                ));
+            };
+            if RunId::derived(run.run_id, key) != child.run_id {
+                return Err(format!(
+                    "node `{}`: key `{key}` does not derive child run {} of run {}",
+                    b.node, child.run_id, run.run_id
+                ));
+            }
             loaded_shape(child, depth + 1).map_err(|m| format!("node `{}`: {m}", b.node))?;
         }
     }
@@ -5338,6 +5488,7 @@ mod tests {
                     call_cap: None,
                     run_cap: None,
                     share: None,
+                    key: Some("a:agent:0".into()),
                 },
                 None,
             )
