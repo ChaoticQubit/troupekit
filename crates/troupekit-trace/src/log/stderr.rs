@@ -25,6 +25,8 @@ const SECOND: Duration = Duration::from_secs(1);
 const SLOT: Duration = Duration::from_millis(100);
 /// The most lines that wait for the writer. One more is dropped and counted.
 const QUEUED_MAX: usize = 256;
+/// The queue's limit for a notice said once, which it therefore never drops.
+const UNBOUNDED: usize = usize::MAX;
 /// The most bytes of a record's line with its newline. A pipe takes that many
 /// in one piece on every Unix.
 const LINE_BYTES_MAX: usize = 512;
@@ -46,19 +48,28 @@ struct Writer {
 
 #[derive(Default)]
 struct State {
-    lines: VecDeque<String>,
+    lines: VecDeque<Line>,
+    /// Lines ever handed over, dropped ones included.
+    arrived: u64,
     /// Lines ever queued, which numbers each one.
     taken: u64,
     /// Queued lines the writer is done with.
     done: u64,
     /// Lines left out of stderr that no notice has counted yet.
     dropped: u64,
-    /// `out` refused the notice of dropped lines, which then waits for the
-    /// next line.
-    held: bool,
+    /// `out` refused a notice when [`Self::arrived`] was this, so it waits for
+    /// the next line.
+    held_at: Option<u64>,
     /// Whether the thread was started.
     running: bool,
     waits: Waits,
+}
+
+/// A queued line.
+struct Line {
+    text: String,
+    /// A notice said once, which stays first in line until `out` takes it.
+    once: bool,
 }
 
 /// What callers have waited lately.
@@ -119,11 +130,12 @@ fn cut(line: &str) -> Cow<'_, str> {
 }
 
 /// Like [`say`], for a notice that stands in no file: it is not cut, and the
-/// queue's limit does not drop it. The caller says each such notice once in a process, or once
-/// for each process's log, which bounds how many can wait.
+/// queue's limit does not drop it, and a stderr that refuses it gets it again
+/// with the next line. The caller says each such notice once in a process, or
+/// once for each process's log, which bounds how many can wait.
 pub(super) fn say_once(line: &str) {
     assert!(!line.contains('\n'), "a line stays one line");
-    writer(&FIRST, process_id()).hand_over(line, usize::MAX);
+    writer(&FIRST, process_id()).hand_over(line, UNBOUNDED);
 }
 
 /// The writer of `process`, which is the last of the chain or a new one. It is
@@ -159,11 +171,16 @@ impl Writer {
             let thread = thread::Builder::new().name("troupekit-stderr".to_owned());
             state.running = thread.spawn(move || self.run(Stderr)).is_ok();
         }
+        state.arrived += 1;
         if !state.running || state.lines.len() >= queued_max {
             state.dropped += 1;
+            self.queued.notify_one();
             return;
         }
-        state.lines.push_back(line.to_owned());
+        state.lines.push_back(Line {
+            text: line.to_owned(),
+            once: queued_max == UNBOUNDED,
+        });
         state.taken += 1;
         let number = state.taken;
         self.queued.notify_one();
@@ -179,14 +196,16 @@ impl Writer {
     }
 
     /// Writes each queued line to `out`. Once none waits, it says how many
-    /// were left out.
+    /// were left out. A refused notice is tried again once another line was
+    /// handed over.
     fn run(&self, mut out: impl Write) {
         let mut torn = false;
         loop {
             let mut state = self
                 .queued
                 .wait_while(locked(&self.state), |state| {
-                    state.lines.is_empty() && (state.dropped == 0 || state.held)
+                    state.held_at == Some(state.arrived)
+                        || (state.lines.is_empty() && state.dropped == 0)
                 })
                 .unwrap_or_else(PoisonError::into_inner);
             let next = state.lines.pop_front();
@@ -194,16 +213,28 @@ impl Writer {
                 Some(_) => 0,
                 None => std::mem::take(&mut state.dropped),
             };
+            let arrived = state.arrived;
             drop(state);
-            let queued = next.is_some();
-            let line =
-                next.unwrap_or_else(|| format!("troupekit: lines left out of stderr: {counted}"));
-            let written = put(&mut out, &mut torn, &line);
+            let count;
+            let text = match &next {
+                Some(line) => line.text.as_str(),
+                None => {
+                    count = format!("troupekit: lines left out of stderr: {counted}");
+                    count.as_str()
+                }
+            };
+            let written = put(&mut out, &mut torn, text);
+            let notice = next.as_ref().is_none_or(|line| line.once);
             let mut state = locked(&self.state);
-            state.done += u64::from(queued);
-            state.held = !queued && !written;
-            if !written {
-                state.dropped += if queued { 1 } else { counted };
+            state.held_at = (notice && !written).then_some(arrived);
+            match next {
+                Some(line) if line.once && !written => state.lines.push_front(line),
+                Some(_) => {
+                    state.done += 1;
+                    state.dropped += u64::from(!written);
+                }
+                None if !written => state.dropped += counted,
+                None => {}
             }
             assert!(state.done <= state.taken, "only queued lines are done");
             self.written.notify_all();
@@ -340,7 +371,7 @@ mod tests {
     /// before it tries its notice again.
     fn holds_after(own: &Writer, lines: u64) -> bool {
         let state = locked(&own.state);
-        state.done == lines && state.held
+        state.done == lines && state.held_at.is_some()
     }
 
     fn kept(out: &Scripted) -> String {
@@ -374,6 +405,48 @@ mod tests {
         own.hand_over("two", QUEUED_MAX);
         let all = "two\ntroupekit: lines left out of stderr: 1\n";
         wait_until(|| kept(&out) == all);
+    }
+
+    #[test]
+    fn a_refused_notice_comes_out_before_the_next_line() {
+        let out = Scripted::default();
+        locked(&out.script).push_back(None);
+        let own = writing_to(out.clone());
+        own.hand_over("notice", usize::MAX);
+        wait_until(|| out.writes.load(Ordering::SeqCst) == 1);
+        own.hand_over("two", QUEUED_MAX);
+        wait_until(|| kept(&out) == "notice\ntwo\n");
+    }
+
+    #[test]
+    fn a_refused_notice_is_tried_again_when_the_queue_drops_a_line() {
+        let out = Scripted::default();
+        locked(&out.script).push_back(None);
+        let own = writing_to(out.clone());
+        own.hand_over("notice", usize::MAX);
+        wait_until(|| out.writes.load(Ordering::SeqCst) == 1);
+        own.hand_over("left out", 0);
+        let all = "notice\ntroupekit: lines left out of stderr: 1\n";
+        wait_until(|| kept(&out) == all);
+    }
+
+    #[test]
+    fn a_refused_notice_is_tried_once_for_each_later_line() {
+        let out = Scripted {
+            refuses: true,
+            ..Scripted::default()
+        };
+        let own = writing_to(out.clone());
+        own.hand_over("notice", usize::MAX);
+        wait_until(|| out.writes.load(Ordering::SeqCst) == 1);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(out.writes.load(Ordering::SeqCst), 1);
+        own.hand_over("two", QUEUED_MAX);
+        wait_until(|| out.writes.load(Ordering::SeqCst) == 2);
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(out.writes.load(Ordering::SeqCst), 2);
+        let state = locked(&own.state);
+        assert_eq!((state.lines.len(), state.done, state.dropped), (2, 0, 0));
     }
 
     #[test]
