@@ -276,7 +276,7 @@ impl LogFiles {
     fn open_next(&mut self) -> io::Result<(File, u64)> {
         make_dir(&self.dir)?;
         let mut tries = 0;
-        let (path, mut file) = loop {
+        let (path, file) = loop {
             let name = file_name(SystemTime::now(), std::process::id(), self.part);
             self.part = self.part.wrapping_add(1);
             tries += 1;
@@ -286,19 +286,15 @@ impl LogFiles {
                 result => break (path, result?),
             }
         };
-        match self.start(&mut file) {
-            Ok(written) => Ok((file, written)),
-            Err(error) => {
-                drop(file);
-                let _ = std::fs::remove_file(path);
-                Err(error)
-            }
-        }
+        self.start(file).inspect_err(|_| {
+            let _ = std::fs::remove_file(path);
+        })
     }
 
     /// Checks the folder, prunes it and heads `file`, whose owner is taken as
-    /// this process's user. Returns the header's size.
-    fn start(&self, file: &mut File) -> io::Result<u64> {
+    /// this process's user. Returns it with the header's size, and closes it
+    /// on failure.
+    fn start(&self, mut file: File) -> io::Result<(File, u64)> {
         let owner = owner(&file.metadata()?);
         #[cfg(unix)]
         if let (true, Some(user)) = (self.default_dir, owner) {
@@ -317,7 +313,7 @@ impl LogFiles {
             env!("CARGO_PKG_VERSION")
         );
         file.write_all(header.as_bytes())?;
-        Ok(header.len() as u64)
+        Ok((file, header.len() as u64))
     }
 }
 
