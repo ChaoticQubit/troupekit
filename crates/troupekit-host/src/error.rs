@@ -30,4 +30,17 @@ impl HostError {
             HostError::Busy(_) => "busy",
         }
     }
+
+    /// Returns a fixed name for the variant, never the message.
+    ///
+    /// Safe to record in a trace whose content is off.
+    #[must_use]
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Graph(_) => "graph",
+            Self::Store(_) => "store",
+            Self::NoCheckpoint(_) => "no_checkpoint",
+            Self::Busy(_) => "busy",
+        }
+    }
 }

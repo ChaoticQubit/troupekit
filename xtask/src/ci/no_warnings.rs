@@ -194,6 +194,27 @@ mod tests {
     }
 
     #[test]
+    fn the_test_and_full_jobs_run_the_dependency_budget() {
+        let text = ci_yml();
+        let test = text
+            .split("\n  test:\n")
+            .nth(1)
+            .and_then(|r| r.split("\n  ci-ok:").next())
+            .expect("test job");
+        let full = text
+            .split("\n  full:\n")
+            .nth(1)
+            .and_then(|r| r.split("\n  publish-dry-run:").next())
+            .expect("full job");
+        for (name, job) in [("test", test), ("full", full)] {
+            assert!(
+                job.contains("run: cargo xtask dep-budget"),
+                "the {name} job does not run the dependency budget"
+            );
+        }
+    }
+
+    #[test]
     fn the_test_job_runs_the_ledger_feature_xtask_tests() {
         let text = ci_yml();
         let job = text

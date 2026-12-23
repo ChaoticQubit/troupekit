@@ -609,7 +609,10 @@ impl Runner {
             Ok(Processed::Stepped(_)) => span.record("outcome", "stepped"),
             Ok(Processed::Unchanged(_)) => span.record("outcome", "unchanged"),
             Ok(Processed::Lost) => span.record("outcome", "lost"),
-            Err(e) => span.record("error", troupekit_trace::content(e.to_string())),
+            Err(e) => {
+                span.record("error_kind", e.kind());
+                span.record("error", troupekit_trace::content(e.to_string()));
+            }
         }
         if let Some(reason) = why.or_else(|| result.as_ref().err().map(HostError::code)) {
             span.fail("job failed");
