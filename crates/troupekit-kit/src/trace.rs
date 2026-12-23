@@ -33,7 +33,13 @@ pub(crate) struct Traced {
 pub(crate) struct Tracing {
     pub traced: Option<Traced>,
     pub bare: Option<Tracer>,
-    pub quiet: bool,
+    pub quiet: Option<Arc<Quiet>>,
+}
+
+/// What a quiet tracer is built from, so each run can have its own.
+pub(crate) struct Quiet {
+    owner: String,
+    keys: Vec<Secret>,
 }
 
 impl Tracing {
@@ -44,9 +50,17 @@ impl Tracing {
         }
     }
 
+    /// Returns the scope of a run without a trace of its own. Inside a scope
+    /// it is the stored tracer. Without one, only a quiet run has a scope: a
+    /// new tracer, so that the keys it learns end with the run. If that
+    /// tracer cannot be built, the stored one still keeps the log off.
     pub(crate) fn bare_scope(&self) -> Option<Tracer> {
-        let wanted = self.quiet || troupekit_trace::current().is_some();
-        self.bare.clone().filter(|_| wanted)
+        if troupekit_trace::current().is_some() {
+            return self.bare.clone();
+        }
+        let quiet = self.quiet.as_deref()?;
+        let fresh = silent(&quiet.owner, &quiet.keys).inspect_err(warn_log_unavailable);
+        fresh.ok().or_else(|| self.bare.clone())
     }
 }
 
@@ -110,10 +124,14 @@ impl TraceConfig {
         if !quiet && keys.is_empty() {
             return Ok(Tracing::default());
         }
-        let tracer = scrubbing(owner, keys)
-            .log(LogLevel::Off)
-            .build()
-            .map_err(|e| KitError::config(owner, format!("tracer: {e}")))?;
+        let tracer =
+            silent(owner, keys).map_err(|e| KitError::config(owner, format!("tracer: {e}")))?;
+        let quiet = quiet.then(|| {
+            Arc::new(Quiet {
+                owner: owner.to_owned(),
+                keys: keys.to_vec(),
+            })
+        });
         Ok(Tracing {
             traced: None,
             bare: Some(tracer),
@@ -175,6 +193,10 @@ fn scrubbing(name: &str, secrets: &[Secret]) -> TracerBuilder {
         builder = builder.scrub(secret);
     }
     builder
+}
+
+fn silent(name: &str, keys: &[Secret]) -> Result<Tracer, TraceError> {
+    scrubbing(name, keys).log(LogLevel::Off).build()
 }
 
 fn warn_log_unavailable(error: &TraceError) {

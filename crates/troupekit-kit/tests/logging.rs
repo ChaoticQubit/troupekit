@@ -1,9 +1,11 @@
 use crate::common::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::BTreeSet;
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use troupekit::prelude::{LogLevel, Trace};
 use troupekit::{
@@ -289,6 +291,56 @@ async fn crowd(keys: &str) {
     graph.build().await.unwrap();
 }
 
+const TENANTS: usize = 70;
+
+fn tenant_key(n: usize) -> String {
+    format!("sk-planted-tenant-{n:03}-end")
+}
+
+async fn serve_tenant(n: usize) -> String {
+    let inner = echo("m0").api_key(secret(&tenant_key(n)));
+    let inner = inner.build().await.unwrap();
+    let turns = vec![
+        ("ask", json!({"input": "go"})),
+        ("add", json!({"a": 1, "b": 2})),
+    ];
+    let tenant = echo("tenant")
+        .model_client(in_turn(turns))
+        .tool(leak(tenant_key(n)))
+        .tool(asking(inner, false))
+        .trace([Trace::Agents, Trace::Models, Trace::Tools])
+        .trace_content(true)
+        .trace_file(format!("tenant-{n}.jsonl"));
+    Box::pin(tenant.run("hi")).await.unwrap().to_string()
+}
+
+async fn shared_quiet_agent() {
+    let served = Arc::new(AtomicUsize::new(0));
+    let serve = tool("serve", "Serves the next tenant", move |_: InnerArgs| {
+        let n = served.fetch_add(1, Ordering::SeqCst);
+        async move { Box::pin(serve_tenant(n)).await }
+    });
+    let shared = echo("shared")
+        .logging(false)
+        .model_client(in_turn(vec![("serve", json!({"input": "go"}))]))
+        .tool(serve);
+    let built = shared.build().await.unwrap();
+    for _ in 0..TENANTS {
+        built.run("hi").await.unwrap();
+    }
+}
+
+async fn shared_quiet_graph() {
+    let step = tool("serve", "Serves one tenant", |args: InnerArgs| async move {
+        Box::pin(serve_tenant(args.input.parse().unwrap())).await
+    });
+    let graph = Graph::new("shared").logging(false).step("serve", step);
+    let built = graph.build().await.unwrap();
+    for n in 0..TENANTS {
+        built.run(n.to_string()).await.unwrap();
+    }
+}
+
 async fn build_members(leader: &str, member: &str) {
     let helper = |name: &str| set_agent(echo(name), member).law("ok");
     set_agent(echo("lead"), leader)
@@ -377,6 +429,8 @@ async fn run_case(case: &str) {
         }
         "nested" => nested().await,
         "crowd" => crowd(ops).await,
+        "tenants" if ops == "agent" => Box::pin(shared_quiet_agent()).await,
+        "tenants" => Box::pin(shared_quiet_graph()).await,
         "members" => {
             let (leader, member) = ops.split_once('/').unwrap();
             build_members(leader, member).await;
@@ -1077,4 +1131,32 @@ fn a_finished_graph_tells_the_scope_around_it_its_keys() {
         }
     }
     assert!(leaks.is_empty(), "{leaks:#?}");
+}
+
+#[test]
+fn a_shared_quiet_agent_or_graph_keeps_no_key_of_one_run_for_the_next() {
+    for kind in ["agent", "graph"] {
+        let ran = child_log(&format!("tenants:{kind}"), Some("info"));
+        let log = ran.log();
+        let mut leaks = Vec::new();
+        for n in 0..TENANTS {
+            let key = tenant_key(n);
+            let file = ran.file(&format!("tenant-{n}.jsonl"));
+            assert!(file.contains("\"probe\""), "{kind}: no probe of {n}");
+            if file.contains(&key) {
+                leaks.push(format!("key {n} in its trace file"));
+            }
+            if log.contains(&key) {
+                leaks.push(format!("key {n} in the log"));
+            }
+        }
+        assert!(leaks.is_empty(), "{kind}: {leaks:#?}");
+        let traces: BTreeSet<String> = ran
+            .records()
+            .iter()
+            .filter(|record| record["name"] == "probe")
+            .map(|record| record["trace"].to_string())
+            .collect();
+        assert_eq!(traces.len(), TENANTS, "{kind}: one trace id per run");
+    }
 }
