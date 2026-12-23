@@ -1253,7 +1253,8 @@ impl GraphRun {
     ///
     /// Returns [`GraphError::Checkpoint`] when the state does not parse, has
     /// another [`GRAPH_FORMAT`], holds a trace or an agent run that does not
-    /// load, is `running`, or does not match the checkpoint header.
+    /// load, in the run or in a child run, is `running`, or does not match
+    /// the checkpoint header.
     pub fn from_checkpoint(cp: &Checkpoint) -> Result<GraphRun, GraphError> {
         let bad = |m: String| GraphError::Checkpoint(m);
         let mut run: GraphRun =
@@ -1274,15 +1275,6 @@ impl GraphRun {
         }
         if run.status == GraphStatus::Running {
             return Err(bad("a checkpoint never holds a running step".into()));
-        }
-        if let Some(saved) = &run.trace {
-            saved.check_loaded().map_err(bad)?;
-        }
-        for b in &run.branches {
-            if let At::Agent { run: agent, .. } = &b.at {
-                AgentRun::from_checkpoint(&agent.checkpoint())
-                    .map_err(|e| bad(format!("node `{}`: {e}", b.node)))?;
-            }
         }
         loaded_shape(&run, 0).map_err(bad)?;
         run.unread_kept = true;
@@ -3191,7 +3183,7 @@ impl GraphRun {
                 (Finished::Tool { .. }, At::Enter) => {}
                 (Finished::Agent { run: kept, .. }, At::Agent { run: current, .. }) => {
                     let (k, c) = (kept.checkpoint(), current.checkpoint());
-                    AgentRun::from_checkpoint(&k).map_err(|e| bad(e.to_string()))?;
+                    kept.check_loaded().map_err(|e| bad(e.to_string()))?;
                     let caps = |cp: &Checkpoint| {
                         serde_json::from_value::<Limits>(cp.state["limits"].clone()).ok()
                     };
@@ -4894,12 +4886,16 @@ async fn check_child(
 /// Checks the graph a loaded run walks, and every child run it holds:
 /// a stored flow passed its own check on load, so it must match the run's
 /// workflow and be one this engine runs; a 0.1 run's workflow gets the
-/// check `Flow::parse` gives it. `depth` counts subflow levels. Returns the
-/// first problem, so a malformed checkpoint fails to load instead of
-/// panicking a later step.
+/// check `Flow::parse` gives it. The run's trace settings and every agent
+/// run must load too. `depth` counts subflow levels. Returns the first
+/// problem, so a malformed checkpoint fails to load instead of panicking a
+/// later step.
 fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
     if depth > MAX_SUBFLOW_DEPTH {
         return Err(format!("subflows nest deeper than {MAX_SUBFLOW_DEPTH}"));
+    }
+    if let Some(saved) = &run.trace {
+        saved.check_loaded()?;
     }
     match &run.flow {
         Some(flow) => {
@@ -4926,18 +4922,22 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
             ));
         }
         if let At::Agent {
-            run: agent,
-            key: Some(key),
-            ..
+            run: agent, key, ..
         } = &b.at
-            && RunId::derived(run.run_id, key) != agent.run_id()
         {
-            return Err(format!(
-                "node `{}`: key `{key}` does not derive agent run {} of run {}",
-                b.node,
-                agent.run_id(),
-                run.run_id
-            ));
+            agent
+                .check_loaded()
+                .map_err(|e| format!("node `{}`: {e}", b.node))?;
+            if let Some(key) = key
+                && RunId::derived(run.run_id, key) != agent.run_id()
+            {
+                return Err(format!(
+                    "node `{}`: key `{key}` does not derive agent run {} of run {}",
+                    b.node,
+                    agent.run_id(),
+                    run.run_id
+                ));
+            }
         }
         if let At::Flow { run: child } = &b.at {
             let Some(key) = child.key.as_deref() else {

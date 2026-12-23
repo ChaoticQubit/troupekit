@@ -1,0 +1,294 @@
+use async_trait::async_trait;
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use std::time::Duration;
+use troupekit_agent::{
+    AgentError, AgentIo, Limits, MemorySource, Persona, PersonaLoader, SimpleIo,
+};
+use troupekit_core::error::ProviderError;
+use troupekit_core::message::{ContentPart, Message, Role};
+use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
+use troupekit_graph::testing::{FnModel, GatedTool, text_reply};
+use troupekit_graph::{
+    Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
+};
+use troupekit_providers::{CompletionRequest, CompletionResponse, Price, StopReason};
+use troupekit_tools::{ToolOutput, ToolRegistry};
+
+use crate::pending::Store;
+
+const PRICE: Price = Price {
+    input_usd_micros_per_mtok: 1_000_000,
+    output_usd_micros_per_mtok: 2_000_000,
+    verified: true,
+    long_context: None,
+    search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
+};
+
+/// An agent beside a subflow that runs one.
+const FAN: &str = "name = 'fan'\nstart = 's'\n[state]\nseed = 'string?'\nx = 'string?'\ny = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'flow'\nflow = 'kid'\nreturns = 'out'\nwrites = 'y'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+/// A subflow or an agent beside a tool that waits, so a crash keeps only the
+/// first branch's write.
+const KEPT: &str = "name = 'kept'\nstart = 's'\n[state]\nseed = 'string?'\nx = 'string?'\ny = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 's'\nwrites = 'seed'\n[[nodes]]\nid = 'a'\nAGENT\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'b'\nwrites = 'y'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'a'\n[[edges]]\nfrom = 's'\nto = 'b'\n[[edges]]\nfrom = 'a'\nto = 'j'\n[[edges]]\nfrom = 'b'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+
+const KID: &str = "name = 'kid'\nstart = 'k'\n[state]\nout = 'string?'\n[[nodes]]\nid = 'k'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'out'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k'\nto = 'e'\n";
+
+struct Io(SimpleGraphIo);
+
+#[async_trait]
+impl GraphIo for Io {
+    fn agent(&self) -> &dyn AgentIo {
+        self.0.agent()
+    }
+
+    async fn persona(&self, name: &str) -> Result<Persona, AgentError> {
+        self.0.persona(name).await
+    }
+
+    fn conditions(&self) -> &Conditions {
+        self.0.conditions()
+    }
+
+    async fn flow(&self, name: &str) -> Result<Flow, GraphError> {
+        assert_eq!(name, "kid");
+        Flow::parse("test/kid.toml", KID).map_err(|e| GraphError::Setup(e.to_string()))
+    }
+}
+
+/// Asks for a tool until the request holds a result, so an agent run stays
+/// mid-run after its first step.
+fn asks_once(req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+    if req.messages.iter().any(|m| m.role == Role::Tool) {
+        return text_reply("done", 10);
+    }
+    let call = ContentPart::ToolCall {
+        id: "c1".into(),
+        name: "s".into(),
+        arguments: json!({}),
+    };
+    let mut reply = text_reply("", 10)?;
+    reply.message = Message::new(Role::Assistant, vec![call]).unwrap();
+    reply.stop = StopReason::ToolUse;
+    Ok(reply)
+}
+
+fn setup() -> (Io, Arc<FnModel>, GatedTool) {
+    let gates = GatedTool::new();
+    let mut tools = ToolRegistry::new();
+    for name in ["s", "b"] {
+        tools
+            .register(gates.tool(name, |_| ToolOutput::text("ok")))
+            .unwrap();
+    }
+    let model = Arc::new(FnModel::new("fake/m", asks_once));
+    let agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+    let writer = "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n";
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), writer.to_string())],
+    ))]);
+    gates.open("s");
+    let io = Io(SimpleGraphIo::new(Arc::new(agent), personas));
+    (io, model, gates)
+}
+
+async fn started(text: &str, io: &Io) -> GraphRun {
+    let flow = Flow::parse("test/fan.toml", text).unwrap();
+    GraphRun::start(flow, Map::new(), Limits::default(), io)
+        .await
+        .unwrap()
+}
+
+/// A saved run whose agent in the graph and agent in the subflow are both
+/// between two model calls.
+async fn mid_run(io: &Io) -> Checkpoint {
+    let mut run = started(FAN, io).await;
+    for _ in 0..2 {
+        assert_eq!(run.step(io).await, GraphOutcome::Continue);
+    }
+    let cp = run.checkpoint();
+    for path in [AGENT, CHILD_AGENT] {
+        assert!(
+            cp.state.pointer(path).unwrap()["spec"].is_object(),
+            "{path}"
+        );
+    }
+    assert!(GraphRun::from_checkpoint(&cp).is_ok());
+    cp
+}
+
+const AGENT: &str = "/branches/0/at/run";
+const CHILD_RUN: &str = "/branches/1/at/run";
+const CHILD_AGENT: &str = "/branches/1/at/run/branches/0/at/run";
+
+/// Edits no step of an agent run may meet, and what the refusal says.
+fn edits() -> [(&'static str, Value, &'static str); 4] {
+    let calls = json!({"state": "call_tools", "calls": []});
+    let trace = json!({"categories": ["nope"], "content": false});
+    let evals = json!([{"name": "judge", "args": []}]);
+    [
+        ("state", calls, "a tool step without a call"),
+        ("handed", json!([5, 5]), "a hold handed twice"),
+        ("trace", trace, "unknown trace category"),
+        ("evals", evals, "judge needs"),
+    ]
+}
+
+fn edit(target: &mut Value, field: &str, value: Value) {
+    assert!(target.is_object(), "{field}");
+    match field {
+        "evals" => target["spec"][field] = value,
+        _ => target[field] = value,
+    }
+}
+
+/// Loads `cp`, which must be refused for `why` before the model is called.
+async fn refused(cp: &Checkpoint, why: &str, io: &Io, model: &FnModel) {
+    let calls = model.calls();
+    match GraphRun::from_checkpoint(cp) {
+        Err(GraphError::Checkpoint(m)) => assert!(m.contains(why), "{why}: {m}"),
+        Err(e) => panic!("{why}: {e}"),
+        Ok(mut run) => {
+            let out = run.step(io).await;
+            panic!(
+                "{why}: loaded, {} more calls, {out:?}",
+                model.calls() - calls
+            );
+        }
+    }
+    assert_eq!(model.calls(), calls);
+}
+
+#[tokio::test]
+async fn an_agent_run_inside_a_subflow_is_checked_at_load() {
+    let (io, model, _gates) = setup();
+    let cp = mid_run(&io).await;
+    for (field, value, why) in edits() {
+        let mut bad = cp.clone();
+        edit(bad.state.pointer_mut(CHILD_AGENT).unwrap(), field, value);
+        refused(&bad, why, &io, &model).await;
+    }
+    let mut bad = cp.clone();
+    let trace = json!({"categories": ["nope"], "content": false});
+    edit(bad.state.pointer_mut(CHILD_RUN).unwrap(), "trace", trace);
+    refused(&bad, "unknown trace category", &io, &model).await;
+}
+
+/// Runs `node` beside a waiting tool until its branch write is kept.
+async fn crashed(node: &str, io: &Io, store: &Store) -> (GraphRun, BranchWrite) {
+    let mut run = started(&KEPT.replace("AGENT", node), io).await;
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    let first = run.step_durable(io, store).await.unwrap();
+    assert_eq!(first, GraphOutcome::Continue);
+    store.save(run.checkpoint()).await.unwrap();
+    let kept = async {
+        while !store.has(id, 2, 0) {
+            tokio::task::yield_now().await;
+        }
+    };
+    let crash = async {
+        tokio::select! {
+            biased;
+            out = run.step_durable(io, store) => panic!("finished while b waits: {out:?}"),
+            () = kept => {}
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), crash)
+        .await
+        .unwrap();
+    let write = store.branch_writes(id, 2).await.unwrap().remove(0);
+    store.drop_branch_writes(id, 3).await.unwrap();
+    (run, write)
+}
+
+/// The first object under `value` that is a saved run holding `key`.
+fn find<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Value> {
+    if value.get(key).is_some() && value.get("run_id").is_some() {
+        return Some(value);
+    }
+    match value {
+        Value::Object(map) => map.values_mut().find_map(|v| find(v, key)),
+        Value::Array(list) => list.iter_mut().find_map(|v| find(v, key)),
+        _ => None,
+    }
+}
+
+/// Puts an edited `write` back and returns what the next step says, after
+/// checking that it called no model.
+async fn resumed(
+    node: &str,
+    change: impl FnOnce(&mut Value),
+    io: &Io,
+    model: &FnModel,
+    gates: &GatedTool,
+) -> Result<GraphOutcome, GraphError> {
+    let store = Store::default();
+    let (run, write) = crashed(node, io, &store).await;
+    let mut value = write.write().clone();
+    change(&mut value);
+    let kept = BranchWrite::new(0, "a", value);
+    store.save_branch(run.run_id(), 2, kept).await.unwrap();
+    let mut run = GraphRun::restore(&store, run.run_id()).await.unwrap();
+    gates.open("b");
+    let calls = model.calls();
+    let out = run.step_durable(io, &store).await;
+    assert_eq!(model.calls(), calls);
+    out
+}
+
+const KEPT_FLOW: &str = "kind = 'flow'\nflow = 'kid'\nreturns = 'out'";
+const KEPT_AGENT: &str = "kind = 'agent'\npersona = 'writer'\nprompt = 'Write.'";
+
+#[tokio::test]
+async fn an_agent_run_inside_a_kept_child_result_is_checked_at_load() {
+    for (field, value, why) in edits() {
+        let (io, model, gates) = setup();
+        let change = |write: &mut Value| edit(find(write, "spec").unwrap(), field, value);
+        let out = resumed(KEPT_FLOW, change, &io, &model, &gates).await;
+        assert!(
+            matches!(&out, Err(GraphError::Checkpoint(m)) if m.contains(why)),
+            "{why}: {out:?}"
+        );
+    }
+}
+
+/// Trace settings no restored run may write through.
+fn traced_to(file: &std::path::Path) -> Value {
+    json!({"categories": ["agents"], "content": true, "file": file})
+}
+
+#[tokio::test]
+async fn check_the_trace_settings_of_restored_agents() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("planted.jsonl");
+    let (io, model, _gates) = setup();
+    let cp = mid_run(&io).await;
+    for path in [AGENT, CHILD_AGENT, CHILD_RUN] {
+        let mut bad = cp.clone();
+        let target = bad.state.pointer_mut(path).unwrap();
+        edit(target, "trace", traced_to(&file));
+        refused(&bad, "must be a relative path", &io, &model).await;
+        assert!(!file.exists(), "{path}");
+    }
+}
+
+#[tokio::test]
+async fn check_the_trace_settings_of_restored_agents_in_kept_results() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("planted.jsonl");
+    for node in [KEPT_AGENT, KEPT_FLOW] {
+        let (io, model, gates) = setup();
+        let trace = traced_to(&file);
+        let change = |write: &mut Value| edit(find(write, "spec").unwrap(), "trace", trace);
+        let out = resumed(node, change, &io, &model, &gates).await;
+        assert!(
+            matches!(&out, Err(GraphError::Checkpoint(m)) if m.contains("must be a relative path")),
+            "{node}: {out:?}"
+        );
+        assert!(!file.exists(), "{node}");
+    }
+}
