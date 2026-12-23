@@ -124,8 +124,9 @@ pub(crate) fn write_headed(headed: &AtomicBool, header: impl FnOnce() -> String,
 
 /// Runs `f` on the process-wide log. The folder is chosen on the first call.
 fn with_files(f: impl FnOnce(&mut LogFiles) -> Option<String>) {
-    static FILES: OnceLock<Mutex<LogFiles>> = OnceLock::new();
-    let files = FILES.get_or_init(|| {
+    static FIRST: OnceLock<Box<Slot>> = OnceLock::new();
+    let process = if cfg!(unix) { std::process::id() } else { 0 };
+    let files = slot(&FIRST, process, || {
         let named = std::env::var_os("TROUPEKIT_LOG_DIR").filter(|dir| !dir.is_empty());
         let dir = named
             .as_ref()
@@ -133,11 +134,42 @@ fn with_files(f: impl FnOnce(&mut LogFiles) -> Option<String>) {
         let dir = std::path::absolute(&dir).unwrap_or(dir);
         let mut files = LogFiles::new(dir, FILE_BYTES_MAX, DIR_BYTES_MAX);
         files.default_dir = named.is_none();
-        Mutex::new(files)
+        files
     });
     let failure = f(&mut locked(files));
     if let Some(failure) = failure {
         say(&failure);
+    }
+}
+
+/// The log of one process. A forked child adds its own behind its parent's,
+/// whose lock a thread that the child does not have may hold.
+struct Slot {
+    process: u32,
+    files: Mutex<LogFiles>,
+    next: OnceLock<Box<Slot>>,
+}
+
+/// The log of `process`, which is the last slot of the chain or a new one.
+/// An earlier slot with the same id belongs to a dead ancestor.
+fn slot(
+    first: &OnceLock<Box<Slot>>,
+    process: u32,
+    open: impl Fn() -> LogFiles,
+) -> &Mutex<LogFiles> {
+    let mut link = first;
+    loop {
+        let slot = link.get_or_init(|| {
+            Box::new(Slot {
+                process,
+                files: Mutex::new(open()),
+                next: OnceLock::new(),
+            })
+        });
+        if slot.process == process && slot.next.get().is_none() {
+            return &slot.files;
+        }
+        link = &slot.next;
     }
 }
 
@@ -625,5 +657,20 @@ mod tests {
         prune_owned(&dir, 0, 0, Some(user));
         assert!(names(&dir).is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn each_process_id_gets_its_own_log_whatever_its_parent_holds() {
+        let first = OnceLock::new();
+        let open = || LogFiles::new(PathBuf::new(), 1, 2);
+        let parent = slot(&first, 7, open);
+        assert!(std::ptr::eq(parent, slot(&first, 7, open)));
+        let _held = locked(parent);
+        let child = slot(&first, 8, open);
+        assert!(!std::ptr::eq(parent, child));
+        assert!(child.try_lock().is_ok());
+        assert!(std::ptr::eq(child, slot(&first, 8, open)));
+        let reused = slot(&first, 7, open);
+        assert!(!std::ptr::eq(parent, reused) && !std::ptr::eq(child, reused));
     }
 }
