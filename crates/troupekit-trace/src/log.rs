@@ -12,7 +12,7 @@ use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use stderr::say;
+use stderr::{say, say_once};
 
 const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 const DIR_BYTES_MAX: u64 = 128 * 1024 * 1024;
@@ -78,7 +78,7 @@ impl LogLevel {
             word.parse().ok()
         };
         if level.is_none() && !WARNED.swap(true, Ordering::Relaxed) {
-            say(&format!(
+            say_once(&format!(
                 "troupekit: TROUPEKIT_LOG is `{}`, not off, error, warn, info or debug; \
                  using the default",
                 escape(&text)
@@ -221,7 +221,7 @@ pub(crate) fn write_headed(headed: &AtomicU32, header: impl FnOnce() -> String, 
         failure.or_else(|| files.write(line))
     };
     if let Some(failure) = failure {
-        say(&failure);
+        say_once(&failure);
     }
 }
 
@@ -234,7 +234,7 @@ pub(crate) fn write_closing(headed: &AtomicU32, line: impl FnOnce() -> String) {
     };
     let failure = locked(&slot.files).write(&line());
     if let Some(failure) = failure {
-        say(&failure);
+        say_once(&failure);
     }
 }
 

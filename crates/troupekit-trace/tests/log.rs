@@ -6,6 +6,10 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 #[cfg(unix)]
@@ -658,6 +662,70 @@ fn slow_reader() {
     fs::write(dir.join("waited"), waited.as_millis().to_string()).unwrap();
 }
 
+/// Fills stderr, which nobody reads, then causes the warning about a wrong
+/// `TROUPEKIT_LOG`, and waits for the caller to have read it.
+fn late_notice() {
+    let dir = named_dir();
+    let tracer = logger("late", LogLevel::Warn);
+    warn(&tracer, WARNINGS);
+    assert_eq!(LogLevel::from_env(), None);
+    fs::write(dir.join("stuck"), "").unwrap();
+    wait_for(&dir.join("end"));
+}
+
+/// Fills a stderr that does not block, and logs an error once it was read.
+#[cfg(unix)]
+fn read_late() {
+    let dir = named_dir();
+    let tracer = logger("late", LogLevel::Warn);
+    warn(&tracer, WARNINGS);
+    fs::write(dir.join("stuck"), "").unwrap();
+    wait_for(&dir.join("drained"));
+    tracer.enter(|| trace!(level: Level::Error, Trace::Tools, "tool.after"));
+    wait_for(&dir.join("end"));
+}
+
+/// The lines of `pipe`, read on a thread until it ends.
+fn lines_of(pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (send, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            if send.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// The warnings shown on stderr and those its notices count.
+fn accounted(lines: &[String]) -> usize {
+    let shown = lines.iter().filter(|l| l.ends_with(" warn tool.retry"));
+    let left_out: usize = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("troupekit: lines left out of stderr: "))
+        .map(|count| count.parse::<usize>().unwrap())
+        .sum();
+    shown.count() + left_out
+}
+
+/// Adds lines to `seen` until `done` says so or none comes for `quiet`.
+/// Returns whether `done` said so.
+fn read_until(
+    lines: &mpsc::Receiver<String>,
+    seen: &mut Vec<String>,
+    quiet: Duration,
+    done: impl Fn(&[String]) -> bool,
+) -> bool {
+    while !done(seen) {
+        match lines.recv_timeout(quiet) {
+            Ok(line) => seen.push(line),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
 /// Waits for `child`, and kills it when it has not ended within `limit`.
 fn finish(mut child: Child, limit: Duration) -> Output {
     let started = Instant::now();
@@ -806,6 +874,60 @@ fn warnings_behind_a_slow_reader_do_not_add_up_their_waits() {
 }
 
 #[test]
+fn a_one_time_notice_is_kept_while_stderr_is_stuck() {
+    let dir = scratch_dir("log-stderr-notice");
+    let mut command = command("late-notice", &dir);
+    let mut child = command
+        .env("TROUPEKIT_LOG", "loud")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&dir.join("stuck"));
+    let lines = lines_of(child.stderr.take().unwrap());
+    let mut seen = Vec::new();
+    read_until(&lines, &mut seen, Duration::from_secs(5), |seen| {
+        accounted(seen) >= WARNINGS
+            && seen
+                .iter()
+                .any(|l| l.starts_with("troupekit: TROUPEKIT_LOG is `loud`"))
+    });
+    fs::write(dir.join("end"), "").unwrap();
+    assert!(finish(child, Duration::from_secs(20)).status.success());
+    let notices = seen
+        .iter()
+        .filter(|l| l.contains("TROUPEKIT_LOG is"))
+        .count();
+    assert_eq!((notices, accounted(&seen)), (1, WARNINGS));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stderr_that_does_not_block_has_every_refused_line_counted() {
+    let dir = scratch_dir("log-stderr-nonblocking");
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    let mut command = command("read-late", &dir);
+    command.stdout(Stdio::null()).stderr(OwnedFd::from(theirs));
+    let child = command.spawn().unwrap();
+    drop(command);
+    wait_for(&dir.join("stuck"));
+    let lines = lines_of(ours);
+    let mut seen = Vec::new();
+    read_until(&lines, &mut seen, Duration::from_secs(1), |_| false);
+    fs::write(dir.join("drained"), "").unwrap();
+    read_until(&lines, &mut seen, Duration::from_secs(5), |seen| {
+        accounted(seen) >= WARNINGS && seen.iter().any(|l| l.ends_with(" error tool.after"))
+    });
+    fs::write(dir.join("end"), "").unwrap();
+    assert!(finish(child, Duration::from_secs(20)).status.success());
+    assert_eq!(accounted(&seen), WARNINGS);
+    let joined = seen.iter().find(|l| l.matches(" tool.").count() > 1);
+    assert_eq!(joined, None);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
         return;
@@ -814,6 +936,9 @@ fn child() {
         #[cfg(unix)]
         "no-descriptor" => no_descriptor(),
         "slow-reader" => slow_reader(),
+        "late-notice" => late_notice(),
+        #[cfg(unix)]
+        "read-late" => read_late(),
         "one" => {
             let tracer = logger("demo", LogLevel::Info);
             tracer.enter(|| {

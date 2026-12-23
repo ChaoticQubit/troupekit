@@ -42,7 +42,11 @@ struct State {
     taken: u64,
     /// Queued lines the writer is done with.
     done: u64,
+    /// Lines left out of stderr that no notice has counted yet.
     dropped: u64,
+    /// `out` refused the notice of dropped lines, which then waits for the
+    /// next line.
+    held: bool,
     /// Whether the thread was started.
     running: bool,
     /// A caller's wait ran out and lines have waited ever since.
@@ -53,7 +57,15 @@ struct State {
 /// a short wait at most.
 pub(super) fn say(line: &str) {
     assert!(!line.contains('\n'), "a line stays one line");
-    writer(&FIRST, process_id()).hand_over(line);
+    writer(&FIRST, process_id()).hand_over(line, QUEUED_MAX);
+}
+
+/// Like [`say`], for a notice that stands in no file, so the queue's limit does
+/// not drop it. The caller says each such notice once in a process, or once
+/// for each process's log, which bounds how many can wait.
+pub(super) fn say_once(line: &str) {
+    assert!(!line.contains('\n'), "a line stays one line");
+    writer(&FIRST, process_id()).hand_over(line, usize::MAX);
 }
 
 /// The writer of `process`, which is the last of the chain or a new one. It is
@@ -82,14 +94,14 @@ fn writer(first: &'static OnceLock<Box<Writer>>, process: u32) -> &'static Write
 
 impl Writer {
     /// Queues `line` and waits for it, unless the writer is stuck. The line is
-    /// dropped when the queue is full or no thread can be started.
-    fn hand_over(&'static self, line: &str) {
+    /// dropped when `queued_max` lines wait or no thread can be started.
+    fn hand_over(&'static self, line: &str, queued_max: usize) {
         let mut state = locked(&self.state);
         if !state.running {
             let thread = thread::Builder::new().name("troupekit-stderr".to_owned());
-            state.running = thread.spawn(move || self.run()).is_ok();
+            state.running = thread.spawn(move || self.run(Stderr)).is_ok();
         }
-        if !state.running || state.lines.len() >= QUEUED_MAX {
+        if !state.running || state.lines.len() >= queued_max {
             state.dropped += 1;
             return;
         }
@@ -109,25 +121,33 @@ impl Writer {
         }
     }
 
-    /// Writes each queued line. Once none waits, it says how many were dropped.
-    fn run(&self) {
+    /// Writes each queued line to `out`. Once none waits, it says how many
+    /// were left out.
+    fn run(&self, mut out: impl Write) {
+        let mut torn = false;
         loop {
             let mut state = self
                 .queued
                 .wait_while(locked(&self.state), |state| {
-                    state.lines.is_empty() && state.dropped == 0
+                    state.lines.is_empty() && (state.dropped == 0 || state.held)
                 })
                 .unwrap_or_else(PoisonError::into_inner);
             let next = state.lines.pop_front();
-            let queued = next.is_some();
-            let line = next.unwrap_or_else(|| {
-                let dropped = std::mem::take(&mut state.dropped);
-                format!("troupekit: lines left out of stderr: {dropped}")
-            });
+            let counted = match next {
+                Some(_) => 0,
+                None => std::mem::take(&mut state.dropped),
+            };
             drop(state);
-            write_line(line);
+            let queued = next.is_some();
+            let line =
+                next.unwrap_or_else(|| format!("troupekit: lines left out of stderr: {counted}"));
+            let written = put(&mut out, &mut torn, &line);
             let mut state = locked(&self.state);
             state.done += u64::from(queued);
+            state.held = !queued && !written;
+            if !written {
+                state.dropped += if queued { 1 } else { counted };
+            }
             state.stuck &= !state.lines.is_empty();
             assert!(state.done <= state.taken, "only queued lines are done");
             self.written.notify_all();
@@ -135,10 +155,26 @@ impl Writer {
     }
 }
 
-/// Writes `line` whole. A stderr that is closed or gone is left silent.
-fn write_line(mut line: String) {
-    line.push('\n');
-    let _ = Stderr.write_all(line.as_bytes());
+/// Writes `line` and a newline to `out`, and returns whether `out` took the
+/// whole line. `torn` says that the last write ended inside a line, which a
+/// newline of its own then closes. A line that lacks only its newline counts
+/// as taken, because that newline closes it.
+fn put(out: &mut impl Write, torn: &mut bool, line: &str) -> bool {
+    if *torn && out.write_all(b"\n").is_err() {
+        return false;
+    }
+    let bytes = format!("{line}\n").into_bytes();
+    let mut taken = 0;
+    while taken < bytes.len() {
+        match out.write(&bytes[taken..]) {
+            Ok(0) => break,
+            Ok(count) => taken += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    *torn = taken > 0 && taken < bytes.len();
+    taken + 1 >= bytes.len()
 }
 
 /// The process's stderr: a duplicate of the descriptor for each write, or
@@ -183,6 +219,8 @@ fn duplicate() -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn each_process_of_a_chain_gets_its_own_writer() {
@@ -192,6 +230,108 @@ mod tests {
         let child = writer(&CHAIN, 2);
         assert!(!std::ptr::eq(parent, child));
         assert!(std::ptr::eq(child, writer(&CHAIN, 2)));
+    }
+
+    /// Takes what each step of `script` says, a number of bytes or a refusal,
+    /// and everything once the script has ended.
+    #[derive(Clone, Default)]
+    struct Scripted {
+        script: Arc<Mutex<VecDeque<Option<usize>>>>,
+        refuses: bool,
+        writes: Arc<AtomicUsize>,
+        kept: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl Write for Scripted {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            let step = locked(&self.script).pop_front();
+            let count = match step {
+                Some(Some(count)) => count.min(bytes.len()),
+                Some(None) => return Err(io::ErrorKind::WouldBlock.into()),
+                None if self.refuses => return Err(io::ErrorKind::BrokenPipe.into()),
+                None => bytes.len(),
+            };
+            locked(&self.kept).extend_from_slice(&bytes[..count]);
+            Ok(count)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A writer of its own, whose thread writes to `out`.
+    fn writing_to(out: Scripted) -> &'static Writer {
+        let chain: &'static OnceLock<Box<Writer>> = Box::leak(Box::default());
+        let own = writer(chain, 1);
+        locked(&own.state).running = true;
+        thread::spawn(move || own.run(out));
+        own
+    }
+
+    /// Waits until `out` has seen no write for a while, and returns their
+    /// number. A thread that never stops writing ends the wait after 2 s.
+    fn writes_once_quiet(out: &Scripted) -> usize {
+        let mut seen = usize::MAX;
+        for _ in 0..10 {
+            if seen == out.writes.load(Ordering::SeqCst) {
+                break;
+            }
+            seen = out.writes.load(Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(200));
+        }
+        seen
+    }
+
+    #[test]
+    fn a_stderr_that_is_gone_is_not_tried_again_and_again() {
+        let out = Scripted {
+            refuses: true,
+            ..Scripted::default()
+        };
+        let own = writing_to(out.clone());
+        own.hand_over("one", QUEUED_MAX);
+        own.hand_over("two", QUEUED_MAX);
+        let writes = writes_once_quiet(&out);
+        assert!(writes <= 4, "{writes} writes for two lines");
+        assert_eq!(locked(&own.state).dropped, 2);
+    }
+
+    #[test]
+    fn a_refused_line_and_a_refused_notice_are_counted_at_the_next_line() {
+        let out = Scripted::default();
+        locked(&out.script).extend([None, None]);
+        let own = writing_to(out.clone());
+        own.hand_over("one", QUEUED_MAX);
+        assert_eq!(writes_once_quiet(&out), 2);
+        own.hand_over("two", QUEUED_MAX);
+        writes_once_quiet(&out);
+        let kept = String::from_utf8(locked(&out.kept).clone()).unwrap();
+        assert_eq!(kept, "two\ntroupekit: lines left out of stderr: 1\n");
+    }
+
+    #[test]
+    fn a_line_cut_by_a_failed_write_is_closed_before_the_next() {
+        let out = Scripted::default();
+        locked(&out.script).extend([Some(2), None]);
+        let own = writing_to(out.clone());
+        own.hand_over("first", QUEUED_MAX);
+        writes_once_quiet(&out);
+        let kept = String::from_utf8(locked(&out.kept).clone()).unwrap();
+        assert_eq!(kept, "fi\ntroupekit: lines left out of stderr: 1\n");
+    }
+
+    #[test]
+    fn a_line_that_lacks_only_its_newline_is_taken() {
+        let out = Scripted::default();
+        locked(&out.script).extend([Some(5), None]);
+        let mut out = out;
+        let mut torn = false;
+        assert!(put(&mut out, &mut torn, "first"));
+        assert!(torn);
+        assert!(put(&mut out, &mut torn, "next"));
+        assert_eq!(*locked(&out.kept), b"first\nnext\n");
     }
 
     #[test]
