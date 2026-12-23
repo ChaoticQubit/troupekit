@@ -168,10 +168,13 @@ fn slot(
     choose: impl Fn() -> Folder,
 ) -> &Mutex<LogFiles> {
     let mut link = first;
-    let mut inherited = None;
+    let mut before: Option<&Box<Slot>> = None;
     loop {
         let slot = link.get_or_init(|| {
-            let folder = inherited.map_or_else(&choose, Folder::clone);
+            if let Some(ancestor) = before {
+                close_inherited(&ancestor.files);
+            }
+            let folder = before.map_or_else(&choose, |slot| slot.folder.clone());
             let mut files = LogFiles::new(folder.dir.clone(), FILE_BYTES_MAX, DIR_BYTES_MAX);
             files.default_dir = folder.default_dir;
             Box::new(Slot {
@@ -184,8 +187,17 @@ fn slot(
         if slot.process == process && slot.next.get().is_none() {
             return &slot.files;
         }
-        inherited = Some(&slot.folder);
+        before = Some(slot);
         link = &slot.next;
+    }
+}
+
+/// Closes the log file a forked child inherited. It is not unlocked: the
+/// lock belongs to the open file the ancestor still holds. A mutex that was
+/// held at the fork stays held, and its file open.
+fn close_inherited(files: &Mutex<LogFiles>) {
+    if let Ok(mut files) = files.try_lock() {
+        files.current = None;
     }
 }
 
@@ -687,5 +699,26 @@ mod tests {
         assert!(std::ptr::eq(child, slot(&first, 8, open)));
         let reused = slot(&first, 7, open);
         assert!(!std::ptr::eq(parent, reused) && !std::ptr::eq(child, reused));
+    }
+
+    #[test]
+    fn a_child_closes_the_log_file_it_inherited() {
+        let dir = scratch("inherited");
+        let first = OnceLock::new();
+        let open = || Folder {
+            dir: dir.clone(),
+            default_dir: false,
+        };
+        let parent = slot(&first, 7, open);
+        assert_eq!(locked(parent).write("{}"), None);
+        let child = slot(&first, 8, open);
+        assert!(locked(parent).current.is_none());
+        assert_eq!(locked(child).write("{}"), None);
+        let held = locked(child);
+        slot(&first, 9, open);
+        drop(held);
+        assert!(locked(child).current.is_some());
+        assert_eq!(names(&dir).iter().filter(|n| is_log_name(n)).count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
