@@ -353,3 +353,46 @@ fn logs_reads_what_the_tracer_writes() {
     );
     assert!(stdout.contains(" info  agents agent.run ok "), "{stdout}");
 }
+
+#[test]
+fn logs_writes_out_invisible_and_direction_characters() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hidden = [
+        '\u{61c}', '\u{200b}', '\u{200f}', '\u{2028}', '\u{202e}', '\u{2060}', '\u{2069}',
+        '\u{feff}',
+    ];
+    let name: String = hidden.iter().collect();
+    let file = write(tmp.path(), NEW, &[event(1, "info", &name)]);
+    let stdout = out_of(&run(&[path_str(&file)]));
+    assert!(!stdout.contains(hidden), "{stdout:?}");
+    assert!(stdout.contains(r"\u{200b}"), "{stdout}");
+    assert!(stdout.contains(r"\u{202e}"), "{stdout}");
+}
+
+#[test]
+fn logs_quotes_text_that_could_look_like_another_field() {
+    let tmp = tempfile::tempdir().unwrap();
+    let forged = concat!(
+        r#"{"v":1,"t":"event","trace":"00000000000000a1","span":0,"parent":0,"cat":"tools","#,
+        r#""name":"run ok cost=0","level":"info","ts_us":0,"fields":{"#,
+        r#""q":"x y\" ok=true z=\"","k ok=true j":"v","e":"a=b","b":"c\\d","plain":"m1"}}"#
+    );
+    let file = write(
+        tmp.path(),
+        NEW,
+        &[
+            forged.to_owned(),
+            start(1, "model.call"),
+            end(1, Some(r#"a\" ok=true \\"#)),
+        ],
+    );
+    let stdout = out_of(&run(&[path_str(&file)]));
+    let first = stdout.lines().next().unwrap();
+    assert!(first.contains(r#" tools "run ok cost=0" "#), "{first}");
+    assert!(first.contains(r#" q="x y\" ok=true z=\"""#), "{first}");
+    assert!(first.contains(r#" "k ok=true j"=v"#), "{first}");
+    assert!(first.contains(r#" e="a=b""#), "{first}");
+    assert!(first.contains(r#" b="c\\d""#), "{first}");
+    assert!(first.contains(" plain=m1"), "{first}");
+    assert!(stdout.contains(r#" error="a\" ok=true \\""#), "{stdout}");
+}

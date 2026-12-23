@@ -329,7 +329,7 @@ impl Printer {
         let what = format!(
             "{} {}",
             node.category().as_str(),
-            clean(node.name(), NAME_CHARS_MAX)
+            word(node.name(), NAME_CHARS_MAX)
         );
         let fields = fields_of(node);
         let is_span = node.kind() == NodeKind::Span;
@@ -375,7 +375,7 @@ impl Printer {
             joined(&fields)
         );
         if let Some(reason) = node.err() {
-            shown.push_str(&format!(" error=\"{}\"", clean(reason, REASON_CHARS_MAX)));
+            shown.push_str(&format!(" error={}", quoted(reason, REASON_CHARS_MAX)));
         }
         Ok(Some(shown))
     }
@@ -407,13 +407,27 @@ fn time(ts_us: u64) -> String {
     )
 }
 
-/// Returns at most `max` characters of `text` with every control character
-/// written out, so file content cannot drive the terminal.
-fn clean(text: &str, max: usize) -> String {
+/// Tells whether a character would act on the terminal or hide in it: a
+/// control, direction or invisible character.
+fn hidden(ch: char) -> bool {
+    ch.is_control()
+        || matches!(
+            ch,
+            '\u{61c}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{2028}'..='\u{202e}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{feff}'
+        )
+}
+
+/// Returns at most `max` characters of `text` with every hidden character
+/// written out, and `"` and backslash escaped when the text goes in quotes.
+fn written(text: &str, max: usize, quoted: bool) -> String {
     let mut chars = text.chars();
     let mut out = String::new();
     for ch in chars.by_ref().take(max) {
-        if ch.is_control() {
+        if hidden(ch) || (quoted && matches!(ch, '"' | '\\')) {
             out.extend(ch.escape_default());
         } else {
             out.push(ch);
@@ -422,8 +436,29 @@ fn clean(text: &str, max: usize) -> String {
     if chars.next().is_some() {
         out.push_str("...");
     }
-    assert!(!out.chars().any(char::is_control));
+    assert!(!out.chars().any(hidden));
     out
+}
+
+/// Returns `text` cut and safe for the terminal, so file content cannot
+/// drive it.
+fn clean(text: &str, max: usize) -> String {
+    written(text, max, false)
+}
+
+fn quoted(text: &str, max: usize) -> String {
+    format!("\"{}\"", written(text, max, true))
+}
+
+/// Returns a name, key or value, quoted when bare it could be read as more
+/// than one of those.
+fn word(text: &str, max: usize) -> String {
+    let breaks = |ch: char| ch.is_whitespace() || matches!(ch, '"' | '=' | '\\');
+    if text.is_empty() || text.contains(breaks) {
+        quoted(text, max)
+    } else {
+        clean(text, max)
+    }
 }
 
 fn fields_of(node: &Node) -> Vec<String> {
@@ -431,10 +466,7 @@ fn fields_of(node: &Node) -> Vec<String> {
     shown
         .map(|(key, value)| {
             let value = match value {
-                FieldValue::Str(text) if text.is_empty() || text.contains(' ') => {
-                    format!("\"{}\"", clean(text, VALUE_CHARS_MAX))
-                }
-                FieldValue::Str(text) => clean(text, VALUE_CHARS_MAX),
+                FieldValue::Str(text) => word(text, VALUE_CHARS_MAX),
                 FieldValue::Int(n) => n.to_string(),
                 FieldValue::UInt(n) => n.to_string(),
                 FieldValue::Float(n) => n.to_string(),
@@ -443,7 +475,7 @@ fn fields_of(node: &Node) -> Vec<String> {
                 FieldValue::Withheld(bytes) => format!("<{bytes} bytes>"),
                 _ => "...".to_owned(),
             };
-            format!("{}={value}", clean(key, VALUE_CHARS_MAX))
+            format!("{}={value}", word(key, VALUE_CHARS_MAX))
         })
         .collect()
 }
