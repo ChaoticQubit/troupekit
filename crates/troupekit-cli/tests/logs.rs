@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::sync::mpsc::{Receiver, sync_channel};
 use std::time::{Duration, Instant};
 
 use troupekit_trace::{Level, LogLevel, Trace, Tracer};
@@ -248,7 +248,10 @@ impl Follower {
 
     /// Waits for the follower to give up and returns what it last wrote to
     /// stdout and all of stderr.
+    #[cfg(unix)]
     fn failed(mut self) -> (Vec<String>, String) {
+        use std::sync::mpsc::RecvTimeoutError;
+
         let mut rest = Vec::new();
         loop {
             match self.lines.recv_timeout(WAIT) {
@@ -560,9 +563,20 @@ fn mode(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// Tells whether permissions bind this user, which they do not for root.
+#[cfg(unix)]
+fn permissions_apply() -> bool {
+    let file = tempfile::NamedTempFile::new().unwrap();
+    mode(file.path(), 0o000);
+    std::fs::File::open(file.path()).is_err()
+}
+
 #[cfg(unix)]
 #[test]
 fn logs_follow_reports_a_successor_it_cannot_open() {
+    if !permissions_apply() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     write(tmp.path(), &part(1), &[event(1, "info", "one")]);
     let follower = Follower::new(tmp.path());
@@ -579,6 +593,9 @@ fn logs_follow_reports_a_successor_it_cannot_open() {
 #[cfg(unix)]
 #[test]
 fn logs_follow_reports_a_folder_it_cannot_list() {
+    if !permissions_apply() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     write(tmp.path(), &part(1), &[event(1, "info", "one")]);
     let follower = Follower::new(tmp.path());
@@ -609,6 +626,9 @@ fn logs_follow_lists_again_when_a_successor_disappears() {
 #[cfg(unix)]
 #[test]
 fn logs_follow_reads_every_successor_of_one_listing_before_the_next() {
+    if !permissions_apply() {
+        return;
+    }
     let tmp = tempfile::tempdir().unwrap();
     let many: Vec<String> = (0..20_000).map(|_| event(1, "info", "many")).collect();
     let first = write(tmp.path(), &part(1), &many);
