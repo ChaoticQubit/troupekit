@@ -823,11 +823,11 @@ impl Runner {
 
     /// Worker mode: ticks in a loop, sleeping `idle_ms` after a tick that
     /// processed nothing or failed to claim. Returns once `shutdown` is
-    /// true (or its sender is gone), after the tick in progress, which a
-    /// queue that does not renew holds for up to nine tenths of the lease
-    /// (270 s by default) before a save.
+    /// true (or its sender is gone), after the tick in progress.
     /// Each step runs on its own task, so dropping this future does not
     /// cancel a step in flight: its spend is still saved and recorded.
+    /// A queue that does not renew holds that tick for up to nine tenths of
+    /// the lease (270 s by default) before a step or a save.
     pub async fn work(&self, opts: WorkOptions, mut shutdown: watch::Receiver<bool>) {
         while !*shutdown.borrow() {
             let idle = self
