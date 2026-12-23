@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use tokio::sync::Mutex;
-use troupekit_trace::{Trace, trace_span};
+use troupekit_trace::{Level, Trace, trace_span};
 
 /// In-memory `CheckpointStore` for tests and examples.
 /// `default()` keeps only the latest checkpoint per run and no branch writes
@@ -53,6 +53,7 @@ fn next_step(kept: Option<&Vec<Checkpoint>>) -> u64 {
 impl CheckpointStore for InMemCheckpoints {
     async fn save(&self, cp: Checkpoint) -> Result<(), CoreError> {
         let mut span = trace_span!(
+            level: Level::Debug,
             Trace::Store,
             "checkpoint.save",
             store = "memory",
@@ -81,6 +82,7 @@ impl CheckpointStore for InMemCheckpoints {
 
     async fn latest(&self, run_id: RunId) -> Result<Option<Checkpoint>, CoreError> {
         let _span = trace_span!(
+            level: Level::Debug,
             Trace::Store,
             "checkpoint.latest",
             store = "memory",

@@ -3039,6 +3039,7 @@ impl GraphRun {
     ) -> Result<GraphOutcome, GraphError> {
         let held = self.steps <= u64::from(self.workflow.max_steps);
         trace!(
+            level: if held { Level::Debug } else { Level::Info },
             Trace::Laws,
             "law.check",
             law = "step_stays_within_max_steps",

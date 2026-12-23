@@ -7,13 +7,16 @@ use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo, VecSink};
 use troupekit_core::clock::FixedClock;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::{EventBody, PauseReason};
+use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{ContentPart, Message, Role};
+use troupekit_core::store::CheckpointStore;
 use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{
     Ask, Conditions, GraphError, GraphOutcome, GraphRun, GraphStatus, SimpleGraphIo, Stop, Workflow,
 };
 use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, Price, StopReason};
 use troupekit_tools::{ToolError, ToolOutput, ToolRegistry};
+use troupekit_trace::{LogLevel, MemorySink, Tracer};
 
 const PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,
@@ -2153,6 +2156,86 @@ async fn a_run_past_max_steps_is_coded_max_steps_after_a_reload() {
     assert_eq!(run.failure_code(), "max_steps");
     let reloaded = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
     assert_eq!(reloaded.failure_code(), "max_steps");
+}
+
+/// Runs [`LINEAR`] with every step saved, into the process log at the level
+/// of `TROUPEKIT_LOG` and into a trace file, then makes one save fail.
+async fn saving_run() {
+    let level = LogLevel::from_env().expect("TROUPEKIT_LOG names a level");
+    let file = Arc::new(MemorySink::default());
+    let tracer = Tracer::builder()
+        .log(level)
+        .sink(file.clone())
+        .build()
+        .unwrap();
+    let (f, _) = linear();
+    let store = InMemCheckpoints::default();
+    tracer
+        .in_scope(async {
+            let goal = input(&[("goal", json!("run 5k"))]);
+            let mut run = GraphRun::new(wf(LINEAR), goal, Limits::default(), &f.io)
+                .await
+                .unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+            while run.step(&f.io).await == GraphOutcome::Continue {
+                store.save(run.checkpoint()).await.unwrap();
+            }
+            store.save(run.checkpoint()).await.unwrap();
+            assert_eq!(run.status(), &GraphStatus::Done);
+            store.latest(run.run_id()).await.unwrap().unwrap();
+            assert!(store.save(run.checkpoint()).await.is_err());
+        })
+        .await;
+    drop(tracer);
+    let records = trace_records(&file);
+    assert!(named(&records, "checkpoint.save").len() > 2, "{records:?}");
+    assert_eq!(named(&records, "checkpoint.latest").len(), 1);
+    let laws = named(&records, "law.check");
+    for law in [
+        "step_stays_within_max_steps",
+        "step_keeps_model_calls_within_max_turns",
+    ] {
+        let found = laws.iter().any(|r| r["fields"]["law"] == law);
+        assert!(found, "{law}: {records:?}");
+    }
+}
+
+/// Runs `name` in a child at `level` and returns the records of its log.
+fn log_records_at(name: &str, level: &str) -> Vec<Value> {
+    let dir = tempfile::tempdir().unwrap();
+    let (log, _) = in_child_at(name, dir.path(), Some(level));
+    log.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_log_at_info_leaves_out_saves_and_laws_that_held() {
+    if child_dir().is_some() {
+        return saving_run().await;
+    }
+    let name = "run::the_log_at_info_leaves_out_saves_and_laws_that_held";
+    let held = |records: &[Value]| {
+        let laws = named(records, "law.check");
+        laws.iter().filter(|r| r["fields"]["held"] == true).count()
+    };
+    let debug = log_records_at(name, "debug");
+    assert!(named(&debug, "checkpoint.save").len() > 2, "{debug:?}");
+    assert_eq!(named(&debug, "checkpoint.latest").len(), 1);
+    assert!(held(&debug) > 1, "{debug:?}");
+    let info = log_records_at(name, "info");
+    assert!(!named(&info, "model.call").is_empty(), "{info:?}");
+    let saves = named(&info, "checkpoint.save");
+    assert_eq!(saves.len(), 1, "only the failed save: {info:?}");
+    let failed = info
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == saves[0]["span"])
+        .unwrap();
+    assert_eq!(failed["level"], "error", "{failed}");
+    assert_eq!(failed["err"], "step conflict", "{failed}");
+    assert_eq!(failed["fields"]["reason"], "conflict", "{failed}");
+    assert_eq!(named(&info, "checkpoint.latest").len(), 0, "{info:?}");
+    assert_eq!(held(&info), 0, "{info:?}");
 }
 
 const ODD_NAMES: [(&str, &str); 2] = [("plan", "PLANTED plan"), ("save", "PLANTED save")];
