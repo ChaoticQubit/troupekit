@@ -32,6 +32,7 @@ mod terminal;
 mod tree;
 
 pub use html::{render_html, render_html_only};
+pub(crate) use terminal::escape;
 pub use terminal::{TermOptions, render_terminal};
 pub use tree::{FieldValue, Node, NodeKind, SpanTree};
 
