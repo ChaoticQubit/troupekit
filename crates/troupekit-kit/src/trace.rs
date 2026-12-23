@@ -12,7 +12,7 @@ use troupekit_trace::{
 
 #[derive(Clone, Default)]
 pub(crate) struct TraceConfig {
-    categories: Option<TraceSet>,
+    categories: TraceSet,
     content: bool,
     sink: Option<Arc<dyn TraceSink>>,
     file: Option<PathBuf>,
@@ -26,11 +26,11 @@ pub(crate) struct Traced {
 
 impl TraceConfig {
     pub(crate) fn is_on(&self) -> bool {
-        self.categories.is_some_and(|c| !c.is_empty())
+        !self.categories.is_empty()
     }
 
     fn set_categories(&mut self, categories: TraceSet) {
-        self.categories = Some(categories);
+        self.categories = categories;
     }
 
     pub(crate) fn open(
@@ -39,9 +39,10 @@ impl TraceConfig {
         name: &str,
         secrets: &[Secret],
     ) -> Result<Option<Traced>, KitError> {
-        let Some(categories) = self.categories.filter(|c| !c.is_empty()) else {
+        let categories = self.categories;
+        if categories.is_empty() {
             return Ok(None);
-        };
+        }
         let mut builder = Tracer::builder()
             .name(name)
             .categories(categories)
@@ -162,7 +163,7 @@ impl Agent {
     /// Covers `build` and every run; spans go to `trace_to`, `trace_file`
     /// or `./traces/<name>-<trace id>.jsonl` (`$TROUPEKIT_TRACE_DIR`).
     pub fn tracing(mut self, on: bool) -> Self {
-        self.trace.categories = on.then(TraceSet::all);
+        self.trace.categories = on.then(TraceSet::all).unwrap_or_default();
         self
     }
 
@@ -206,7 +207,7 @@ impl Graph {
     /// Covers `build`, every run and every agent node; spans go to
     /// `trace_to`, `trace_file` or `./traces/<name>-<trace id>.jsonl`.
     pub fn tracing(mut self, on: bool) -> Self {
-        self.trace.categories = on.then(TraceSet::all);
+        self.trace.categories = on.then(TraceSet::all).unwrap_or_default();
         self
     }
 
