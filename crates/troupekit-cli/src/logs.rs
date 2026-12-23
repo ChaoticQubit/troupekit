@@ -11,6 +11,7 @@ use crate::args::LogsArgs;
 
 const LINE_BYTES_MAX: usize = 1 << 20;
 const CHUNK_BYTES: usize = 64 << 10;
+const TRACE_SCAN_BYTES_MAX: u64 = 16 << 20;
 const OPEN_SPANS_MAX: usize = 4096;
 const FIELDS_SHOWN_MAX: usize = 8;
 const NAME_CHARS_MAX: usize = 120;
@@ -186,6 +187,7 @@ fn trace_of(line: &str) -> Option<&str> {
 fn several_traces(path: &Path) -> Result<bool, String> {
     let file = open(path)?;
     let length = file.metadata().map_or(0, |m| m.len());
+    let length = length.min(TRACE_SCAN_BYTES_MAX);
     let mut first: Option<String> = None;
     let mut several = false;
     let read = Lines::default().read(file.take(length), |line| {

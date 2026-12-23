@@ -409,3 +409,14 @@ fn logs_counts_an_end_that_matches_no_start_as_bad() {
     assert!(out_of(&out).is_empty());
     assert_eq!(text(&out.stderr), "troupekit: skipped 1 bad line\n");
 }
+
+#[test]
+fn logs_looks_for_a_second_trace_only_at_the_start_of_a_large_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let padding = "\n".repeat(17 << 20);
+    let records = [event(1, "info", "one"), padding, event(2, "info", "two")];
+    let file = write(tmp.path(), NEW, &records);
+    let stdout = out_of(&run(&[path_str(&file)]));
+    assert!(stdout.contains("info  tools one\n"), "{stdout}");
+    assert!(stdout.contains(" [000000a2] tools two\n"), "{stdout}");
+}
