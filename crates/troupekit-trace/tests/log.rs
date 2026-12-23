@@ -885,6 +885,7 @@ fn stderr_read_again_gets_later_lines_and_the_number_left_out() {
     let after = seen.iter().filter(|l| l.ends_with(" error tool.after"));
     assert_eq!((accounted(&seen), after.count()), (WARNINGS, 1));
     assert_eq!(warning_records(&dir), WARNINGS);
+    assert!(log_text(&dir).contains("tool.after"));
     fs::remove_dir_all(dir).unwrap();
 }
 
