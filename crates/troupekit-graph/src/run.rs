@@ -1254,29 +1254,15 @@ impl GraphRun {
     /// Returns [`GraphError::Checkpoint`] when the state does not parse, has
     /// another [`GRAPH_FORMAT`], holds a trace or an agent run that does not
     /// load, in the run or in a child run, is `running`, or does not match
-    /// the checkpoint header.
+    /// the checkpoint header. A refusal of a parsed run that owes spend
+    /// names once how many entries the run and its child runs owe and their
+    /// sum, which no ledger has recorded.
     pub fn from_checkpoint(cp: &Checkpoint) -> Result<GraphRun, GraphError> {
         let bad = |m: String| GraphError::Checkpoint(m);
         let mut run: GraphRun =
             serde_json::from_value(cp.state.clone()).map_err(|e| bad(e.to_string()))?;
-        let expected = if run.flow.is_some() {
-            GRAPH_FORMAT_FLOW
-        } else {
-            GRAPH_FORMAT
-        };
-        if run.format != expected {
-            return Err(bad(format!(
-                "graph format {} is not {expected}",
-                run.format
-            )));
-        }
-        if run.run_id != cp.run_id || run.steps != cp.step {
-            return Err(bad("checkpoint header does not match its state".into()));
-        }
-        if run.status == GraphStatus::Running {
-            return Err(bad("a checkpoint never holds a running step".into()));
-        }
-        loaded_shape(&run, 0).map_err(bad)?;
+        check_restored(&run, cp)
+            .map_err(|why| bad(with_debt(why, run.debts().into_iter().map(|d| d.1))))?;
         run.unread_kept = true;
         if let (GraphStatus::Failed { error }, None, None) =
             (&run.status, &run.stopped, run.failure)
@@ -3183,7 +3169,10 @@ impl GraphRun {
                 (Finished::Tool { .. }, At::Enter) => {}
                 (Finished::Agent { run: kept, .. }, At::Agent { run: current, .. }) => {
                     let (k, c) = (kept.checkpoint(), current.checkpoint());
-                    kept.check_loaded().map_err(|e| bad(e.to_string()))?;
+                    kept.check_loaded().map_err(|e| {
+                        let owed = kept.owed().into_iter().map(|o| o.1.cost_usd_micros);
+                        bad(with_debt(e.to_string(), owed))
+                    })?;
                     let caps = |cp: &Checkpoint| {
                         serde_json::from_value::<Limits>(cp.state["limits"].clone()).ok()
                     };
@@ -3206,7 +3195,8 @@ impl GraphRun {
                 }
                 (Finished::Flow { run: kept, .. }, At::Flow { run: current }) => {
                     child_key_of(kept).map_err(|e| bad(e.to_string()))?;
-                    loaded_shape(kept, 0).map_err(bad)?;
+                    loaded_shape(kept, 0)
+                        .map_err(|m| bad(with_debt(m, kept.debts().into_iter().map(|d| d.1))))?;
                     if kept.run_id == current.run_id
                         && (kept.workflow != current.workflow || kept.flow != current.flow)
                     {
@@ -4881,6 +4871,41 @@ async fn check_child(
         GraphError::Setup(m) => m,
         other => other.to_string(),
     })
+}
+
+/// Refuses a parsed run of `cp` with another format or header, a running
+/// status, or a part `loaded_shape` refuses.
+fn check_restored(run: &GraphRun, cp: &Checkpoint) -> Result<(), String> {
+    let expected = if run.flow.is_some() {
+        GRAPH_FORMAT_FLOW
+    } else {
+        GRAPH_FORMAT
+    };
+    if run.format != expected {
+        return Err(format!("graph format {} is not {expected}", run.format));
+    }
+    if run.run_id != cp.run_id || run.steps != cp.step {
+        return Err("checkpoint header does not match its state".into());
+    }
+    if run.status == GraphStatus::Running {
+        return Err("a checkpoint never holds a running step".into());
+    }
+    loaded_shape(run, 0)
+}
+
+/// Adds to the refusal `why` the count of `micros` and their sum, capped at
+/// `u64::MAX`, when there are any.
+fn with_debt(why: String, micros: impl Iterator<Item = u64>) -> String {
+    let (entries, sum) = micros.fold((0usize, 0u64), |(entries, sum), cost| {
+        (entries + 1, sum.saturating_add(cost))
+    });
+    match entries {
+        0 => why,
+        _ => format!(
+            "{why}; {entries} owed entries of {sum} micro-USD, one for each call and \
+             ledger key, are not recorded"
+        ),
+    }
 }
 
 /// Checks the graph a loaded run walks, and every child run it holds:

@@ -559,13 +559,15 @@ impl SavedTrace {
     ///
     /// # Errors
     ///
-    /// Returns the reason for an unknown category or an unsafe file path.
+    /// Returns the reason for an unknown category or an unsafe file path,
+    /// quoting neither.
     pub fn check_loaded(&self) -> Result<(), String> {
-        self.spec()?;
+        self.spec()
+            .map_err(|_| "unknown trace category".to_string())?;
         match &self.file {
-            Some(path) if !valid_relative_path(path) => Err(format!(
-                "trace file `{path}` must be a relative path without `..`"
-            )),
+            Some(path) if !valid_relative_path(path) => {
+                Err("the trace file must be a relative path without `..`".into())
+            }
             _ => Ok(()),
         }
     }

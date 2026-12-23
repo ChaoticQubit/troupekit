@@ -4510,3 +4510,40 @@ async fn the_log_names_a_model_only_when_its_id_is_valid() {
         );
     }
 }
+
+#[tokio::test]
+async fn one_call_under_two_ledger_keys_is_named_as_two_entries() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let usage = Usage {
+        cost_usd_micros: 20,
+        ..Usage::default()
+    };
+    cp.state["unrecorded"] = json!([["scope:a", usage, null], ["user:b", usage, null]]);
+    cp.step += 1;
+    let why = refusal(&cp);
+    let named = "; 2 owed entries of 40 micro-USD, one for each call and ledger key, \
+                 are not recorded";
+    assert!(why.ends_with(named), "{why}");
+}
+
+#[tokio::test]
+async fn a_refused_trace_setting_is_not_quoted() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let cp = new.unwrap().checkpoint();
+    for (category, file, named) in [
+        (
+            "agents",
+            "/PLANTED/x.jsonl",
+            "the trace file must be a relative path without `..`",
+        ),
+        ("PLANTED\ncategory", "x.jsonl", "unknown trace category"),
+    ] {
+        let mut bad = cp.clone();
+        bad.state["trace"] = json!({"categories": [category], "content": false, "file": file});
+        let why = refusal(&bad);
+        assert_eq!(why, named);
+    }
+}

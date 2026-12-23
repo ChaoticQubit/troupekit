@@ -792,7 +792,7 @@ fn check_ttl(cache: CacheSettings) -> Result<(), String> {
 /// what a persona file may declare.
 fn check_judge_readable(call: &Call) -> Result<(), String> {
     let readable = call.args.first().is_some_and(Value::is_string)
-        && call.args.get(1).is_some_and(Value::is_number);
+        && call.args.get(1).and_then(Value::as_f64).is_some();
     if call.name == "judge" && !readable {
         return Err("judge needs a criteria string and a min_score number".into());
     }
@@ -1118,10 +1118,13 @@ impl AgentRun {
     pub fn from_checkpoint(cp: &Checkpoint) -> Result<AgentRun, AgentError> {
         let run: AgentRun = serde_json::from_value(cp.state.clone())
             .map_err(|e| AgentError::Checkpoint(e.to_string()))?;
-        run.check_loaded()?;
-        if run.run_id != cp.run_id || run.steps != cp.step {
-            return Err(run.refused("checkpoint header does not match its state".into()));
-        }
+        let header = run.run_id == cp.run_id && run.steps == cp.step;
+        run.load_fault()
+            .and_then(|()| match header {
+                true => Ok(()),
+                false => Err("checkpoint header does not match its state".into()),
+            })
+            .map_err(|why| run.refused(why))?;
         Ok(run)
     }
 
@@ -1131,10 +1134,11 @@ impl AgentRun {
     /// # Errors
     ///
     /// Returns `Checkpoint` for every refusal
-    /// [`AgentRun::from_checkpoint`] lists for the run itself.
+    /// [`AgentRun::from_checkpoint`] lists for the run itself. It does not
+    /// name what the run owes: the caller does, for the run it holds.
     #[doc(hidden)]
     pub fn check_loaded(&self) -> Result<(), AgentError> {
-        self.load_fault().map_err(|why| self.refused(why))
+        self.load_fault().map_err(AgentError::Checkpoint)
     }
 
     /// Why this run must not be stepped, if it must not.
@@ -1187,7 +1191,8 @@ impl AgentRun {
         AgentError::Checkpoint(match entries {
             0 => why,
             _ => format!(
-                "{why}; {entries} owed entries of {} micro-USD are not recorded",
+                "{why}; {entries} owed entries of {} micro-USD, one for each call and \
+                 ledger key, are not recorded",
                 self.owed_micros()
             ),
         })
@@ -3408,4 +3413,26 @@ fn sip(bytes: &[u8]) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     h.write(bytes);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Call, check_judge_readable};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn a_judge_min_score_loads_when_it_reads_as_a_float() {
+        let judge = |score: Value| {
+            check_judge_readable(&Call {
+                name: "judge".into(),
+                args: vec![json!("criteria"), score],
+            })
+        };
+        for score in [json!(-1), json!(1e308), json!(i64::MIN), json!(u64::MAX)] {
+            assert_eq!(judge(score.clone()), Ok(()), "{score}");
+        }
+        for score in [json!(null), json!("7"), json!([7])] {
+            assert!(judge(score.clone()).is_err(), "{score}");
+        }
+    }
 }

@@ -6,6 +6,7 @@ use troupekit_agent::{
     AgentError, AgentIo, Limits, MemorySource, Persona, PersonaLoader, SimpleIo,
 };
 use troupekit_core::error::ProviderError;
+use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore};
 use troupekit_graph::testing::{FnModel, GatedTool, text_reply};
@@ -292,5 +293,100 @@ async fn check_the_trace_settings_of_restored_agents_in_kept_results() {
             "{node}: {out:?}"
         );
         assert!(!file.exists(), "{node}");
+    }
+}
+
+/// Saved entries owing each of `costs` micro-USD, without holds.
+fn owed(costs: &[u64]) -> Value {
+    let entry = |&cost: &u64| {
+        let usage = Usage {
+            cost_usd_micros: cost,
+            ..Usage::default()
+        };
+        json!(["user:PLANTED", usage, null])
+    };
+    costs.iter().map(entry).collect()
+}
+
+/// What loading `cp` says when it is refused.
+fn refusal(cp: &Checkpoint) -> String {
+    match GraphRun::from_checkpoint(cp) {
+        Err(GraphError::Checkpoint(m)) => m,
+        other => panic!("not refused: {:?}", other.map(|run| run.run_id())),
+    }
+}
+
+#[tokio::test]
+async fn a_refused_graph_that_owes_names_the_whole_debt_once() {
+    let (io, _model, _gates) = setup();
+    let cp = mid_run(&io).await;
+    let mut header = cp.clone();
+    header.step += 1;
+    let mut status = cp.clone();
+    status.state["status"] = json!({"status": "running"});
+    let mut agent = cp.clone();
+    let calls = json!({"state": "call_tools", "calls": []});
+    edit(
+        agent.state.pointer_mut(AGENT).unwrap(),
+        "state",
+        calls.clone(),
+    );
+    let mut child = cp.clone();
+    edit(
+        child.state.pointer_mut(CHILD_AGENT).unwrap(),
+        "state",
+        calls,
+    );
+    let debts: [&[(&str, &str, &[u64])]; 3] = [
+        &[(AGENT, "unrecorded", &[20])],
+        &[("", "owed", &[20])],
+        &[(CHILD_AGENT, "unrecorded", &[20])],
+    ];
+    let everywhere: &[(&str, &str, &[u64])] = &[
+        (AGENT, "unrecorded", &[1]),
+        ("", "owed", &[2]),
+        (CHILD_RUN, "owed", &[4]),
+        (CHILD_AGENT, "unrecorded", &[8]),
+    ];
+    for refused in [header, status, agent, child] {
+        assert!(!refusal(&refused).contains("owed"), "nothing owed");
+        for (debt, count, sum) in debts
+            .iter()
+            .map(|debt| (*debt, 1, 20))
+            .chain([(everywhere, 4, 15)])
+        {
+            let mut bad = refused.clone();
+            for (path, field, costs) in debt {
+                bad.state.pointer_mut(path).unwrap()[*field] = owed(costs);
+            }
+            let why = refusal(&bad);
+            let named = format!(
+                "; {count} owed entries of {sum} micro-USD, one for each call and \
+                 ledger key, are not recorded"
+            );
+            assert!(why.ends_with(&named), "{why}");
+            assert_eq!(why.matches("owed entries").count(), 1, "{why}");
+            assert!(!why.contains("PLANTED"), "{why}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_graph_quotes_no_saved_trace_setting() {
+    let (io, _model, _gates) = setup();
+    let cp = mid_run(&io).await;
+    let path_text = "the trace file must be a relative path without `..`";
+    for path in ["", AGENT, CHILD_RUN, CHILD_AGENT] {
+        for (category, file, named) in [
+            ("agents", "/PLANTED/x.jsonl", path_text),
+            ("PLANTED\ncategory", "x.jsonl", "unknown trace category"),
+        ] {
+            let mut bad = cp.clone();
+            let trace = json!({"categories": [category], "content": false, "file": file});
+            bad.state.pointer_mut(path).unwrap()["trace"] = trace;
+            let why = refusal(&bad);
+            assert!(why.ends_with(named), "{path}: {why}");
+            assert!(!why.contains("PLANTED"), "{path}: {why}");
+        }
     }
 }
