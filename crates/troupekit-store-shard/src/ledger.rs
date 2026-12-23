@@ -8,7 +8,7 @@ use std::time::Duration;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{Hold, LedgerId, UsageLedger};
+use troupekit_core::store::{Hold, LedgerId, UsageLedger, next_ledger_id};
 
 /// A boxed future that resolves to the ledger one job steps on.
 pub type LedgerFuture =
@@ -31,11 +31,17 @@ type Wrappers = Mutex<HashMap<(LedgerId, String), Weak<TenantLedger>>>;
 /// Every trait method is overridden. A hold ends only when every key still
 /// on it is in scope, through [`UsageLedger::release_within`] on the inner
 /// ledger, which must implement it (in-memory, SQLite and Postgres do).
-/// `instance_id` forwards to the inner ledger, so in-process holds key by
-/// the real ledger; an inner ledger that returns `None` leaves callers on
-/// their address fallback, which is this wrapper's, so give every job of a
-/// tenant over one inner ledger the same wrapper, as
-/// `Sharded::tenant_ledgers` does for the whole process.
+/// Over an inner ledger that keeps holds
+/// ([`keeps_holds`](UsageLedger::keeps_holds)), a wrapper has its own
+/// `instance_id`, so no tenant shares a route's pool, locks or admission
+/// turn with another. Over any other ledger the reservations are counted in
+/// this process, so `instance_id` forwards the inner id and two wrappers
+/// cannot pass a cap together. An inner ledger that then returns `None`
+/// leaves callers on their address fallback, which is this wrapper's, so
+/// give every job of a tenant over one inner ledger the same wrapper, as
+/// `Sharded::tenant_ledgers` does for the whole process. A host's own
+/// scoping wrapper does the same: it forwards `keeps_holds`, returns an id
+/// it took from [`next_ledger_id`] when that is true, and else the inner id.
 ///
 /// This keeps a tenant's ledger keys and holds out of other tenants' reach.
 /// It does not bind a tenant that writes its own checkpoints to its own
@@ -45,6 +51,7 @@ type Wrappers = Mutex<HashMap<(LedgerId, String), Weak<TenantLedger>>>;
 pub struct TenantLedger {
     inner: Arc<dyn UsageLedger>,
     scope: Scope,
+    id: u64,
 }
 
 impl std::fmt::Debug for TenantLedger {
@@ -63,6 +70,7 @@ impl TenantLedger {
         Self {
             inner,
             scope: Arc::new(scope),
+            id: next_ledger_id(),
         }
     }
 
@@ -178,8 +186,14 @@ impl UsageLedger for TenantLedger {
         self.inner.record(key, usage).await
     }
 
+    /// Returns this wrapper's own id, which its clones share, over an inner
+    /// ledger that keeps holds, else the inner ledger's id.
     fn instance_id(&self) -> Option<u64> {
-        self.inner.instance_id()
+        if self.inner.keeps_holds() {
+            Some(self.id)
+        } else {
+            self.inner.instance_id()
+        }
     }
 
     fn keeps_holds(&self) -> bool {
