@@ -1,4 +1,8 @@
 use crate::support::scratch_dir;
+#[cfg(unix)]
+use crate::switch::first_stuck_child;
+#[cfg(unix)]
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -497,6 +501,43 @@ fn overflowed_without_a_log() {
     assert_eq!(lines.matches("trace.secrets_full").count(), 1, "{lines}");
 }
 
+/// Logs a step of a run, forks, and only frees the run in the child.
+#[cfg(unix)]
+fn forked_free() {
+    let tracer = logger("freed", LogLevel::Info);
+    flood(&tracer, 1);
+    let held = Cell::new(Some(tracer));
+    assert_eq!(first_stuck_child(1, || drop(held.take())), None);
+}
+
+/// The child logs a run of its own and frees one it never stepped there.
+#[cfg(unix)]
+fn forked_other() {
+    let tracer = logger("inherited", LogLevel::Info);
+    flood(&tracer, 1);
+    let held = Cell::new(Some(tracer));
+    let child = || {
+        flood(&logger("own", LogLevel::Info), 1);
+        drop(held.take());
+    };
+    assert_eq!(first_stuck_child(1, child), None);
+}
+
+/// Steps one run before a fork and twice in the child.
+#[cfg(unix)]
+fn forked_step() {
+    let tracer = logger("stepped", LogLevel::Info);
+    flood(&tracer, 1);
+    let held = Cell::new(Some(tracer));
+    let child = || {
+        if let Some(tracer) = held.take() {
+            flood(&tracer, 1);
+            flood(&tracer, 1);
+        }
+    };
+    assert_eq!(first_stuck_child(1, child), None);
+}
+
 #[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
@@ -630,6 +671,12 @@ fn child() {
         "overflow" => overflowed(),
         "overflow-sink" => overflowed_without_a_log(),
         "replay" => replays(),
+        #[cfg(unix)]
+        "forked-free" => forked_free(),
+        #[cfg(unix)]
+        "forked-other" => forked_other(),
+        #[cfg(unix)]
+        "forked-step" => forked_step(),
         "in-turn" => shared_sink(false),
         "at-once" => shared_sink(true),
         other => panic!("unknown case {other}"),
@@ -681,6 +728,64 @@ fn a_folder_the_log_did_not_make_gets_no_gitignore() {
     run("one", &dir);
     assert_eq!(log_files(&dir).len(), 1);
     assert!(!dir.join(".gitignore").exists());
+    fs::remove_dir_all(dir).unwrap();
+}
+
+/// Each record of each log file, oldest file first, as its kind and, for a
+/// header, its name.
+#[cfg(unix)]
+fn records(dir: &Path) -> Vec<Vec<String>> {
+    let record = |line: &str| match field(line, "t") {
+        "header" => format!("header {}", field(line, "name")),
+        kind => kind.to_owned(),
+    };
+    log_files(dir)
+        .iter()
+        .map(|path| {
+            fs::read_to_string(path)
+                .unwrap()
+                .lines()
+                .map(record)
+                .collect()
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn a_forked_child_that_only_frees_a_run_starts_no_file() {
+    let dir = scratch_dir("log-forked-free");
+    run("forked-free", &dir);
+    let parent = ["header troupekit-log", "header freed", "event", "footer"];
+    assert_eq!(records(&dir), [parent]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_forked_child_writes_no_footer_of_a_run_its_file_lacks() {
+    let dir = scratch_dir("log-forked-other");
+    run("forked-other", &dir);
+    let parent = [
+        "header troupekit-log",
+        "header inherited",
+        "event",
+        "footer",
+    ];
+    let child = ["header troupekit-log", "header own", "event", "footer"];
+    assert_eq!(records(&dir), [parent, child]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_stepped_in_a_forked_child_is_headed_in_both_files() {
+    let dir = scratch_dir("log-forked-step");
+    run("forked-step", &dir);
+    let top = ["header troupekit-log", "header stepped", "event"];
+    let parent = [&top[..], &["footer"]].concat();
+    let child = [&top[..], &["event", "footer"]].concat();
+    assert_eq!(records(&dir), [parent, child]);
     fs::remove_dir_all(dir).unwrap();
 }
 

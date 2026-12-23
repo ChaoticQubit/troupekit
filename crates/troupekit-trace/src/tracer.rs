@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -32,7 +32,8 @@ pub(crate) struct Shared {
     pub(crate) trace_id: u64,
     pub(crate) name: String,
     pub(crate) started_us: u64,
-    logged: AtomicBool,
+    /// The generation of the log that got the header last, 0 for none.
+    headed: AtomicU32,
     /// What the log dropped or cut.
     log_counts: Counts,
     learned: Learned,
@@ -40,9 +41,9 @@ pub(crate) struct Shared {
 
 impl Drop for Shared {
     fn drop(&mut self) {
-        if self.logged.load(Ordering::Relaxed) {
-            log::write(&record::footer(self.trace_id, &self.log_counts));
-        }
+        log::write_closing(&self.headed, || {
+            record::footer(self.trace_id, &self.log_counts)
+        });
     }
 }
 
@@ -268,9 +269,15 @@ impl TracerBuilder {
     /// The log takes every category at or above `level`, whatever
     /// [`TracerBuilder::categories`] says, and adds nothing to the sink.
     ///
-    /// The log is one per process, shared by every tracer: JSON lines in
-    /// `./logs`, or the folder in `TROUPEKIT_LOG_DIR`, opened on the first
-    /// record. A file holds at most 16 MiB. The oldest of the log's own
+    /// The log is one per process, shared by every tracer: JSON lines in the
+    /// folder in `TROUPEKIT_LOG_DIR`, else the one given to
+    /// [`set_log_dir`](crate::set_log_dir), else `./logs`, opened on the first
+    /// record. iOS and Android have no `./logs`: there no record is written,
+    /// to a file or to stderr, until a folder is named, and a process whose
+    /// first record comes before that keeps no log. A later
+    /// `set_log_dir` then returns an error.
+    ///
+    /// A file holds at most 16 MiB. The oldest of the log's own
     /// files are deleted to keep them near 128 MiB and near 200 files; a
     /// file a process still writes is not deleted. A file a killed process
     /// left empty, or cut off before the log's name in its first line, stays
@@ -284,8 +291,9 @@ impl TracerBuilder {
     ///
     /// On Unix `./logs` is refused, and the log reported as unavailable, when
     /// it is a symlink, belongs to a user other than this one or root, or is
-    /// writable by everyone. A folder named by `TROUPEKIT_LOG_DIR` is used as
-    /// it is, so it must not be writable by untrusted users. On Unix only
+    /// writable by everyone. A folder named by `TROUPEKIT_LOG_DIR` or
+    /// `set_log_dir` is used as it is, so it must not be writable by untrusted
+    /// users. On Unix only
     /// files of this process's user are counted or deleted. The working folder
     /// must not belong to, or be writable by, untrusted users. A child forked
     /// while another thread writes to stderr can block on Rust's stderr lock.
@@ -352,7 +360,8 @@ impl TracerBuilder {
     }
 
     /// Builds the tracer and writes the header record to its sink. The log
-    /// gets the header with the first record it keeps.
+    /// gets the header with the first record it keeps, and the log of a forked
+    /// child with the first one it keeps there.
     ///
     /// # Errors
     ///
@@ -385,7 +394,7 @@ impl TracerBuilder {
             trace_id: self.trace_id,
             name,
             started_us: record::now_us(),
-            logged: AtomicBool::new(false),
+            headed: AtomicU32::new(0),
             log_counts: Counts::default(),
             learned: Learned::new(),
         });
@@ -654,7 +663,7 @@ impl Ctx {
             };
             record::header(&self.inner, TraceSet::all(), pass)
         };
-        log::write_headed(&self.inner.shared.logged, header, line);
+        log::write_headed(&self.inner.shared.headed, header, line);
     }
 
     /// Shows a kept warning or error on stderr. The reason is `err`, or else
