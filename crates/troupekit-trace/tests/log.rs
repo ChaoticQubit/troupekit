@@ -137,6 +137,44 @@ fn race() {
     }
 }
 
+const CROWD: usize = 8;
+const CROWD_EACH: usize = 5000;
+
+/// Many threads of one trace log at once, and the tracer drops right after the
+/// last record, as at the end of `main`.
+fn crowd() {
+    let tracer = logger("crowd", LogLevel::Info);
+    std::thread::scope(|scope| {
+        for thread in 0..CROWD {
+            let tracer = &tracer;
+            scope.spawn(move || {
+                tracer.enter(|| {
+                    for n in 0..CROWD_EACH {
+                        trace!(Trace::Tools, "tool.result", thread = thread, n = n);
+                    }
+                });
+            });
+        }
+    });
+}
+
+/// Logs far more than the writer has written by the time of the fork.
+#[cfg(unix)]
+fn forked_queued() {
+    let tracer = logger("queued", LogLevel::Info);
+    let text = "x".repeat(15 * 1024);
+    tracer.enter(|| {
+        for _ in 0..QUEUED {
+            trace!(Trace::Tools, "tool.result", text = text.as_str());
+        }
+    });
+    let child = || flood(&logger("own", LogLevel::Info), 1);
+    assert_eq!(first_stuck_child(1, child), None);
+}
+
+#[cfg(unix)]
+const QUEUED: usize = 400;
+
 struct Slow(MemorySink);
 
 impl TraceSink for Slow {
@@ -1002,6 +1040,9 @@ fn child() {
             let dir = PathBuf::from(std::env::var_os("TROUPEKIT_LOG_DIR").unwrap());
             let tracer = logger("holder", LogLevel::Info);
             flood(&tracer, 1);
+            while !log_text(&dir).contains("\"t\":\"event\"") {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             fs::write(dir.join("held"), "").unwrap();
             wait_for(&dir.join("release"));
         }
@@ -1086,6 +1127,9 @@ fn child() {
         "switched" => switched(),
         "lost" => lost_to_the_log(),
         "race" => race(),
+        "crowd" => crowd(),
+        #[cfg(unix)]
+        "forked-queued" => forked_queued(),
         "slow" => slow_sink(),
         "learned" => learned(),
         "learned-name" => learned_name(),
@@ -1248,6 +1292,43 @@ fn two_threads_at_once_share_one_file_without_torn_lines() {
     let tree = read_jsonl(text.as_bytes(), ViewLimits::default()).unwrap();
     assert_eq!((tree.bad_lines(), tree.nodes().len()), (0, 4000));
     assert_eq!(tree.sessions(), 2);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_crowd_that_ends_right_away_loses_nothing_and_keeps_each_threads_order() {
+    let dir = scratch_dir("log-crowd");
+    run("crowd", &dir);
+    let text = log_text(&dir);
+    let mut lines = text
+        .lines()
+        .filter(|line| !line.contains("\"name\":\"troupekit-log\""));
+    assert!(lines.next().unwrap().contains("\"t\":\"header\""));
+    let footer = lines.next_back().unwrap();
+    assert_eq!(
+        (field(footer, "t"), field(footer, "dropped")),
+        ("footer", "0")
+    );
+    let mut next = [0; CROWD];
+    for line in lines {
+        let thread: usize = field(line, "thread").parse().unwrap();
+        assert_eq!(field(line, "n"), next[thread].to_string(), "{line}");
+        next[thread] += 1;
+    }
+    assert_eq!(next, [CROWD_EACH; CROWD]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_forked_behind_queued_records_writes_none_of_them() {
+    let dir = scratch_dir("log-forked-queued");
+    run("forked-queued", &dir);
+    let files = records(&dir);
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].len(), QUEUED + 3);
+    let own = ["header troupekit-log", "header own", "event", "footer"];
+    assert_eq!(files[1], own);
     fs::remove_dir_all(dir).unwrap();
 }
 

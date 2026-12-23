@@ -277,6 +277,15 @@ impl TracerBuilder {
     /// first record comes before that keeps no log. A later
     /// `set_log_dir` then returns an error.
     ///
+    /// One thread per process writes the file. A warning or an error is in it
+    /// when the call returns, unless the disk is slow or another thread waits
+    /// for its own line: callers together wait at most 50 ms in any second.
+    /// Info and debug records do not wait, so a process that is killed, aborts
+    /// or exits without returning from `main` can lose the last of them. A
+    /// program that ends normally loses none if its tracers are dropped first
+    /// and the disk takes them within a second. A record that finds 8 MiB
+    /// waiting is dropped and counted in the trace's footer.
+    ///
     /// A file holds at most 16 MiB. The oldest of the log's own
     /// files are deleted to keep them near 128 MiB and near 200 files; a
     /// file a process still writes is not deleted. A file a killed process
@@ -608,6 +617,7 @@ impl Ctx {
     /// id, their parent or because `holds_content` and the sink keeps it.
     pub(crate) fn emit<F: Clone>(
         &self,
+        level: Level,
         (sunk, logged): (bool, bool),
         holds_content: bool,
         fields: F,
@@ -639,14 +649,14 @@ impl Ctx {
                 };
                 let line = build(pass, fields);
                 write_line(sink, &line);
-                self.log_line(&line);
+                self.log_line(level, &line);
             }
             (Some((sink, ours)), Some(log)) => {
                 write_line(sink, &build(ours, fields.clone()));
-                self.log_line(&build(log, fields));
+                self.log_line(level, &build(log, fields));
             }
             (Some((sink, ours)), None) => write_line(sink, &build(ours, fields)),
-            (None, Some(log)) => self.log_line(&build(log, fields)),
+            (None, Some(log)) => self.log_line(level, &build(log, fields)),
             (None, None) => {}
         }
     }
@@ -667,7 +677,7 @@ impl Ctx {
     }
 
     /// Writes `line` to the log, after this trace's header the first time.
-    pub(crate) fn log_line(&self, line: &str) {
+    pub(crate) fn log_line(&self, level: Level, line: &str) {
         let header = || {
             let pass = Pass {
                 content: false,
@@ -677,7 +687,10 @@ impl Ctx {
             };
             record::header(&self.inner, TraceSet::all(), pass)
         };
-        log::write_headed(&self.inner.shared.headed, header, line);
+        let shared = &self.inner.shared;
+        if !log::write_headed(&shared.headed, header, line, level >= Level::Warn) {
+            shared.log_counts.add(1, 0);
+        }
     }
 
     /// Shows a kept warning or error on stderr. The reason is `err`, or else
@@ -724,7 +737,7 @@ impl Ctx {
         let outputs = (self.has_sink(), self.logs(Level::Warn));
         let ts_us = record::now_us();
         self.alert(Level::Warn, NAME, None, fields.iter().map(|(k, v)| (*k, v)));
-        self.emit(outputs, false, fields, |pass, fields| {
+        self.emit(Level::Warn, outputs, false, fields, |pass, fields| {
             record::event(self, pass, Trace::Laws, Level::Warn, NAME, ts_us, fields)
         });
     }
@@ -777,7 +790,7 @@ pub fn point_at(cat: Trace, level: Level, name: &'static str, fields: Vec<(&'sta
     let ts_us = record::now_us();
     ctx.alert(level, name, None, fields.iter().map(|(k, v)| (*k, v)));
     let holds_content = holds_content(fields.iter().map(|(_, value)| value));
-    ctx.emit(outputs, holds_content, fields, |pass, fields| {
+    ctx.emit(level, outputs, holds_content, fields, |pass, fields| {
         record::event(&ctx, pass, cat, level, name, ts_us, fields)
     });
 }

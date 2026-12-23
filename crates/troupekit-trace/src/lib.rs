@@ -7,6 +7,12 @@
 //! builder are scrubbed, and user content is withheld unless the scope's sink
 //! keeps it. The [`view`] module reads trace files back and renders them.
 //!
+//! The process log is written by a thread of its own. A warning or an error is
+//! on disk when the call returns, unless the disk is slow; a process that is
+//! killed or aborts can lose the last info and debug records; a program that
+//! ends normally loses none if its tracers are dropped first and the disk takes
+//! them within a second. [`TracerBuilder::log`] says the rest.
+//!
 //! Most applications reach this crate as `troupekit::trace` through the
 //! `troupekit` facade; depend on it directly to instrument a crate without
 //! the rest of Troupekit. It has no feature flags.

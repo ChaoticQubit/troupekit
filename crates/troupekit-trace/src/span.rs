@@ -61,7 +61,7 @@ impl Span {
         let sunk = scope.sinks(cat);
         let outputs = (sunk, scope.logs(level));
         let content = holds_content(fields.iter().map(|(_, value)| value));
-        scope.emit(outputs, content, fields, |pass, fields| {
+        scope.emit(level, outputs, content, fields, |pass, fields| {
             record::start((&scope, pass), id, started_us, cat, level, name, fields)
         });
         let ctx = scope.child(id, sunk);
@@ -157,7 +157,7 @@ impl Open {
             parent: self.parent,
             counts: [None, Some(self.ctx.log_counts())],
         };
-        self.ctx.log_line(&record::start(
+        let start = record::start(
             (&self.ctx, pass),
             self.ctx.span_id(),
             self.started_us,
@@ -165,7 +165,8 @@ impl Open {
             self.level,
             self.name,
             fields,
-        ));
+        );
+        self.ctx.log_line(self.level, &start);
     }
 }
 
@@ -191,7 +192,7 @@ impl Drop for Span {
         let outputs = (open.ctx.span_is_sunk(), logged);
         open.ctx.count_dropped(outputs, open.lost);
         let content = holds_content(open.fields.iter().map(|(_, value)| value));
-        open.ctx.emit(outputs, content, (), |pass, ()| {
+        open.ctx.emit(level, outputs, content, (), |pass, ()| {
             record::end(&open, pass, ts_us, dur_us)
         });
         if open.sink_root {
