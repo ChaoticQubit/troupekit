@@ -396,3 +396,16 @@ fn logs_quotes_text_that_could_look_like_another_field() {
     assert!(first.contains(" plain=m1"), "{first}");
     assert!(stdout.contains(r#" error="a\" ok=true \\""#), "{stdout}");
 }
+
+#[test]
+fn logs_counts_an_end_that_matches_no_start_as_bad() {
+    let tmp = tempfile::tempdir().unwrap();
+    let reordered = concat!(
+        r#"{"t":"end","v":1,"trace":"00000000000000a1","span":3,"ts_us":0,"#,
+        r#""dur_us":1,"ok":false,"level":"error"}"#
+    );
+    let file = write(tmp.path(), NEW, &[reordered.to_owned()]);
+    let out = run(&[path_str(&file)]);
+    assert!(out_of(&out).is_empty());
+    assert_eq!(text(&out.stderr), "troupekit: skipped 1 bad line\n");
+}

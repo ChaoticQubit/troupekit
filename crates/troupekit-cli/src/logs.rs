@@ -310,7 +310,8 @@ impl Printer {
         }
         input.push_str(text);
         let tree = read_jsonl(input.as_bytes(), ViewLimits::default()).map_err(|_| ())?;
-        if tree.bad_lines() + tree.deep_lines() + tree.oversized_lines() > 0 {
+        let lost = tree.bad_lines() + tree.deep_lines() + tree.oversized_lines();
+        if lost + tree.unmatched_ends() > 0 {
             return Err(());
         }
         let Some(node) = tree.nodes().first() else {
