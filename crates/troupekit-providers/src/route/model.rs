@@ -366,10 +366,13 @@ impl RoutedModelBuilder {
     /// Default: in memory, lost on restart. A failed read counts as the cap
     /// reached; a failed write is kept in memory, counted and retried. The
     /// keys start with `route/`, which a tenant ledger that admits only
-    /// `<tenant>:` keys refuses: no remote call is then sent. Calls in flight
-    /// and unwritten spend are shared by every model in this process built on
-    /// the same ledger; across processes only a ledger that keeps holds sees
-    /// them, so the cap is soft there.
+    /// `<tenant>:` keys refuses: no remote call is then sent.
+    ///
+    /// Calls in flight and unwritten spend are shared by every model in this
+    /// process built on the same ledger. Another process, another clone of a
+    /// store or another tenant ledger over it sees the calls in flight only
+    /// when they have a cap and the store keeps holds, and never sees spend
+    /// that is not written yet, so the cap is soft between them.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
