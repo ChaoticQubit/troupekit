@@ -26,7 +26,7 @@ use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{BranchWrite, Checkpoint, CheckpointStore, LedgerId, check_record_op};
 use troupekit_tools::{
     HeldRoom, OwedEntry, StopFlag, ToolContext, ToolError, ToolOutput, ToolRegistry,
-    fence_untrusted,
+    fence_untrusted, valid_tool_name,
 };
 use troupekit_trace::{
     Ctx, Instrumented, Level, Span, Trace, TraceSpec, content, trace, trace_span,
@@ -5194,8 +5194,18 @@ fn check_kept_usage(before: &Usage, after: &Usage) {
     );
 }
 
-/// A node id in a record: in clear when it is 1 to 64 of `[a-z_][a-z0-9_]*`,
-/// the rule a workflow is parsed under, else as content.
+/// A tool name in a record: in clear when it passes [`valid_tool_name`],
+/// else as content.
+fn tool_value(name: &str) -> troupekit_trace::Value {
+    if valid_tool_name(name) {
+        name.into()
+    } else {
+        content(name)
+    }
+}
+
+/// A node id or an edge label in a record: in clear when it is 1 to 64 of
+/// `[a-z_][a-z0-9_]*`, the rule of a node id, else as content.
 fn node_value(id: &str) -> troupekit_trace::Value {
     if is_ident(id) && id.len() <= 64 {
         id.into()
@@ -5224,7 +5234,7 @@ fn graph_edge(from: &str, to: &str, label: Option<&str>) {
         "graph.edge",
         from = node_value(from),
         to = node_value(to),
-        label = label.unwrap_or("")
+        label = label.map_or_else(|| "".into(), node_value)
     );
 }
 
@@ -5332,7 +5342,7 @@ async fn call_tool(
     let span = trace_span!(
         Trace::Tools,
         "tool.call",
-        name = tool,
+        name = tool_value(tool),
         call_id = key.as_str(),
         node = node_value(&node.id),
         args = content(serde_json::to_string(&args).expect("tool arguments serialize")),

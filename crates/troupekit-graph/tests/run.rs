@@ -2236,6 +2236,78 @@ async fn a_trace_file_with_content_keeps_a_restored_workflow_name() {
     assert!(text.contains("\"name\":\"PLANTED flow\""), "{text}");
 }
 
+const ROUTED: &str = "name = 'routed'\nstart = 'pick'\n[state]\nok = 'bool'\n\
+    [[nodes]]\nid = 'pick'\nkind = 'router'\ncondition = 'said(ok)'\n\
+    [[nodes]]\nid = 'done'\nkind = 'end'\n\
+    [[edges]]\nfrom = 'pick'\nto = 'done'\nwhen = 'go'\n";
+
+/// A checkpoint of `run` with each `from` in its workflow replaced by `to`,
+/// restored.
+fn restored_with(run: &GraphRun, from: &str, to: &str) -> GraphRun {
+    let mut cp = run.checkpoint();
+    let text = cp.state["workflow"].to_string();
+    let (from, to) = (json!(from).to_string(), json!(to).to_string());
+    assert!(text.contains(&from), "{text}");
+    cp.state["workflow"] = serde_json::from_str(&text.replace(&from, &to)).unwrap();
+    GraphRun::from_checkpoint(&cp).unwrap()
+}
+
+/// Takes the edge of `ROUTED` under `label`, then runs `LINEAR` with its
+/// tool node naming `tool`, both restored from hand-made checkpoints.
+async fn run_planted_label_and_tool(label: &'static str, tool: &str) {
+    let mut conditions = Conditions::new();
+    conditions
+        .register("said", Arc::new(move |_, _| Ok(label.to_string())))
+        .unwrap();
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let f = fixture(planner_model(), saving_tool(saved), conditions);
+    let routed = GraphRun::new(wf(ROUTED), Map::new(), Limits::default(), &f.io).await;
+    let mut run = restored_with(&routed.unwrap(), "go", label);
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    let mut run = restored_with(&linear_run(&f).await, "save_plan", tool);
+    drive(&mut run, &f.io).await;
+}
+
+#[tokio::test]
+async fn the_log_names_edge_labels_and_tools_only_when_they_are_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_edge_labels_and_tools_only_when_they_are_valid";
+        let (log, _) = in_child_at(name, dir.path(), Some("debug"));
+        assert!(!log.contains("PLANTED"), "{log}");
+        for clear in [
+            "\"label\":\"go\"",
+            "\"label\":\"\"",
+            "\"name\":\"save_plan\"",
+        ] {
+            assert!(log.contains(clear), "{clear}: {log}");
+        }
+        return;
+    };
+    run_planted_label_and_tool("go", "save_plan").await;
+    run_planted_label_and_tool("PLANTED label", "PLANTED tool").await;
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_odd_edge_labels_and_tool_names() {
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .content(true)
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    tracer
+        .in_scope(run_planted_label_and_tool("PLANTED label", "PLANTED tool"))
+        .await;
+    let lines = sink.lines().join("\n");
+    for planted in ["PLANTED label", "PLANTED tool"] {
+        assert!(lines.contains(planted), "{planted}: {lines}");
+    }
+}
+
 fn answers_on_the_second_try() -> Fixture {
     let calls = AtomicUsize::new(0);
     let model = FnModel::new("fake/m", move |_| {
