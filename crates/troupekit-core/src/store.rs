@@ -6,6 +6,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 /// Saved state of a run after one step.
@@ -769,6 +770,25 @@ pub fn check_record_op(op: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Returns a ledger id no earlier call in this process returned, from 1 up.
+///
+/// A ledger takes one when it is built and returns it from
+/// [`UsageLedger::instance_id`].
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_core::store::next_ledger_id;
+///
+/// let first = next_ledger_id();
+/// assert!(first >= 1);
+/// assert!(next_ledger_id() > first);
+/// ```
+pub fn next_ledger_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Spend totals per key for the current period, kept by the host (for
 /// example one row per goal and month). `period_total` returns millionths
 /// of a US dollar spent so far; `record` adds one call's usage. A record
@@ -793,14 +813,36 @@ pub trait UsageLedger: Send + Sync {
     /// Returns an error when the backend fails.
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError>;
 
-    /// Returns an id no other ledger value of this process ever had, or
-    /// `None`.
+    /// Returns an id no other ledger of this process ever had, or `None`.
     ///
-    /// A host that keeps in-process holds past a ledger's life, as a panic
-    /// does, keys them by this id; with `None` it falls back to the ledger's
-    /// address, which a later ledger can reuse. Defaults to `None`.
+    /// A ledger takes its id from [`next_ledger_id`] when it is built.
+    /// Callers of one id wait for each other and share the holds and the
+    /// unwritten spend this process keeps, such as a hold a panic keeps. So
+    /// a clone of a ledger whose store keeps the holds takes an id of its
+    /// own, and a clone of any other returns the same one.
+    ///
+    /// With `None` they are stored under the ledger's address, which a later
+    /// ledger can reuse: that ledger then counts the hold as its own,
+    /// refusing calls that fit its caps, and a graph tool can run without
+    /// taking a store hold. A wrapper that
+    /// forwards this id forwards [`keeps_holds`](UsageLedger::keeps_holds)
+    /// too, or tenants over it wait for each other and the spend of a route
+    /// can stay unwritten. Defaults to `None`.
     fn instance_id(&self) -> Option<u64> {
         None
+    }
+
+    /// Returns whether [`hold`](UsageLedger::hold) keeps holds in the
+    /// ledger's own store.
+    ///
+    /// Return `true` only when `hold` never answers [`Hold::Unsupported`]: an
+    /// admission that gets that answer then fails.
+    ///
+    /// A scoping wrapper over such a ledger can take its own
+    /// [`instance_id`](UsageLedger::instance_id), since the store counts
+    /// the holds of every wrapper together. Defaults to `false`.
+    fn keeps_holds(&self) -> bool {
+        false
     }
 
     /// Returns how long one capped admission may wait on this ledger.

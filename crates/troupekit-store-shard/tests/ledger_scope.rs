@@ -3,12 +3,16 @@ use serde_json::{Map, json};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
+use tokio::sync::Semaphore;
+use troupekit_agent::budget::{InMemoryLedger, hold_room};
 use troupekit_agent::run::{AgentRun, StepOutcome};
 use troupekit_agent::{
     Limits, MemorySource, PeriodLimit, Persona, PersonaLoader, SimpleIo, UsageLedger,
 };
 use troupekit_core::clock::FixedClock;
 use troupekit_core::error::CoreError;
+use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
@@ -17,7 +21,8 @@ use troupekit_core::store::{CheckpointStore, Hold, JobQueue, JobState};
 use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{GraphIo, GraphRun, GraphStatus, SimpleGraphIo, Workflow};
 use troupekit_host::{InMemQueue, Runner, TickOptions, TickReport};
-use troupekit_providers::Price;
+use troupekit_providers::route::{RoutePolicy, RoutedModel};
+use troupekit_providers::{CompletionRequest, Model, Price};
 use troupekit_store_conformance::{Cap, Cases, Opened, START_MS, StoreFactory, Stores, run};
 use troupekit_store_shard::{Directory, Router, Shard, Sharded, TenantLedger};
 use troupekit_store_sqlite::SqliteStore;
@@ -1091,4 +1096,512 @@ async fn t3_a_kept_hold_still_counts_after_the_tenant_has_no_running_job() {
         run.status()
     );
     std::mem::forget(runner);
+}
+
+#[tokio::test]
+async fn a_tenant_ledger_has_its_own_id_only_over_a_ledger_that_keeps_holds() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("id.db")).await.unwrap();
+    let store: Arc<dyn UsageLedger> = Arc::new(store);
+    let first = TenantLedger::for_tenant(store.clone(), "acme").unwrap();
+    let second = TenantLedger::for_tenant(store.clone(), "acme").unwrap();
+    assert!(first.keeps_holds());
+    assert!(first.instance_id().is_some());
+    assert_ne!(first.instance_id(), store.instance_id());
+    assert_ne!(first.instance_id(), second.instance_id());
+    assert_eq!(first.instance_id(), first.instance_id());
+    assert_ne!(first.clone().instance_id(), first.instance_id());
+
+    let memory: Arc<dyn UsageLedger> = Arc::new(InMemoryLedger::default());
+    let over_memory = TenantLedger::for_tenant(memory.clone(), "acme").unwrap();
+    assert!(!over_memory.keeps_holds());
+    assert_eq!(over_memory.instance_id(), memory.instance_id());
+    assert_eq!(over_memory.clone().instance_id(), memory.instance_id());
+}
+
+const CAPPED: &str =
+    "name = 'office'\n[[target]]\nid = 'cloud'\n[budget]\ncloud_usd_per_day = 1.0\n";
+const UNCAPPED: &str = "name = 'office'\n[[target]]\nid = 'cloud'\n";
+const PAIR: &str = "name = 'office'\n[[target]]\nid = 'cloud'\n[[target]]\nid = 'local'\n[budget]\ncloud_usd_per_day = 1.0\n";
+
+fn counted(id: &str) -> Arc<FnModel> {
+    Arc::new(FnModel::new(id, |_| text_reply("ok", 10)))
+}
+
+fn cloud_route(policy: &str, cloud: &Arc<FnModel>, ledger: Arc<dyn UsageLedger>) -> RoutedModel {
+    RoutedModel::builder(RoutePolicy::parse("route.toml", policy).unwrap())
+        .remote("cloud", cloud.clone(), PRICE)
+        .ledger(ledger)
+        .build()
+        .unwrap()
+}
+
+async fn refused_route(ledger: Arc<dyn UsageLedger>) -> (ProviderError, usize) {
+    let cloud = counted("cloud");
+    let route = cloud_route(CAPPED, &cloud, ledger);
+    let error = route.complete(&CompletionRequest::user("hi", 16)).await;
+    (error.unwrap_err(), cloud.calls())
+}
+
+#[tokio::test]
+async fn a_route_over_a_tenant_ledger_names_the_refused_key_and_sends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("route.db"))
+        .await
+        .unwrap();
+    let tenant = TenantLedger::for_tenant(Arc::new(store), "acme").unwrap();
+    let (error, calls) = refused_route(Arc::new(tenant)).await;
+    assert_eq!(calls, 0);
+    assert_eq!(error.kind, ProviderErrorKind::BadRequest, "{error}");
+    assert!(error.to_string().contains("ledger refuses"), "{error}");
+}
+
+#[tokio::test]
+async fn an_uncapped_route_over_a_tenant_ledger_sends_nothing_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("open.db")).await.unwrap();
+    let tenant = TenantLedger::for_tenant(Arc::new(store), "acme").unwrap();
+    let cloud = counted("cloud");
+    let route = cloud_route(UNCAPPED, &cloud, Arc::new(tenant));
+    let request = CompletionRequest::user("hi", 16);
+    let error = route.complete(&request).await.unwrap_err();
+    assert_eq!(error.kind, ProviderErrorKind::BadRequest, "{error}");
+    let error = route.stream(&request, &mut |_| {}).await.unwrap_err();
+    assert_eq!(error.kind, ProviderErrorKind::BadRequest, "{error}");
+    assert_eq!(cloud.calls(), 0);
+}
+
+#[derive(Default)]
+struct Reads {
+    stuck: bool,
+    refusing: AtomicBool,
+    count: AtomicUsize,
+}
+
+impl Reads {
+    fn answer(&self) -> Result<(), CoreError> {
+        if self.refusing.load(Ordering::SeqCst) {
+            return Err(CoreError::InvalidMessage("refused".into()));
+        }
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Reads {
+    async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+        self.count.fetch_add(1, Ordering::SeqCst);
+        if self.stuck {
+            std::future::pending::<()>().await;
+        }
+        self.answer().map(|()| 0)
+    }
+
+    async fn record(&self, _key: &str, _usage: Usage) -> Result<(), CoreError> {
+        self.answer()
+    }
+
+    fn admission_timeout(&self) -> Duration {
+        Duration::from_millis(20)
+    }
+}
+
+#[tokio::test]
+async fn an_uncapped_route_asks_a_good_or_stuck_ledger_once_over_targets_and_calls() {
+    const THREE: &str =
+        "name = 'office'\n[[target]]\nid = 'a'\n[[target]]\nid = 'b'\n[[target]]\nid = 'c'\n";
+    let down = |id: &str| {
+        Arc::new(FnModel::new(id, |_| {
+            let kind = ProviderErrorKind::RateLimited;
+            Err(ProviderError::new(kind, "down"))
+        }))
+    };
+    for stuck in [false, true] {
+        let ledger = Arc::new(Reads {
+            stuck,
+            ..Reads::default()
+        });
+        let last = counted("c");
+        let route = RoutedModel::builder(RoutePolicy::parse("route.toml", THREE).unwrap())
+            .remote("a", down("a"), PRICE)
+            .remote("b", down("b"), PRICE)
+            .remote("c", last.clone(), PRICE)
+            .ledger(ledger.clone())
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            let request = CompletionRequest::user("hi", 16);
+            route.complete(&request).await.unwrap();
+        }
+        assert_eq!(last.calls(), 2);
+        assert_eq!(ledger.count.load(Ordering::SeqCst), 1, "{stuck}");
+    }
+}
+
+#[test]
+fn an_uncapped_route_over_a_ledger_that_answers_at_once_needs_no_timers() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let cloud = counted("cloud");
+    let ledger = Arc::new(Reads::default());
+    let route = cloud_route(UNCAPPED, &cloud, ledger.clone());
+    runtime
+        .block_on(route.complete(&CompletionRequest::user("hi", 16)))
+        .unwrap();
+    assert_eq!(cloud.calls(), 1);
+    assert_eq!(ledger.count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_ledger_that_turns_to_refusing_pays_one_more_call_and_sends_no_third() {
+    let ledger = Arc::new(Reads::default());
+    let cloud = counted("cloud");
+    let route = cloud_route(UNCAPPED, &cloud, ledger.clone());
+    let request = CompletionRequest::user("hi", 16);
+    route.complete(&request).await.unwrap();
+    ledger.refusing.store(true, Ordering::SeqCst);
+    route.complete(&request).await.unwrap();
+    let error = route.complete(&request).await.unwrap_err();
+    assert_eq!(error.kind, ProviderErrorKind::BadRequest, "{error}");
+    assert_eq!(cloud.calls(), 2);
+}
+
+#[tokio::test]
+async fn a_route_over_a_ledger_that_fails_to_read_answers_as_before() {
+    struct Down;
+
+    #[async_trait]
+    impl UsageLedger for Down {
+        async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+            Err(CoreError::Store("down".into()))
+        }
+
+        async fn record(&self, _key: &str, _usage: Usage) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    let (error, calls) = refused_route(Arc::new(Down)).await;
+    assert_eq!(calls, 0);
+    assert_eq!(error.kind, ProviderErrorKind::Network, "{error}");
+    assert!(!error.to_string().contains("ledger refuses"), "{error}");
+}
+
+#[tokio::test]
+async fn a_route_over_a_tenant_ledger_still_answers_on_the_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("local.db"))
+        .await
+        .unwrap();
+    let tenant = TenantLedger::for_tenant(Arc::new(store), "acme").unwrap();
+    let (cloud, local) = (counted("cloud"), counted("local"));
+    let route = RoutedModel::builder(RoutePolicy::parse("route.toml", PAIR).unwrap())
+        .remote("cloud", cloud.clone(), PRICE)
+        .on_device("local", local.clone(), Price::FREE)
+        .ledger(Arc::new(tenant))
+        .build()
+        .unwrap();
+    let reply = route.complete(&CompletionRequest::user("hi", 16)).await;
+    assert!(reply.is_ok(), "{reply:?}");
+    assert_eq!((cloud.calls(), local.calls()), (0, 1));
+}
+
+/// A real store whose `record_once` and `acme:` holds wait until their gate
+/// is closed. Route spend cannot be written while `broken` is set. A clone holds a clone
+/// of the store and the same gates.
+#[derive(Clone)]
+struct Gate {
+    store: SqliteStore,
+    writing: Arc<Semaphore>,
+    writes: Arc<Semaphore>,
+    holding: Arc<Semaphore>,
+    holds: Arc<Semaphore>,
+    broken: Arc<AtomicBool>,
+    _dir: Arc<tempfile::TempDir>,
+}
+
+impl Gate {
+    async fn open() -> Arc<Gate> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("gate.db")).await.unwrap();
+        Arc::new(Gate {
+            store,
+            writing: Arc::new(Semaphore::new(0)),
+            writes: Arc::new(Semaphore::new(0)),
+            holding: Arc::new(Semaphore::new(0)),
+            holds: Arc::new(Semaphore::new(0)),
+            broken: Arc::default(),
+            _dir: Arc::new(dir),
+        })
+    }
+
+    fn unbroken(&self) -> Result<(), CoreError> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("the write failed".into()));
+        }
+        Ok(())
+    }
+
+    async fn route_total(&self, name: &str) -> u64 {
+        let key = format!("route/{name}/remote/0");
+        self.store.period_total(&key).await.unwrap()
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Gate {
+    fn instance_id(&self) -> Option<u64> {
+        self.store.instance_id()
+    }
+
+    fn keeps_holds(&self) -> bool {
+        self.store.keeps_holds()
+    }
+
+    fn admission_timeout(&self) -> Duration {
+        Duration::from_secs(60)
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.store.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.store.record(key, usage).await
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        self.writing.add_permits(1);
+        let _closed = self.writes.acquire().await;
+        self.unbroken()?;
+        self.store.record_once(key, usage, op).await
+    }
+
+    async fn hold(&self, caps: &[(&str, u64)], amount: u64) -> Result<Hold, CoreError> {
+        if caps.iter().any(|(key, _)| key.starts_with("acme:")) {
+            self.holding.add_permits(1);
+            let _closed = self.holds.acquire().await;
+        }
+        self.store.hold(caps, amount).await
+    }
+
+    async fn held(&self, key: &str) -> Result<u64, CoreError> {
+        self.store.held(key).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        self.store.release(id).await
+    }
+
+    async fn release_within(
+        &self,
+        id: u64,
+        scope: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+    ) -> Result<bool, CoreError> {
+        self.store.release_within(id, scope).await
+    }
+
+    async fn record_held(&self, key: &str, usage: Usage, hold: u64) -> Result<(), CoreError> {
+        self.unbroken()?;
+        self.store.record_held(key, usage, hold).await
+    }
+}
+
+fn scoped(gate: &Arc<Gate>, name: &str) -> Arc<dyn UsageLedger> {
+    let prefix = format!("route/{name}/");
+    let scope = move |key: &str| key.starts_with(&prefix);
+    Arc::new(TenantLedger::new(gate.clone(), scope))
+}
+
+fn for_tenant(gate: &Arc<Gate>, tenant: &str) -> Arc<dyn UsageLedger> {
+    Arc::new(TenantLedger::for_tenant(gate.clone(), tenant).unwrap())
+}
+
+fn named_route(name: &str, budget: &str, ledger: Arc<dyn UsageLedger>) -> Arc<RoutedModel> {
+    let policy = format!("name = '{name}'\n[[target]]\nid = 'cloud'\n{budget}");
+    let route = RoutedModel::builder(RoutePolicy::parse("route.toml", &policy).unwrap())
+        .remote("cloud", counted("cloud"), PRICE)
+        .ledger(ledger)
+        .clock(Arc::new(FixedClock::new(1_000_000)))
+        .build()
+        .unwrap();
+    Arc::new(route)
+}
+
+fn ask(route: &Arc<RoutedModel>) -> tokio::task::JoinHandle<bool> {
+    let route = route.clone();
+    tokio::spawn(async move {
+        let request = CompletionRequest::user("hi", 16);
+        route.complete(&request).await.is_ok()
+    })
+}
+
+const DAY_CAP: &str = "[budget]\ncloud_usd_per_day = 1.0\n";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn another_tenants_route_never_leaves_paid_spend_unwritten() {
+    for own_scopes in [false, true] {
+        let gate = Gate::open().await;
+        let (globex, acme) = if own_scopes {
+            (scoped(&gate, "globex"), scoped(&gate, "acme"))
+        } else {
+            let raw: Arc<dyn UsageLedger> = gate.clone();
+            (raw, for_tenant(&gate, "acme"))
+        };
+        let globex = named_route("globex", "", globex);
+        let acme = named_route("acme", DAY_CAP, acme);
+        let first = ask(&globex);
+        gate.writing.acquire().await.unwrap().forget();
+        let other = ask(&acme);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let second = ask(&globex);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        gate.writes.close();
+        assert!(first.await.unwrap());
+        assert!(second.await.unwrap());
+        other.await.unwrap();
+        for _ in 0..200 {
+            if gate.route_total("globex").await == 40 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(gate.route_total("globex").await, 40, "{own_scopes}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stalled_write_of_one_route_does_not_hold_up_another() {
+    type Wrap = fn(&Arc<Gate>) -> Arc<dyn UsageLedger>;
+    let ledgers: [(Wrap, bool); 3] = [
+        (|gate| for_tenant(gate, "acme"), false),
+        (|gate| scoped(gate, "acme"), true),
+        (|gate| Arc::new(Gate::clone(gate)), true),
+    ];
+    for (ledger, answers) in ledgers {
+        let gate = Gate::open().await;
+        let globex = named_route("globex", "", gate.clone());
+        let acme = named_route("acme", DAY_CAP, ledger(&gate));
+        let stalled = ask(&globex);
+        gate.writing.acquire().await.unwrap().forget();
+        let answered = tokio::time::timeout(Duration::from_secs(20), ask(&acme))
+            .await
+            .expect("acme waited on the write of globex")
+            .unwrap();
+        assert_eq!(answered, answers);
+        gate.writes.close();
+        assert!(stalled.await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn spend_a_failed_write_left_is_written_by_a_route_of_another_name() {
+    for budget in ["", DAY_CAP] {
+        let gate = Gate::open().await;
+        gate.writes.close();
+        let acme = named_route("acme", budget, gate.clone());
+        let globex = named_route("globex", budget, gate.clone());
+        gate.broken.store(true, Ordering::SeqCst);
+        assert!(ask(&globex).await.unwrap());
+        assert_eq!(gate.route_total("globex").await, 0);
+        drop(globex);
+        gate.broken.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            assert!(ask(&acme).await.unwrap());
+        }
+        assert_eq!(gate.route_total("globex").await, 20, "{budget}");
+    }
+}
+
+fn period_cap(key: &str, max_usd_micros: u64) -> Limits {
+    Limits {
+        scope: Some(PeriodLimit {
+            key: key.into(),
+            max_usd_micros,
+        }),
+        ..Limits::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_tenants_queued_admissions_do_not_delay_another_tenant() {
+    let gate = Gate::open().await;
+    let (acme, globex) = (for_tenant(&gate, "acme"), for_tenant(&gate, "globex"));
+    queued_admissions_do_not_delay_another(&gate, acme, globex).await;
+}
+
+#[tokio::test]
+async fn queued_admissions_on_one_clone_of_a_store_do_not_delay_another_clone() {
+    let gate = Gate::open().await;
+    let clone = Arc::new(Gate::clone(&gate));
+    queued_admissions_do_not_delay_another(&gate, gate.clone(), clone).await;
+}
+
+async fn queued_admissions_do_not_delay_another(
+    gate: &Gate,
+    acme: Arc<dyn UsageLedger>,
+    globex: Arc<dyn UsageLedger>,
+) {
+    let queued: Vec<_> = (0..100)
+        .map(|_| {
+            let acme = acme.clone();
+            tokio::spawn(async move {
+                let limits = period_cap("acme:goal", 1_000);
+                hold_room(&limits, 1, &*acme).await.is_ok()
+            })
+        })
+        .collect();
+    gate.holding.acquire().await.unwrap().forget();
+    let limits = period_cap("globex:goal", 1_000);
+    let admission = hold_room(&limits, 1, &*globex);
+    let admitted = tokio::time::timeout(Duration::from_secs(20), admission)
+        .await
+        .expect("globex waited behind the admissions of acme");
+    assert!(matches!(admitted, Ok(Some(Ok(_)))));
+    let more = gate.holding.available_permits();
+    assert_eq!(more, 0, "a queue sends the store one admission at a time");
+    gate.holds.close();
+    for job in queued {
+        assert!(job.await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn a_ledger_that_says_it_keeps_holds_and_keeps_none_admits_nothing() {
+    #[derive(Default)]
+    struct Claims(InMemoryLedger);
+
+    #[async_trait]
+    impl UsageLedger for Claims {
+        fn keeps_holds(&self) -> bool {
+            true
+        }
+
+        async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+            self.0.period_total(key).await
+        }
+
+        async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+            self.0.record(key, usage).await
+        }
+    }
+
+    let ledger = Arc::new(Claims::default());
+    let refused = hold_room(&period_cap("goal", 1_000), 1, &*ledger).await;
+    assert!(matches!(refused, Err(CoreError::Store(_))), "{refused:?}");
+    let route = named_route("office", DAY_CAP, ledger);
+    assert!(!ask(&route).await.unwrap());
+}
+
+#[tokio::test]
+async fn two_wrappers_over_a_ledger_without_holds_cannot_pass_a_cap_together() {
+    let memory: Arc<dyn UsageLedger> = Arc::new(InMemoryLedger::default());
+    let first = TenantLedger::for_tenant(memory.clone(), "acme").unwrap();
+    let second = TenantLedger::for_tenant(memory, "acme").unwrap();
+    let limits = period_cap("acme:goal", 150);
+    let held = hold_room(&limits, 100, &first).await.unwrap().unwrap();
+    assert!(held.is_ok());
+    let refused = hold_room(&limits, 100, &second).await.unwrap().unwrap();
+    assert!(refused.is_err());
 }

@@ -59,6 +59,7 @@ use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::CoreError;
 #[cfg(any(feature = "sqlcipher", feature = "sqlcipher-system"))]
 use troupekit_core::secret::Secret;
+use troupekit_core::store::next_ledger_id;
 pub use troupekit_index::{HnswParams, IndexKind, Quantization};
 pub use vectors::{OpenReport, SqliteVectors, VectorSettings};
 
@@ -283,6 +284,7 @@ impl SqliteStoreBuilder {
             .await
             .unwrap_or_else(join_failed)?;
         Ok(SqliteStore {
+            ledger_id: next_ledger_id(),
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),
                 clock: self.clock,
@@ -462,9 +464,20 @@ struct Inner {
 /// one. A caller that stops waiting does not stop the call: it runs to its
 /// commit or rollback. Open one with [`SqliteStore::open`] or
 /// [`SqliteStore::builder`].
-#[derive(Clone)]
 pub struct SqliteStore {
     inner: Arc<Inner>,
+    ledger_id: u64,
+}
+
+impl Clone for SqliteStore {
+    /// Shares everything but the ledger id, so callers of two clones share
+    /// no admission turn and no route pool in this process.
+    fn clone(&self) -> SqliteStore {
+        SqliteStore {
+            inner: Arc::clone(&self.inner),
+            ledger_id: next_ledger_id(),
+        }
+    }
 }
 
 impl std::fmt::Debug for SqliteStore {

@@ -6,15 +6,14 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::Duration;
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
-use troupekit_core::store::Hold;
 pub use troupekit_core::store::PeriodLimit;
+use troupekit_core::store::{Hold, next_ledger_id};
 use troupekit_providers::{CompletionRequest, Price, RESEND_NOTE_BYTES};
 use troupekit_trace::{Level, Trace, content, trace, trace_span};
 
@@ -139,8 +138,6 @@ pub struct InMemoryLedger {
     id: u64,
 }
 
-static NEXT_LEDGER_ID: AtomicU64 = AtomicU64::new(0);
-
 impl Default for InMemoryLedger {
     fn default() -> Self {
         InMemoryLedger::with_clock(Arc::new(SystemClock))
@@ -160,7 +157,7 @@ impl InMemoryLedger {
             totals: Mutex::default(),
             ops: Mutex::default(),
             clock,
-            id: NEXT_LEDGER_ID.fetch_add(1, Ordering::Relaxed),
+            id: next_ledger_id(),
         }
     }
 
@@ -696,6 +693,11 @@ async fn admit_in_turn(
                 }
                 let layer = period_crossed(limits, estimate, ledger, id).await;
                 return Ok(Err(layer.ok().flatten().unwrap_or(held_name)));
+            }
+            Hold::Unsupported if ledger.keeps_holds() => {
+                return Err(CoreError::Store(
+                    "the usage ledger says it keeps holds and kept none".into(),
+                ));
             }
             Hold::Unsupported => {}
         }
@@ -1305,6 +1307,13 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_in_memory_ledger_takes_its_id_from_the_shared_counter() {
+        let before = next_ledger_id();
+        let id = InMemoryLedger::default().instance_id().unwrap();
+        assert!(before < id && id < next_ledger_id());
+    }
+
     #[tokio::test]
     async fn a_reservation_dropped_in_a_panic_keeps_its_bound_counted() {
         let ledger = InMemoryLedger::default();
@@ -1347,6 +1356,26 @@ mod tests {
             assert!(seen.insert(id), "a ledger id is never reused");
             assert_eq!(reserved(id, "goal:reuse"), 0);
         }
+    }
+
+    #[tokio::test]
+    async fn a_reservation_left_at_a_stores_address_is_not_counted_by_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = troupekit_store_sqlite::SqliteStore::open(dir.path().join("reuse.db"))
+            .await
+            .unwrap();
+        let store = Box::new(store);
+        let key = "goal:store-reuse";
+        let stale = (
+            LedgerKey::Addr(std::ptr::from_ref(&*store).addr()),
+            key.to_string(),
+        );
+        RESERVED.lock().unwrap().insert(stale.clone(), 100);
+        let counted = reserved(ledger_id(&*store), key);
+        let refused = check(&capped(key, 150), &PRICE, 0, 100, &*store).await;
+        RESERVED.lock().unwrap().remove(&stale);
+        assert_eq!(counted, 0);
+        assert_eq!(refused.unwrap(), None);
     }
 
     #[tokio::test]

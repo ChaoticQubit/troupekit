@@ -27,6 +27,7 @@ use tokio_postgres::{Client, Config, IsolationLevel, NoTls, Row, Transaction};
 use troupekit_core::clock::Clock;
 use troupekit_core::error::CoreError;
 use troupekit_core::secret::Secret;
+use troupekit_core::store::next_ledger_id;
 
 pub use tls::Tls;
 pub use vectors::{PgVectorSettings, PgVectors, VectorMode};
@@ -306,6 +307,7 @@ impl PgStoreBuilder {
             .build()
             .map_err(|_| CoreError::Store("postgres: cannot build the connection pool".into()))?;
         let store = PgStore {
+            ledger_id: next_ledger_id(),
             inner: Arc::new(Inner {
                 pool,
                 schema: format!("\"{}\"", self.schema),
@@ -470,11 +472,23 @@ struct Inner {
 }
 
 /// A troupekit store in one Postgres database. Cheap to clone: clones share
-/// one connection pool, so open one store per database and pass clones to
-/// every slot; two stores over one database count as two ledgers.
-#[derive(Clone)]
+/// one connection pool, so open one store per database. Each clone, and each
+/// store opened on the same database, is a ledger of its own in this
+/// process: routes that must share unwritten spend take one `Arc` of it.
 pub struct PgStore {
     inner: Arc<Inner>,
+    ledger_id: u64,
+}
+
+impl Clone for PgStore {
+    /// Shares everything but the ledger id, so callers of two clones share
+    /// no admission turn and no route pool in this process.
+    fn clone(&self) -> PgStore {
+        PgStore {
+            inner: Arc::clone(&self.inner),
+            ledger_id: next_ledger_id(),
+        }
+    }
 }
 
 impl std::fmt::Debug for PgStore {

@@ -7,31 +7,50 @@ use crate::model::{FailedCall, Model, RESEND_NOTE_BYTES};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
 use std::collections::{BTreeSet, HashMap};
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{Hold, UsageLedger, check_record_op};
+use troupekit_core::store::{Hold, UsageLedger, check_record_op, next_ledger_id};
 use troupekit_trace::{Level, Span, Trace, trace, trace_span};
 
 const DAY_MS: i64 = 86_400_000;
 
 /// The router's own spend per key for the current day, used when no
 /// ledger is given. A total above `i64::MAX` is refused, never clamped.
-#[derive(Default)]
-struct DayLedger(Mutex<HashMap<String, u64>>);
+struct DayLedger {
+    totals: Mutex<HashMap<String, u64>>,
+    id: u64,
+}
+
+impl Default for DayLedger {
+    fn default() -> Self {
+        DayLedger {
+            totals: Mutex::default(),
+            id: next_ledger_id(),
+        }
+    }
+}
 
 #[async_trait]
 impl UsageLedger for DayLedger {
+    fn instance_id(&self) -> Option<u64> {
+        Some(self.id)
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
-        let totals = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let totals = self.totals.lock().unwrap_or_else(|p| p.into_inner());
         Ok(totals.get(key).copied().unwrap_or(0))
     }
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
-        let mut totals = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let mut totals = self.totals.lock().unwrap_or_else(|p| p.into_inner());
         let total = totals.get(key).copied().unwrap_or(0);
         let sum = total
             .checked_add(usage.cost_usd_micros)
@@ -56,6 +75,9 @@ struct Shared {
     passive: PassiveProbe,
     device: Option<DeviceState>,
     ledger: Arc<dyn UsageLedger>,
+    /// Whether the route has asked the ledger for its key without a cap, and
+    /// no refusal of the key or of a write has followed.
+    key_asked: AtomicBool,
     pool: Arc<Pool>,
     clock: Arc<dyn Clock>,
 }
@@ -345,11 +367,37 @@ impl RoutedModelBuilder {
 
     /// Keeps remote spend in `ledger`, one key per policy and UTC day.
     ///
-    /// Default: in memory, lost on restart. A failed read counts as the cap
-    /// reached; a failed write is kept in memory, counted and retried. Calls
-    /// in flight and unwritten spend are shared by every model in this
-    /// process built on the same ledger; across processes only a ledger that
-    /// keeps holds sees them, so the cap is soft there.
+    /// Default: in memory, one ledger per built model, lost on restart. A
+    /// failed read counts as the cap reached. A failed write is kept in
+    /// memory and retried at the next remote call or spend read on the same
+    /// ledger, not by a timer; it is lost when the last model on that ledger
+    /// is dropped. The keys start with `route/`, which a tenant ledger that
+    /// admits only `<tenant>:` keys refuses: no remote call is then sent.
+    ///
+    /// The cap counts the models of one policy name. It stops new remote
+    /// calls once the spend and holds it sees reach it, so the last call
+    /// started can pass it. The running calls of a model without a cap are
+    /// never seen, on any ledger.
+    ///
+    /// Models built on clones of one `Arc` in this process share unwritten
+    /// spend and the capped calls in flight. So do tenant ledgers over one
+    /// `InMemoryLedger`. These do not: clones of a store, two stores opened
+    /// on one database, tenant ledgers over a store that keeps holds, and
+    /// other processes. They see written spend and, when the store keeps
+    /// holds, each capped call at its worst-case cost until that call is
+    /// written or its hold expires, one hour by default. They never see the
+    /// unwritten spend of a model without a cap, which has no upper bound: a
+    /// capped model can spend its whole cap on top of it. An in-memory ledger
+    /// shares nothing with another process, so each process has the whole
+    /// cap to itself.
+    ///
+    /// A call that outlives its store hold is not counted while it runs, on
+    /// one `Arc` either, so up to one more cap can be spent per hold time.
+    /// Set the store's `hold_ms` above the longest call.
+    ///
+    /// To keep one cap, set it on every model of the policy name and build
+    /// them on clones of one `Arc`, not on clones of the store. Between
+    /// processes, use a store that keeps holds and set the cap in each.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
@@ -413,6 +461,7 @@ impl RoutedModelBuilder {
             device: self.device,
             pool: pool_of(&ledger),
             ledger,
+            key_asked: AtomicBool::new(false),
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -618,8 +667,8 @@ impl RoutedModel {
     /// Reads today's remote spend: the ledger total plus spend parked for
     /// today. Both are read under the ledger lock every write holds, so an
     /// amount is counted parked or written, once. Returns the total, or
-    /// `None` when the ledger read failed.
-    async fn spent_today(&self) -> Option<u64> {
+    /// the error of the ledger read.
+    async fn spent_today(&self) -> Result<u64, CoreError> {
         let (spent, key, _io) = self.ledger_today().await;
         spent.map(|s| s.saturating_add(self.unrecorded(&key).cost_usd_micros))
     }
@@ -628,9 +677,15 @@ impl RoutedModel {
     /// and keeps the ledger lock so no write moves parked spend into the
     /// ledger before the caller reads it. When the UTC day changes during
     /// the read the new day is read, so yesterday's spend never routes
-    /// today. Returns the total, `None` for a failed read, the day key
-    /// and the lock.
-    async fn ledger_today(&self) -> (Option<u64>, String, tokio::sync::OwnedMutexGuard<()>) {
+    /// today. Returns the total or the read's error, the day key and the
+    /// lock.
+    async fn ledger_today(
+        &self,
+    ) -> (
+        Result<u64, CoreError>,
+        String,
+        tokio::sync::OwnedMutexGuard<()>,
+    ) {
         let parked = !self
             .shared
             .pool
@@ -644,12 +699,12 @@ impl RoutedModel {
         let io = Arc::clone(&self.shared.pool.ledger_io).lock_owned().await;
         let ledger = &self.shared.ledger;
         let key = self.day_key();
-        let spent = ledger.period_total(&key).await.ok();
+        let spent = ledger.period_total(&key).await;
         let now = self.day_key();
         if now == key {
             return (spent, key, io);
         }
-        let spent = ledger.period_total(&now).await.ok();
+        let spent = ledger.period_total(&now).await;
         (spent, now, io)
     }
 
@@ -807,6 +862,14 @@ impl Unwritten {
     }
 }
 
+/// Makes the route ask for its key before its next remote call without a
+/// cap, when the ledger refused a write of its spend.
+fn ask_again_if_refused(shared: &Shared, error: &CoreError) {
+    if matches!(error, CoreError::InvalidMessage(_)) {
+        shared.key_asked.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Writes every parked amount in `shared` to its ledger, under the ledger
 /// lock. An amount leaves only after its write succeeds; a failed write
 /// stays parked for the next read or charge, and a pass with failures is
@@ -827,6 +890,7 @@ async fn write_parked(shared: &Shared) {
     let mut unwritten = Unwritten::default();
     for (id, key, usage) in held {
         if let Err(e) = shared.ledger.record_held(&key, usage, id).await {
+            ask_again_if_refused(shared, &e);
             unwritten.add(usage, &e);
             continue;
         }
@@ -882,6 +946,7 @@ async fn write_batch(shared: &Shared, key: &str, unwritten: &mut Unwritten) -> b
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let behind = owed.loose.get(key).copied().unwrap_or_default();
+        ask_again_if_refused(shared, &e);
         unwritten.add(batch.usage + behind, &e);
         return false;
     }
@@ -894,8 +959,39 @@ async fn write_batch(shared: &Shared, key: &str, unwritten: &mut Unwritten) -> b
     true
 }
 
+/// Runs `work` until it ends or `limit` passes, and returns its result, or
+/// `None` past `limit`. The timer starts only once `work` pends, so a read
+/// that ends on its first poll needs no Tokio timers.
+async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = pin!(work);
+    if let Poll::Ready(done) = poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await {
+        return Some(done);
+    }
+    tokio::time::timeout(limit, work).await.ok()
+}
+
 impl RoutedModel {
-    /// Admits planned target `at`. Under a cap, a remote target is skipped
+    /// Whether the ledger refuses the route's key, asked before a remote call
+    /// without a cap: once, then again only after a refusal of the key or of
+    /// a write of the route's spend. A read that fails or takes longer than
+    /// the ledger's admission timeout does not hold up the call.
+    async fn key_refused(&self) -> bool {
+        let shared = &self.shared;
+        if shared.key_asked.load(Ordering::Relaxed) {
+            return false;
+        }
+        let key = self.day_key();
+        let read = shared.ledger.period_total(&key);
+        let answer = within(shared.ledger.admission_timeout(), read).await;
+        let refused = matches!(answer, Some(Err(CoreError::InvalidMessage(_))));
+        if !refused {
+            shared.key_asked.store(true, Ordering::Relaxed);
+        }
+        refused
+    }
+
+    /// Admits planned target `at`. Without a cap, a remote target is refused
+    /// when the ledger refuses the route's key. Under a cap, a remote target is skipped
     /// when today's spend plus in-flight reservations reached it, and else
     /// reserves its worst-case cost: the token bound of the call and of each
     /// of the target's extra calls, plus the fee of every hosted web search
@@ -912,7 +1008,7 @@ impl RoutedModel {
     /// Returns the reservation to hold until the reply is charged, or the
     /// refusal: `over_cap` when today's spend reached the cap, `held_cap`
     /// when in-flight reservations fill the rest, `unread_cap` when the
-    /// ledger read failed.
+    /// ledger read failed, `refused_key` when the ledger refuses the key.
     async fn starts(
         &self,
         at: usize,
@@ -928,16 +1024,19 @@ impl RoutedModel {
         let mut amount = 0;
         let mut slot = String::new();
         let mut ledger_hold = None;
-        if let (false, Some(cap)) = (
-            b.target.is_on_device(),
-            shared.policy.budget().cloud_usd_micros_per_day(),
-        ) {
+        let cap = shared.policy.budget().cloud_usd_micros_per_day();
+        if cap.is_none() && !b.target.is_on_device() && self.key_refused().await {
+            return Err(refused_key());
+        }
+        if let (false, Some(cap)) = (b.target.is_on_device(), cap) {
             let _admit = shared.pool.admit.lock().await;
             let (spent, key, _io) = self.ledger_today().await;
             let extra = b.model.extra_calls(req);
             let worst = worst_usage(req, extra);
-            let Some(written) = spent else {
-                return Err(unread_cap());
+            let written = match spent {
+                Ok(written) => written,
+                Err(CoreError::InvalidMessage(_)) => return Err(refused_key()),
+                Err(_) => return Err(unread_cap()),
             };
             let parked = self.unrecorded(&key).cost_usd_micros;
             let spent = written.saturating_add(parked);
@@ -980,6 +1079,9 @@ impl RoutedModel {
             match held {
                 Hold::Held(id) => ledger_hold = Some((id, key)),
                 Hold::Crossed(_) => return Err(held_cap()),
+                Hold::Unsupported if worst > 0 && shared.ledger.keeps_holds() => {
+                    return Err(unread_cap());
+                }
                 Hold::Unsupported => {
                     let Ok(stored) = shared.ledger.held(&key).await else {
                         return Err(unread_cap());
@@ -1041,7 +1143,8 @@ impl RoutedModel {
             _ => None,
         };
         stats.spent_read = spent.is_some();
-        let unread = spent == Some(None);
+        let unread = matches!(spent, Some(Err(_)));
+        let refused = matches!(spent, Some(Err(CoreError::InvalidMessage(_))));
         let mut signals = Signals::default()
             .with_online(self.online())
             .with_cloud_spent_today_usd_micros(spent.map_or(0, |s| s.unwrap_or(u64::MAX)))
@@ -1065,6 +1168,9 @@ impl RoutedModel {
         plan.assert_lawful(&self.tags);
         stats.planned(&plan, signals);
         if plan.is_empty() {
+            if refused && plan.over_budget() {
+                return Err(refused_key());
+            }
             let message = format!("no route: {}", plan.reason());
             let kind = if plan.over_budget() && !unread {
                 ProviderErrorKind::BadRequest
@@ -1315,6 +1421,16 @@ fn unread_cap() -> ProviderError {
     )
 }
 
+/// The refusal when the ledger refuses the route's key, so the call's
+/// spend could not be recorded. `BadRequest`, since no retry makes the key
+/// valid.
+fn refused_key() -> ProviderError {
+    ProviderError::new(
+        ProviderErrorKind::BadRequest,
+        "no route: budget, the ledger refuses the route's key, so its spend cannot be recorded",
+    )
+}
+
 /// The refusal when only in-flight remote calls hold the rest of the
 /// daily cloud budget. Their room can come back once they are billed, so
 /// it is `RateLimited`, which a run retries, not `Network`, which would
@@ -1514,6 +1630,13 @@ mod tests {
         let refused = ledger.record("day", spend(1)).await;
         assert!(matches!(refused, Err(CoreError::Store(_))), "{refused:?}");
         assert_eq!(ledger.period_total("day").await.unwrap(), most);
+    }
+
+    #[test]
+    fn each_day_ledger_has_its_own_id() {
+        let (first, second) = (DayLedger::default(), DayLedger::default());
+        assert!(first.instance_id().is_some());
+        assert_ne!(first.instance_id(), second.instance_id());
     }
 
     #[test]
