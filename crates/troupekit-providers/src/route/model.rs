@@ -71,8 +71,9 @@ struct Shared {
     passive: PassiveProbe,
     device: Option<DeviceState>,
     ledger: Arc<dyn UsageLedger>,
-    /// Whether the ledger has answered for the route's key without a cap.
-    key_taken: AtomicBool,
+    /// Whether the route has asked the ledger for its key without a cap, and
+    /// no refusal of the key or of a write has followed.
+    key_asked: AtomicBool,
     pool: Arc<Pool>,
     clock: Arc<dyn Clock>,
 }
@@ -432,7 +433,7 @@ impl RoutedModelBuilder {
             device: self.device,
             pool: pool_of(&ledger),
             ledger,
-            key_taken: AtomicBool::new(false),
+            key_asked: AtomicBool::new(false),
             clock: self.clock,
         };
         Ok(RoutedModel {
@@ -833,6 +834,14 @@ impl Unwritten {
     }
 }
 
+/// Makes the route ask for its key before its next remote call without a
+/// cap, when the ledger refused a write of its spend.
+fn ask_again_if_refused(shared: &Shared, error: &CoreError) {
+    if matches!(error, CoreError::InvalidMessage(_)) {
+        shared.key_asked.store(false, Ordering::Relaxed);
+    }
+}
+
 /// Writes every parked amount in `shared` to its ledger, under the ledger
 /// lock. An amount leaves only after its write succeeds; a failed write
 /// stays parked for the next read or charge, and a pass with failures is
@@ -853,6 +862,7 @@ async fn write_parked(shared: &Shared) {
     let mut unwritten = Unwritten::default();
     for (id, key, usage) in held {
         if let Err(e) = shared.ledger.record_held(&key, usage, id).await {
+            ask_again_if_refused(shared, &e);
             unwritten.add(usage, &e);
             continue;
         }
@@ -908,6 +918,7 @@ async fn write_batch(shared: &Shared, key: &str, unwritten: &mut Unwritten) -> b
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let behind = owed.loose.get(key).copied().unwrap_or_default();
+        ask_again_if_refused(shared, &e);
         unwritten.add(batch.usage + behind, &e);
         return false;
     }
@@ -921,25 +932,23 @@ async fn write_batch(shared: &Shared, key: &str, unwritten: &mut Unwritten) -> b
 }
 
 impl RoutedModel {
-    /// Whether the ledger refuses the route's key, asked before remote calls
-    /// without a cap until the ledger answers once. A read that fails or
-    /// takes longer than the ledger's admission timeout does not hold up the
-    /// call.
+    /// Whether the ledger refuses the route's key, asked before a remote call
+    /// without a cap: once, then again only after a refusal of the key or of
+    /// a write of the route's spend. A read that fails or takes longer than
+    /// the ledger's admission timeout does not hold up the call.
     async fn key_refused(&self) -> bool {
         let shared = &self.shared;
-        if shared.key_taken.load(Ordering::Relaxed) {
+        if shared.key_asked.load(Ordering::Relaxed) {
             return false;
         }
         let key = self.day_key();
         let read = shared.ledger.period_total(&key);
-        match tokio::time::timeout(shared.ledger.admission_timeout(), read).await {
-            Ok(Err(CoreError::InvalidMessage(_))) => true,
-            Ok(Ok(_)) => {
-                shared.key_taken.store(true, Ordering::Relaxed);
-                false
-            }
-            Ok(Err(_)) | Err(_) => false,
+        let answer = tokio::time::timeout(shared.ledger.admission_timeout(), read).await;
+        let refused = matches!(answer, Ok(Err(CoreError::InvalidMessage(_))));
+        if !refused {
+            shared.key_asked.store(true, Ordering::Relaxed);
         }
+        refused
     }
 
     /// Admits planned target `at`. Without a cap, a remote target is refused
