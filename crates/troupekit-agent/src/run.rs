@@ -2322,7 +2322,11 @@ impl AgentRun {
                 return None;
             }
             Err(e) => {
-                trace!(Trace::Agents, "cache.embed_refused", error = e.to_string());
+                trace!(
+                    Trace::Agents,
+                    "cache.embed_refused",
+                    error = content(e.to_string())
+                );
                 return None;
             }
         };
@@ -2341,7 +2345,11 @@ impl AgentRun {
         match embedded {
             Ok(mut v) => Some(v.pop().expect("one vector per text")),
             Err(e) => {
-                trace!(Trace::Agents, "cache.embed_failed", error = e.to_string());
+                trace!(
+                    Trace::Agents,
+                    "cache.embed_failed",
+                    error = content(e.to_string())
+                );
                 None
             }
         }

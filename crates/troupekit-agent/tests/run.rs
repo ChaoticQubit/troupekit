@@ -2202,7 +2202,7 @@ async fn checkpoint_with_an_outside_trace_file_is_refused() {
     assert!(AgentRun::from_checkpoint(&cp).is_ok());
 }
 
-struct FailingLedger;
+pub(crate) struct FailingLedger;
 
 #[async_trait]
 impl UsageLedger for FailingLedger {

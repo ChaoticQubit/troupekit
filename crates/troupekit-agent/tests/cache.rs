@@ -1,8 +1,11 @@
-use crate::run::{PRICE, Reply, Setup, calls, persona, run_to_end, setup, text, usage};
+use crate::run::{
+    FailingLedger, PRICE, Reply, Setup, calls, child_dir, in_child, log_only, persona, run_to_end,
+    setup, text, usage,
+};
 use std::sync::Arc;
 use troupekit_agent::persona::duration_ms;
 use troupekit_agent::run::{AgentRun, StepOutcome};
-use troupekit_agent::{AgentError, Limits};
+use troupekit_agent::{AgentError, Limits, PeriodLimit};
 use troupekit_context::ContextError;
 use troupekit_context::embed::{Embedder, HashingEmbedder};
 use troupekit_core::clock::FixedClock;
@@ -13,6 +16,7 @@ use troupekit_core::store::{
     CacheEntry, Filter, InteractionStore, ReplySource, ResponseCache, VectorRecord, VectorStore,
 };
 use troupekit_providers::{CompletionResponse, StopReason};
+use troupekit_trace::{TraceSet, TraceSpec};
 
 const LOCAL: &str = "[record]\nenabled = true\n[cache]\nmode = \"local\"\nttl = \"10m\"";
 
@@ -787,4 +791,64 @@ async fn more_expired_entries_than_one_batch_lose_every_vector() {
         "only the fresh reply's vector stays: {left:?}"
     );
     assert!(!left[0].starts_with("similar:old:"));
+}
+
+struct Quoting;
+
+#[async_trait::async_trait]
+impl Embedder for Quoting {
+    fn dims(&self) -> usize {
+        256
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, ContextError> {
+        Err(ContextError::Embed(format!("refused input: {}", texts[0])))
+    }
+}
+
+#[tokio::test]
+async fn the_log_withholds_the_text_of_a_failed_or_refused_embed() {
+    const PROMPT: &str = "planted prompt about the merger";
+    const REFUSED: &str = "planted-user@example.com";
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, stderr) = in_child(
+            "cache::the_log_withholds_the_text_of_a_failed_or_refused_embed",
+            dir.path(),
+        );
+        let file = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+        for (name, planted) in [
+            ("cache.embed_failed", PROMPT),
+            ("cache.embed_refused", REFUSED),
+        ] {
+            assert!(log.contains(name), "{log}");
+            let kept = file.lines().find(|l| l.contains(name)).unwrap();
+            assert!(kept.contains(planted), "{kept}");
+            assert!(!log.contains(planted), "{log}");
+            assert!(!stderr.contains(planted), "{stderr}");
+        }
+        return;
+    };
+    let file = dir.join("trace.jsonl");
+    let spec = TraceSpec::new(TraceSet::all())
+        .with_content(true)
+        .with_file(file.to_str().unwrap());
+    let failed = similar(vec![text("done")], Arc::new(Quoting));
+    let mut refused = similar(vec![text("done")], hashing());
+    refused.s.io.ledger = Arc::new(FailingLedger);
+    let capped = Limits {
+        user: Some(PeriodLimit {
+            key: REFUSED.into(),
+            max_usd_micros: 1_000,
+        }),
+        ..Limits::default()
+    };
+    for (c, limits) in [(failed, Limits::default()), (refused, capped)] {
+        let ask = vec![Message::text(Role::User, PROMPT)];
+        let mut run = AgentRun::new(&persona(SIMILAR), ask, limits, &c.s.io)
+            .await
+            .unwrap();
+        run.set_trace(spec.clone());
+        log_only().in_scope(run.step(&c.s.io)).await;
+    }
 }
