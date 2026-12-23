@@ -445,7 +445,7 @@ fn listed(count: usize, sum: u64) -> String {
     )
 }
 
-fn kept_tool(costs: &[u64]) -> Value {
+pub(crate) fn kept_tool(costs: &[u64]) -> Value {
     json!({"kind": "tool", "output": null, "usage": Usage::default(), "owed": owed(costs)})
 }
 
