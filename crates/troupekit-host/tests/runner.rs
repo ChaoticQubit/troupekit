@@ -1685,20 +1685,33 @@ fn records(text: &str) -> Vec<serde_json::Value> {
         .collect()
 }
 
-/// The lines of the one trace in `log`, checked to be the host runner's
-/// and to end with its only footer.
-fn runner_trace(log: &str) -> Vec<serde_json::Value> {
+/// The traces in `log`, each checked to be the host runner's, to start with
+/// its only header and to end with its only footer.
+fn runner_traces(log: &str) -> Vec<Vec<serde_json::Value>> {
     let lines: Vec<_> = records(log)
         .into_iter()
         .filter(|l| l["name"] != "troupekit-log")
         .collect();
-    let headers: Vec<_> = lines.iter().filter(|l| l["t"] == "header").collect();
-    assert_eq!(headers.len(), 1, "one trace for the runner: {log}");
-    assert_eq!(headers[0]["name"], "host-runner", "{log}");
-    assert!(lines.iter().all(|l| l["trace"] == headers[0]["trace"]));
-    assert_eq!(lines.iter().filter(|l| l["t"] == "footer").count(), 1);
-    assert_eq!(lines.last().unwrap()["t"], "footer", "{log}");
-    lines
+    let traces: Vec<Vec<_>> = lines
+        .iter()
+        .filter(|l| l["t"] == "header")
+        .map(|header| {
+            assert_eq!(header["name"], "host-runner", "{log}");
+            let trace: Vec<_> = lines
+                .iter()
+                .filter(|l| l["trace"] == header["trace"])
+                .cloned()
+                .collect();
+            let count = |kind: &str| trace.iter().filter(|l| l["t"] == kind).count();
+            assert_eq!((count("header"), count("footer")), (1, 1), "{log}");
+            assert_eq!(trace.first().unwrap()["t"], "header", "{log}");
+            assert_eq!(trace.last().unwrap()["t"], "footer", "{log}");
+            trace
+        })
+        .collect();
+    let grouped: usize = traces.iter().map(Vec::len).sum();
+    assert_eq!(grouped, lines.len(), "a record outside every trace: {log}");
+    traces
 }
 
 /// Each `graph.job` of `trace` as its run id and its end record.
@@ -1734,11 +1747,11 @@ async fn linear_run(
 }
 
 #[tokio::test]
-async fn a_runner_logs_every_job_in_one_trace() {
+async fn a_runner_logs_each_job_in_its_own_trace() {
     use troupekit_trace::{MemorySink, TraceSet, TraceSpec};
     let Some(dir) = log_child() else {
-        let dir = in_logging_child("runner::a_runner_logs_every_job_in_one_trace", Some("info"));
-        std::fs::remove_dir_all(dir).unwrap();
+        let name = "runner::a_runner_logs_each_job_in_its_own_trace";
+        std::fs::remove_dir_all(in_logging_child(name, Some("info"))).unwrap();
         return;
     };
     let (tools, _) = saving_tools(false);
@@ -1748,26 +1761,31 @@ async fn a_runner_logs_every_job_in_one_trace() {
     let mut ids = Vec::new();
     for _ in 0..2 {
         let run = linear_run(s.io.as_ref(), TraceSpec::new(TraceSet::all())).await;
-        ids.push(run.run_id());
-        runner.clone().enqueue(&run).await.unwrap();
+        ids.push(run.run_id().to_string());
+        runner.enqueue(&run).await.unwrap();
     }
-    let report = runner.clone().tick(TickOptions::default()).await.unwrap();
-    assert_eq!((report.processed, report.errors.len()), (6, 0));
-    drop(runner);
-    let trace = runner_trace(&log_text(&dir));
-    let jobs = job_spans(&trace);
-    assert_eq!(jobs.len(), 6, "{trace:?}");
-    for id in ids {
-        let spans: Vec<_> = jobs
+    for lease in s.queue.claim_due(2, 60_000).await.unwrap() {
+        runner.process(&lease).await.unwrap();
+    }
+    let log = log_text(&dir);
+    let traces = runner_traces(&log);
+    assert_eq!(traces.len(), 2, "{log}");
+    let mut logged_ids = Vec::new();
+    for trace in &traces {
+        let jobs = job_spans(trace);
+        assert_eq!(jobs.len(), 1, "{log}");
+        let (run, end) = &jobs[0];
+        logged_ids.push(run.clone());
+        let steps = trace
             .iter()
-            .filter(|(run, _)| *run == id.to_string())
-            .map(|(_, end)| end["span"].clone())
-            .collect();
-        let steps = trace.iter().filter(|l| {
-            l["t"] == "start" && l["name"] == "graph.step" && spans.contains(&l["parent"])
-        });
-        assert_eq!((spans.len(), steps.count()), (3, 3), "{trace:?}");
+            .filter(|l| l["t"] == "start" && l["name"] == "graph.step")
+            .map(|step| &step["parent"])
+            .collect::<Vec<_>>();
+        assert_eq!(steps, [&end["span"]], "{log}");
     }
+    ids.sort();
+    logged_ids.sort();
+    assert_eq!(logged_ids, ids, "{log}");
     let sunk = sink.lines();
     assert!(sunk.iter().any(|l| l.contains("graph.step")), "{sunk:?}");
 }
@@ -1802,7 +1820,11 @@ async fn jobs_that_fail_or_are_lost_are_logged_without_their_error_text() {
     drop((runner, refusing));
     let log = log_text(&dir);
     assert!(!log.contains(PLANTED), "{log}");
-    let jobs = job_spans(&runner_trace(&log));
+    let traces = runner_traces(&log);
+    let jobs = job_spans(&traces.concat());
+    let info = std::env::var("TROUPEKIT_LOG").unwrap() == "info";
+    let logged = if info { 3 } else { 2 };
+    assert_eq!((traces.len(), jobs.len()), (logged, logged), "{log}");
     let end = |id: RunId| {
         let found = jobs.iter().find(|(run, _)| *run == id.to_string());
         found.expect("every job has a span").1.clone()
@@ -1811,7 +1833,7 @@ async fn jobs_that_fail_or_are_lost_are_logged_without_their_error_text() {
         assert_eq!(end(failed)["level"], "error", "{log}");
         assert_eq!(end(failed)["err"], "job failed", "{log}");
     }
-    if std::env::var("TROUPEKIT_LOG").unwrap() == "info" {
+    if info {
         assert_eq!(end(lost)["fields"]["outcome"], "lost", "{log}");
     }
 }
