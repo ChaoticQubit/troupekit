@@ -296,12 +296,15 @@ async fn crowd(keys: &str) {
 }
 
 async fn overfull() {
-    let step = tool("leak", "Writes a key", |args: InnerArgs| async move {
-        trace!(Trace::Agents, "probe", note = planted_key("crowd", 1000));
-        Err::<String, String>(format!("no answer to {}", args.input))
-    });
-    let graph = crowded(Graph::new("overfull").step("leak", step), "distinct");
-    let built = Box::pin(graph.build()).await.unwrap();
+    let key = planted_key("crowd", 1037);
+    let holder = echo("holder")
+        .api_key(secret(&key))
+        .model_client(calc_model())
+        .tool(leak(key));
+    let graph = Graph::new("overfull")
+        .agent("holder", holder)
+        .agent("stop", failing("stop"));
+    let built = Box::pin(crowded(graph, "distinct").build()).await.unwrap();
     assert!(Box::pin(built.run("go")).await.is_err());
 }
 
@@ -1184,4 +1187,10 @@ fn a_graph_with_more_keys_than_can_be_scrubbed_is_not_logged() {
         let warnings = text.matches("log.unavailable").count();
         assert_eq!(warnings, 1, "{text}");
     }
+    let others: Vec<Value> = ran
+        .records()
+        .into_iter()
+        .filter(|r| r["t"] != "header" && r["t"] != "footer" && r["name"] != "log.unavailable")
+        .collect();
+    assert!(others.is_empty(), "{others:#?}");
 }
