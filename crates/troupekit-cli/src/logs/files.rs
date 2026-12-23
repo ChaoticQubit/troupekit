@@ -7,7 +7,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::shown_path;
 use super::text::time;
 
-const LIST_TRIES_MAX: usize = 16;
 const DAY_US: u64 = 86_400 * 1_000_000;
 
 /// The order of two log files: time stamp, process id, part number.
@@ -17,7 +16,7 @@ pub(super) type Key = (String, u64, u64);
 pub(super) struct Found {
     pub(super) key: Key,
     pub(super) path: PathBuf,
-    owner: u32,
+    pub(super) owner: u32,
 }
 
 /// Says what could not be done to `path`, keeping the error's kind.
@@ -26,78 +25,6 @@ pub(super) fn cannot(verb: &str, path: &Path) -> impl FnOnce(io::Error) -> io::E
         let text = format!("cannot {verb} {}: {e}", shown_path(path));
         io::Error::new(e.kind(), text)
     }
-}
-
-/// The file to read, already open, the folder to follow and, when the file's
-/// name has the log's shape, its place in the order.
-pub(super) struct Opened {
-    pub(super) dir: PathBuf,
-    pub(super) path: PathBuf,
-    pub(super) key: Option<Key>,
-    pub(super) file: File,
-}
-
-/// Opens the file `place` names, or the newest log in it. Only a file the
-/// user named may have a name of another shape.
-pub(super) fn find(place: &Path, by_user: bool) -> Result<Opened, String> {
-    if by_user && place.is_file() {
-        let parent = place.parent().filter(|p| !p.as_os_str().is_empty());
-        let (file, _) = open_regular(place)
-            .map_err(cannot("read", place))
-            .map_err(|e| e.to_string())?;
-        return Ok(Opened {
-            dir: parent.unwrap_or(Path::new(".")).to_path_buf(),
-            path: place.to_path_buf(),
-            key: place.file_name().and_then(|n| n.to_str()).and_then(key_of),
-            file,
-        });
-    }
-    let me = current_user().map_err(|e| format!("cannot tell the current user: {e}"))?;
-    match open_newest(|| log_files(place, |_| true), place, me).map_err(|e| e.to_string())? {
-        Some((found, file)) => Ok(Opened {
-            dir: place.to_path_buf(),
-            path: found.path,
-            key: Some(found.key),
-            file,
-        }),
-        None => Err(format!(
-            "no log in {}; turn logging on with .logging(true) or TROUPEKIT_LOG=info",
-            shown_path(place)
-        )),
-    }
-}
-
-/// Opens the newest file `list` finds in `place`, listing again when that
-/// file is gone by the time it is opened.
-fn open_newest(
-    mut list: impl FnMut() -> io::Result<Vec<Found>>,
-    place: &Path,
-    me: u32,
-) -> io::Result<Option<(Found, File)>> {
-    for _ in 0..LIST_TRIES_MAX {
-        let files = match list() {
-            Ok(files) => files,
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                Vec::new()
-            }
-            Err(e) => return Err(cannot("read", place)(e)),
-        };
-        let Some(found) = newest(files.into_iter(), me) else {
-            return Ok(None);
-        };
-        match open_regular(&found.path) {
-            Ok((file, _)) => return Ok(Some((found, file))),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(cannot("read", &found.path)(e)),
-        }
-    }
-    let gone = io::Error::other("its files keep disappearing");
-    Err(cannot("read", place)(gone))
 }
 
 /// The regular files of `dir` that are named like a log and pass `keep`.
@@ -160,14 +87,14 @@ pub(super) fn owner_of(_: &Metadata) -> u32 {
 /// The user id this process runs as, read from a socket it makes, since std
 /// has no call for it.
 #[cfg(unix)]
-fn current_user() -> io::Result<u32> {
+pub(super) fn current_user() -> io::Result<u32> {
     let (end, _) = std::os::unix::net::UnixStream::pair()?;
     let socket = File::from(std::os::fd::OwnedFd::from(end));
     Ok(owner_of(&socket.metadata()?))
 }
 
 #[cfg(not(unix))]
-fn current_user() -> io::Result<u32> {
+pub(super) fn current_user() -> io::Result<u32> {
     Ok(0)
 }
 
@@ -176,13 +103,13 @@ fn current_user() -> io::Result<u32> {
 /// take the log's place. Only numeric owner ids are compared, those of the
 /// files with the process's own and with 0; the folder's owner plays no part.
 /// Systems other than Unix have no owner check.
-fn newest(files: impl Iterator<Item = Found>, me: u32) -> Option<Found> {
+pub(super) fn newest(files: impl Iterator<Item = Found>, me: u32) -> Option<Found> {
     let trusted = |found: &Found| found.owner == me || found.owner == 0;
     files.max_by(|a, b| (trusted(a), &a.key).cmp(&(trusted(b), &b.key)))
 }
 
 /// Reads `troupekit-<stamp>-<pid>-<part>.jsonl`, the name the log gives.
-fn key_of(name: &str) -> Option<Key> {
+pub(super) fn key_of(name: &str) -> Option<Key> {
     let rest = name.strip_prefix("troupekit-")?.strip_suffix(".jsonl")?;
     let mut parts = rest.split('-');
     let (stamp, pid, part) = (parts.next()?, parts.next()?, parts.next()?);
@@ -293,21 +220,6 @@ mod tests {
         let next = successors(files.into_iter(), &found(1, 0, 501).key, 501);
         let parts: Vec<u64> = next.iter().map(|found| found.key.2).collect();
         assert_eq!(parts, [2, 3]);
-    }
-
-    #[test]
-    fn the_newest_file_is_looked_for_again_when_it_is_gone_before_the_open() {
-        let tmp = tempfile::tempdir().unwrap();
-        let kept = tmp.path().join("kept");
-        std::fs::write(&kept, "").unwrap();
-        let mut listings = [tmp.path().join("gone"), kept.clone()].into_iter();
-        let list = || {
-            let mut file = found(1, 0, 501);
-            file.path = listings.next().unwrap();
-            Ok(vec![file])
-        };
-        let opened = open_newest(list, tmp.path(), 501).unwrap();
-        assert_eq!(opened.map(|(found, _)| found.path), Some(kept));
     }
 
     #[test]

@@ -10,12 +10,14 @@ use std::time::Duration;
 use crate::args::LogsArgs;
 
 use files::{
-    Found, Key, Opened, cannot, find, follows, log_files, open_regular, owner_of, successors,
+    Found, Key, cannot, current_user, follows, key_of, log_files, newest, open_regular, owner_of,
+    successors,
 };
 use text::{Lines, Printer, REASON_CHARS_MAX, clean, trace_of};
 
 const TRACE_SCAN_BYTES_MAX: u64 = 16 << 20;
 const NO_TRACE: &str = "0000000000000000";
+const LIST_TRIES_MAX: usize = 16;
 const POLL: Duration = Duration::from_millis(250);
 
 /// Runs one `troupekit logs` call, writing records to stdout. A closed
@@ -47,6 +49,78 @@ pub fn run(call: &LogsArgs) -> Result<(), String> {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.to_string()),
         _ => Ok(()),
     }
+}
+
+/// The file to read, already open, the folder to follow and, when the file's
+/// name has the log's shape, its place in the order.
+struct Opened {
+    dir: PathBuf,
+    path: PathBuf,
+    key: Option<Key>,
+    file: File,
+}
+
+/// Opens the file `place` names, or the newest log in it. Only a file the
+/// user named may have a name of another shape.
+fn find(place: &Path, by_user: bool) -> Result<Opened, String> {
+    if by_user && place.is_file() {
+        let parent = place.parent().filter(|p| !p.as_os_str().is_empty());
+        let (file, _) = open_regular(place)
+            .map_err(cannot("read", place))
+            .map_err(|e| e.to_string())?;
+        return Ok(Opened {
+            dir: parent.unwrap_or(Path::new(".")).to_path_buf(),
+            path: place.to_path_buf(),
+            key: place.file_name().and_then(|n| n.to_str()).and_then(key_of),
+            file,
+        });
+    }
+    let me = current_user().map_err(|e| format!("cannot tell the current user: {e}"))?;
+    match open_newest(|| log_files(place, |_| true), place, me).map_err(|e| e.to_string())? {
+        Some((found, file)) => Ok(Opened {
+            dir: place.to_path_buf(),
+            path: found.path,
+            key: Some(found.key),
+            file,
+        }),
+        None => Err(format!(
+            "no log in {}; turn logging on with .logging(true) or TROUPEKIT_LOG=info",
+            shown_path(place)
+        )),
+    }
+}
+
+/// Opens the newest file `list` finds in `place`, listing again when that
+/// file is gone by the time it is opened.
+fn open_newest(
+    mut list: impl FnMut() -> io::Result<Vec<Found>>,
+    place: &Path,
+    me: u32,
+) -> io::Result<Option<(Found, File)>> {
+    for _ in 0..LIST_TRIES_MAX {
+        let files = match list() {
+            Ok(files) => files,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Vec::new()
+            }
+            Err(e) => return Err(cannot("read", place)(e)),
+        };
+        let Some(found) = newest(files.into_iter(), me) else {
+            return Ok(None);
+        };
+        match open_regular(&found.path) {
+            Ok((file, _)) => return Ok(Some((found, file))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(cannot("read", &found.path)(e)),
+        }
+    }
+    let gone = io::Error::other("its files keep disappearing");
+    Err(cannot("read", place)(gone))
 }
 
 fn shown_path(path: &Path) -> String {
@@ -144,6 +218,15 @@ fn open_next(
 mod tests {
     use super::*;
 
+    fn found(day: u32, part: u64, owner: u32) -> Found {
+        let name = format!("troupekit-202601{day:02}T000000.000000Z-7-{part}.jsonl");
+        Found {
+            key: key_of(&name).unwrap(),
+            path: name.into(),
+            owner,
+        }
+    }
+
     #[derive(Default)]
     struct Flushes {
         written: usize,
@@ -160,6 +243,21 @@ mod tests {
             self.at.push(self.written);
             Ok(())
         }
+    }
+
+    #[test]
+    fn the_newest_file_is_looked_for_again_when_it_is_gone_before_the_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = tmp.path().join("kept");
+        std::fs::write(&kept, "").unwrap();
+        let mut listings = [tmp.path().join("gone"), kept.clone()].into_iter();
+        let list = || {
+            let mut file = found(1, 0, 501);
+            file.path = listings.next().unwrap();
+            Ok(vec![file])
+        };
+        let opened = open_newest(list, tmp.path(), 501).unwrap();
+        assert_eq!(opened.map(|(found, _)| found.path), Some(kept));
     }
 
     #[test]
