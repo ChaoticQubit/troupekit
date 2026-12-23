@@ -286,12 +286,18 @@ impl TracerBuilder {
     /// its own file, which counts toward the 200. The log always withholds
     /// content, also with [`TracerBuilder::content`], and removes the secrets
     /// of [`TracerBuilder::scrub`]. Warnings and errors also go to stderr, one
-    /// line each, cut to 512 bytes. A warning waits for stderr only for a
-    /// short time. When more lines wait than a short queue holds, or stderr
-    /// refuses a line, it is left out of stderr, and a later line says how
-    /// many were. They are in the log file while it can be written. Lines
-    /// still queued when the program ends are lost. A log that cannot be
-    /// written is reported once on stderr and never fails the caller.
+    /// line each, cut to 512 bytes. All callers together wait for stderr at
+    /// most 50 ms in any second. When more lines wait than a short queue
+    /// holds, or stderr refuses a line, it is left out of stderr, and a later
+    /// line says how many were. They are in the log file while it can be
+    /// written. Lines still queued when the program ends are lost, so after a
+    /// burst of warnings an error logged right before the end can be missing
+    /// from stderr. A log that cannot be written is reported once on stderr
+    /// and never fails the caller.
+    ///
+    /// While the process has no free file descriptor, the log writes through
+    /// Rust's stderr handle. A child forked at that moment can hang when it
+    /// writes to stderr itself, for example with `eprintln!`.
     ///
     /// A forked process that gets the id of a dead ancestor shares that
     /// ancestor's stderr writer, whose thread it does not have: its lines may
