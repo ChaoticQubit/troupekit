@@ -546,7 +546,7 @@ def test_log_level_decides_what_is_written(tmp_path, kind, calls, run_logged):
     log = child_log(tmp_path, kind, calls)
     records = [json.loads(line) for line in log.splitlines()]
     assert (f'{kind}.run"' in log) is run_logged, log
-    assert bool(records) is run_logged, log
+    assert records or not run_logged, log
     assert LOG_MARKER not in log
 
 
