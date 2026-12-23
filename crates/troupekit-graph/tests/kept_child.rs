@@ -1087,3 +1087,17 @@ async fn an_exhausted_event_seq_is_refused_with_the_debt_named() {
         refused(&io, &store, id, (&model, &gates), (text, 2, 50), shape).await;
     }
 }
+
+#[tokio::test]
+async fn recovered_steps_out_of_order_are_refused_with_the_saved_debt_named() {
+    let (io, model, gates) = setup(paired());
+    let store = Store::default();
+    let how = Cut {
+        parent: true,
+        plant: &|state| state["recovered"] = json!([9]),
+        ..plain(false)
+    };
+    let (id, _) = cut(&io, &store, &[20, 30], how).await;
+    let why = ("recovered steps ", 2, 50);
+    refused(&io, &store, id, (&model, &gates), why, "recovered").await;
+}

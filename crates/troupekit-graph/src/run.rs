@@ -2276,9 +2276,10 @@ impl GraphRun {
     /// # Errors
     ///
     /// [`GraphError::Checkpoint`] for a checkpoint or a branch write that does
-    /// not decode or fit. It names what the checkpoint, the runs it holds and
-    /// their kept results owe; the kept results of a child run that the cut
-    /// step made are named when `step_durable` refuses them.
+    /// not decode or fit. Once the checkpoint decodes, it names what that and
+    /// the runs in it owe, and what their kept results owe if it got to read
+    /// them. The kept results of a child run that the cut step made are named
+    /// when `step_durable` refuses them.
     pub async fn restore(
         store: &dyn CheckpointStore,
         run_id: RunId,
@@ -2295,9 +2296,9 @@ impl GraphRun {
             || sources.windows(2).any(|w| w[0] >= w[1])
             || sources.last().is_some_and(|s| *s >= step)
         {
-            return Err(GraphError::Checkpoint(format!(
-                "recovered steps {sources:?} do not precede step {step}"
-            )));
+            let why = format!("recovered steps {sources:?} do not precede step {step}");
+            let owed: Vec<u64> = run.debts().into_iter().map(|(_, cost)| cost).collect();
+            return Err(owing(GraphError::Checkpoint(why), &owed));
         }
         sources.push(step);
         let mut done = BTreeMap::new();
