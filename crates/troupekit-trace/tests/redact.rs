@@ -247,6 +247,11 @@ fn url_for_trace_keeps_a_percent_encoded_root_relative_path() {
 }
 
 #[test]
+fn url_for_trace_withholds_a_root_relative_segment_with_an_encoded_at() {
+    assert_urls(&[("/alice%3Apw%40example.com/path", "/[redacted]")]);
+}
+
+#[test]
 fn url_for_trace_withholds_a_backslash_path_with_an_at() {
     assert_urls(&[
         ("postgres://a.b\\u:pw@h.example/db", "postgres://[redacted]"),

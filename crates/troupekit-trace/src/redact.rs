@@ -399,7 +399,8 @@ fn is_web(scheme: &str) -> bool {
 /// comes later. In the path it counts after a port or a bare name, or when
 /// the path starts with `\\`. In the query or fragment it counts after a
 /// bare name or an empty port, or when the authority has a colon and no
-/// path. A `relative` path has no host.
+/// path. A `relative` path has no host, so its first segment counts as
+/// percent-encoded only when it holds `%40`.
 fn may_hold_userinfo(authority: &str, relative: bool, path: &str, dropped: &str) -> bool {
     let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
     if host.contains(['\u{ff20}', '\u{ff1a}']) {
@@ -408,7 +409,8 @@ fn may_hold_userinfo(authority: &str, relative: bool, path: &str, dropped: &str)
     let Some(port) = port_of(host) else {
         return true;
     };
-    if !relative && host.contains('%') && !host.starts_with('[') {
+    let encoded = host.contains(if relative { "%40" } else { "%" });
+    if encoded && !host.starts_with('[') {
         return true;
     }
     let has_at = |text: &str| text.contains('@') || text.contains("%40");
