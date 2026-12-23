@@ -234,6 +234,13 @@ fn next_token(tx: &Transaction<'_>) -> Result<u64, CoreError> {
     Ok(token)
 }
 
+/// Returns the end of a lease of `lease_ms` that starts at `now`, or a
+/// store error when it overflows the clock.
+fn lease_end(now: i64, lease_ms: i64) -> Result<i64, CoreError> {
+    now.checked_add(lease_ms)
+        .ok_or_else(|| CoreError::Store(format!("lease of {lease_ms} ms overflows the clock")))
+}
+
 /// Checks that `state` is the lease with token `actual`. Output: the
 /// lease's `next_due_ms`, or `Conflict` for another lease or none.
 fn held_by(state: &JobState, actual: u64) -> Result<Option<i64>, CoreError> {
@@ -411,9 +418,7 @@ impl JobQueue for SqliteStore {
         self.call(move |conn| {
             let tx = immediate(conn)?;
             let now = clock.now_ms();
-            let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
-                CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
-            })?;
+            let until_ms = lease_end(now, lease_ms)?;
             assert!(until_ms > now, "a lease ends after it starts");
             let runs = due_runs(&tx, now, limit)?;
             let mut leases = Vec::with_capacity(runs.len());
@@ -466,9 +471,7 @@ impl JobQueue for SqliteStore {
         self.call(move |conn| {
             let tx = immediate(conn)?;
             let now = clock.now_ms();
-            let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
-                CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
-            })?;
+            let until_ms = lease_end(now, lease_ms)?;
             let run = run_id.to_string();
             let current = read_held(&tx, &run)?;
             let next_due_ms = match current.as_ref().map(|h| &h.state) {
@@ -545,9 +548,7 @@ impl JobQueue for SqliteStore {
         let actual = lease.token;
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            let until_ms = clock.now_ms().checked_add(lease_ms).ok_or_else(|| {
-                CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
-            })?;
+            let until_ms = lease_end(clock.now_ms(), lease_ms)?;
             let run = run_id.to_string();
             let held = read_held(&tx, &run)?
                 .ok_or_else(|| CoreError::NotFound(format!("job for run {run_id}")))?;

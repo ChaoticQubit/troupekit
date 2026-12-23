@@ -159,6 +159,27 @@ async fn lock_job(tx: &Transaction<'_>, s: &str, run: &str) -> Result<Option<Job
     row.as_ref().map(|r| to_state(r, 0)).transpose()
 }
 
+/// Returns the end of a lease of `lease_ms` that starts at `now`, or a
+/// store error when it overflows the clock.
+fn lease_end(now: i64, lease_ms: i64) -> Result<i64, CoreError> {
+    now.checked_add(lease_ms)
+        .ok_or_else(|| CoreError::Store(format!("lease of {lease_ms} ms overflows the clock")))
+}
+
+/// Draws the next lease token from the sequence of schema `s`. Input: the
+/// open transaction.
+async fn next_token(tx: &Transaction<'_>, s: &str) -> Result<u64, CoreError> {
+    let token: i64 = tx
+        .query_typed_one(&format!("SELECT nextval('{s}.lease_token')"), &[])
+        .await
+        .map_err(pg)?
+        .try_get(0)
+        .map_err(pg)?;
+    let token = u64::try_from(token).map_err(|_| corrupt(format!("lease token {token}")))?;
+    assert!(token > 0, "tokens start at 1");
+    Ok(token)
+}
+
 /// Checks that `state` is the lease with token `actual`. Output: the
 /// lease's `next_due_ms`, or `Conflict` for another lease or none.
 fn held_by(state: &JobState, actual: u64) -> Result<Option<i64>, CoreError> {
@@ -322,9 +343,7 @@ impl JobQueue for PgStore {
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
         let now = self.now_in(&tx).await?;
-        let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
-            CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
-        })?;
+        let until_ms = lease_end(now, lease_ms)?;
         assert!(until_ms > now, "a lease ends after it starts");
         let rows = tx
             .query_typed(
@@ -367,15 +386,7 @@ impl JobQueue for PgStore {
             let attempts = attempts
                 .checked_add(1)
                 .ok_or_else(|| corrupt(format!("job {run} attempts at u32::MAX")))?;
-            let token: i64 = tx
-                .query_typed_one(&format!("SELECT nextval('{s}.lease_token')"), &[])
-                .await
-                .map_err(pg)?
-                .try_get(0)
-                .map_err(pg)?;
-            let token =
-                u64::try_from(token).map_err(|_| corrupt(format!("lease token {token}")))?;
-            assert!(token > 0, "tokens start at 1");
+            let token = next_token(&tx, s).await?;
             write_job(
                 &tx,
                 s,
@@ -428,9 +439,7 @@ impl JobQueue for PgStore {
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
         let now = self.now_in(&tx).await?;
-        let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
-            CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
-        })?;
+        let until_ms = lease_end(now, lease_ms)?;
         let inserted = tx
             .execute_typed(
                 &format!(
@@ -472,14 +481,7 @@ impl JobQueue for PgStore {
             _ => None,
         };
         let held_done = private && prior == Some(JobState::Done);
-        let token: i64 = tx
-            .query_typed_one(&format!("SELECT nextval('{s}.lease_token')"), &[])
-            .await
-            .map_err(pg)?
-            .try_get(0)
-            .map_err(pg)?;
-        let token = u64::try_from(token).map_err(|_| corrupt(format!("lease token {token}")))?;
-        assert!(token > 0, "tokens start at 1");
+        let token = next_token(&tx, s).await?;
         let leased = JobState::Leased {
             token,
             until_ms,
@@ -518,9 +520,7 @@ impl JobQueue for PgStore {
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
         let now = self.now_in(&tx).await?;
-        let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
-            CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
-        })?;
+        let until_ms = lease_end(now, lease_ms)?;
         let Job {
             state,
             attempts,
