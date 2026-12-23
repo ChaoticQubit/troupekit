@@ -262,8 +262,8 @@ async fn a_failed_renew_mid_step_loses_the_step_unsaved_and_records_once() {
 
 const OUTAGE_LEASE_MS: i64 = 3_000;
 
-/// A store that refuses or does not answer renews for half a lease keeps
-/// the lease: the step is saved, its one call is paid once and no second
+/// A store that refuses renews for half a lease, or answers them only when
+/// that is over, keeps the lease: the step is saved, its one call is paid once and no second
 /// worker takes the job.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_outage_shorter_than_the_lease_keeps_it_and_pays_once() {

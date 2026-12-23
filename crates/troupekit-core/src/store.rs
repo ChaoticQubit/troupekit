@@ -525,7 +525,9 @@ pub trait JobQueue: Send + Sync {
 /// a third of the lease, so a queue whose renew takes that long or longer
 /// loses the lease at the first `check`. A step that runs while renews
 /// become that slow can be paid again, so set the lease well over three
-/// times the slowest renew.
+/// times the slowest renew. A renew that never answers uses up that third,
+/// so an outage of silent renews longer than about four tenths of the lease
+/// can cost the step too: a queue should end its own calls well before that.
 pub const MIN_LEASE_MS: u64 = 1_000;
 
 /// Checks that `lease_ms` is at least `MIN_LEASE_MS`, comparing without a
