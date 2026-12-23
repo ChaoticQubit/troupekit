@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 /// more is taken by an empty queue.
 const QUEUED_BYTES_MAX: usize = 8 * 1024 * 1024;
 
-/// The longest a last footer waits to be written.
-const LAST_WAIT: Duration = Duration::from_secs(1);
+/// The longest a footer waits to be written.
+const FOOTER_WAIT: Duration = Duration::from_secs(1);
 
 /// How long no footer waits after the wait of one ran out.
 const STALLED_REST: Duration = Duration::from_secs(10);
@@ -45,8 +45,6 @@ struct State {
     taken: u64,
     /// The number of the last unit the writer is done with.
     done: u64,
-    /// Traces that have their header in this log and no footer yet.
-    open: u64,
     /// Whether the thread was started.
     running: bool,
     /// Whether what is queued and what comes later is thrown away.
@@ -56,7 +54,7 @@ struct State {
     urgent: Waits<50, 1000>,
     /// What errors have waited, which no other record can use up.
     errors: Waits<50, 1000>,
-    /// When the wait of a last footer last ran out.
+    /// When the wait of a footer last ran out.
     stalled: Option<Instant>,
 }
 
@@ -70,8 +68,8 @@ enum Patience {
     None,
     /// As a warning or an error does, within its budget.
     Alarm(Budget),
-    /// As the footer that no other open trace follows does.
-    Last,
+    /// As a footer does.
+    Footer,
 }
 
 /// Marks the queue dead when the writer's thread ends, also by a panic.
@@ -147,7 +145,6 @@ impl Queue {
         };
         if first {
             headed.store(generation, Ordering::Relaxed);
-            state.open += 1;
             push_line(&mut state.lines, &header);
         }
         push_line(&mut state.lines, line);
@@ -161,9 +158,8 @@ impl Queue {
     }
 
     /// Queues the closing `line` of a trace that has its header here, whatever
-    /// the queue already holds. When no other such trace is open, waits until
-    /// it is written, for at most 1 s. After a wait that ran out, no footer
-    /// waits for 10 s.
+    /// the queue already holds, and waits until it is written, for at most
+    /// 1 s. After a wait that ran out, no footer waits for 10 s.
     pub(super) fn close<Out>(&'static self, line: &str, out: Out)
     where
         Out: Fn(&str) -> Option<String> + Copy + Send + 'static,
@@ -172,15 +168,8 @@ impl Queue {
         if state.dead {
             return;
         }
-        assert!(state.open > 0, "only a headed trace is closed");
-        state.open -= 1;
-        let patience = if state.open == 0 {
-            Patience::Last
-        } else {
-            Patience::None
-        };
         push_line(&mut state.lines, line);
-        self.send(state, patience, out);
+        self.send(state, Patience::Footer, out);
     }
 
     /// Hands the lines just queued to the writer, and starts it first when it
@@ -209,7 +198,7 @@ impl Queue {
         match patience {
             Patience::None => {}
             Patience::Alarm(budget) => drop(self.wait(state, budget, written)),
-            Patience::Last => self.wait_last(state, written),
+            Patience::Footer => self.wait_footer(state, written),
         }
     }
 
@@ -235,16 +224,16 @@ impl Queue {
         state
     }
 
-    /// Waits for `done` as a last footer does. Any number of callers may wait
+    /// Waits for `done` as a footer does. Any number of callers may wait
     /// at once, and only a wait that runs out stops later ones.
-    fn wait_last(&self, state: MutexGuard<'_, State>, done: impl Fn(&State) -> bool) {
+    fn wait_footer(&self, state: MutexGuard<'_, State>, done: impl Fn(&State) -> bool) {
         let rested = |at: Instant| at.elapsed() >= STALLED_REST;
         if done(&state) || !state.stalled.is_none_or(rested) {
             return;
         }
         let (mut state, timeout) = self
             .moved
-            .wait_timeout_while(state, LAST_WAIT, |state| !done(state))
+            .wait_timeout_while(state, FOOTER_WAIT, |state| !done(state))
             .unwrap_or_else(PoisonError::into_inner);
         if timeout.timed_out() {
             state.stalled = Some(Instant::now());
@@ -500,20 +489,40 @@ mod tests {
     }
 
     #[test]
-    fn only_the_last_footer_waits_and_for_a_second_at_most() {
-        let (own, gate) = (queue(), Gate::shut());
-        let (other, last, next) = ends(move || {
-            put(own, gate, headed(), "a", false);
-            put(own, gate, headed(), "b", false);
-            let other = timed(|| close(own, gate, "end a"));
-            let last = timed(|| close(own, gate, "end b"));
-            put(own, gate, headed(), "c", false);
-            (other, last, timed(|| close(own, gate, "end c")))
+    fn a_footer_is_written_at_its_return_while_another_trace_stays_open() {
+        let gate = Gate::slow(Duration::from_millis(20));
+        let kept = ends(move || {
+            let own = queue();
+            let (parked, ending) = (AtomicU32::new(0), AtomicU32::new(0));
+            put(own, gate, &parked, "parked", false);
+            put(own, gate, &ending, "line", false);
+            close(own, gate, "end");
+            gate.kept()
         });
-        assert!(other < Duration::from_millis(500), "{other:?}");
-        assert!(last >= Duration::from_millis(900), "{last:?}");
-        assert!(last < Duration::from_secs(5), "{last:?}");
-        assert!(next < Duration::from_millis(500), "{next:?}");
+        assert_eq!(kept, "head\nparked\nhead\nline\nend\n");
+    }
+
+    #[test]
+    fn footers_at_once_on_a_stalled_output_wait_one_second_together() {
+        let (own, gate) = (queue(), Gate::shut());
+        let (together, later) = ends(move || {
+            let heads: Vec<AtomicU32> = (0..16).map(|_| AtomicU32::new(0)).collect();
+            for headed in &heads {
+                put(own, gate, headed, "line", false);
+            }
+            let together = timed(|| {
+                thread::scope(|scope| {
+                    for _ in &heads {
+                        scope.spawn(|| close(own, gate, "end"));
+                    }
+                });
+            });
+            put(own, gate, headed(), "line", false);
+            (together, timed(|| close(own, gate, "end")))
+        });
+        assert!(together >= Duration::from_millis(900), "{together:?}");
+        assert!(together < Duration::from_millis(2000), "{together:?}");
+        assert!(later < Duration::from_millis(500), "{later:?}");
     }
 
     #[test]
@@ -536,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn a_last_footer_waits_while_another_one_still_waits() {
+    fn a_footer_waits_while_another_one_still_waits() {
         let (own, gate) = (queue(), Gate::shut());
         let second = ends(move || {
             put(own, gate, headed(), "a", false);
@@ -595,12 +604,6 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "head\na\nend\n".repeat(SHORT_TRACES));
         std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "only a headed trace is closed")]
-    fn closing_a_trace_that_has_no_header_is_a_bug() {
-        close(queue(), Gate::shut(), "end");
     }
 
     #[test]
