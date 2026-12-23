@@ -3492,6 +3492,56 @@ async fn a_failed_release_of_a_route_store_hold_is_traced() {
 }
 
 #[test]
+fn a_failed_release_of_a_cancelled_call_s_store_hold_is_traced() {
+    let ledger = Arc::new(StuckRelease::default());
+    let cloud = Arc::new(HeldCloud {
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let model = cloud_only(cloud.clone(), ledger.clone());
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    tracer.enter(|| {
+        runtime.block_on(async {
+            {
+                let request = req();
+                let call = model.complete(&request);
+                tokio::pin!(call);
+                tokio::select! {
+                    done = &mut call => panic!("the call ended with the gate shut: {done:?}"),
+                    () = cloud.entered.notified() => {}
+                }
+                assert_eq!(ledger.releases.load(Ordering::SeqCst), 0);
+            }
+            for _ in 0..100 {
+                if ledger.releases.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    });
+    drop(tracer);
+    assert_eq!(ledger.holds.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.releases.load(Ordering::SeqCst), 1);
+    let laws: Vec<_> = traced_records(&sink)
+        .into_iter()
+        .filter(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_hold_released")
+        .collect();
+    assert_eq!(
+        laws.len(),
+        1,
+        "the failed release in the drop task is traced"
+    );
+    assert_eq!(laws[0]["fields"]["held"], false);
+}
+
+#[test]
 fn a_remote_price_billing_cannot_bound_is_refused_at_build() {
     let (local, _) = scripted("local", vec![]);
     let (cloud, _) = scripted("cloud", vec![]);
