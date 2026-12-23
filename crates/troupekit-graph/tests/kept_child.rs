@@ -991,3 +991,31 @@ async fn a_child_the_parents_kept_result_replaces_is_not_looked_at() {
     assert_eq!(out, GraphOutcome::Continue);
     assert_eq!(model.calls(), calls);
 }
+
+#[tokio::test]
+async fn a_held_childs_kept_child_run_is_counted_in_a_refusal_at_restore() {
+    let mut deep = flows(2, false);
+    deep[0].1.clone_from(&paired()[0].1);
+    let (io, model, gates) = setup(deep);
+    let store = Store::default();
+    let how = Cut {
+        lost: &[],
+        parent: true,
+        ..plain(false)
+    };
+    let (id, children) = cut(&io, &store, &[], how).await;
+    let own = find_write(&store, &[id], "a").await;
+    rewrite(&store, (id, own.1), |_, node, _| {
+        (node != "a").then(|| node.to_string())
+    })
+    .await;
+    let at = find_write(&store, &[id], "b").await;
+    edit(&store, at, unread).await;
+    let at = find_write(&store, &children[..1], "a").await;
+    edit(&store, at, |_, w| {
+        find(w, "branches").unwrap()["owed"] = owed(&[20, 30]);
+    })
+    .await;
+    let why = ("branch write ", 2, 50);
+    refused(&io, &store, id, (&model, &gates), why, "held kept flow").await;
+}
