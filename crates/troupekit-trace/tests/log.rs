@@ -523,6 +523,21 @@ fn forked_other() {
     assert_eq!(first_stuck_child(1, child), None);
 }
 
+/// Steps one run before a fork and twice in the child.
+#[cfg(unix)]
+fn forked_step() {
+    let tracer = logger("stepped", LogLevel::Info);
+    flood(&tracer, 1);
+    let held = Cell::new(Some(tracer));
+    let child = || {
+        if let Some(tracer) = held.take() {
+            flood(&tracer, 1);
+            flood(&tracer, 1);
+        }
+    };
+    assert_eq!(first_stuck_child(1, child), None);
+}
+
 #[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
@@ -660,6 +675,8 @@ fn child() {
         "forked-free" => forked_free(),
         #[cfg(unix)]
         "forked-other" => forked_other(),
+        #[cfg(unix)]
+        "forked-step" => forked_step(),
         "in-turn" => shared_sink(false),
         "at-once" => shared_sink(true),
         other => panic!("unknown case {other}"),
@@ -756,6 +773,18 @@ fn a_forked_child_writes_no_footer_of_a_run_its_file_lacks() {
         "footer",
     ];
     let child = ["header troupekit-log", "header own", "event", "footer"];
+    assert_eq!(records(&dir), [parent, child]);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_stepped_in_a_forked_child_is_headed_in_both_files() {
+    let dir = scratch_dir("log-forked-step");
+    run("forked-step", &dir);
+    let top = ["header troupekit-log", "header stepped", "event"];
+    let parent = [&top[..], &["footer"]].concat();
+    let child = [&top[..], &["event", "footer"]].concat();
     assert_eq!(records(&dir), [parent, child]);
     fs::remove_dir_all(dir).unwrap();
 }

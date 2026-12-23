@@ -32,7 +32,7 @@ pub(crate) struct Shared {
     pub(crate) trace_id: u64,
     pub(crate) name: String,
     pub(crate) started_us: u64,
-    /// The generation of the log that got the header, 0 for none.
+    /// The generation of the log that got the header last, 0 for none.
     headed: AtomicU32,
     /// What the log dropped or cut.
     log_counts: Counts,
@@ -353,7 +353,8 @@ impl TracerBuilder {
     }
 
     /// Builds the tracer and writes the header record to its sink. The log
-    /// gets the header with the first record it keeps.
+    /// gets the header with the first record it keeps, and the log of a forked
+    /// child with the first one it keeps there.
     ///
     /// # Errors
     ///

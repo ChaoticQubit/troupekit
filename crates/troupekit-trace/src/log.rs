@@ -206,18 +206,16 @@ fn folderless(first: &OnceLock<Box<Slot>>, named: impl FnOnce() -> bool, target_
     )
 }
 
-/// Appends `line`, after `header()` when `headed` is still 0. Both are written
-/// under the log's lock, so no other record of the trace comes first. `headed`
-/// keeps the generation of the log that got the header.
+/// Appends `line`, after `header()` when this process's log has not had it.
+/// Both are written under the log's lock, so no other record of the trace comes
+/// first. `headed` keeps the generation of the log that got the header last.
 pub(crate) fn write_headed(headed: &AtomicU32, header: impl FnOnce() -> String, line: &str) {
     let slot = slot(&FIRST, process_id(), || {
         unclaimed_folder(env_dir(), std::env::consts::OS)
     });
     let failure = {
         let mut files = locked(&slot.files);
-        let first = headed
-            .compare_exchange(0, slot.generation, Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok();
+        let first = headed.swap(slot.generation, Ordering::Relaxed) != slot.generation;
         let failure = first.then(|| files.write(&header())).flatten();
         failure.or_else(|| files.write(line))
     };
