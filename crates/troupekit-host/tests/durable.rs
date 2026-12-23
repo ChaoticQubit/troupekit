@@ -65,7 +65,9 @@ const ONE: TickOptions = TickOptions {
     budget_ms: 250_000,
 };
 
-const WAIT: Duration = Duration::from_secs(5);
+/// How long a step that must finish may take before a test calls it hung.
+/// A full run with the log at debug level makes a 0.2 s tick take over 5 s.
+const WAIT: Duration = Duration::from_secs(60);
 
 type Keys = Arc<Mutex<Vec<String>>>;
 
@@ -143,6 +145,18 @@ async fn wait_for_write(s: &Stack, id: RunId, node: &str) -> Vec<BranchWrite> {
     .expect("the finished branch is written while its sibling runs")
 }
 
+/// Waits until `keys` holds a call's key, failing after `WAIT`. A branch can
+/// save its write before its sibling has made its call.
+async fn wait_for_call(keys: &Keys) {
+    tokio::time::timeout(WAIT, async {
+        while keys.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the sibling branch makes its call");
+}
+
 /// Asserts that both branches of `FORK` reached the joined `state`.
 fn assert_joined(state: &serde_json::Map<String, serde_json::Value>) {
     assert_eq!(state["a"], json!("A"));
@@ -163,7 +177,7 @@ async fn process_writes_each_finished_branch() {
     let writes = wait_for_write(&s, id, "left").await;
     assert_eq!(writes.len(), 1, "{writes:?}");
     assert_eq!(writes[0].branch(), 0);
-    assert_eq!(slow.lock().unwrap().len(), 1);
+    wait_for_call(&slow).await;
     let held = s.checkpoints.latest(id).await.unwrap().unwrap().step;
     release.notify_one();
     let report = tokio::time::timeout(WAIT, worker)
