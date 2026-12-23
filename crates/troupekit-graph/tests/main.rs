@@ -6,6 +6,7 @@ mod owed;
 mod parallel;
 mod patterns;
 mod pending;
+mod restored;
 mod routing;
 mod run;
 mod settle;

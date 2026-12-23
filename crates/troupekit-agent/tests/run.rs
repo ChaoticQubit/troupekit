@@ -4168,16 +4168,21 @@ const ODD_JUDGE: &str = "PLANTED judge";
 
 /// Steps a run of persona `coach` that asks for listed tools, an odd and a
 /// gone one among them, then one judged by `selector`, both restored from a
-/// hand-made checkpoint.
+/// hand-made checkpoint. An invalid selector is the run's own model, which
+/// the judge takes when it names none.
 async fn run_planted_tool_and_selector(tool: &str, selector: &str) {
     let verdict = text(r#"{"score": 9, "reason": "ok"}"#);
     let asked = calls(&[("c1", "echo"), ("c2", tool), ("c3", "PLANTED asked")]);
-    let s = setup(vec![asked, text("a short plan"), verdict], PRICE);
+    let mut s = setup(vec![asked, text("a short plan"), verdict], PRICE);
+    s.io = s.io.with_model(selector, s.model.clone(), PRICE);
     let p = persona("tools = ['echo']\nevals = [\"judge('Plan is short', 7, 'fake/m')\"]");
     let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
     let mut cp = new.unwrap().checkpoint();
     cp.state["spec"]["tools"] = json!(["echo", tool]);
-    cp.state["spec"]["evals"][0]["args"][2] = json!(selector);
+    if selector != "fake/m" {
+        cp.state["spec"]["model"] = json!(selector);
+        cp.state["spec"]["evals"][0]["args"] = json!(["Plan is short", 7]);
+    }
     let mut run = AgentRun::from_checkpoint(&cp).unwrap();
     step_to_end(&mut run, &s.io).await;
 }
@@ -4211,5 +4216,334 @@ async fn a_trace_with_content_keeps_odd_tool_names_and_judge_selectors() {
     let lines = sink.lines().join("\n");
     for planted in [ODD_TOOL, ODD_JUDGE, "PLANTED asked"] {
         assert!(lines.contains(planted), "{planted}: {lines}");
+    }
+}
+
+/// Loads `cp` and, when it loads, steps it to its end, so a state that only a
+/// step refuses panics here. Returns true when the load refused it.
+async fn refused_at_load(cp: &troupekit_core::store::Checkpoint, io: &dyn AgentIo) -> bool {
+    match AgentRun::from_checkpoint(cp) {
+        Ok(mut run) => {
+            step_to_end(&mut run, io).await;
+            false
+        }
+        Err(e) => matches!(e, AgentError::Checkpoint(_)),
+    }
+}
+
+#[tokio::test]
+async fn a_judge_eval_no_persona_could_declare_is_refused_before_any_model_call() {
+    let s = setup(vec![text("plan")], PRICE);
+    let p = persona("evals = [\"judge('Plan is short', 7)\"]");
+    let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+    let cp = new.unwrap().checkpoint();
+    for (args, unreadable) in [
+        (json!([]), true),
+        (json!([7, 7]), true),
+        (json!(["Plan is short"]), true),
+        (json!(["Plan is short", "7"]), true),
+        (json!(["  ", 7]), false),
+        (json!(["Plan is short", 11]), false),
+        (json!(["Plan is short", 7, "Not A Model"]), false),
+        (json!(["Plan is short", 7, "fake/m", 1]), false),
+    ] {
+        let mut bad = cp.clone();
+        assert!(bad.state["spec"]["evals"][0]["args"].is_array());
+        bad.state["spec"]["evals"][0]["args"] = args.clone();
+        let loaded = AgentRun::from_checkpoint(&bad);
+        assert_eq!(loaded.is_err(), unreadable, "{args}");
+        let mut built = p.clone();
+        built.evals[0].args = serde_json::from_value(args.clone()).unwrap();
+        let started = AgentRun::new(&built, ask(), Limits::default(), &s.io).await;
+        assert!(matches!(started, Err(AgentError::Setup(_))), "{args}");
+    }
+    assert!(s.model.seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_checkpoint_an_older_release_saved_with_a_judge_eval_still_loads() {
+    let verdict = text(r#"{"score": 9, "reason": "ok"}"#);
+    let s = setup(vec![verdict], PRICE);
+    let run_id = "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b";
+    let cp = troupekit_core::store::Checkpoint {
+        run_id: serde_json::from_value(json!(run_id)).unwrap(),
+        step: 1,
+        state: json!({
+            "format": 1,
+            "run_id": run_id,
+            "spec": {
+                "persona": "coach",
+                "model": "fake/m",
+                "system": "You are Coach.",
+                "tools": [],
+                "evals": [{"name": "judge", "args": ["Plan is short", 7, "fake/m"]}],
+                "output": null,
+                "max_turns": 8,
+                "max_tokens": 1024
+            },
+            "limits": {"call": null, "run": 5000, "scope": null, "user": null},
+            "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": "Plan my week"}]},
+                {"role": "assistant", "parts": [{"type": "text", "text": "Done."}]}
+            ],
+            "state": {"state": "check", "answer": "Done."},
+            "model_calls": 1,
+            "repaired": false,
+            "usage": {"input_tokens": 10, "output_tokens": 5, "cost_usd_micros": 20},
+            "seq": 6,
+            "steps": 1
+        }),
+    };
+    let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("Done."))
+    );
+}
+
+#[tokio::test]
+async fn a_restored_tool_step_without_a_call_is_refused() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let empty = json!({"state": "call_tools", "calls": []});
+    cp.state["state"] = empty.clone();
+    assert!(refused_at_load(&cp, &s.io).await);
+    let reason = json!({"kind": "budget", "limit": "run"});
+    cp.state["state"] = json!({"state": "paused", "reason": reason, "resume": empty});
+    assert!(refused_at_load(&cp, &s.io).await);
+}
+
+#[tokio::test]
+async fn a_restored_hold_handed_twice_is_refused() {
+    let s = setup(vec![text("done")], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["unrecorded"] = json!([["user:ada", Usage::default(), 5]]);
+    cp.state["handed"] = json!([5, 5]);
+    assert!(refused_at_load(&cp, &s.io).await);
+    assert!(s.model.seen().is_empty());
+}
+
+/// Returns `cp` owing `costs` micro-USD under `key`, without holds.
+fn owing(cp: &mut troupekit_core::store::Checkpoint, key: &str, costs: &[u64]) {
+    let owed: Vec<Value> = costs
+        .iter()
+        .map(|&cost_usd_micros| {
+            let usage = Usage {
+                cost_usd_micros,
+                ..Usage::default()
+            };
+            json!([key, usage, null])
+        })
+        .collect();
+    cp.state["unrecorded"] = json!(owed);
+}
+
+fn refusal(cp: &troupekit_core::store::Checkpoint) -> String {
+    match AgentRun::from_checkpoint(cp) {
+        Err(AgentError::Checkpoint(m)) => m,
+        other => panic!("not refused: {:?}", other.map(|r| r.run_id())),
+    }
+}
+
+#[tokio::test]
+async fn an_older_judge_checkpoint_that_owes_loads_and_settles() {
+    let verdict = text(r#"{"score": 9, "reason": "ok"}"#);
+    let mut s = setup(vec![text("plan"), verdict], PRICE);
+    s.io = s.io.with_model("My Judge", s.model.clone(), PRICE);
+    let p = persona("evals = [\"judge('Plan is short', 7)\"]");
+    let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["evals"][0]["args"] = json!(["  ", 7, "My Judge", 1]);
+    owing(&mut cp, "user:ada", &[20]);
+    let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("plan"))
+    );
+    assert!(!run.owes());
+    assert_eq!(s.ledger.usage("user:ada").cost_usd_micros, 20);
+}
+
+#[tokio::test]
+async fn a_refused_run_that_owes_names_how_many_entries_and_their_sum() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["model"] = json!("PLANTED model");
+    cp.state["spec"]["evals"] = json!([{"name": "judge", "args": [7, "PLANTED"]}]);
+    assert!(
+        !refusal(&cp).contains("owed"),
+        "nothing owed, nothing named"
+    );
+    for (costs, named) in [
+        (vec![20, 30], "2 owed entries of 50 micro-USD".to_string()),
+        (
+            vec![u64::MAX, u64::MAX],
+            format!("2 owed entries of {} micro-USD", u64::MAX),
+        ),
+    ] {
+        owing(&mut cp, "user:PLANTED", &costs);
+        let why = refusal(&cp);
+        assert!(why.contains(&named), "{why}");
+        assert!(!why.contains("PLANTED"), "{why}");
+        let mut other_step = cp.clone();
+        other_step.step += 1;
+        assert!(refusal(&other_step).contains(&named));
+    }
+}
+
+#[tokio::test]
+async fn a_restored_repair_without_an_error_is_refused() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let empty = json!({"state": "repair", "errors": []});
+    cp.state["state"] = empty.clone();
+    assert!(refused_at_load(&cp, &s.io).await);
+    let reason = json!({"kind": "budget", "limit": "run"});
+    cp.state["state"] = json!({"state": "paused", "reason": reason, "resume": empty});
+    assert!(refused_at_load(&cp, &s.io).await);
+}
+
+#[tokio::test]
+async fn a_restored_counter_loads_at_its_bound_and_not_one_above() {
+    let bound = 1u64 << 62;
+    for counter in ["steps", "seq", "replies"] {
+        let mut s = setup(vec![text("done")], PRICE);
+        s.io.interactions = Some(Arc::new(troupekit_core::inmem::InMemInteractions::default()));
+        let p = persona("[record]\nenabled = true");
+        let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+        let mut cp = new.unwrap().checkpoint();
+        for (value, loads) in [(bound + 1, false), (bound, true)] {
+            cp.state[counter] = json!(value);
+            if counter == "steps" {
+                cp.step = value;
+            }
+            if loads {
+                let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+                assert_eq!(
+                    step_to_end(&mut run, &s.io).await,
+                    StepOutcome::Done(json!("done")),
+                    "{counter}"
+                );
+                assert_eq!(s.model.seen().len(), 1, "{counter}");
+            } else {
+                let why = refusal(&cp);
+                assert!(why.contains(counter), "{counter}: {why}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_trace_file_names_a_restored_persona_by_the_records_rule() {
+    use troupekit_trace::view::{ViewLimits, read_jsonl};
+    for (name, content, header) in [
+        ("coach", false, "coach"),
+        (ODD_PERSONA, false, ""),
+        (ODD_PERSONA, true, ODD_PERSONA),
+    ] {
+        let s = setup(vec![text("done")], PRICE);
+        let mut run = restored_as(&s.io, name).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("trace.jsonl");
+        let spec = troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all());
+        run.set_trace(spec.with_content(content).with_file(file.to_str().unwrap()));
+        step_to_end(&mut run, &s.io).await;
+        let written = std::fs::read_to_string(file).unwrap();
+        let tree = read_jsonl(written.as_bytes(), ViewLimits::default()).unwrap();
+        assert_eq!(tree.name(), Some(header), "{written}");
+        assert!(!tree.nodes().is_empty(), "{written}");
+        assert_eq!(written.contains("PLANTED"), content, "{written}");
+    }
+}
+
+/// A model the application made, under the id it chose.
+struct Named(Arc<FakeModel>, &'static str);
+
+#[async_trait]
+impl Model for Named {
+    fn id(&self) -> &str {
+        self.1
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Reply {
+        self.0.complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        self.0.stream(req, on_delta).await
+    }
+}
+
+#[tokio::test]
+async fn the_log_names_a_model_only_when_its_id_is_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_a_model_only_when_its_id_is_valid";
+        let log = log_at(name, dir.path(), "debug");
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(log.contains("\"model\":\"host/own\""), "{log}");
+        let several = "\"model\":\"openai/a,anthropic/b\"";
+        assert!(log.contains(several), "{log}");
+        return;
+    };
+    for id in [
+        "host/own",
+        "openai/a,anthropic/b",
+        "PLANTED model",
+        "openai/a,PLANTED b",
+    ] {
+        let model = Arc::new(Named(FakeModel::new(vec![text("done")]), id));
+        let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+        io.clock = Arc::new(FixedClock::new(1_000));
+        let new = AgentRun::new(&persona(""), ask(), Limits::default(), &io).await;
+        assert_eq!(
+            step_to_end(&mut new.unwrap(), &io).await,
+            StepOutcome::Done(json!("done"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_call_under_two_ledger_keys_is_named_as_two_entries() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let usage = Usage {
+        cost_usd_micros: 20,
+        ..Usage::default()
+    };
+    cp.state["unrecorded"] = json!([["scope:a", usage, null], ["user:b", usage, null]]);
+    cp.step += 1;
+    let why = refusal(&cp);
+    let named = "; 2 owed entries of 40 micro-USD, one for each call and ledger key, \
+                 are not recorded";
+    assert!(why.ends_with(named), "{why}");
+}
+
+#[tokio::test]
+async fn a_refused_trace_setting_is_not_quoted() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let cp = new.unwrap().checkpoint();
+    for (category, file, named) in [
+        (
+            "agents",
+            "/PLANTED/x.jsonl",
+            "the trace file must be a relative path without `..`",
+        ),
+        ("PLANTED\ncategory", "x.jsonl", "unknown trace category"),
+    ] {
+        let mut bad = cp.clone();
+        bad.state["trace"] = json!({"categories": [category], "content": false, "file": file});
+        let why = refusal(&bad);
+        assert_eq!(why, named);
     }
 }

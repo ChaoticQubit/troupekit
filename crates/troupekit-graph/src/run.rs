@@ -1253,38 +1253,16 @@ impl GraphRun {
     ///
     /// Returns [`GraphError::Checkpoint`] when the state does not parse, has
     /// another [`GRAPH_FORMAT`], holds a trace or an agent run that does not
-    /// load, is `running`, or does not match the checkpoint header.
+    /// load, in the run or in a child run, is `running`, or does not match
+    /// the checkpoint header. A refusal of a parsed run that owes spend
+    /// names once how many entries the run and its child runs owe and their
+    /// sum, which no ledger has recorded.
     pub fn from_checkpoint(cp: &Checkpoint) -> Result<GraphRun, GraphError> {
         let bad = |m: String| GraphError::Checkpoint(m);
         let mut run: GraphRun =
             serde_json::from_value(cp.state.clone()).map_err(|e| bad(e.to_string()))?;
-        let expected = if run.flow.is_some() {
-            GRAPH_FORMAT_FLOW
-        } else {
-            GRAPH_FORMAT
-        };
-        if run.format != expected {
-            return Err(bad(format!(
-                "graph format {} is not {expected}",
-                run.format
-            )));
-        }
-        if run.run_id != cp.run_id || run.steps != cp.step {
-            return Err(bad("checkpoint header does not match its state".into()));
-        }
-        if run.status == GraphStatus::Running {
-            return Err(bad("a checkpoint never holds a running step".into()));
-        }
-        if let Some(saved) = &run.trace {
-            saved.check_loaded().map_err(bad)?;
-        }
-        for b in &run.branches {
-            if let At::Agent { run: agent, .. } = &b.at {
-                AgentRun::from_checkpoint(&agent.checkpoint())
-                    .map_err(|e| bad(format!("node `{}`: {e}", b.node)))?;
-            }
-        }
-        loaded_shape(&run, 0).map_err(bad)?;
+        check_restored(&run, cp)
+            .map_err(|why| bad(with_debt(why, run.debts().into_iter().map(|d| d.1))))?;
         run.unread_kept = true;
         if let (GraphStatus::Failed { error }, None, None) =
             (&run.status, &run.stopped, run.failure)
@@ -3192,7 +3170,10 @@ impl GraphRun {
                 (Finished::Tool { .. }, At::Enter) => {}
                 (Finished::Agent { run: kept, .. }, At::Agent { run: current, .. }) => {
                     let (k, c) = (kept.checkpoint(), current.checkpoint());
-                    AgentRun::from_checkpoint(&k).map_err(|e| bad(e.to_string()))?;
+                    kept.check_loaded().map_err(|e| {
+                        let owed = kept.owed().into_iter().map(|o| o.1.cost_usd_micros);
+                        bad(with_debt(e.to_string(), owed))
+                    })?;
                     let caps = |cp: &Checkpoint| {
                         serde_json::from_value::<Limits>(cp.state["limits"].clone()).ok()
                     };
@@ -3215,7 +3196,8 @@ impl GraphRun {
                 }
                 (Finished::Flow { run: kept, .. }, At::Flow { run: current }) => {
                     child_key_of(kept).map_err(|e| bad(e.to_string()))?;
-                    loaded_shape(kept, 0).map_err(bad)?;
+                    loaded_shape(kept, 0)
+                        .map_err(|m| bad(with_debt(m, kept.debts().into_iter().map(|d| d.1))))?;
                     if kept.run_id == current.run_id
                         && (kept.workflow != current.workflow || kept.flow != current.flow)
                     {
@@ -4892,15 +4874,54 @@ async fn check_child(
     })
 }
 
+/// Refuses a parsed run of `cp` with another format or header, a running
+/// status, or a part `loaded_shape` refuses.
+fn check_restored(run: &GraphRun, cp: &Checkpoint) -> Result<(), String> {
+    let expected = if run.flow.is_some() {
+        GRAPH_FORMAT_FLOW
+    } else {
+        GRAPH_FORMAT
+    };
+    if run.format != expected {
+        return Err(format!("graph format {} is not {expected}", run.format));
+    }
+    if run.run_id != cp.run_id || run.steps != cp.step {
+        return Err("checkpoint header does not match its state".into());
+    }
+    if run.status == GraphStatus::Running {
+        return Err("a checkpoint never holds a running step".into());
+    }
+    loaded_shape(run, 0)
+}
+
+/// Adds to the refusal `why` the count of `micros` and their sum, capped at
+/// `u64::MAX`, when there are any.
+fn with_debt(why: String, micros: impl Iterator<Item = u64>) -> String {
+    let (entries, sum) = micros.fold((0usize, 0u64), |(entries, sum), cost| {
+        (entries + 1, sum.saturating_add(cost))
+    });
+    match entries {
+        0 => why,
+        _ => format!(
+            "{why}; {entries} owed entries of {sum} micro-USD, one for each call and \
+             ledger key, are not recorded"
+        ),
+    }
+}
+
 /// Checks the graph a loaded run walks, and every child run it holds:
 /// a stored flow passed its own check on load, so it must match the run's
 /// workflow and be one this engine runs; a 0.1 run's workflow gets the
-/// check `Flow::parse` gives it. `depth` counts subflow levels. Returns the
-/// first problem, so a malformed checkpoint fails to load instead of
-/// panicking a later step.
+/// check `Flow::parse` gives it. The run's trace settings and every agent
+/// run must load too. `depth` counts subflow levels. Returns the first
+/// problem, so a malformed checkpoint fails to load instead of panicking a
+/// later step.
 fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
     if depth > MAX_SUBFLOW_DEPTH {
         return Err(format!("subflows nest deeper than {MAX_SUBFLOW_DEPTH}"));
+    }
+    if let Some(saved) = &run.trace {
+        saved.check_loaded()?;
     }
     match &run.flow {
         Some(flow) => {
@@ -4927,18 +4948,22 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
             ));
         }
         if let At::Agent {
-            run: agent,
-            key: Some(key),
-            ..
+            run: agent, key, ..
         } = &b.at
-            && RunId::derived(run.run_id, key) != agent.run_id()
         {
-            return Err(format!(
-                "node `{}`: key `{key}` does not derive agent run {} of run {}",
-                b.node,
-                agent.run_id(),
-                run.run_id
-            ));
+            agent
+                .check_loaded()
+                .map_err(|e| format!("node `{}`: {e}", b.node))?;
+            if let Some(key) = key
+                && RunId::derived(run.run_id, key) != agent.run_id()
+            {
+                return Err(format!(
+                    "node `{}`: key `{key}` does not derive agent run {} of run {}",
+                    b.node,
+                    agent.run_id(),
+                    run.run_id
+                ));
+            }
         }
         if let At::Flow { run: child } = &b.at {
             let Some(key) = child.key.as_deref() else {

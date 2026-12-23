@@ -510,9 +510,9 @@ impl AgentTool {
         if !run.owes() {
             return outcome;
         }
-        let amount: u64 = run.owed().iter().map(|(_, u, _)| u.cost_usd_micros).sum();
         StepOutcome::Failed(format!(
-            "member debt of {amount} micro-USD under its own ledger key was not recorded"
+            "member debt of {} micro-USD under its own ledger key was not recorded",
+            run.owed_micros()
         ))
     }
 

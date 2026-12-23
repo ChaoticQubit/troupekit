@@ -4,8 +4,8 @@ use crate::run::{
 };
 use std::sync::Arc;
 use troupekit_agent::persona::duration_ms;
-use troupekit_agent::run::{AgentRun, StepOutcome};
-use troupekit_agent::{AgentError, Limits, PeriodLimit};
+use troupekit_agent::run::{AgentRun, StepOutcome, shared_cache_warning};
+use troupekit_agent::{AgentError, Limits, PeriodLimit, UsageLedger};
 use troupekit_context::ContextError;
 use troupekit_context::embed::{Embedder, HashingEmbedder};
 use troupekit_core::clock::FixedClock;
@@ -882,4 +882,82 @@ async fn the_log_withholds_the_text_of_a_failed_or_refused_embed() {
         run.set_trace(spec.clone());
         log_only().in_scope(run.step(&c.s.io)).await;
     }
+}
+
+const TTL_PAST_THE_CLOCK: u64 = i64::MAX as u64 + 1;
+
+#[tokio::test]
+async fn a_cache_ttl_past_the_clock_is_refused_before_any_model_call() {
+    let c = cached(vec![text("done")]);
+    let limits = Limits {
+        user: Some(PeriodLimit {
+            key: "user:ada".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let p = persona(LOCAL);
+    let new = AgentRun::new(&p, crate::run::ask(), limits.clone(), &c.s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["cache"]["ttl_ms"] = TTL_PAST_THE_CLOCK.into();
+    let restored = match AgentRun::from_checkpoint(&cp) {
+        Ok(mut run) => {
+            run.step(&c.s.io).await;
+            None
+        }
+        Err(e) => Some(e),
+    };
+    assert!(
+        matches!(restored, Some(AgentError::Checkpoint(_))),
+        "{restored:?}"
+    );
+    let mut built = persona(LOCAL);
+    built.cache.ttl_ms = Some(TTL_PAST_THE_CLOCK);
+    let started = AgentRun::new(&built, crate::run::ask(), limits, &c.s.io).await;
+    assert!(matches!(started, Err(AgentError::Setup(_))), "{started:?}");
+    assert!(c.s.model.seen().is_empty());
+    assert_eq!(c.s.ledger.period_total("user:ada").await.unwrap(), 0);
+
+    cp.state["spec"]["cache"]["ttl_ms"] = i64::MAX.into();
+    let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+    assert!(matches!(
+        run_to_end(&mut run, &c.s.io).await,
+        StepOutcome::Done(_)
+    ));
+    assert_eq!(c.s.model.seen().len(), 1);
+    assert!(c.s.ledger.period_total("user:ada").await.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn the_shared_cache_warning_is_a_warning_that_names_no_source() {
+    const SOURCE: &str = "/planted/PLANTED\u{202e}\n.toml";
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, stderr) = in_child(
+            "cache::the_shared_cache_warning_is_a_warning_that_names_no_source",
+            dir.path(),
+        );
+        let record = log
+            .lines()
+            .find(|l| l.contains("cache.shared_across_users"))
+            .unwrap();
+        assert!(record.contains("\"level\":\"warn\""), "{record}");
+        assert!(!record.contains("\"level\":\"info\""), "{record}");
+        assert!(record.contains("may be shared across users"), "{record}");
+        assert!(stderr.contains("cache.shared_across_users"), "{stderr}");
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(!stderr.contains("PLANTED"), "{stderr}");
+        return;
+    };
+    let c = similar(vec![], hashing());
+    let mut p = persona(SIMILAR);
+    p.source = SOURCE.into();
+    let warning = shared_cache_warning(&p, &Limits::default()).unwrap();
+    assert!(warning.starts_with(SOURCE), "{warning}");
+    let tracer = troupekit_trace::Tracer::builder()
+        .log(troupekit_trace::LogLevel::Warn)
+        .build()
+        .unwrap();
+    let new = AgentRun::new(&p, crate::run::ask(), Limits::default(), &c.s.io);
+    tracer.in_scope(new).await.unwrap();
 }

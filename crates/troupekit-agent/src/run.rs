@@ -6,7 +6,8 @@ use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
 use crate::persona::{
-    CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, open_trace, valid_model, valid_name,
+    CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, check_judge, open_trace, valid_model,
+    valid_name,
 };
 use crate::record::{self, Shrink};
 use crate::schema::{parse_json, validate};
@@ -303,6 +304,17 @@ fn selector_value(selector: &str) -> troupekit_trace::Value {
         selector.into()
     } else {
         content(selector)
+    }
+}
+
+/// A model's id in a record: in clear when each of its comma-joined parts
+/// passes [`valid_model`], as the id of a fallback chain does, else as
+/// content.
+fn model_value(id: &str) -> troupekit_trace::Value {
+    if id.split(',').all(valid_model) {
+        id.into()
+    } else {
+        content(id)
     }
 }
 
@@ -749,6 +761,10 @@ fn embed_skipped(name: &'static str, reason: &'static str, error: String) {
     );
 }
 
+/// What [`shared_cache_warning`] says after the persona file, and all that
+/// its record says.
+const SHARED_CACHE: &str = "cache.match similar is on with no user or scope key, so cached answers may be shared across users; set a user or scope limit key, or turn similar matching off";
+
 /// The warning for a local cache that matches by meaning under `limits`
 /// with neither a user key nor a scope key: such a cache is shared by
 /// every caller of the agent, so one user's answer may be served to
@@ -757,13 +773,37 @@ fn embed_skipped(name: &'static str, reason: &'static str, error: String) {
 pub fn shared_cache_warning(persona: &Persona, limits: &Limits) -> Option<String> {
     let similar = matches!(persona.cache.matching, CacheMatch::Similar(_));
     let keyed = limits.user.is_some() || limits.scope.is_some();
-    (similar && persona.cache.mode.uses_local() && !keyed).then(|| {
-        format!(
-            "{}: cache.match similar is on with no user or scope key, so cached answers may be shared across users; set a user or scope limit key, or turn similar matching off",
-            persona.source
-        )
-    })
+    (similar && persona.cache.mode.uses_local() && !keyed)
+        .then(|| format!("{}: {SHARED_CACHE}", persona.source))
 }
+
+/// Refuses a cache TTL a step would panic on. Output: why, naming the
+/// setting.
+fn check_ttl(cache: CacheSettings) -> Result<(), String> {
+    if cache.ttl_ms.is_some_and(|ttl| i64::try_from(ttl).is_err()) {
+        return Err(format!("cache.ttl is above {} ms", i64::MAX));
+    }
+    Ok(())
+}
+
+/// Refuses only the `judge` arguments a step panics on: a criterion that is
+/// not a string or a minimum score that is not a number. A restored run keeps
+/// every other call an older release ran; [`check_judge`] holds new runs to
+/// what a persona file may declare.
+fn check_judge_readable(call: &Call) -> Result<(), String> {
+    let readable = call.args.first().is_some_and(Value::is_string)
+        && call.args.get(1).and_then(Value::as_f64).is_some();
+    if call.name == "judge" && !readable {
+        return Err("judge needs a criteria string and a min_score number".into());
+    }
+    Ok(())
+}
+
+/// The highest `steps`, `seq` and `replies` a checkpoint loads with. A run
+/// adds one to a counter per step, event or reply, so no real run comes near
+/// it, and a run loaded at it can count about as far again before a counter
+/// passes `i64::MAX`, the highest step a SQL store holds.
+const MAX_COUNTER: u64 = 1 << 62;
 
 /// Returns the retry of a step that could not record a call's cost: the
 /// run waits with its state unchanged, so no paid call is made again.
@@ -783,7 +823,9 @@ impl AgentRun {
     ///
     /// Returns [`AgentError::Setup`] naming the persona file when `input` is
     /// empty, the instructions are not loaded, a tool or eval is not
-    /// registered, or `io` serves no model for the persona or a judge.
+    /// registered, `cache.ttl` is above `i64::MAX` milliseconds, a `judge`
+    /// eval has arguments no persona file may declare, or `io` serves no
+    /// model for the persona or a judge.
     pub async fn new(
         persona: &Persona,
         input: Vec<Message>,
@@ -797,6 +839,9 @@ impl AgentRun {
         if persona.instructions.trim().is_empty() {
             return Err(setup("instructions are not loaded".into()));
         }
+        check_ttl(persona.cache)
+            .and_then(|()| persona.evals.iter().try_for_each(check_judge))
+            .map_err(&setup)?;
         if let Some(t) = persona.tools.iter().find(|t| io.tools().get(t).is_none()) {
             return Err(setup(format!("tool `{t}` is not registered")));
         }
@@ -816,13 +861,13 @@ impl AgentRun {
             io.model(m).await.map_err(|e| setup(e.to_string()))?;
         }
         let cache = persona.cache;
-        if let Some(warning) = shared_cache_warning(persona, &limits) {
+        if shared_cache_warning(persona, &limits).is_some() {
             trace!(
+                level: Level::Warn,
                 Trace::Agents,
                 "cache.shared_across_users",
-                level = "warn",
                 persona = persona_value(&persona.name),
-                warning = warning
+                warning = SHARED_CACHE
             );
         }
         if let CacheMatch::Similar(threshold) = cache.matching {
@@ -1064,32 +1109,100 @@ impl AgentRun {
     }
 
     /// Restores a run from `cp`. Returns `Checkpoint` when the state does
-    /// not parse, has unknown fields, has another `RUN_FORMAT`, does not
-    /// match the checkpoint's run id and step, or saves an owed op outside
-    /// `check_record_op`'s bounds, naming the run.
+    /// not parse, has unknown fields or does not match the checkpoint's run
+    /// id and step, or when the run has another `RUN_FORMAT`, unsafe trace
+    /// settings, an owed op outside `check_record_op`'s bounds, a setting or
+    /// state a step would panic on, a hold handed twice or a counter above
+    /// its bound. A refusal of a run that owes spend also names how many
+    /// entries are owed and their sum, which no ledger has recorded.
     pub fn from_checkpoint(cp: &Checkpoint) -> Result<AgentRun, AgentError> {
         let run: AgentRun = serde_json::from_value(cp.state.clone())
             .map_err(|e| AgentError::Checkpoint(e.to_string()))?;
-        if run.format != RUN_FORMAT {
-            return Err(AgentError::Checkpoint(format!(
-                "run format {} is not {RUN_FORMAT}",
-                run.format
-            )));
-        }
-        if run.run_id != cp.run_id || run.steps != cp.step {
-            return Err(AgentError::Checkpoint(
-                "checkpoint header does not match its state".into(),
-            ));
-        }
-        if let Some(saved) = &run.trace {
-            saved.check_loaded().map_err(AgentError::Checkpoint)?;
-        }
-        for op in run.unrecorded.iter().filter_map(|o| o.op.as_deref()) {
-            check_record_op(op).map_err(|e| {
-                AgentError::Checkpoint(format!("run {}: a saved owed op: {e}", run.run_id))
-            })?;
-        }
+        let header = run.run_id == cp.run_id && run.steps == cp.step;
+        run.load_fault()
+            .and_then(|()| match header {
+                true => Ok(()),
+                false => Err("checkpoint header does not match its state".into()),
+            })
+            .map_err(|why| run.refused(why))?;
         Ok(run)
+    }
+
+    /// Checks a run that was read from saved state, for
+    /// [`AgentRun::from_checkpoint`] and for a graph that holds agent runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Checkpoint` for every refusal
+    /// [`AgentRun::from_checkpoint`] lists for the run itself. It does not
+    /// name what the run owes: the caller does, for the run it holds.
+    #[doc(hidden)]
+    pub fn check_loaded(&self) -> Result<(), AgentError> {
+        self.load_fault().map_err(AgentError::Checkpoint)
+    }
+
+    /// Why this run must not be stepped, if it must not.
+    fn load_fault(&self) -> Result<(), String> {
+        let id = self.run_id;
+        if self.format != RUN_FORMAT {
+            return Err(format!("run format {} is not {RUN_FORMAT}", self.format));
+        }
+        if let Some(saved) = &self.trace {
+            saved.check_loaded()?;
+        }
+        for op in self.unrecorded.iter().filter_map(|o| o.op.as_deref()) {
+            check_record_op(op).map_err(|e| format!("run {id}: a saved owed op: {e}"))?;
+        }
+        check_ttl(self.spec.cache)
+            .and_then(|()| self.spec.evals.iter().try_for_each(check_judge_readable))
+            .map_err(|e| format!("run {id}: {e}"))?;
+        let mut state = &self.state;
+        while let RunState::Paused { resume, .. } = state {
+            state = resume;
+        }
+        match state {
+            RunState::CallTools { calls } if calls.is_empty() => {
+                return Err(format!("run {id}: a tool step without a call"));
+            }
+            RunState::Repair { errors } if errors.is_empty() => {
+                return Err(format!("run {id}: a repair without a failed check"));
+            }
+            _ => {}
+        }
+        let mut handed = std::collections::HashSet::new();
+        if !self.handed.iter().all(|hold| handed.insert(hold)) {
+            return Err(format!("run {id}: a hold handed twice"));
+        }
+        let counters = [
+            ("steps", self.steps),
+            ("seq", self.seq),
+            ("replies", self.replies),
+        ];
+        match counters.iter().find(|(_, count)| *count > MAX_COUNTER) {
+            Some((name, _)) => Err(format!("run {id}: {name} is above {MAX_COUNTER}")),
+            None => Ok(()),
+        }
+    }
+
+    /// The `Checkpoint` error for `why`. A run that owes spend adds the count
+    /// and the sum, and nothing else it saved.
+    fn refused(&self, why: String) -> AgentError {
+        let entries = self.owed().len();
+        AgentError::Checkpoint(match entries {
+            0 => why,
+            _ => format!(
+                "{why}; {entries} owed entries of {} micro-USD, one for each call and \
+                 ledger key, are not recorded",
+                self.owed_micros()
+            ),
+        })
+    }
+
+    /// The sum of what the run owes, capped at `u64::MAX`.
+    pub(crate) fn owed_micros(&self) -> u64 {
+        self.owed().iter().fold(0, |sum, (_, usage, _)| {
+            sum.saturating_add(usage.cost_usd_micros)
+        })
     }
 
     /// Snapshots the run for a [`CheckpointStore`]: step 0 before the first
@@ -2250,7 +2363,7 @@ impl AgentRun {
         let mut span = trace_span!(
             Trace::Models,
             "model.call",
-            model = handle.model.id(),
+            model = model_value(handle.model.id()),
             stream = stream,
             messages = content(serde_json::to_string(&req.messages).expect("messages serialize")),
         );
@@ -2622,7 +2735,7 @@ impl AgentRun {
             hash: k.hash,
             key: k.key,
             reply: serde_json::to_value(reply).expect("a reply serializes"),
-            expires_ms: now.saturating_add(i64::try_from(ttl).expect("TTL checked at parse")),
+            expires_ms: now.saturating_add(i64::try_from(ttl).unwrap_or(i64::MAX)),
         };
         let swept = match io.cache_vectors() {
             Some(vectors) => delete_expired_vectors(store, vectors, now).await,
@@ -3301,4 +3414,26 @@ fn sip(bytes: &[u8]) -> u64 {
     let mut h = std::hash::DefaultHasher::new();
     h.write(bytes);
     h.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Call, check_judge_readable};
+    use serde_json::{Value, json};
+
+    #[test]
+    fn a_judge_min_score_loads_when_it_reads_as_a_float() {
+        let judge = |score: Value| {
+            check_judge_readable(&Call {
+                name: "judge".into(),
+                args: vec![json!("criteria"), score],
+            })
+        };
+        for score in [json!(-1), json!(1e308), json!(i64::MIN), json!(u64::MAX)] {
+            assert_eq!(judge(score.clone()), Ok(()), "{score}");
+        }
+        for score in [json!(null), json!("7"), json!([7])] {
+            assert!(judge(score.clone()).is_err(), "{score}");
+        }
+    }
 }
