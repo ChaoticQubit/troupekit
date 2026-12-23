@@ -203,6 +203,7 @@ async fn a_settle_traces_each_entry_and_how_it_was_recorded() {
 async fn the_log_withholds_the_budget_keys_of_a_settle() {
     const HELD: &str = "planted-held@example.com";
     const REFUSED: &str = "planted-refused@example.com";
+    const OP: &str = "planted-op alice salary";
     let Some(dir) = child_dir() else {
         let dir = tempfile::tempdir().unwrap();
         let (log, stderr) = in_child(
@@ -221,6 +222,8 @@ async fn the_log_withholds_the_budget_keys_of_a_settle() {
             assert!(!log.contains(planted), "{log}");
             assert!(!stderr.contains(planted), "{stderr}");
         }
+        assert!(file.contains(OP), "{file}");
+        assert!(!log.contains(OP), "{log}");
         return;
     };
     let sink = std::sync::Arc::new(troupekit_trace::MemorySink::default());
@@ -231,7 +234,9 @@ async fn the_log_withholds_the_budget_keys_of_a_settle() {
         .build()
         .unwrap();
     let held = OwedEntry::new(HELD, spend(), None, None);
-    let refused = OwedEntry::new(REFUSED, spend(), None, None);
+    let refused = OwedEntry::new(REFUSED, spend(), None, None)
+        .with_op(OP)
+        .unwrap();
     let ledger = InMemoryLedger::default();
     let run = RunId::new();
     tracer

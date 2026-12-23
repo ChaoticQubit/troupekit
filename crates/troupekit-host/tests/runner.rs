@@ -9,7 +9,9 @@ use troupekit_agent::EventSink;
 use troupekit_core::event::{Event, EventBody, PauseReason};
 use troupekit_core::ids::RunId;
 use troupekit_graph::{GraphError, GraphOutcome, GraphStatus};
-use troupekit_host::{EventLog, HostError, JobQueue, JobState, TickOptions, WorkOptions};
+use troupekit_host::{
+    EventLog, HostError, JobQueue, JobState, Processed, TickOptions, WorkOptions,
+};
 
 #[tokio::test]
 async fn tick_runs_a_workflow_to_done() {
@@ -1629,4 +1631,287 @@ async fn a_scope_that_only_logs_still_feeds_the_host_trace_sink() {
         .await
         .unwrap();
     std::fs::write(dir.join("trace.jsonl"), sink.lines().join("\n")).unwrap();
+}
+
+const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+
+/// The folder of this process when it is the child of `in_logging_child`.
+fn log_child() -> Option<std::path::PathBuf> {
+    std::env::var_os(LOG_CHILD).map(std::path::PathBuf::from)
+}
+
+/// Runs test `name` again in a process with `TROUPEKIT_LOG` set to `level`,
+/// unset for `None`, and returns its folder, the log in `logs` below it.
+fn in_logging_child(name: &str, level: Option<&str>) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "troupekit-host-log-{}-{}-{}",
+        std::process::id(),
+        name.replace("::", "-"),
+        level.unwrap_or("unset")
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(LOG_CHILD, &dir)
+        .env("TROUPEKIT_LOG_DIR", dir.join("logs"))
+        .current_dir(&dir);
+    match level {
+        Some(level) => child.env("TROUPEKIT_LOG", level),
+        None => child.env_remove("TROUPEKIT_LOG"),
+    };
+    let out = child.output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "child failed: {stdout}{stderr}");
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    dir
+}
+
+/// The text of every log file below the child folder `dir`.
+fn log_text(dir: &std::path::Path) -> String {
+    std::fs::read_dir(dir.join("logs"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .filter_map(|path| std::fs::read_to_string(path).ok())
+        .collect()
+}
+
+fn records(text: &str) -> Vec<serde_json::Value> {
+    text.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+/// The traces in `log`, each checked to be the host runner's, to start with
+/// its only header and to end with its only footer.
+fn runner_traces(log: &str) -> Vec<Vec<serde_json::Value>> {
+    let lines: Vec<_> = records(log)
+        .into_iter()
+        .filter(|l| l["name"] != "troupekit-log")
+        .collect();
+    let traces: Vec<Vec<_>> = lines
+        .iter()
+        .filter(|l| l["t"] == "header")
+        .map(|header| {
+            assert_eq!(header["name"], "host-runner", "{log}");
+            let trace: Vec<_> = lines
+                .iter()
+                .filter(|l| l["trace"] == header["trace"])
+                .cloned()
+                .collect();
+            let count = |kind: &str| trace.iter().filter(|l| l["t"] == kind).count();
+            assert_eq!((count("header"), count("footer")), (1, 1), "{log}");
+            assert_eq!(trace.first().unwrap()["t"], "header", "{log}");
+            assert_eq!(trace.last().unwrap()["t"], "footer", "{log}");
+            trace
+        })
+        .collect();
+    let grouped: usize = traces.iter().map(Vec::len).sum();
+    assert_eq!(grouped, lines.len(), "a record outside every trace: {log}");
+    traces
+}
+
+/// Each `graph.job` of `trace` as its run id and its end record.
+fn job_spans(trace: &[serde_json::Value]) -> Vec<(String, serde_json::Value)> {
+    trace
+        .iter()
+        .filter(|l| l["t"] == "start" && l["name"] == "graph.job")
+        .map(|start| {
+            let end = trace
+                .iter()
+                .find(|l| l["t"] == "end" && l["span"] == start["span"])
+                .expect("a job span ends");
+            let run = start["fields"]["run"].as_str().expect("a run id");
+            (run.to_owned(), end.clone())
+        })
+        .collect()
+}
+
+async fn linear_run(
+    io: &dyn troupekit_graph::GraphIo,
+    spec: troupekit_trace::TraceSpec,
+) -> troupekit_graph::GraphRun {
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("run 5k"))]
+        .into_iter()
+        .collect();
+    let limits = troupekit_agent::Limits::default();
+    let mut run = troupekit_graph::GraphRun::new(wf, input, limits, io)
+        .await
+        .unwrap();
+    run.set_trace(spec);
+    run
+}
+
+#[tokio::test]
+async fn a_runner_logs_each_job_in_its_own_trace() {
+    use troupekit_trace::{MemorySink, TraceSet, TraceSpec};
+    let Some(dir) = log_child() else {
+        let name = "runner::a_runner_logs_each_job_in_its_own_trace";
+        std::fs::remove_dir_all(in_logging_child(name, Some("info"))).unwrap();
+        return;
+    };
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let sink = Arc::new(MemorySink::default());
+    let runner = s.runner().with_trace_sink(sink.clone());
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let run = linear_run(s.io.as_ref(), TraceSpec::new(TraceSet::all())).await;
+        ids.push(run.run_id().to_string());
+        runner.enqueue(&run).await.unwrap();
+    }
+    for lease in s.queue.claim_due(2, 60_000).await.unwrap() {
+        runner.process(&lease).await.unwrap();
+    }
+    let log = log_text(&dir);
+    let traces = runner_traces(&log);
+    assert_eq!(traces.len(), 2, "{log}");
+    let mut logged_ids = Vec::new();
+    for trace in &traces {
+        let jobs = job_spans(trace);
+        assert_eq!(jobs.len(), 1, "{log}");
+        let (run, end) = &jobs[0];
+        logged_ids.push(run.clone());
+        let steps = trace
+            .iter()
+            .filter(|l| l["t"] == "start" && l["name"] == "graph.step")
+            .map(|step| &step["parent"])
+            .collect::<Vec<_>>();
+        assert_eq!(steps, [&end["span"]], "{log}");
+    }
+    ids.sort();
+    logged_ids.sort();
+    assert_eq!(logged_ids, ids, "{log}");
+    let sunk = sink.lines();
+    assert!(sunk.iter().any(|l| l.contains("graph.step")), "{sunk:?}");
+}
+
+#[tokio::test]
+async fn jobs_that_fail_or_are_lost_are_logged_without_their_error_text() {
+    const PLANTED: &str = "planted-job-secret";
+    let Some(dir) = log_child() else {
+        let name = "runner::jobs_that_fail_or_are_lost_are_logged_without_their_error_text";
+        for level in ["info", "error"] {
+            std::fs::remove_dir_all(in_logging_child(name, Some(level))).unwrap();
+        }
+        return;
+    };
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let runner = s.runner();
+    let missing = RunId::new();
+    s.queue.enqueue(missing, 0).await.unwrap();
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!((report.processed, report.errors.len()), (1, 1));
+    let refused = s.start(LINEAR, "run 5k").await;
+    let refusing = runner
+        .clone()
+        .ledger_for(|_| async { Err(troupekit_core::error::CoreError::NotFound(PLANTED.into())) });
+    let report = refusing.tick(TickOptions::default()).await.unwrap();
+    assert!(report.errors[0].contains(PLANTED), "{report:?}");
+    let lost = s.start(LINEAR, "run 5k").await;
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    s.queue.complete(&lease).await.unwrap();
+    assert_eq!(runner.process(&lease).await.unwrap(), Processed::Lost);
+    drop((runner, refusing));
+    let log = log_text(&dir);
+    assert!(!log.contains(PLANTED), "{log}");
+    let traces = runner_traces(&log);
+    let jobs = job_spans(&traces.concat());
+    let info = std::env::var("TROUPEKIT_LOG").unwrap() == "info";
+    let logged = if info { 3 } else { 2 };
+    assert_eq!((traces.len(), jobs.len()), (logged, logged), "{log}");
+    let end = |id: RunId| {
+        let found = jobs.iter().find(|(run, _)| *run == id.to_string());
+        found.expect("every job has a span").1.clone()
+    };
+    for failed in [missing, refused] {
+        assert_eq!(end(failed)["level"], "error", "{log}");
+        assert_eq!(end(failed)["err"], "job failed", "{log}");
+    }
+    if info {
+        assert_eq!(end(lost)["fields"]["outcome"], "lost", "{log}");
+    }
+}
+
+#[tokio::test]
+async fn a_runner_with_the_log_unset_writes_no_log_folder() {
+    let Some(_) = log_child() else {
+        let name = "runner::a_runner_with_the_log_unset_writes_no_log_folder";
+        let dir = in_logging_child(name, None);
+        assert!(!dir.join("logs").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    };
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    s.start(LINEAR, "run 5k").await;
+    let report = s.runner().tick(TickOptions::default()).await.unwrap();
+    assert_eq!((report.processed, report.errors.len()), (3, 0));
+}
+
+/// `lines` without what differs between two processes: times, timing fields
+/// and the trace id are dropped, and span ids, which count up process wide, and run ids
+/// become the order in which they first appear.
+fn comparable(mut lines: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+    let mut spans = vec![json!(0)];
+    let mut runs = Vec::new();
+    let ordinal = |seen: &mut Vec<serde_json::Value>, value: &mut serde_json::Value| {
+        let at = seen.iter().position(|v| v == value).unwrap_or_else(|| {
+            seen.push(value.clone());
+            seen.len() - 1
+        });
+        *value = json!(at);
+    };
+    for line in &mut lines {
+        let line = line.as_object_mut().unwrap();
+        for volatile in ["trace", "ts_us", "dur_us", "started_us"] {
+            line.remove(volatile);
+        }
+        for key in ["parent", "span"] {
+            if let Some(id) = line.get_mut(key) {
+                ordinal(&mut spans, id);
+            }
+        }
+        if let Some(fields) = line.get_mut("fields").and_then(|f| f.as_object_mut()) {
+            fields.retain(|key, _| !key.ends_with("_us"));
+            if let Some(run) = fields.get_mut("run") {
+                ordinal(&mut runs, run);
+            }
+        }
+    }
+    lines
+}
+
+#[tokio::test]
+async fn a_job_writes_the_same_trace_file_with_the_log_on_and_off() {
+    use troupekit_trace::{TraceSet, TraceSpec};
+    let Some(dir) = log_child() else {
+        let name = "runner::a_job_writes_the_same_trace_file_with_the_log_on_and_off";
+        let [off, on] = ["off", "info"].map(|level| {
+            let dir = in_logging_child(name, Some(level));
+            let text = std::fs::read_to_string(dir.join("trace.jsonl")).unwrap();
+            let id = std::fs::read_to_string(dir.join("run-id")).unwrap();
+            let lines = comparable(records(&text.replace(&id, "RUN")));
+            assert_eq!(log_text(&dir).contains("graph.job"), level == "info");
+            std::fs::remove_dir_all(dir).unwrap();
+            lines
+        });
+        assert!(off.iter().any(|l| l["name"] == "graph.step"), "{off:?}");
+        assert_eq!(off, on);
+        return;
+    };
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let spec = TraceSpec::new(TraceSet::all()).with_file("trace.jsonl");
+    let run = linear_run(s.io.as_ref(), spec).await;
+    std::fs::write(dir.join("run-id"), run.run_id().to_string()).unwrap();
+    let runner = s.runner();
+    runner.enqueue(&run).await.unwrap();
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!((report.processed, report.errors.len()), (3, 0));
 }

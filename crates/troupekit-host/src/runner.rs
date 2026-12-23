@@ -8,6 +8,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::watch;
+use troupekit_agent::persona::open_log;
 use troupekit_agent::{Limits, UsageLedger};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -397,6 +398,8 @@ impl Runner {
     /// unsaved, at most five tries in a row once branch work ran, unless
     /// the run still owes a cost; an error no retry fixes fails the job.
     ///
+    /// Outside any trace scope, a claim that logs has its own log trace.
+    ///
     /// Runs the step on its own task, inside the caller's trace scope:
     /// dropping this future no longer cancels it, so the in-flight call's
     /// spend is still saved and recorded and the lease stays renewed until
@@ -426,7 +429,14 @@ impl Runner {
         };
         let runner = self.clone();
         let lease = lease.clone();
-        let scope = troupekit_trace::current();
+        let log = match troupekit_trace::current() {
+            Some(_) => None,
+            None => open_log("host-runner"),
+        };
+        let scope = match &log {
+            Some(log) => log.enter(troupekit_trace::current),
+            None => troupekit_trace::current(),
+        };
         let step = {
             let runner = runner.clone();
             let lease = lease.clone();
@@ -436,10 +446,14 @@ impl Runner {
                 None => tokio::spawn(task),
             }
         };
-        let supervisor = tokio::spawn(async move {
+        let supervised = async move {
             let _claim = claim;
             runner.supervise(step, &lease).await
-        });
+        };
+        let supervisor = match log {
+            Some(log) => tokio::spawn(log.in_scope(supervised)),
+            None => tokio::spawn(supervised),
+        };
         match supervisor.await {
             Ok(result) => result,
             Err(e) => Err(CoreError::Store(format!("the step task was cancelled: {e}")).into()),

@@ -1971,7 +1971,13 @@ async fn tool_arguments_are_content() {
         let tool = starts(&records, "tool.call")[0];
         assert_eq!(tool["cat"], "tools");
         assert_eq!(tool["fields"]["name"], "echo");
-        assert_eq!(tool["fields"]["call_id"], "c1");
+        let call_id = &tool["fields"]["call_id"];
+        if content {
+            assert_eq!(call_id, "c1");
+        } else {
+            assert_eq!(call_id, &json!({"bytes": 2}));
+        }
+        assert_eq!(tool["fields"]["call"], format!("{}:2:0", run.run_id()));
         let step = starts(&records, "agent.step")
             .into_iter()
             .find(|r| r["fields"]["state"] == "call_tools")
@@ -3493,26 +3499,56 @@ pub(crate) fn child_dir() -> Option<PathBuf> {
     std::env::var_os(LOG_CHILD).map(PathBuf::from)
 }
 
+/// A command running test `name` again as the case of folder `dir`, working
+/// there with neither log variable set.
+fn child(name: &str, dir: &Path) -> std::process::Command {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .current_dir(dir)
+        .env(LOG_CHILD, dir)
+        .env_remove("TROUPEKIT_LOG")
+        .env_remove("TROUPEKIT_LOG_DIR");
+    child
+}
+
+/// Runs `child`, checks its one test passed and returns its stderr.
+fn passed(mut child: std::process::Command) -> String {
+    let out = child.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "child failed: {stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    stderr
+}
+
+fn log_text(logs: &Path) -> String {
+    std::fs::read_dir(logs)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect()
+}
+
 /// Runs test `name` again in a process whose log goes to `dir/log`.
 /// Returns the text of that log and the child's stderr.
 pub(crate) fn in_child(name: &str, dir: &Path) -> (String, String) {
     let logs = dir.join("log");
     std::fs::create_dir(&logs).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture", "--test-threads=1"])
-        .env(LOG_CHILD, dir)
-        .env("TROUPEKIT_LOG_DIR", &logs)
-        .env_remove("TROUPEKIT_LOG")
-        .output()
-        .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
-    assert!(out.status.success(), "child failed: {stderr}");
-    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
-    let log = std::fs::read_dir(&logs)
-        .unwrap()
-        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
-        .collect();
-    (log, stderr)
+    let mut command = child(name, dir);
+    command.env("TROUPEKIT_LOG_DIR", &logs);
+    let stderr = passed(command);
+    (log_text(&logs), stderr)
+}
+
+/// Runs `in_child` with `TROUPEKIT_LOG` set to `level` and returns the log.
+fn log_at(name: &str, dir: &Path, level: &str) -> String {
+    let logs = dir.join("log");
+    std::fs::create_dir(&logs).unwrap();
+    let mut command = child(name, dir);
+    command
+        .env("TROUPEKIT_LOG", level)
+        .env("TROUPEKIT_LOG_DIR", &logs);
+    passed(command);
+    log_text(&logs)
 }
 
 /// A tracer that only feeds the process log.
@@ -3598,4 +3634,230 @@ async fn the_log_withholds_a_tool_name_the_model_made_up() {
             .with_file(file.to_str().unwrap()),
     );
     log_only().in_scope(run_to_end(&mut run, &s.io)).await;
+}
+
+/// The log's traces named `name`, each checked to have one header, first,
+/// and one footer, last.
+fn logged(log: &str, name: &str) -> Vec<Vec<Value>> {
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    lines
+        .iter()
+        .filter(|l| l["t"] == "header" && l["name"] == name)
+        .map(|header| {
+            let trace: Vec<Value> = lines
+                .iter()
+                .filter(|l| l["trace"] == header["trace"])
+                .cloned()
+                .collect();
+            let count = |kind: &str| trace.iter().filter(|l| l["t"] == kind).count();
+            assert_eq!((count("header"), count("footer")), (1, 1), "{log}");
+            assert_eq!(trace.first().unwrap()["t"], "header", "{log}");
+            assert_eq!(trace.last().unwrap()["t"], "footer", "{log}");
+            trace
+        })
+        .collect()
+}
+
+fn tool_then_text() -> Setup {
+    setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE)
+}
+
+async fn echo_run(io: &dyn AgentIo) -> AgentRun {
+    AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), io)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_run_stepped_without_a_scope_feeds_the_log_once() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::a_run_stepped_without_a_scope_feeds_the_log_once";
+        let log = log_at(name, dir.path(), "info");
+        let traces = logged(&log, "coach");
+        assert_eq!(
+            traces.len(),
+            2,
+            "one for the run, one for the resume: {log}"
+        );
+        for trace in traces {
+            assert_eq!(starts(&trace, "model.call").len(), 2, "{log}");
+            assert_eq!(starts(&trace, "tool.call").len(), 1, "{log}");
+        }
+        return;
+    };
+    let s = tool_then_text();
+    let mut run = echo_run(&s.io).await;
+    let saved = run.checkpoint();
+    let done = StepOutcome::Done(json!("done"));
+    assert_eq!(step_to_end(&mut run, &s.io).await, done);
+    assert!(format!("{run:?}").contains("RunLog(true)"), "{run:?}");
+    assert_eq!(run, run.clone());
+    let last = run.checkpoint();
+    assert!(last.state.get("log").is_none(), "{}", last.state);
+    assert!(!format!("{}", last.state).contains("RunLog"));
+    drop(run);
+
+    let s = tool_then_text();
+    let mut resumed = AgentRun::from_checkpoint(&saved).unwrap();
+    assert_eq!(step_to_end(&mut resumed, &s.io).await, done);
+}
+
+#[tokio::test]
+async fn a_forked_run_feeds_the_log_under_its_own_trace() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::a_forked_run_feeds_the_log_under_its_own_trace";
+        let log = log_at(name, dir.path(), "info");
+        let traces = logged(&log, "coach");
+        assert_eq!(traces.len(), 2, "one for the run, one for its fork: {log}");
+        assert_ne!(traces[0][0]["trace"], traces[1][0]["trace"]);
+        let mut calls: Vec<usize> = traces
+            .iter()
+            .map(|trace| starts(trace, "model.call").len())
+            .collect();
+        calls.sort();
+        assert_eq!(calls, [1, 2], "{log}");
+        return;
+    };
+    let replies = vec![calls(&[("c1", "echo")]), text("done"), text("done")];
+    let s = setup(replies, PRICE);
+    let mut run = echo_run(&s.io).await;
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let mut child = run.fork();
+    let done = StepOutcome::Done(json!("done"));
+    assert_eq!(step_to_end(&mut run, &s.io).await, done);
+    assert_eq!(step_to_end(&mut child, &s.io).await, done);
+}
+
+/// The records of a trace file without what differs between two processes.
+fn comparable(file: &str, run_id: &str) -> Vec<Value> {
+    let mut spans = vec![0];
+    file.replace(run_id, "RUN")
+        .lines()
+        .map(|line| {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            let fields = record.as_object_mut().unwrap();
+            for key in ["trace", "ts_us", "dur_us", "started_us"] {
+                fields.remove(key);
+            }
+            for key in ["span", "parent"] {
+                if let Some(id) = fields.get(key).and_then(Value::as_u64) {
+                    if !spans.contains(&id) {
+                        spans.push(id);
+                    }
+                    let rank = spans.iter().position(|s| *s == id).unwrap();
+                    fields.insert(key.into(), json!(rank));
+                }
+            }
+            if let Some(inner) = fields.get_mut("fields").and_then(Value::as_object_mut) {
+                inner.remove("ttft_us");
+            }
+            record
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_log_leaves_the_trace_file_as_it_is() {
+    let Some(dir) = child_dir() else {
+        let name = "run::the_log_leaves_the_trace_file_as_it_is";
+        let [off, on] = ["off", "info"].map(|level| {
+            let dir = tempfile::tempdir().unwrap();
+            let log = log_at(name, dir.path(), level);
+            let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
+            let file = read("trace.jsonl");
+            (comparable(&file, &read("run_id")), file, log)
+        });
+        assert_eq!(off.0, on.0);
+        assert!(off.2.is_empty(), "{}", off.2);
+        let file_trace: Value = serde_json::from_str(on.1.lines().next().unwrap()).unwrap();
+        let in_log = logged(&on.2, "coach");
+        assert_eq!(in_log.len(), 1, "{}", on.2);
+        assert_ne!(in_log[0][0]["trace"], file_trace["trace"]);
+        assert_eq!(starts(&in_log[0], "model.call").len(), 2, "{}", on.2);
+        return;
+    };
+    let s = tool_then_text();
+    let mut run = echo_run(&s.io).await;
+    std::fs::write(dir.join("run_id"), run.run_id().to_string()).unwrap();
+    let file = dir.join("trace.jsonl");
+    run.set_trace(
+        troupekit_trace::TraceSpec::default()
+            .with_content(true)
+            .with_file(file.to_str().unwrap()),
+    );
+    step_to_end(&mut run, &s.io).await;
+}
+
+#[tokio::test]
+async fn an_unset_log_level_makes_no_logs_folder() {
+    let Some(_) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        passed(child(
+            "run::an_unset_log_level_makes_no_logs_folder",
+            dir.path(),
+        ));
+        assert!(!dir.path().join("logs").exists());
+        return;
+    };
+    let s = tool_then_text();
+    let mut run = echo_run(&s.io).await;
+    step_to_end(&mut run, &s.io).await;
+}
+
+#[tokio::test]
+async fn the_log_withholds_the_providers_stop_and_call_id() {
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_withholds_the_providers_stop_and_call_id";
+        let log = log_at(name, dir.path(), "info");
+        assert!(!log.contains("PLANTED"), "{log}");
+        let trace = logged(&log, "coach").remove(0);
+        let stops: Vec<&Value> = starts(&trace, "model.call")
+            .into_iter()
+            .map(|start| &end_of(&trace, start)["fields"]["stop"])
+            .collect();
+        assert!(stops[0]["bytes"].is_u64(), "{log}");
+        assert_eq!(stops[1], "EndTurn", "{log}");
+        let run_id = std::fs::read_to_string(dir.path().join("run_id")).unwrap();
+        let tool = starts(&trace, "tool.call")[0];
+        assert_eq!(tool["fields"]["call"], format!("{run_id}:2:0"), "{log}");
+        return;
+    };
+    let mut asked = calls(&[("PLANTED-ID", "echo")]).unwrap();
+    asked.stop = StopReason::Other("PLANTED-STOP".into());
+    let s = setup(vec![Ok(asked), text("done")], PRICE);
+    let mut run = echo_run(&s.io).await;
+    std::fs::write(dir.join("run_id"), run.run_id().to_string()).unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("done"))
+    );
+}
+
+#[tokio::test]
+async fn a_run_stepped_inside_a_scope_adds_no_log_trace() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::a_run_stepped_inside_a_scope_adds_no_log_trace";
+        let log = log_at(name, dir.path(), "info");
+        assert!(logged(&log, "coach").is_empty(), "{log}");
+        let outer = logged(&log, "trace");
+        assert_eq!(outer.len(), 1, "{log}");
+        assert_eq!(starts(&outer[0], "model.call").len(), 2, "{log}");
+        return;
+    };
+    let off = troupekit_trace::Tracer::builder()
+        .log(troupekit_trace::LogLevel::Off)
+        .build()
+        .unwrap();
+    for scope in [log_only(), off] {
+        let s = tool_then_text();
+        let mut run = echo_run(&s.io).await;
+        scope.in_scope(step_to_end(&mut run, &s.io)).await;
+    }
 }
