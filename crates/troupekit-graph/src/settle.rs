@@ -110,7 +110,7 @@ pub async fn settle_lost(
             run = run_id.to_string(),
             key = content(u.entry.key.as_str()),
             usd_micros = u.entry.usage.cost_usd_micros,
-            op = u.entry.op.as_deref().unwrap_or(""),
+            op = content(u.entry.op.as_deref().unwrap_or("")),
             error = content(u.reason.clone())
         );
     }

@@ -5,7 +5,7 @@ use crate::dsl::Call;
 use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
-use crate::persona::{CacheMatch, CacheSettings, Persona, SavedTrace, open_trace};
+use crate::persona::{CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, open_trace};
 use crate::record::{self, Shrink};
 use crate::schema::{parse_json, validate};
 use serde::{Deserialize, Serialize};
@@ -259,6 +259,20 @@ impl PartialEq for Owed {
     }
 }
 
+/// The `stop` of a `model.call` record: a reason this framework names, in
+/// clear, and the provider's own word as content.
+fn stop_value(stop: &StopReason) -> troupekit_trace::Value {
+    let text = format!("{stop:?}");
+    match stop {
+        StopReason::Other(_) => content(text),
+        StopReason::EndTurn
+        | StopReason::ToolUse
+        | StopReason::MaxTokens
+        | StopReason::Refusal
+        | StopReason::PauseTurn => text.into(),
+    }
+}
+
 /// The record-once op of the hold-less entry at `index` of the owed list
 /// of run `run_id` as it stands at the start of step `steps`: the id
 /// 0.4.3 derives too, so a checkpoint either line saved dedups the same.
@@ -496,6 +510,8 @@ pub struct AgentRun {
     parked: ParkedHold,
     #[serde(skip)]
     stop: RunStop,
+    #[serde(skip)]
+    log: RunLog,
 }
 
 /// The stop flag a host gives a run, passed to the tools it calls. Kept in
@@ -780,6 +796,7 @@ impl AgentRun {
             in_flight: None,
             parked: ParkedHold::default(),
             stop: RunStop::default(),
+            log: RunLog::default(),
         })
     }
 
@@ -807,7 +824,8 @@ impl AgentRun {
     /// the ledger stays with the parent, so it is recorded once; a model call
     /// the parent's dropped step left in flight counts in the copy's usage at
     /// its estimate, as a checkpoint of the parent would. Tool calls
-    /// of the copy get new idempotency keys, which contain the run id.
+    /// of the copy get new idempotency keys, which contain the run id. The
+    /// copy opens its own log trace.
     /// Returns the copy.
     pub fn fork(&self) -> AgentRun {
         let mut child = self.clone();
@@ -815,6 +833,7 @@ impl AgentRun {
         child.steps = 0;
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
+        child.log = RunLog::default();
         child.unrecorded.clear();
         if let Some(flight) = self.in_flight.as_ref() {
             child.usage += Usage {
@@ -1560,7 +1579,10 @@ impl AgentRun {
     /// runs return their outcome again and change nothing. With a trace
     /// spec the step nests in an active scope that has a sink, keeping content
     /// only when both the scope and the spec keep it, or writes its trace
-    /// file. After a failed save, drop the in-memory run and restore it from the store;
+    /// file. A step outside every scope also feeds the process log at
+    /// [`LogLevel::for_process`](troupekit_trace::LogLevel::for_process),
+    /// under one trace per run and process.
+    /// After a failed save, drop the in-memory run and restore it from the store;
     /// stepping it on records its debt under ops a restore will not reproduce.
     /// A ledger write that commits and then errors stays owed under its
     /// call op or hold, so a ledger that overrides `record_once` and
@@ -1582,6 +1604,9 @@ impl AgentRun {
     /// abort, so dropping their futures only stops the run after the step
     /// in flight.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
+        if let Some(log) = self.log.tracer(&self.spec.persona) {
+            return log.in_scope(self.step(io)).await;
+        }
         let working = !matches!(
             self.state,
             RunState::Done { .. } | RunState::Failed { .. } | RunState::Paused { .. }
@@ -2142,7 +2167,7 @@ impl AgentRun {
             span.record("input_tokens", reply.usage.input_tokens);
             span.record("output_tokens", reply.usage.output_tokens);
             span.record("cost_usd_micros", reply.usage.cost_usd_micros);
-            span.record("stop", format!("{:?}", reply.stop));
+            span.record("stop", stop_value(&reply.stop));
             span.record("reply", content(reply.message.text_content()));
         }
         drop(span);
@@ -2629,7 +2654,8 @@ impl AgentRun {
                     Trace::Tools,
                     "tool.call",
                     name = name,
-                    call_id = c.id.as_str(),
+                    call_id = content(c.id.as_str()),
+                    call = format!("{run_id}:{step}:{i}"),
                     args = content(c.arguments.to_string()),
                 );
                 let out = if allowed.contains(&c.name) {

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use troupekit_agent::budget::PeriodHold;
-use troupekit_agent::persona::{SavedTrace, open_trace};
+use troupekit_agent::persona::{RunLog, SavedTrace, open_trace};
 use troupekit_agent::{
     AgentRun, AgentTool, Budget, DelegateSettings, DelegationTools, Limits, Persona, RunState,
     StepOutcome, compile_output,
@@ -650,6 +650,8 @@ pub struct GraphRun {
     owed_guards: OwedGuards,
     #[serde(skip)]
     stop: GraphStop,
+    #[serde(skip)]
+    log: RunLog,
 }
 
 /// The stop flag a host gives a graph run, handed to its agent nodes, tool
@@ -872,6 +874,7 @@ impl GraphRun {
             rooms: Rooms::default(),
             owed_guards: OwedGuards::default(),
             stop: GraphStop::default(),
+            log: RunLog::default(),
             caps_read: false,
             seq: 0,
             steps: 0,
@@ -2092,6 +2095,10 @@ impl GraphRun {
     /// Without a store of its own, the step binds agent and flow runs to
     /// their parent through the store `io.checkpoints()` returns, and a
     /// refusal there ends the step as `GraphOutcome::Failed`.
+    ///
+    /// A step outside every scope also feeds the process log at
+    /// [`LogLevel::for_process`](troupekit_trace::LogLevel::for_process),
+    /// under one trace per run and process.
     pub async fn step(&mut self, io: &dyn GraphIo) -> GraphOutcome {
         self.marks = None;
         self.step_with(io, None)
@@ -2493,12 +2500,16 @@ impl GraphRun {
     /// Runs `step_with_once`, under the run's trace spec when it has one and
     /// can work: the step nests in an active scope that has a sink, keeping content only
     /// when both the scope and the spec keep it, or writes its own file.
-    /// Returns what `step_with_once` returns.
+    /// Returns what `step_with_once` returns. With no scope current the
+    /// run's log tracer is entered first.
     async fn step_with(
         &mut self,
         io: &dyn GraphIo,
         store: Option<&dyn CheckpointStore>,
     ) -> Result<GraphOutcome, GraphError> {
+        if let Some(log) = self.log.tracer(&self.workflow.name) {
+            return log.in_scope(self.step_with(io, store)).await;
+        }
         let working = matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
         let Some(spec) = self.trace().filter(|_| working) else {
             return self.step_with_once(io, store).await;
