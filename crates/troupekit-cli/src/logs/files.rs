@@ -210,64 +210,19 @@ pub(super) fn successors(
     next.into()
 }
 
-/// `O_NONBLOCK` of the targets std builds for, since this crate has no
-/// `libc` edge: 4 on the BSD family, 0o4000 on Linux and Android. On any
-/// other target it is 0, and a FIFO swapped in after the check can block.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const O_NONBLOCK: i32 = 0x0004;
-/// `O_NONBLOCK` on Linux and Android for every architecture except the
-/// MIPS, SPARC, Alpha and PA-RISC families, which number it differently.
-/// Opening a FIFO with it returns at once instead of waiting for a writer.
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "s390x",
-        target_arch = "loongarch64"
-    )
-))]
-const O_NONBLOCK: i32 = 0o4000;
-/// No known `O_NONBLOCK` value for this target, so open stays blocking.
-/// The opened handle is still checked to be a regular file before reading.
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )),
-    not(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "riscv64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))
-))]
-const O_NONBLOCK: i32 = 0;
+/// `O_NONBLOCK` on macOS and on Linux x86_64 and aarch64, as there is no
+/// `libc` edge. It is 0 on other Unix systems, where a swapped-in FIFO blocks.
+#[cfg(unix)]
+const O_NONBLOCK: i32 = if cfg!(target_os = "macos") {
+    0x0004
+} else if cfg!(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+)) {
+    0o4000
+} else {
+    0
+};
 
 /// Opens `path` without waiting on a FIFO and refuses anything but a regular
 /// file, judged on the opened handle.
