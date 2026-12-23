@@ -64,12 +64,28 @@ pub async fn receive(http: &dyn Transport, req: HttpRequest) -> Result<Received,
             span.record("body_bytes", res.body.len());
             span.record("truncated", res.truncated);
         }
-        Err(_) => span.fail("request failed"),
+        Err(e) => {
+            span.fail("request failed");
+            span.record("reason", failure_code(e.kind));
+        }
     }
-    result
+    result.map_err(ToolError::from)
 }
 
-async fn receive_body(http: &dyn Transport, req: HttpRequest) -> Result<Received, ToolError> {
+/// The fixed code of a failed request's kind, which holds none of its text.
+fn failure_code(kind: HttpErrorKind) -> &'static str {
+    match kind {
+        HttpErrorKind::Invalid => "invalid_args",
+        HttpErrorKind::Blocked => "blocked",
+        HttpErrorKind::Connect => "connect",
+        HttpErrorKind::Network => "network",
+        HttpErrorKind::Timeout => "timeout",
+        HttpErrorKind::Rejected => "rejected",
+        _ => "http",
+    }
+}
+
+async fn receive_body(http: &dyn Transport, req: HttpRequest) -> Result<Received, HttpError> {
     let mut res = http.send(req).await?;
     let content_type = res.content_type();
     let (body, over) =
@@ -713,6 +729,99 @@ mod tests {
             dbg.contains("Authorization") && !dbg.contains("k-123"),
             "{dbg}"
         );
+    }
+
+    #[cfg(feature = "reqwest")]
+    const REASON_DIR: &str = "TROUPEKIT_TEST_HTTP_REASON_DIR";
+
+    /// Sends one request of each failing kind, with text planted in the
+    /// address, a header, the body and the answer, traced into `dir`.
+    #[cfg(feature = "reqwest")]
+    async fn fail_each_way(dir: &std::path::Path) {
+        let sink = troupekit_trace::JsonlSink::create(dir.join("trace.jsonl")).unwrap();
+        let tracer = troupekit_trace::Tracer::builder()
+            .sink(Arc::new(sink))
+            .log(troupekit_trace::LogLevel::Info)
+            .build()
+            .unwrap();
+        let limits = HttpLimits {
+            timeout: Duration::from_millis(300),
+            ..HttpLimits::default()
+        };
+        let closed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let answer = "HTTP/1.1 200 OK\r\ncontent-type: text/planted\r\n\
+                      content-length: 7\r\nconnection: close\r\n\r\nplanted";
+        let (odd, _) = serve(vec![answer.to_owned()]).await;
+        let loose = GuardedHttp::with_policy(limits, test_policy);
+        let strict = GuardedHttp::new(limits);
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let waiting = silent.local_addr().unwrap();
+        let cases = [
+            (&loose, format!("http://{waiting}/planted?k=planted")),
+            (&strict, format!("http://{closed}/planted")),
+            (&loose, format!("http://{closed}/planted")),
+            (&loose, format!("http://{odd}/planted")),
+            (&loose, "planted prompt".to_owned()),
+        ];
+        for (http, url) in cases {
+            let mut req = HttpRequest::get(&url);
+            req.headers = vec![("x-api-key".into(), "planted-key".into())];
+            req.body = Some(b"planted prompt".to_vec());
+            req.accept = vec!["text/plain".into()];
+            tracer.in_scope(receive(http, req)).await.unwrap_err();
+        }
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[tokio::test]
+    async fn a_failed_request_says_why_without_its_text() {
+        if let Some(dir) = std::env::var_os(REASON_DIR) {
+            fail_each_way(std::path::Path::new(&dir)).await;
+            return;
+        }
+        let name = format!("troupekit-http-reason-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        let logs = dir.join("log");
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "http::tests::a_failed_request_says_why_without_its_text",
+            ])
+            .env(REASON_DIR, &dir)
+            .env("TROUPEKIT_LOG_DIR", &logs)
+            .env_remove("TROUPEKIT_LOG")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        let trace = std::fs::read_to_string(dir.join("trace.jsonl")).unwrap();
+        let log: String = std::fs::read_dir(&logs)
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!stderr.contains("planted"), "{stderr}");
+        for text in [&trace, &log] {
+            assert!(!text.contains("planted"), "{text}");
+            let reasons: Vec<String> = text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+                .filter(|r| r["t"] == "end" && r["level"] == "error")
+                .map(|r| {
+                    r["fields"]["reason"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned()
+                })
+                .collect();
+            let want = ["timeout", "blocked", "network", "rejected", "invalid_args"];
+            assert_eq!(reasons, want, "{text}");
+        }
     }
 }
 
