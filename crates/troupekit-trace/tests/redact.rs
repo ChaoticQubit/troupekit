@@ -173,6 +173,12 @@ fn common_secret_field_names_are_redacted() {
         "x_signature",
         "session_key",
         "sessionKey",
+        "pwd",
+        "db_passcode",
+        "connection-string",
+        "ssh_key",
+        "Signing-Key",
+        "encryption_key",
     ];
     let kept = ["session", "session_id", "key", "private", "passed", "owner"];
     tracer.enter(|| {
@@ -222,6 +228,60 @@ fn url_for_trace_withholds_every_form_of_userinfo() {
     for (input, expected) in cases {
         assert_eq!(url_for_trace(input), expected, "{input}");
     }
+}
+
+fn assert_urls(cases: &[(&str, &str)]) {
+    for (input, expected) in cases {
+        assert_eq!(url_for_trace(input), *expected, "{input}");
+    }
+}
+
+#[test]
+fn url_for_trace_withholds_a_backslash_path_with_an_at() {
+    assert_urls(&[
+        ("postgres://a.b\\u:pw@h.example/db", "postgres://[redacted]"),
+        (
+            "https://corp.example\\svc:pw@proxy.example:8080/x",
+            "https://[redacted]",
+        ),
+        ("https://a.example\\u%40h.example", "https://[redacted]"),
+        ("https://a.example\\v1", "https://a.example\\v1"),
+    ]);
+}
+
+#[test]
+fn url_for_trace_withholds_a_host_with_full_width_marks() {
+    assert_urls(&[
+        ("https://token\u{ff20}host.example/x", "https://[redacted]"),
+        (
+            "https://user\u{ff1a}pw\u{ff20}host.example/x",
+            "https://[redacted]",
+        ),
+        ("https://user\u{ff1a}pw.example/x", "https://[redacted]"),
+    ]);
+}
+
+#[test]
+fn url_for_trace_withholds_a_colon_authority_cut_before_an_at() {
+    assert_urls(&[
+        (
+            "https://first.last:2024#Secret@host.example/x",
+            "https://[redacted]",
+        ),
+        (
+            "https://first.last:2024?Secret@host.example/x",
+            "https://[redacted]",
+        ),
+        (
+            "https://user:x@first.last#pw@host.example",
+            "https://[redacted]",
+        ),
+        (
+            "http://127.0.0.1:8888/search?q=bob@x.example",
+            "http://127.0.0.1:8888/search",
+        ),
+        ("https://[::1]?q=bob@x.example", "https://[::1]"),
+    ]);
 }
 
 #[test]

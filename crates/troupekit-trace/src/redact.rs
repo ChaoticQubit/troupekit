@@ -13,7 +13,7 @@ pub(crate) const FIELD_BYTES_MAX: usize = 16 * 1024;
 pub(crate) const FIELDS_MAX: usize = 32;
 pub(crate) const NAME_BYTES_MAX: usize = 64;
 const REDACTED: &str = "[redacted]";
-const DENIED_NAMES: [&str; 19] = [
+const DENIED_NAMES: [&str; 25] = [
     "authorization",
     "api_key",
     "apikey",
@@ -33,6 +33,12 @@ const DENIED_NAMES: [&str; 19] = [
     "signature",
     "session_key",
     "sessionkey",
+    "pwd",
+    "passcode",
+    "connection_string",
+    "ssh_key",
+    "signing_key",
+    "encryption_key",
 ];
 
 /// A field value after redaction, ready for the JSON writer.
@@ -324,11 +330,13 @@ pub(crate) fn value(name: &str, value: Value, policy: &Policy<'_>) -> (Clean, bo
 /// Returns `url` with only scheme, host, port and path: user info, query
 /// and fragment are dropped. The text is first cleaned as URL parsers do
 /// (C0 controls and spaces trimmed at both ends, tab, LF and CR removed),
-/// then reduced until a further pass changes nothing, so no reading of
-/// the result holds userinfo. Where it is not clear that the host is not a
-/// piece of userinfo, such as a password cut by `/`, `?` or `#` before its
-/// `@`, a percent-encoded host, or a name without a dot (other than
-/// `localhost`) followed by an `@`, the host and path become `[redacted]`.
+/// then reduced until a further pass changes nothing. Where it is not clear
+/// that the host is not a piece of userinfo, such as a password cut by `/`,
+/// `\\`, `?` or `#` before its `@`, a percent-encoded or full-width marked
+/// host, or a name without a dot (other than `localhost`) followed by an
+/// `@`, the host and path become `[redacted]`. These are rules on the text,
+/// not a proof that no secret is left: the path is otherwise kept as
+/// written, so a secret or a second URL inside it stays.
 /// Use it for every URL written to a trace.
 ///
 /// # Examples
@@ -380,7 +388,7 @@ fn reduce_once(url: &str) -> String {
         return REDACTED.to_owned();
     }
     let relative = scheme.is_empty() && slashes == 1;
-    if may_hold_userinfo(host, relative, path, dropped) {
+    if may_hold_userinfo(authority, relative, path, dropped) {
         return format!("{scheme}{lead}{REDACTED}");
     }
     format!("{scheme}{lead}{host}{path}")
@@ -394,10 +402,15 @@ fn is_web(scheme: &str) -> bool {
         .any(|web| scheme.eq_ignore_ascii_case(web))
 }
 
-/// Whether `host`, the authority after its last `@`, may be a piece of
-/// userinfo: it is percent-encoded, has no readable port, or an `@` later
-/// in the URL follows a `:` or a bare name. A `relative` path has no host.
-fn may_hold_userinfo(host: &str, relative: bool, path: &str, dropped: &str) -> bool {
+/// Whether the host of `authority` may be a piece of userinfo: it is
+/// percent-encoded or full-width marked or has no readable port, or an `@`
+/// comes later, in a path that starts with `\\` or after a `:` or a bare
+/// name. A `relative` path has no host.
+fn may_hold_userinfo(authority: &str, relative: bool, path: &str, dropped: &str) -> bool {
+    let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+    if host.contains(['\u{ff20}', '\u{ff1a}']) {
+        return true;
+    }
     let Some(port) = port_of(host) else {
         return true;
     };
@@ -411,7 +424,9 @@ fn may_hold_userinfo(host: &str, relative: bool, path: &str, dropped: &str) -> b
         && !host.starts_with('[')
         && !name.contains('.')
         && !name.eq_ignore_ascii_case("localhost");
-    (has_at(path) && (colon || bare)) || (has_at(dropped) && (bare || host.ends_with(':')))
+    let cut_short = path.is_empty() && (colon || userinfo.contains(':'));
+    (has_at(path) && (colon || bare || path.starts_with('\\')))
+        || (has_at(dropped) && (bare || host.ends_with(':') || cut_short))
 }
 
 /// Returns the port text of `host` when it reads as a host with an
