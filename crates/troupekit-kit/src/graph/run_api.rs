@@ -292,6 +292,7 @@ impl BuiltGraph {
             Ok(ready) => ready,
             Err(err) => {
                 span.fail("run did not start");
+                span.record("reason", err.code());
                 return Err(err);
             }
         };

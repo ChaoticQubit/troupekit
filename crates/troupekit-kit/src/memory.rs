@@ -245,6 +245,7 @@ pub(crate) async fn release_room(ledger: &dyn UsageLedger, hold: PeriodHold, ret
             Trace::Budget,
             "budget.release",
             ok = false,
+            reason = e.code(),
             error = content(e.to_string()),
         );
     }

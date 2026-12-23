@@ -149,6 +149,33 @@ impl KitError {
         }
     }
 
+    /// A fixed word for the kind of this error, safe for a trace record.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            KitError::Config { .. } => "config",
+            KitError::MissingKey { .. } => "missing_key",
+            KitError::Catalog { .. } => "catalog",
+            KitError::Persona(_) => "persona",
+            KitError::Agent(_) => "agent",
+            KitError::Tool(e) => e.code(),
+            KitError::Workflow(_) => "workflow",
+            KitError::Graph(_) => "graph",
+            KitError::Store(e) => e.code(),
+            #[cfg(feature = "knowledge")]
+            KitError::Context(e) => e.code(),
+            KitError::Route(_) => "route",
+            #[cfg(feature = "local")]
+            KitError::Local(_) => "local",
+            KitError::Failed { .. } | KitError::HostFailed { .. } => "failed",
+            KitError::Paused { .. } => "paused",
+            KitError::Cancelled { .. } => "cancelled",
+            KitError::Retries { .. } => "retries",
+            KitError::LeaseLost { .. } => "lease_lost",
+            KitError::InRun { source, .. } => source.code(),
+            KitError::SpendNotRecorded { .. } => "spend_not_recorded",
+        }
+    }
+
     /// Returns the run this error belongs to, for traces and callers: the
     /// run id of a failed, paused, cancelled, retried or wrapped run, and
     /// `None` for pre-run errors.

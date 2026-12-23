@@ -117,7 +117,7 @@ impl TraceConfig {
     }
 
     pub(crate) fn follow_log(&mut self, leader: &TraceConfig) {
-        self.log = leader.log.or(self.log);
+        self.log = leader.log;
     }
 
     fn log_level(&self, env: Option<LogLevel>, default: LogLevel) -> LogLevel {
@@ -171,7 +171,7 @@ impl TraceConfig {
     }
 
     fn warn_unscrubbed(&self, error: &TraceError) {
-        if troupekit_trace::current().is_some() {
+        if troupekit_trace::enabled(Trace::Agents) {
             trace!(
                 level: Level::Warn,
                 Trace::Agents,
@@ -365,6 +365,9 @@ impl Agent {
     /// Turns the process-wide log on at [`LogLevel::Info`], or off.
     /// The same as [`log_level`](Self::log_level); the last call wins.
     ///
+    /// [Tool members](Self::agent_tool) and [delegates](Self::delegates)
+    /// follow their leader, also a leader without this call.
+    ///
     /// [`Graph::build`](crate::Graph::build) refuses a node agent with this
     /// set, on or off: set it on the graph. A team refuses it on a member.
     ///
@@ -401,8 +404,8 @@ impl Agent {
     /// has no [`trace_path`](crate::BuiltAgent::trace_path).
     ///
     /// [Tool members](Self::agent_tool) and [delegates](Self::delegates)
-    /// follow their leader: its setting also holds while they are built, and
-    /// a member's own setting has no effect on its runs.
+    /// follow their leader: its setting, or its lack of one, also holds while
+    /// they are built, and a member's own setting has no effect.
     ///
     /// [`Graph::build`](crate::Graph::build) refuses a node agent with a log
     /// setting: set it on the graph. A team refuses one on a
@@ -440,8 +443,12 @@ impl Agent {
     /// trace its keys and those of its members. They are removed from what
     /// that trace writes from then on, not from earlier records. The trace
     /// keeps no key under 8 bytes, and keys for at most 64 such groups; past
-    /// that it warns once. A key that a tool closure, an embedder, a store or
-    /// a model client holds itself is not known here.
+    /// that it warns once, and a run with its log off and no trace of its own
+    /// has nowhere to show that warning. A key that a tool closure, an
+    /// embedder, a store or a model client holds itself is not known here.
+    ///
+    /// A finished agent with its own log or trace file, run inside this one,
+    /// writes them under its own settings, not under this agent's.
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self
@@ -563,9 +570,16 @@ impl Graph {
     ///
     /// A trace can remove at most 1024 different keys. With more, `build`
     /// fails when tracing is on. Otherwise the runs keep the process log off
-    /// and `build` warns once with `log.unavailable`, unless the log is
-    /// turned off. A trace scope that is already there still decides what is
+    /// and `build` warns once with `log.unavailable`, unless the graph's own
+    /// log is turned off. A trace scope that is already there still decides what is
     /// written, and it is told none of the graph's keys.
+    ///
+    /// A finished agent with its own log or trace file, run by a tool or a
+    /// step, writes them under its own settings: those of the graph do not
+    /// cover it.
+    /// A run with its log off and no trace of its own also has nowhere to show
+    /// the warning of the 64-group limit of
+    /// [`Agent::trace_content`](crate::Agent::trace_content).
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self
