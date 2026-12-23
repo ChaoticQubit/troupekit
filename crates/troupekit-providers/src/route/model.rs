@@ -6,13 +6,14 @@ use crate::catalog::Price;
 use crate::model::{FailedCall, Model, RESEND_NOTE_BYTES};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
-use troupekit_core::store::{Hold, UsageLedger};
+use troupekit_core::ids::RunId;
+use troupekit_core::store::{Hold, UsageLedger, check_record_op};
 use troupekit_trace::{Level, Span, Trace, trace, trace_span};
 
 const DAY_MS: i64 = 86_400_000;
@@ -114,30 +115,68 @@ fn pool_of(ledger: &Arc<dyn UsageLedger>) -> Arc<Pool> {
     pool
 }
 
+/// Loose spend set aside to be written with `record_once` under `op`.
+/// Neither part changes while the batch waits, so a repeat of a write
+/// that landed adds nothing.
+#[derive(Clone, Debug, PartialEq)]
+struct Batch {
+    op: String,
+    usage: Usage,
+}
+
 /// Spend parked and not yet written. `loose` sums per day key the spend
-/// of calls the ledger keeps no hold for, written with `record`; `held`
+/// of calls the ledger keeps no hold for; `batches` keeps per day key the
+/// loose sum a write was started for, until it succeeds; `held`
 /// keeps each held call's spend with its hold id and the day key the hold
 /// was taken under, written with `record_held`, so a write retried after
 /// it landed records nothing.
 #[derive(Debug, Default)]
 struct Parked {
     loose: HashMap<String, Usage>,
+    batches: HashMap<String, Batch>,
     held: Vec<(u64, String, Usage)>,
 }
 
 impl Parked {
-    /// Sums the spend parked under `key`, loose and held.
+    /// Sums the spend parked under `key`: loose, set aside and held.
     fn usage(&self, key: &str) -> Usage {
         let held = self.held.iter().filter(|(_, k, _)| k == key);
-        held.fold(
-            self.loose.get(key).copied().unwrap_or_default(),
-            |sum, (_, _, u)| sum + *u,
-        )
+        let loose = self.loose.get(key).copied().unwrap_or_default();
+        let batch = self.batches.get(key).map(|b| b.usage).unwrap_or_default();
+        held.fold(loose + batch, |sum, (_, _, u)| sum + *u)
     }
 
-    /// Reports whether nothing is parked: both parts are empty.
+    /// Reports whether nothing is parked: every part is empty.
     fn is_empty(&self) -> bool {
-        self.loose.is_empty() && self.held.is_empty()
+        self.loose.is_empty() && self.batches.is_empty() && self.held.is_empty()
+    }
+
+    /// Returns the batch of `key` to write: the one still waiting, else its
+    /// loose sum set aside under a new op, else `None`.
+    fn next_batch(&mut self, key: &str) -> Option<Batch> {
+        if let Some(waiting) = self.batches.get(key) {
+            return Some(waiting.clone());
+        }
+        let op = format!("route:{}", RunId::new());
+        assert!(
+            check_record_op(&op).is_ok(),
+            "a route op fits a record-once op"
+        );
+        let usage = self.loose.remove(key)?;
+        let batch = Batch { op, usage };
+        self.batches.insert(key.to_owned(), batch.clone());
+        Some(batch)
+    }
+
+    /// Ends the batch of `key` after `sent` was written. Panics unless the
+    /// waiting batch is still `sent`.
+    fn written(&mut self, key: &str, sent: &Batch) {
+        let waited = self.batches.remove(key);
+        assert_eq!(
+            waited.as_ref(),
+            Some(sent),
+            "a batch keeps its amount and op while it waits"
+        );
     }
 
     /// Asserts each held entry is the one entry of its hold id and carries
@@ -730,9 +769,9 @@ impl RoutedModel {
 }
 
 /// A copy of the parked spend, taken under the lock so `write_parked`
-/// writes without it: loose spend per day key, then each held call's
-/// hold id, hold key and spend.
-type ParkedSnapshot = (Vec<(String, Usage)>, Vec<(u64, String, Usage)>);
+/// writes without it: each day key with loose or set-aside spend, then each
+/// held call's hold id, hold key and spend.
+type ParkedSnapshot = (BTreeSet<String>, Vec<(u64, String, Usage)>);
 
 /// The parked writes that failed in one pass of `write_parked`: their
 /// number, the spend they hold and the reason of the first.
@@ -773,16 +812,17 @@ impl Unwritten {
 /// stays parked for the next read or charge, and a pass with failures is
 /// traced once. Held spend is
 /// written with `record_held` under its hold's key, at most once, then its
-/// hold is released; loose spend with `record` per key. Output: none.
+/// hold is released; loose spend with `record_once` per key, a waiting
+/// batch before what gathered behind it. Output: none.
 async fn write_parked(shared: &Shared) {
-    let (loose, held): ParkedSnapshot = {
+    let (keys, held): ParkedSnapshot = {
         let owed = shared
             .pool
             .unrecorded
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let loose = owed.loose.iter().map(|(k, u)| (k.clone(), *u)).collect();
-        (loose, owed.held.clone())
+        let keys = owed.loose.keys().chain(owed.batches.keys()).cloned();
+        (keys.collect(), owed.held.clone())
     };
     let mut unwritten = Unwritten::default();
     for (id, key, usage) in held {
@@ -807,37 +847,51 @@ async fn write_parked(shared: &Shared) {
         }
         release_hold(shared.ledger.as_ref(), id).await;
     }
-    for (key, usage) in loose {
-        if let Err(e) = shared.ledger.record(&key, usage).await {
-            unwritten.add(usage, &e);
-            continue;
+    for key in keys {
+        let waited = shared
+            .pool
+            .unrecorded
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .batches
+            .contains_key(&key);
+        if write_batch(shared, &key, &mut unwritten).await && waited {
+            write_batch(shared, &key, &mut unwritten).await;
         }
-        let mut owed = shared
+    }
+    unwritten.trace();
+}
+
+/// Writes the next batch of `key` under its op, under the ledger lock the
+/// caller holds. A failed write leaves the batch waiting and is added to
+/// `unwritten` with the loose spend behind it. Output: false when the write
+/// failed.
+async fn write_batch(shared: &Shared, key: &str, unwritten: &mut Unwritten) -> bool {
+    let next = shared
+        .pool
+        .unrecorded
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .next_batch(key);
+    let Some(batch) = next else { return true };
+    let write = shared.ledger.record_once(key, batch.usage, &batch.op);
+    if let Err(e) = write.await {
+        let owed = shared
             .pool
             .unrecorded
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let entry = owed
-            .loose
-            .get_mut(&key)
-            .expect("only the flush removes parked spend");
-        let left = *entry;
-        assert!(
-            left.cost_usd_micros >= usage.cost_usd_micros,
-            "only the flush removes parked spend"
-        );
-        *entry = Usage {
-            input_tokens: left.input_tokens.saturating_sub(usage.input_tokens),
-            output_tokens: left.output_tokens.saturating_sub(usage.output_tokens),
-            cost_usd_micros: left.cost_usd_micros - usage.cost_usd_micros,
-            ..Default::default()
-        };
-        let rest = *entry;
-        if rest.cost_usd_micros == 0 && rest.input_tokens == 0 && rest.output_tokens == 0 {
-            owed.loose.remove(&key);
-        }
+        let behind = owed.loose.get(key).copied().unwrap_or_default();
+        unwritten.add(batch.usage + behind, &e);
+        return false;
     }
-    unwritten.trace();
+    shared
+        .pool
+        .unrecorded
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .written(key, &batch);
+    true
 }
 
 impl RoutedModel {
@@ -1476,3 +1530,6 @@ mod tests {
         assert!(weak.upgrade().is_none());
     }
 }
+
+#[cfg(test)]
+mod once_tests;

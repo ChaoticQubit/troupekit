@@ -775,7 +775,11 @@ pub trait UsageLedger: Send + Sync {
     /// whatever it waits for. By default the SQLite store waits at most 5 s
     /// for a locked database. The Postgres store waits at most 10 s for a
     /// free pooled connection and 10 s to open one, and lets the server run
-    /// each statement for at most 30 s.
+    /// each statement for at most 30 s. It drops a lost TCP connection after
+    /// about 60 s by default. On macOS and Windows that covers only a lost
+    /// connection with nothing left unacknowledged; with data still
+    /// unacknowledged, no bound is promised there. A proxy or pooler that
+    /// keeps the connection alive and never answers is not bounded.
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         let _ = id;
         Ok(())
