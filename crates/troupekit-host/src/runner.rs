@@ -15,7 +15,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::join::join_all;
 use troupekit_core::store::{CheckpointStore, ForkLink, LeaseKeeper, check_lease_ms};
 use troupekit_graph::settle::{lost_text, settle_lost};
-use troupekit_graph::{ChildStep, GraphError, GraphIo, GraphOutcome, GraphRun, Stop};
+use troupekit_graph::{ChildStep, GraphError, GraphIo, GraphOutcome, GraphRun, GraphStatus, Stop};
 use troupekit_trace::{Level, Span, Trace, TraceSink, Tracer, trace, trace_span};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
@@ -199,12 +199,16 @@ impl Drop for JobSpan {
 }
 
 /// Returns why the step that ended in `outcome` failed `run` or its job,
-/// `None` when it did neither. A run that ended and still owes is claimed
-/// again until `OWED_TRIES_MAX`, so only its last claim fails the job.
-fn job_failure(outcome: &GraphOutcome, run: &GraphRun) -> Why {
+/// `None` when it did neither. `had_failed` says the run was failed before
+/// the step. A run that ended and still owes is claimed again until
+/// `OWED_TRIES_MAX`: the claim that failed it and the one that uses up its
+/// tries fail the job's record, those between do not.
+fn job_failure(outcome: &GraphOutcome, run: &GraphRun, had_failed: bool) -> Why {
     match outcome {
         GraphOutcome::Continue | GraphOutcome::RetryAt { .. } => None,
-        _ if run.owes() => (run.owed_tries() >= OWED_TRIES_MAX).then_some("unrecorded_spend"),
+        _ if run.owes() && run.owed_tries() >= OWED_TRIES_MAX => Some("unrecorded_spend"),
+        GraphOutcome::Failed(_) if run.owes() => (!had_failed).then(|| run.failure_code()),
+        _ if run.owes() => None,
         GraphOutcome::Failed(_) => Some(run.failure_code()),
         GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => None,
     }
@@ -646,6 +650,7 @@ impl Runner {
         };
         let before = run.steps();
         let owed = run.owes();
+        let had_failed = matches!(run.status(), GraphStatus::Failed { .. });
         let claims_max = if owed {
             PAID_STORE_FAILURES_MAX + OWED_TRIES_MAX
         } else {
@@ -707,6 +712,9 @@ impl Runner {
             }
         }
         keeper.stop();
+        if run.owes() {
+            *why = job_failure(&outcome, &run, had_failed);
+        }
         let queued = match &outcome {
             GraphOutcome::Continue => self.queue.reschedule(lease, self.now()).await,
             GraphOutcome::RetryAt { at_ms, .. } => self.queue.reschedule(lease, *at_ms).await,
@@ -734,7 +742,7 @@ impl Runner {
             Err(CoreError::Conflict { .. }) => return Ok(Processed::Lost),
             Err(e) => return Err(e.into()),
         }
-        *why = job_failure(&outcome, &run);
+        *why = job_failure(&outcome, &run, had_failed);
         Ok(if moved {
             Processed::Stepped(outcome)
         } else {

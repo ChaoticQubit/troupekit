@@ -2086,10 +2086,10 @@ async fn failed_owing_graph(
     (s, ledger, id)
 }
 
-/// A failed run that keeps owing is not a new failure of its job at every
-/// claim: the job is logged failed once, when its tries are used up.
+/// A failed run that keeps owing is logged failed by the claim that failed
+/// it, then only by the claim that uses up its tries.
 #[tokio::test]
-async fn a_failed_graph_that_owes_is_logged_failed_once_when_its_tries_are_used_up() {
+async fn a_failed_graph_that_owes_is_logged_when_it_fails_and_when_its_tries_are_used_up() {
     let sink = Arc::new(troupekit_trace::MemorySink::default());
     let (s, _, id) = failed_owing_graph(200, &sink).await;
     for _ in 0..400 {
@@ -2099,8 +2099,13 @@ async fn a_failed_graph_that_owes_is_logged_failed_once_when_its_tries_are_used_
         traced_tick(&s, &sink).await;
     }
     assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
-    assert!(s.saved(id).await.steps() > 200, "claims added steps");
-    assert_eq!(failed_job_reasons(&sink), ["unrecorded_spend"]);
+    let saved = s.saved(id).await;
+    assert!(saved.steps() > 200, "claims added steps");
+    assert_ne!(saved.failure_code(), "unrecorded_spend");
+    assert_eq!(
+        failed_job_reasons(&sink),
+        [saved.failure_code(), "unrecorded_spend"]
+    );
 }
 
 /// The claims that record an owed cost add steps past `max_steps`, which
@@ -2118,7 +2123,11 @@ async fn a_failed_graph_keeps_its_reason_past_max_steps_once_its_debt_is_recorde
         .store(false, std::sync::atomic::Ordering::SeqCst);
     traced_tick(&s, &sink).await;
     assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
-    assert_eq!(failed_job_reasons(&sink), ["retries_exhausted"]);
+    assert_eq!(
+        failed_job_reasons(&sink),
+        ["retries_exhausted", "retries_exhausted"],
+        "once by the claim that failed the run, once by the one that failed the job"
+    );
 }
 
 /// The level and reason of each `graph.job_panicked` record of `text`.
