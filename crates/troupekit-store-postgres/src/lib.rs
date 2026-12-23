@@ -472,8 +472,9 @@ struct Inner {
 }
 
 /// A troupekit store in one Postgres database. Cheap to clone: clones share
-/// one connection pool, so open one store per database and pass clones to
-/// every slot; two stores over one database count as two ledgers.
+/// one connection pool, so open one store per database. Each clone, and each
+/// store opened on the same database, is a ledger of its own in this
+/// process: routes that must share unwritten spend take one `Arc` of it.
 pub struct PgStore {
     inner: Arc<Inner>,
     ledger_id: u64,

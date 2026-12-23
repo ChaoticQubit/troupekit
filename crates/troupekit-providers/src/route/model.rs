@@ -363,16 +363,33 @@ impl RoutedModelBuilder {
 
     /// Keeps remote spend in `ledger`, one key per policy and UTC day.
     ///
-    /// Default: in memory, lost on restart. A failed read counts as the cap
-    /// reached; a failed write is kept in memory, counted and retried. The
-    /// keys start with `route/`, which a tenant ledger that admits only
-    /// `<tenant>:` keys refuses: no remote call is then sent.
+    /// Default: in memory, one ledger per built model, lost on restart. A
+    /// failed read counts as the cap reached. A failed write is kept in
+    /// memory and retried at the next remote call or spend read on the same
+    /// ledger, not by a timer; it is lost when the last model on that ledger
+    /// is dropped. The keys start with `route/`, which a tenant ledger that
+    /// admits only `<tenant>:` keys refuses: no remote call is then sent.
     ///
-    /// Calls in flight and unwritten spend are shared by every model in this
-    /// process built on the same ledger. Another process, another clone of a
-    /// store or another tenant ledger over it sees the calls in flight only
-    /// when they have a cap and the store keeps holds, and never sees spend
-    /// that is not written yet, so the cap is soft between them.
+    /// The cap counts the models of one policy name. It stops new remote
+    /// calls once the spend and holds it sees reach it, so the last call
+    /// started can pass it. The running calls of a model without a cap are
+    /// never seen, on any ledger.
+    ///
+    /// Models built on clones of one `Arc` in this process share unwritten
+    /// spend and the capped calls in flight. So do tenant ledgers over one
+    /// `InMemoryLedger`. These do not: clones of a store, two stores opened
+    /// on one database, tenant ledgers over a store that keeps holds, and
+    /// other processes. They see written spend and, when the store keeps
+    /// holds, each capped call at its worst-case cost until that call is
+    /// written or its hold expires, one hour by default. They never see the
+    /// unwritten spend of a model without a cap, which has no upper bound: a
+    /// capped model can spend its whole cap on top of it. An in-memory ledger
+    /// shares nothing with another process, so each process has the whole
+    /// cap to itself.
+    ///
+    /// To keep one cap, set it on every model of the policy name and build
+    /// them on clones of one `Arc`, not on clones of the store. Between
+    /// processes, use a store that keeps holds and set the cap in each.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
