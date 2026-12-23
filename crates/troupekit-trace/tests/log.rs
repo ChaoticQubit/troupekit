@@ -216,8 +216,10 @@ fn selected(placement: &str) {
         builder = builder.log(LogLevel::Info);
     }
     let tracer = builder.build().unwrap();
+    let mut log_id = tracer.trace_id();
     if placement == "within" {
         let outer = logger("outer", LogLevel::Info);
+        log_id = outer.trace_id();
         outer.enter(|| {
             let span = trace_span!(Trace::Store, "store.outer");
             span.enter(|| tracer.enter(workload));
@@ -225,8 +227,11 @@ fn selected(placement: &str) {
     } else {
         tracer.enter(workload);
     }
+    let ids = format!("{:016x} {log_id:016x}", tracer.trace_id());
     drop(tracer);
     write_lines(&sink);
+    let dir = PathBuf::from(std::env::var_os("TROUPEKIT_LOG_DIR").unwrap());
+    fs::write(dir.join("ids"), ids).unwrap();
 }
 
 /// The sink's lines of a tracer built with `inner` inside one built with
@@ -979,10 +984,21 @@ fn a_trace_file_is_the_same_with_the_log_on_off_or_around_it() {
         let tree = read_jsonl(sunk.as_bytes(), ViewLimits::default()).unwrap();
         assert_eq!((tree.bad_lines(), tree.unmatched_ends()), (0, 0));
         assert!(!sunk.contains("tool."), "{placement}: {sunk}");
+        let ids = fs::read_to_string(dir.join("ids")).unwrap();
+        let (sink_id, log_id) = ids.split_once(' ').unwrap();
+        for line in sunk.lines() {
+            assert_eq!(field(line, "trace"), sink_id, "{placement}: {line}");
+        }
+        assert_eq!(sink_id != log_id, *placement == "within", "{placement}");
         if *placement == "alone" {
             continue;
         }
         let log = log_text(dir);
+        for line in log.lines() {
+            if !line.contains("\"name\":\"troupekit-log\"") {
+                assert_eq!(field(line, "trace"), log_id, "{placement}: {line}");
+            }
+        }
         for name in [
             "agent.run",
             "agent.note",

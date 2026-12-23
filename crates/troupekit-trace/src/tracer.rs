@@ -183,7 +183,8 @@ impl Tracer {
         }
     }
 
-    /// Returns the 64-bit trace id; records show it as 16 hex characters.
+    /// Returns the 64-bit trace id; this tracer's sink and the log show it as
+    /// 16 hex characters. [`Tracer::enter`] says which id a nested one writes.
     pub fn trace_id(&self) -> u64 {
         self.inner.shared.trace_id
     }
@@ -201,8 +202,11 @@ impl Tracer {
     ///
     /// Inside an active scope of another tracer the trace id and parents of
     /// that scope go on, both tracers' secrets are removed, and the log takes
-    /// the lower of their levels. Where only one of the two has a sink, the
-    /// sink, its categories and its content setting are that one's; a tracer
+    /// the lower of their levels. A sink's records have the trace id of its
+    /// header: where only this tracer has a sink, that is this tracer's id,
+    /// while the log's records keep the outer one. Where only one of the two
+    /// has a sink, the sink, its categories and its content setting are that
+    /// one's; a tracer
     /// entered without a sink can still withhold content with
     /// [`TracerBuilder::content`]. Where both have one, the outer sink stays,
     /// the categories are added up and this tracer's content setting wins when
@@ -378,6 +382,7 @@ impl TracerBuilder {
         if let Some(output) = &inner.sink {
             let pass = Pass {
                 content: inner.content,
+                trace: output.trace_id,
                 parent: 0,
                 counts: [Some(&output.counts), None],
             };
@@ -469,7 +474,8 @@ impl Ctx {
         }
     }
 
-    /// Returns the trace id.
+    /// Returns the trace id of the outermost tracer of this scope, which the
+    /// log's records show. A sink's records show the id of its header.
     pub fn trace_id(&self) -> u64 {
         self.inner.shared.trace_id
     }
@@ -541,9 +547,9 @@ impl Ctx {
     }
 
     /// Writes one record to the outputs that take it: the sink when `sunk`,
-    /// the log when `logged`. It is built once, or twice when the two records
-    /// would differ, in their parent or because `holds_content` and the sink
-    /// keeps it.
+    /// the log when `logged`. The sink's record has the id of its header. It is
+    /// built once, or twice when the two records would differ, in their trace
+    /// id, their parent or because `holds_content` and the sink keeps it.
     pub(crate) fn emit<F: Clone>(
         &self,
         (sunk, logged): (bool, bool),
@@ -554,6 +560,7 @@ impl Ctx {
         let sunk = self.inner.sink.as_deref().filter(|_| sunk).map(|output| {
             let pass = Pass {
                 content: self.inner.content && holds_content,
+                trace: output.trace_id,
                 parent: self.sunk,
                 counts: [Some(&output.counts), None],
             };
@@ -561,12 +568,14 @@ impl Ctx {
         });
         let logged = logged.then(|| Pass {
             content: false,
+            trace: self.inner.shared.trace_id,
             parent: self.span,
             counts: [None, Some(&self.inner.shared.log_counts)],
         });
         match (sunk, logged) {
             (Some((sink, ours)), Some(log))
-                if ours.content == log.content && ours.parent == log.parent =>
+                if (ours.content, ours.trace, ours.parent)
+                    == (log.content, log.trace, log.parent) =>
             {
                 let pass = Pass {
                     counts: [ours.counts[0], log.counts[1]],
@@ -606,6 +615,7 @@ impl Ctx {
         let header = || {
             let pass = Pass {
                 content: false,
+                trace: self.inner.shared.trace_id,
                 parent: 0,
                 counts: [None, None],
             };

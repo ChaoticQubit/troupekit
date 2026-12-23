@@ -152,6 +152,7 @@ impl Open {
         let fields = std::mem::take(&mut self.held);
         let pass = Pass {
             content: false,
+            trace: self.ctx.trace_id(),
             parent: self.parent,
             counts: [None, Some(self.ctx.log_counts())],
         };

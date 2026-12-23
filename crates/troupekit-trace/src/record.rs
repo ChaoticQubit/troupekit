@@ -24,11 +24,12 @@ impl Counts {
     }
 }
 
-/// How one build of a record treats content, which parent it names, and the
-/// counts of the outputs it is built for.
+/// How one build of a record treats content, which trace and parent it names,
+/// and the counts of the outputs it is built for.
 #[derive(Clone, Copy)]
 pub(crate) struct Pass<'a> {
     pub(crate) content: bool,
+    pub(crate) trace: u64,
     pub(crate) parent: u64,
     pub(crate) counts: [Option<&'a Counts>; 2],
 }
@@ -72,7 +73,7 @@ fn push_level(out: &mut String, level: Level) {
 /// Returns the `header` record line of a new tracer.
 pub(crate) fn header(inner: &Inner, categories: TraceSet, pass: Pass) -> String {
     let mut out = String::with_capacity(256);
-    open_record(&mut out, "header", inner.shared.trace_id);
+    open_record(&mut out, "header", pass.trace);
     push_key(&mut out, "name", false);
     push_str(&mut out, &scrub(inner, pass, &inner.shared.name));
     push_num(&mut out, "started_us", inner.shared.started_us);
@@ -105,7 +106,7 @@ pub(crate) fn start(
 ) -> String {
     assert!(span > pass.parent);
     let mut out = String::with_capacity(160);
-    open_record(&mut out, "start", scope.trace_id());
+    open_record(&mut out, "start", pass.trace);
     push_num(&mut out, "span", span);
     point_tail(
         &mut out,
@@ -130,7 +131,7 @@ pub(crate) fn event(
     fields: Vec<(&'static str, Value)>,
 ) -> String {
     let mut out = String::with_capacity(160);
-    open_record(&mut out, "event", scope.trace_id());
+    open_record(&mut out, "event", pass.trace);
     push_num(&mut out, "span", 0);
     point_tail(
         &mut out,
@@ -168,7 +169,7 @@ fn point_tail(
 pub(crate) fn end(open: &Open, pass: Pass, ts_us: u64, dur_us: u64) -> String {
     let ctx = &open.ctx;
     let mut out = String::with_capacity(128);
-    open_record(&mut out, "end", ctx.trace_id());
+    open_record(&mut out, "end", pass.trace);
     push_num(&mut out, "span", ctx.span_id());
     push_num(&mut out, "ts_us", ts_us);
     push_num(&mut out, "dur_us", dur_us);
