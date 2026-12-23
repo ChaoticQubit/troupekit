@@ -34,7 +34,7 @@ pub(crate) enum Clean {
 
 /// What redaction needs from the scope: secrets and the content flag.
 pub(crate) struct Policy<'a> {
-    pub(crate) secrets: &'a [String],
+    pub(crate) secrets: &'a [&'a str],
     pub(crate) content: bool,
 }
 
@@ -141,7 +141,7 @@ impl Learned {
 /// # Panics
 ///
 /// Panics when a secret is empty.
-pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
+pub(crate) fn scrub(text: &str, secrets: &[&str]) -> String {
     let (out, copied) = redact_before(text, &matches(text, secrets), text.len());
     assert_eq!(copied, text.len());
     out
@@ -150,12 +150,15 @@ pub(crate) fn scrub(text: &str, secrets: &[String]) -> String {
 /// Finds every secret in `text` and merges overlapping or touching
 /// matches. Input: the text and non-empty secrets. Output: sorted,
 /// disjoint byte ranges.
-fn matches(text: &str, secrets: &[String]) -> Vec<(usize, usize)> {
+fn matches(text: &str, secrets: &[&str]) -> Vec<(usize, usize)> {
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     for secret in secrets {
         assert!(!secret.is_empty(), "an empty secret would match everywhere");
+        if secret.len() > text.len() {
+            continue;
+        }
         let mut from = 0;
-        while let Some(at) = text[from..].find(secret.as_str()) {
+        while let Some(at) = text[from..].find(secret) {
             let start = from + at;
             ranges.push((start, start + secret.len()));
             from = start + text[start..].chars().next().map_or(1, char::len_utf8);
@@ -198,8 +201,8 @@ fn redact_before(text: &str, ranges: &[(usize, usize)], trust: usize) -> (String
 /// secret. A secret that starts in the kept part is always redacted; the
 /// cut count is the clean bytes dropped plus the raw bytes never searched.
 /// Input: the text and secrets. Output: the clean text and cut flag.
-pub(crate) fn scrub_cut(text: &str, secrets: &[String]) -> (String, bool) {
-    let longest = secrets.iter().map(String::len).max().unwrap_or(0);
+pub(crate) fn scrub_cut(text: &str, secrets: &[&str]) -> (String, bool) {
+    let longest = secrets.iter().map(|secret| secret.len()).max().unwrap_or(0);
     let mut bound = FIELD_BYTES_MAX + longest;
     while bound < text.len() {
         let window = cut_to(text, bound);
@@ -246,7 +249,7 @@ pub(crate) fn cut(text: String) -> (String, bool) {
 }
 
 /// Returns a field name scrubbed and cut to 64 bytes.
-pub(crate) fn name(raw: &str, secrets: &[String]) -> String {
+pub(crate) fn name(raw: &str, secrets: &[&str]) -> String {
     let scrubbed = scrub(raw, secrets);
     let clean = cut_to(&scrubbed, NAME_BYTES_MAX).to_owned();
     assert!(clean.len() <= NAME_BYTES_MAX);
@@ -410,20 +413,16 @@ mod tests {
 
     #[test]
     fn overlapping_secrets_are_redacted_against_the_original_text() {
-        let secrets = [
-            "abc".to_owned(),
-            "abc-private".to_owned(),
-            "c-pri".to_owned(),
-        ];
+        let secrets = ["abc", "abc-private", "c-pri"];
         assert_eq!(scrub("x abc-private y", &secrets), "x [redacted] y");
-        let shifted = ["bcd".to_owned(), "abc".to_owned()];
+        let shifted = ["bcd", "abc"];
         assert_eq!(scrub("abcde", &shifted), "[redacted]e");
-        let marker = ["key1".to_owned(), "dact".to_owned()];
+        let marker = ["key1", "dact"];
         assert_eq!(scrub("key1 key1", &marker), "[redacted] [redacted]");
         assert_eq!(scrub("no match", &secrets), "no match");
     }
 
-    fn clean_text(text: &str, secrets: &[String]) -> String {
+    fn clean_text(text: &str, secrets: &[&str]) -> String {
         let policy = Policy {
             secrets,
             content: false,
@@ -438,7 +437,7 @@ mod tests {
     fn a_long_value_is_scrubbed_only_up_to_the_cut() {
         let secret = "s3cret-0123456789-abcdef".to_owned();
         let text = format!("{}{}", "x".repeat(FIELD_BYTES_MAX - 4), secret.repeat(1001));
-        let clean = clean_text(&text, &[secret]);
+        let clean = clean_text(&text, &[&secret]);
         assert!(!clean.contains("s3cret"));
         assert!(
             clean.ends_with("[red...[cut 24006 bytes]"),
@@ -451,12 +450,12 @@ mod tests {
     fn secrets_that_shrink_the_value_never_leave_a_fragment() {
         let secret = "k".repeat(200);
         let text = format!("{secret}-").repeat(3000);
-        let clean = clean_text(&text, &[secret]);
+        let clean = clean_text(&text, &[&secret]);
         assert!(!clean.contains("kk"), "a secret fragment was kept");
         assert!(clean.starts_with("[redacted]-[redacted]-"));
         assert!(clean.len() <= FIELD_BYTES_MAX + 32);
         let straddle = format!("{}{}", "x".repeat(FIELD_BYTES_MAX - 3), "pass-word-1");
-        let clean = clean_text(&straddle, &["pass-word-1".to_owned()]);
+        let clean = clean_text(&straddle, &["pass-word-1"]);
         assert!(!clean.contains("pas"), "a secret across the cut was kept");
     }
 
@@ -471,7 +470,7 @@ mod tests {
             (["abcd", "cdef"], "x abcdef y", "x [redacted] y"),
             (["inner", "an inner one"], "an inner one", "[redacted]"),
         ] {
-            let mut secrets = secrets.map(str::to_owned);
+            let mut secrets = secrets;
             assert_eq!(scrub(text, &secrets), clean);
             secrets.reverse();
             assert_eq!(scrub(text, &secrets), clean);
@@ -519,7 +518,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "empty secret")]
     fn empty_secret_is_a_bug() {
-        scrub("text", &[String::new()]);
+        scrub("text", &[""]);
     }
 
     #[test]

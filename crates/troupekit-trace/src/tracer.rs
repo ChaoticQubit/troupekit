@@ -7,7 +7,6 @@ use crate::redact::{self, Clean, LEARNED_MAX, Learned, Policy};
 use crate::sink::TraceSink;
 use crate::switch;
 use crate::value::{Value, cut_to};
-use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::future::Future;
@@ -107,13 +106,9 @@ impl Inner {
 impl Inner {
     /// What a record of this scope removes: the secrets of the scope and
     /// those its trace has learned since from tracers entered inside it.
-    pub(crate) fn secrets(&self) -> Cow<'_, [String]> {
-        let mut learned = self.shared.learned.iter().peekable();
-        if learned.peek().is_none() {
-            return Cow::Borrowed(&self.scrub);
-        }
-        let own = self.scrub.iter().cloned();
-        Cow::Owned(own.chain(learned.map(str::to_owned)).collect())
+    pub(crate) fn secrets(&self) -> Vec<&str> {
+        let own = self.scrub.iter().map(String::as_str);
+        own.chain(self.shared.learned.iter()).collect()
     }
 }
 
@@ -383,7 +378,8 @@ impl TracerBuilder {
             return Err(TraceError::InsideSink);
         }
         assert_ne!(self.trace_id, 0);
-        let name = cut_to(&redact::scrub(&self.name, &self.scrub), NAME_BYTES_MAX).to_owned();
+        let own: Vec<&str> = self.scrub.iter().map(String::as_str).collect();
+        let name = cut_to(&redact::scrub(&self.name, &own), NAME_BYTES_MAX).to_owned();
         assert!(name.len() <= NAME_BYTES_MAX);
         let shared = Arc::new(Shared {
             trace_id: self.trace_id,
@@ -488,13 +484,9 @@ impl Ctx {
             (None, None) => (union, replaced),
         };
         let mut scrub = self.inner.scrub.clone();
-        let theirs = other.secrets();
         let mut known: HashSet<&str> = self.inner.scrub.iter().map(String::as_str).collect();
-        let brought: Vec<&str> = theirs
-            .iter()
-            .map(String::as_str)
-            .filter(|secret| known.insert(secret))
-            .collect();
+        let mut brought = other.secrets();
+        brought.retain(|&secret| known.insert(secret));
         scrub.extend(brought.iter().map(|&secret| secret.to_owned()));
         if self.inner.shared.learned.add(brought) {
             self.warn_secrets_full();
