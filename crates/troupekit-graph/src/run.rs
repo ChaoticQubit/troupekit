@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use troupekit_agent::budget::PeriodHold;
+use troupekit_agent::dsl::is_ident;
 use troupekit_agent::io::AgentIo;
-use troupekit_agent::persona::{RunLog, SavedTrace, open_trace};
+use troupekit_agent::persona::{RunLog, SavedTrace, open_trace, valid_name};
 use troupekit_agent::{
     AgentRun, AgentTool, Budget, DelegateSettings, DelegationTools, Limits, Persona, RunState,
     StepOutcome, compile_output,
@@ -2663,7 +2664,8 @@ impl GraphRun {
     /// Returns the scope a step runs under when it is not the current one.
     /// With no scope current the run's log is entered first.
     fn step_scope(&mut self) -> Option<Ctx> {
-        match self.log.tracer(&self.workflow.name) {
+        let name = Some(self.workflow.name.as_str()).filter(|n| valid_name(n));
+        match self.log.tracer(name.unwrap_or_default()) {
             Some(log) => log.enter(|| self.spec_scope().or_else(troupekit_trace::current)),
             None => self.spec_scope(),
         }
@@ -3172,7 +3174,7 @@ impl GraphRun {
                     Trace::Graphs,
                     "graph.kept_dropped",
                     reason = "kept_write_unmatched",
-                    node = node.as_str(),
+                    node = node_value(&node),
                     step = self.steps,
                     nth = u64::try_from(slot.nth).unwrap_or(u64::MAX),
                     mapped = slot.item.is_some(),
@@ -5192,13 +5194,23 @@ fn check_kept_usage(before: &Usage, after: &Usage) {
     );
 }
 
+/// A node id in a record: in clear when it is 1 to 64 of `[a-z_][a-z0-9_]*`,
+/// the rule a workflow is parsed under, else as content.
+fn node_value(id: &str) -> troupekit_trace::Value {
+    if is_ident(id) && id.len() <= 64 {
+        id.into()
+    } else {
+        content(id)
+    }
+}
+
 /// Opens the `graph.step` span for one branch's work at `node`.
 /// The span is disabled when the `graphs` category is off.
 fn graph_step_span(node: &str, kind: &'static str, step: u64) -> Span {
     trace_span!(
         Trace::Graphs,
         "graph.step",
-        node = node,
+        node = node_value(node),
         kind = kind,
         step = step
     )
@@ -5210,8 +5222,8 @@ fn graph_edge(from: &str, to: &str, label: Option<&str>) {
     trace!(
         Trace::Graphs,
         "graph.edge",
-        from = from,
-        to = to,
+        from = node_value(from),
+        to = node_value(to),
         label = label.unwrap_or("")
     );
 }
@@ -5322,7 +5334,7 @@ async fn call_tool(
         "tool.call",
         name = tool,
         call_id = key.as_str(),
-        node = node.id.as_str(),
+        node = node_value(&node.id),
         args = content(serde_json::to_string(&args).expect("tool arguments serialize")),
     );
     let call = io.agent().tools().call(tool, Value::Object(args), &ctx);

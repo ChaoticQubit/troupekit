@@ -2150,3 +2150,108 @@ async fn a_run_past_max_steps_is_coded_max_steps_after_a_reload() {
     let reloaded = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
     assert_eq!(reloaded.failure_code(), "max_steps");
 }
+
+const ODD_NAMES: [(&str, &str); 2] = [("plan", "PLANTED plan"), ("save", "PLANTED save")];
+
+/// The `linear` run restored from a checkpoint saved with a workflow name and
+/// node ids its rules refuse.
+async fn restored_odd(io: &SimpleGraphIo) -> GraphRun {
+    let goal = input(&[("goal", json!("run 5k"))]);
+    let new = GraphRun::new(wf(LINEAR), goal, Limits::default(), io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let mut text = cp.state["workflow"].to_string();
+    for (from, to) in ODD_NAMES {
+        for field in ["id", "from", "to", "start"] {
+            let (old, odd) = (format!("\"{field}\":\"{from}\""), to);
+            text = text.replace(&old, &format!("\"{field}\":\"{odd}\""));
+        }
+        for branch in cp.state["branches"].as_array_mut().unwrap() {
+            if branch["node"] == from {
+                branch["node"] = json!(to);
+            }
+        }
+    }
+    cp.state["workflow"] = serde_json::from_str(&text).unwrap();
+    cp.state["workflow"]["name"] = json!("PLANTED flow");
+    GraphRun::from_checkpoint(&cp).unwrap()
+}
+
+#[tokio::test]
+async fn the_log_names_restored_workflow_parts_only_when_they_are_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_restored_workflow_parts_only_when_they_are_valid";
+        let (log, _) = in_child_at(name, dir.path(), Some("debug"));
+        assert!(!log.contains("PLANTED"), "{log}");
+        for clear in [
+            "\"name\":\"linear\"",
+            "\"node\":\"plan\"",
+            "\"node\":\"save\"",
+            "\"from\":\"plan\",\"to\":\"save\"",
+        ] {
+            assert!(log.contains(clear), "{clear}: {log}");
+        }
+        return;
+    };
+    let (f, _) = linear();
+    for mut run in [linear_run(&f).await, restored_odd(&f.io).await] {
+        assert!(matches!(
+            drive(&mut run, &f.io).await,
+            GraphOutcome::Done(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_restored_node_ids() {
+    let (f, _) = linear();
+    let mut run = restored_odd(&f.io).await;
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .content(true)
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    tracer.in_scope(drive(&mut run, &f.io)).await;
+    let lines = sink.lines().join("\n");
+    for (_, odd) in ODD_NAMES {
+        assert!(lines.contains(odd), "{lines}");
+    }
+}
+
+fn answers_on_the_second_try() -> Fixture {
+    let calls = AtomicUsize::new(0);
+    let model = FnModel::new("fake/m", move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let kind = ProviderErrorKind::RateLimited;
+            return Err(ProviderError::new(kind, "slow down"));
+        }
+        text_reply(r#"{"steps": ["warm up"]}"#, 10)
+    });
+    let log = Arc::new(Mutex::new(Vec::new()));
+    fixture(model, saving_tool(log), Conditions::new())
+}
+
+#[tokio::test]
+async fn the_log_withholds_an_odd_persona_name_of_a_restored_child_run() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_withholds_an_odd_persona_name_of_a_restored_child_run";
+        let (log, _) = in_child_at(name, dir.path(), Some("debug"));
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(log.contains("\"persona\":\"planner\""), "{log}");
+        return;
+    };
+    let f = answers_on_the_second_try();
+    let mut run = linear_run(&f).await;
+    let out = run.step(&f.io).await;
+    assert!(matches!(out, GraphOutcome::RetryAt { .. }), "{out:?}");
+    let mut cp = run.checkpoint();
+    let persona = &mut cp.state["branches"][0]["at"]["run"]["spec"]["persona"];
+    assert_eq!(persona, "planner");
+    *persona = json!("PLANTED child");
+    let mut run = GraphRun::from_checkpoint(&cp).unwrap();
+    f.clock.advance(1_000);
+    let out = drive(&mut run, &f.io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+}
