@@ -401,6 +401,7 @@ fn the_folder_limit_spares_a_file_another_process_writes() {
     fs::write(&extra, header).unwrap();
     let file = fs::OpenOptions::new().write(true).open(&extra).unwrap();
     file.set_len(16 * 1024 * 1024).unwrap();
+    drop(file);
     run("one", &dir);
     assert!(!held.exists(), "a finished file is the oldest");
     fs::remove_dir_all(dir).unwrap();
