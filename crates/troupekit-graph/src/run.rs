@@ -2293,41 +2293,17 @@ impl GraphRun {
             )));
         }
         sources.push(step);
-        let owed: Vec<u64> = run.debts().into_iter().map(|d| d.1).collect();
         let mut done = BTreeMap::new();
         let mut origins = Vec::new();
         let mut ranges: Vec<u64> = Vec::new();
         let mut made = BTreeSet::new();
+        let mut refused = Ok(());
         for source in sources {
             let mut kept = BTreeMap::new();
             for w in store.branch_writes(run_id, source).await? {
-                let bad = |m: String| {
+                if let Err(m) = run.read_row(&w, &mut kept, &mut ranges, &mut made) {
                     let at = format!("branch write {} of step {source}", w.branch());
-                    owing(GraphError::Checkpoint(format!("{at}: {m}")), &owed)
-                };
-                let index = usize::try_from(w.branch()).map_err(|e| bad(e.to_string()))?;
-                if w.node() == SEQ_NODE {
-                    let range: SeqRange = serde_json::from_value(w.write().clone())
-                        .map_err(|e| bad(e.to_string()))?;
-                    ranges.push(range.from);
-                    continue;
-                }
-                if w.node() == CHILD_NODE {
-                    let child: MadeChild = serde_json::from_value(w.write().clone())
-                        .map_err(|e| bad(e.to_string()))?;
-                    let subflow = matches!(run.flow_kind(&child.node), Some(FlowKind::Flow { .. }));
-                    let ahead = child
-                        .nth
-                        .checked_sub(run.children)
-                        .is_some_and(|d| d < CHILD_STRIDE);
-                    if subflow && ahead {
-                        made.insert((child.nth, child.node));
-                    }
-                    continue;
-                }
-                let (slot, finished, _) = decode_kept(&w).map_err(bad)?;
-                if kept.insert(index, (slot, finished)).is_some() {
-                    return Err(bad("the branch has two writes".into()));
+                    refused = refused.and(Err(GraphError::Checkpoint(format!("{at}: {m}"))));
                 }
             }
             if !kept.is_empty() {
@@ -2368,10 +2344,49 @@ impl GraphRun {
             .into_iter()
             .map(|(nth, node)| MadeChild { node, nth })
             .collect();
-        run.mark_children(store)
-            .await
-            .map_err(|e| owing(e, &owed))?;
+        note(&mut refused, run.mark_children(store).await)?;
+        if let Err(e) = refused {
+            let none = BTreeMap::new();
+            let done = run.next_marks().map_or(&none, |m| &m.done);
+            return Err(owing(e, &run.step_debt(done, &BTreeMap::new())));
+        }
         Ok(run)
+    }
+
+    /// Reads kept row `w` of this run into `kept` by branch index, into
+    /// `ranges` or, for a child run a step can have made, into `made`.
+    /// Returns why the row does not decode, or that its branch has two.
+    fn read_row(
+        &self,
+        w: &BranchWrite,
+        kept: &mut BTreeMap<usize, (Slot, Finished)>,
+        ranges: &mut Vec<u64>,
+        made: &mut BTreeSet<(u64, String)>,
+    ) -> Result<(), String> {
+        let index = usize::try_from(w.branch()).map_err(|e| e.to_string())?;
+        if w.node() == SEQ_NODE {
+            let range = SeqRange::deserialize(w.write()).map_err(|e| e.to_string())?;
+            ranges.push(range.from);
+        } else if w.node() == CHILD_NODE {
+            let child = MadeChild::deserialize(w.write()).map_err(|e| e.to_string())?;
+            if self.can_have_made(&child) {
+                made.insert((child.nth, child.node));
+            }
+        } else {
+            let (slot, finished, _) = decode_kept(w)?;
+            if kept.insert(index, (slot, finished)).is_some() {
+                return Err("the branch has two writes".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether `child` is a child run the step after this run's checkpoint
+    /// can have made: at a subflow node, counted from its child count on.
+    fn can_have_made(&self, child: &MadeChild) -> bool {
+        let past = child.nth.checked_sub(self.children);
+        matches!(self.flow_kind(&child.node), Some(FlowKind::Flow { .. }))
+            && past.is_some_and(|d| d < CHILD_STRIDE)
     }
 
     /// Binds each child run and agent run this run holds, and the same of
@@ -2438,6 +2453,7 @@ impl GraphRun {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), GraphError>> + Send + 'a>>
     {
         Box::pin(async move {
+            let mut first = Ok(());
             for b in &mut self.branches {
                 let At::Flow { run: child } = &mut b.at else {
                     continue;
@@ -2446,10 +2462,10 @@ impl GraphRun {
                     .adopt_child(self.run_id, Some(child_key_of(child)?), child.run_id)
                     .await
                     .map_err(GraphError::Store)?;
-                mark_child(child, &b.node, store, false).await?;
-                child.mark_children(store).await?;
+                note(&mut first, mark_child(child, &b.node, store, false).await)?;
+                note(&mut first, child.mark_children(store).await)?;
             }
-            Ok(())
+            first
         })
     }
 
@@ -2472,8 +2488,9 @@ impl GraphRun {
     /// result stay with the run, those of a made child run too; a kept write
     /// of a made child run that does not decode is named and dropped with
     /// nothing to count. Returns the run and the node of each dropped
-    /// result, as `node` for this run and `node/child node` for a child's;
-    /// the step stays put when both are empty.
+    /// result, as `node` for this run and `node/child node` for a child's,
+    /// and the node of each child run that kept a child row that does not
+    /// decode; the step stays put when both are empty.
     pub async fn restore_dropping_kept(
         store: &dyn CheckpointStore,
         run_id: RunId,
@@ -2603,20 +2620,17 @@ impl GraphRun {
     }
 
     /// The child runs the cut next step of this run made, from the rows
-    /// `mark_child` read; a row that does not decode names none.
-    fn cut_made(&self) -> Vec<MadeChild> {
+    /// `mark_child` read, and whether a row does not decode.
+    fn cut_made(&self) -> (Vec<MadeChild>, bool) {
         let next = self.steps + 1;
         let Some((_, rows)) = self.cut.as_ref().filter(|c| c.0 == next) else {
-            return Vec::new();
+            return (Vec::new(), false);
         };
-        let ahead = |m: &MadeChild| {
-            let past = m.nth.checked_sub(self.children);
-            past.is_some_and(|d| d < CHILD_STRIDE)
-        };
-        rows.values()
-            .filter_map(|row| MadeChild::deserialize(row).ok())
-            .filter(ahead)
-            .collect()
+        let read = rows.values().map(|row| MadeChild::deserialize(row).ok());
+        let read: Vec<_> = read.collect();
+        let unread = read.iter().any(Option::is_none);
+        let made = read.into_iter().flatten();
+        (made.filter(|m| self.can_have_made(m)).collect(), unread)
     }
 
     /// Keeps the usage and debts of every kept result of the child runs in
@@ -2639,7 +2653,10 @@ impl GraphRun {
                 let At::Flow { run: child } = &mut b.at else {
                     continue;
                 };
-                let inner = child.cut_made();
+                let (inner, unread) = child.cut_made();
+                if unread {
+                    out.push(b.node.clone());
+                }
                 let below = child.drop_made(store, inner, gone).await?;
                 out.extend(below.into_iter().map(|n| format!("{}/{n}", b.node)));
             }
@@ -2651,8 +2668,12 @@ impl GraphRun {
                 .map(|m| (parent, m, String::new(), true))
                 .collect();
             queue.reverse();
+            let mut seen = BTreeSet::new();
             while let Some((parent, made, above, counted)) = queue.pop() {
                 let id = child_id(parent, &made.node, made.nth);
+                if !seen.insert(id) {
+                    continue;
+                }
                 let counted = counted && !copied.contains(&id);
                 store
                     .adopt_child(parent, Some(&child_key(&made.node, made.nth)), id)
@@ -2667,12 +2688,17 @@ impl GraphRun {
                     .map(|w| (w.node(), decode_kept(w).ok().map(|k| k.1)))
                     .collect();
                 let copies = flow_ids(kept.iter().filter_map(|k| k.1.as_ref()));
+                let mut unread = false;
                 for row in rows.iter().filter(|w| w.node() == CHILD_NODE) {
                     let Ok(next) = MadeChild::deserialize(row.write()) else {
+                        unread = true;
                         continue;
                     };
                     let inside = copies.contains(&child_id(id, &next.node, next.nth));
                     queue.push((id, next, path.clone(), counted && !inside));
+                }
+                if unread {
+                    out.push(path.trim_end_matches('/').to_string());
                 }
                 for (node, finished) in kept.into_iter().filter(|_| counted) {
                     if let Some(finished) = finished {
@@ -3350,8 +3376,10 @@ impl GraphRun {
         let live = slots(&self.branches).into_iter().zip(&self.branches);
         for (i, (slot, b)) in live.enumerate() {
             match (&b.at, done.get(&slot)) {
-                (At::Agent { .. }, Some(Finished::Agent { .. }))
-                | (At::Flow { .. }, Some(Finished::Flow { .. })) => {}
+                (At::Agent { run, .. }, Some(Finished::Agent { run: kept, .. }))
+                    if kept.run_id() == run.run_id() => {}
+                (At::Flow { run }, Some(Finished::Flow { run: kept, .. }))
+                    if kept.run_id == run.run_id => {}
                 (At::Agent { run, .. }, _) => {
                     out.extend(run.owed().into_iter().map(|o| o.1.cost_usd_micros))
                 }
@@ -3394,7 +3422,9 @@ impl GraphRun {
     /// with a `store`, the next step of every child run a branch is about to
     /// step that a crash cut, at any depth, so a refusal comes before any
     /// branch starts and pays. Returns this run's kept results by branch
-    /// index, or the first refusal, and the debt of the step.
+    /// index, or the first refusal, and the debt of the step. A cut child run
+    /// is known by its `#child` rows, so a store edited by hand to miss one
+    /// lets a neighbour pay once before the refusal.
     fn check_kept<'a>(
         &'a self,
         io: &'a dyn GraphIo,
@@ -3448,7 +3478,12 @@ impl GraphRun {
         let base = next.children;
         let marks = next.marks.take().filter(|m| m.step == next.steps);
         let mut done = marks.map(|m| m.done).unwrap_or_default();
-        if quiet().in_scope(next.settle(io)).await != Ok(false) {
+        let settle = next.settle(io);
+        let settled = match quiet() {
+            Some(off) => off.in_scope(settle).await,
+            None => settle.await,
+        };
+        if settled != Ok(false) {
             return (Ok(()), self.step_debt(&done, &BTreeMap::new()));
         }
         let taken = std::mem::take(&mut next.owed_taken);
@@ -3465,8 +3500,8 @@ impl GraphRun {
     /// results of each child run the settle made since child count `base`,
     /// none of them in `had`. Without `kept`, records each in `store` first.
     /// With the recorded rows in `kept`, refuses a child another row names,
-    /// as recording it would. Returns the first error after trying every
-    /// child, so the debt of the others is known.
+    /// as recording it would. Returns a store error at once, and the first
+    /// refusal after trying every child, so the debt of the others is known.
     async fn load_made(
         &mut self,
         store: &dyn CheckpointStore,
@@ -3519,7 +3554,7 @@ impl GraphRun {
                 Ok(()) => mark_child(child, &b.node, store, true).await,
                 Err(e) => Err(e),
             };
-            first = first.and(loaded);
+            note(&mut first, loaded)?;
         }
         first
     }
@@ -5232,21 +5267,27 @@ fn clear_taken_owed(
 }
 
 /// A trace scope that records nothing, for a settle whose lines the real
-/// step writes. Built on a new thread, where no scope is current to join.
-fn quiet() -> &'static troupekit_trace::Ctx {
-    static QUIET: std::sync::LazyLock<troupekit_trace::Ctx> = std::sync::LazyLock::new(|| {
-        std::thread::spawn(|| {
-            let off = troupekit_trace::Tracer::builder()
-                .log(troupekit_trace::LogLevel::Off)
-                .build()
-                .expect("a tracer with a log level builds");
-            off.enter(troupekit_trace::current)
-                .expect("an entered tracer is current")
-        })
-        .join()
-        .expect("building a scope does not panic")
-    });
-    &QUIET
+/// step writes, or `None` while no thread can start to build it.
+fn quiet() -> Option<&'static troupekit_trace::Ctx> {
+    static QUIET: std::sync::OnceLock<troupekit_trace::Ctx> = std::sync::OnceLock::new();
+    QUIET.get().or_else(|| {
+        let built = quiet_on(std::thread::Builder::new())?;
+        Some(QUIET.get_or_init(|| built))
+    })
+}
+
+/// Builds the scope of `quiet` on `thread`, where no scope is current to
+/// join.
+fn quiet_on(thread: std::thread::Builder) -> Option<troupekit_trace::Ctx> {
+    let build = || {
+        let off = troupekit_trace::Tracer::builder()
+            .log(troupekit_trace::LogLevel::Off)
+            .build()
+            .expect("a tracer with a log level builds");
+        off.enter(troupekit_trace::current)
+            .expect("an entered tracer is current")
+    };
+    thread.spawn(build).ok()?.join().ok()
 }
 
 /// Adds the debt `owed` to a `Checkpoint` refusal; other errors pass as is.
@@ -5255,6 +5296,20 @@ fn owing(e: GraphError, owed: &[u64]) -> GraphError {
         GraphError::Checkpoint(why) => GraphError::Checkpoint(with_debt(why, owed.iter().copied())),
         other => other,
     }
+}
+
+/// Keeps the first `Checkpoint` refusal of `next` in `first`, so the caller
+/// goes on with the other child runs; returns any other error at once.
+fn note(
+    first: &mut Result<(), GraphError>,
+    next: Result<(), GraphError>,
+) -> Result<(), GraphError> {
+    match next {
+        Err(e @ GraphError::Checkpoint(_)) if first.is_ok() => *first = Err(e),
+        Err(GraphError::Checkpoint(_)) => {}
+        other => return other,
+    }
+    Ok(())
 }
 
 /// Checks the graph a loaded run walks, and every child run it holds:
@@ -5352,7 +5407,8 @@ const ALL_STEPS: u64 = i64::MAX.unsigned_abs();
 /// inside that durable child step never runs its finished branches again.
 /// With `made`, the child was just made from the flow source, so a write
 /// stamped by another flow is refused rather than applied or re-run.
-/// Returns the store or checkpoint error.
+/// Returns the store error, or the first refusal once every write it can
+/// read is marked.
 async fn mark_child(
     child: &mut GraphRun,
     node: &str,
@@ -5363,6 +5419,7 @@ async fn mark_child(
     let print = made.then(|| child.flow_print());
     let mut kept = BTreeMap::new();
     let mut rows = BTreeMap::new();
+    let mut first = Ok(());
     for w in store.branch_writes(child.run_id, step).await? {
         if w.node() == SEQ_NODE {
             continue;
@@ -5377,14 +5434,20 @@ async fn mark_child(
                 w.branch()
             ))
         };
-        let (slot, finished, flow) = decode_kept(&w).map_err(bad)?;
+        let (slot, finished, flow) = match decode_kept(&w) {
+            Ok(read) => read,
+            Err(m) => {
+                first = first.and(Err(bad(m)));
+                continue;
+            }
+        };
         if let (Some(now), Some(then)) = (&print, &flow)
             && now != then
         {
             return Err(changed_flow(child.run_id, node));
         }
         if kept.insert(w.branch(), (slot, finished)).is_some() {
-            return Err(bad("the branch has two writes".into()));
+            first = first.and(Err(bad("the branch has two writes".into())));
         }
     }
     child.cut = (!rows.is_empty()).then_some((step, rows));
@@ -5396,7 +5459,7 @@ async fn mark_child(
             done,
         });
     }
-    Ok(())
+    first
 }
 
 /// The ids of the child runs `kept` holds the finished step of.
@@ -5889,6 +5952,12 @@ fn limits_within(kept: &Limits, current: &Limits) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_quiet_scope_is_none_when_its_thread_cannot_start() {
+        let huge = std::thread::Builder::new().stack_size(usize::MAX / 2);
+        assert!(quiet_on(huge).is_none());
+    }
 
     #[test]
     fn kept_limits_fit_when_no_cap_is_larger() {

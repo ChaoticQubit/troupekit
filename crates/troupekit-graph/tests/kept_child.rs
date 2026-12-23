@@ -1,7 +1,7 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use troupekit_agent::{
     AgentError, AgentIo, Limits, MemorySource, Persona, PersonaLoader, SimpleIo,
 };
@@ -669,6 +669,8 @@ struct Counted {
     store: Store,
     reads: AtomicUsize,
     adopted: AtomicUsize,
+    down: AtomicBool,
+    child_saves: AtomicUsize,
 }
 
 #[async_trait]
@@ -687,6 +689,12 @@ impl CheckpointStore for Counted {
         step: u64,
         write: BranchWrite,
     ) -> Result<bool, CoreError> {
+        if write.node() == "#child" {
+            self.child_saves.fetch_add(1, Ordering::SeqCst);
+        }
+        if self.down.load(Ordering::SeqCst) {
+            return Err(CoreError::Store("down".into()));
+        }
         self.store.save_branch(run_id, step, write).await
     }
 
@@ -790,4 +798,196 @@ async fn the_look_ahead_of_a_kept_result_traces_no_edge() {
     })
     .await;
     assert_eq!(got[1], KEPT_EDGES, "{got:?}");
+}
+
+/// A first step that maps two items onto a subflow, so it makes two children.
+fn mapped() -> Vec<(String, String)> {
+    let parent = "name = 'parent'\nstart = 'm'\n[state]\nxs = 'list'\nx = 'string?'\ny = 'string?'\nout = 'list?'\n[[nodes]]\nid = 'm'\nkind = 'map'\nover = 'xs'\nitem = 'x'\nbody = 'w'\nwrites = 'out'\n[[nodes]]\nid = 'w'\nkind = 'flow'\nflow = 'f1'\nreads = ['x']\nreturns = 'out'\nwrites = 'y'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'm'\nto = 'e'\n";
+    let leaf = flows(1, false)[1]
+        .1
+        .replace("[state]\n", "[state]\nx = 'string?'\n");
+    vec![("parent".into(), parent.into()), ("f1".into(), leaf)]
+}
+
+/// Starts `mapped` and saves it before its first step.
+async fn start_mapped(io: &Io, store: &dyn CheckpointStore) -> GraphRun {
+    let parent = Flow::parse("test/parent.toml", &io.1[0].1).unwrap();
+    let mut input = Map::new();
+    input.insert("xs".into(), json!(["1", "2"]));
+    let run = GraphRun::start(parent, input, Limits::default(), io)
+        .await
+        .unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    run
+}
+
+#[tokio::test]
+async fn an_unreadable_made_child_still_names_the_debt_of_the_next() {
+    let (io, model, gates) = setup(mapped());
+    let store = Store::default();
+    let mut run = start_mapped(&io, &store).await;
+    let id = run.run_id();
+    run.step_durable(&io, &store).await.unwrap();
+    store.drop_branch_writes(id, 2).await.unwrap();
+    let kids = [0, 1].map(|n| RunId::derived(id, &format!("w:child:{n}")));
+    let first = find_write(&store, &kids[..1], "k").await;
+    edit(&store, first, |_, w| *w = json!({"kind": "nope"})).await;
+    let second = find_write(&store, &kids[1..], "k").await;
+    edit(&store, second, |_, w| {
+        find(w, "spec").unwrap()["unrecorded"] = owed(&[20, 30]);
+    })
+    .await;
+    let why = ("branch write 0 of", 2, 50);
+    refused(&io, &store, id, (&model, &gates), why, "two made").await;
+}
+
+#[tokio::test]
+async fn a_store_that_is_down_is_asked_once() {
+    let (io, _model, _gates) = setup(mapped());
+    let store = Counted::default();
+    let mut run = start_mapped(&io, &store).await;
+    store.down.store(true, Ordering::SeqCst);
+    let out = run.step_durable(&io, &store).await;
+    assert!(matches!(out, Err(GraphError::Store(_))), "{out:?}");
+    assert_eq!(store.child_saves.load(Ordering::SeqCst), 1);
+}
+
+/// A subflow beside an agent, so the parent can keep two results of a step.
+fn paired() -> Vec<(String, String)> {
+    let mut out = flows(1, false);
+    let nodes = [tool("s"), subflow("f1"), agent("b", "y"), join()];
+    let edges = [("s", "a"), ("s", "b"), ("a", "j"), ("b", "j"), ("j", "e")];
+    out[0].1 = flow("parent", "", "s", &nodes, &edges);
+    out
+}
+
+/// The live branch of `run` at node `node`.
+fn branch<'a>(run: &'a mut Value, node: &str) -> &'a mut Value {
+    let branches = run["branches"].as_array_mut().unwrap();
+    branches.iter_mut().find(|b| b["node"] == node).unwrap()
+}
+
+/// Which kept write of a `paired` cut a case changes, and how.
+type Change = (bool, &'static str, Edit);
+
+fn unread(_: &mut String, write: &mut Value) {
+    *write = json!({"kind": "nope"});
+}
+
+fn owes(_: &mut String, write: &mut Value) {
+    find(write, "spec").unwrap()["unrecorded"] = owed(&[20, 30]);
+}
+
+#[tokio::test]
+async fn an_unreadable_kept_write_names_the_debt_of_the_whole_step() {
+    let cases: [(&str, &[&str], [Change; 2]); 3] = [
+        ("own write", &[], [(true, "a", unread), (true, "b", owes)]),
+        (
+            "held child write",
+            &["a"],
+            [(false, "k", unread), (true, "b", owes)],
+        ),
+        (
+            "child's kept debt",
+            &["a"],
+            [(true, "b", unread), (false, "k", owes)],
+        ),
+    ];
+    for (case, lost, changes) in cases {
+        let (io, model, gates) = setup(paired());
+        let store = Store::default();
+        let how = Cut {
+            lost,
+            parent: true,
+            ..plain(false)
+        };
+        let (id, children) = cut(&io, &store, &[], how).await;
+        for (own, node, change) in changes {
+            let runs = if own { vec![id] } else { children.clone() };
+            let at = find_write(&store, &runs, node).await;
+            edit(&store, at, change).await;
+        }
+        let why = ("branch write ", 2, 50);
+        refused(&io, &store, id, (&model, &gates), why, case).await;
+    }
+}
+
+#[tokio::test]
+async fn a_debt_the_run_already_lists_is_not_named_again_from_a_kept_result() {
+    let (io, model, gates) = setup(paired());
+    let store = Store::default();
+    let how = Cut {
+        lost: &["a"],
+        parent: true,
+        plant: &|state| {
+            let kid = child(state, "a");
+            kid["owed"] = owed(&[20, 30]);
+            kid["owed_taken"] = json!([{"node": "k", "item": null, "nth": 0}]);
+        },
+        ..plain(false)
+    };
+    let (id, children) = cut(&io, &store, &[], how).await;
+    let at = find_write(&store, &children, "k").await;
+    edit(&store, at, |_, w| *w = kept_tool(&[20, 30])).await;
+    let at = find_write(&store, &[id], "b").await;
+    edit(&store, at, unread).await;
+    let why = ("branch write ", 2, 50);
+    refused(&io, &store, id, (&model, &gates), why, "owed taken").await;
+}
+
+#[tokio::test]
+async fn a_kept_result_of_another_run_leaves_the_live_debt_named() {
+    for (node, why) in [
+        ("b", "it is not this branch's agent run"),
+        ("a", "does not derive agent run"),
+    ] {
+        let (io, model, gates) = setup(paired());
+        let store = Store::default();
+        let how = Cut {
+            lost: &[],
+            parent: true,
+            plant: &|state| {
+                branch(state, "b")["at"]["run"]["unrecorded"] = owed(&[8]);
+                child(state, "a")["owed"] = owed(&[5]);
+            },
+            ..plain(false)
+        };
+        let (id, _) = cut(&io, &store, &[], how).await;
+        let calls = model.calls();
+        let at = find_write(&store, &[id], node).await;
+        edit(&store, at, |node, w| {
+            let key = if node == "b" { "spec" } else { "branches" };
+            find(w, key).unwrap()["run_id"] = json!(RunId::new());
+        })
+        .await;
+        let said = match GraphRun::restore(&store, id).await {
+            Ok(mut run) => run.step_durable(&io, &store).await.unwrap_err().to_string(),
+            Err(e) => e.to_string(),
+        };
+        assert!(said.contains(why), "{said}");
+        let live = if node == "b" { 8 } else { 5 };
+        let named = format!("lists 1 owed entries of {live} micro-USD");
+        assert!(said.contains(&named), "{said}");
+        assert_eq!(model.calls(), calls, "{said}");
+        assert_eq!(gates.calls("b").len(), 0, "{said}");
+    }
+}
+
+#[tokio::test]
+async fn a_child_the_parents_kept_result_replaces_is_not_looked_at() {
+    let (io, model, _gates) = setup(flows(1, false));
+    let store = Store::default();
+    let how = Cut {
+        lost: &[],
+        parent: true,
+        ..plain(false)
+    };
+    let (id, children) = cut(&io, &store, &[], how).await;
+    let at = find_write(&store, &children, "k").await;
+    edit(&store, at, spoil).await;
+    let calls = model.calls();
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    let out = run.step_durable(&io, &store).await.unwrap();
+    assert_eq!(out, GraphOutcome::Continue);
+    assert_eq!(model.calls(), calls);
 }

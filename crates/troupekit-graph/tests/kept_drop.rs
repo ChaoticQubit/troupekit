@@ -8,7 +8,7 @@ use troupekit_store_sqlite::SqliteStore;
 
 use crate::kept_child::{Io, agent, flow, join, neighbour, rewrite, setup, spent, subflow, tool};
 use crate::pending::Store;
-use crate::restored::{find, owed};
+use crate::restored::{find, kept_tool, owed};
 
 /// Subflow levels, outermost first; a true lead runs a tool before the
 /// level's work, so that level's child run is saved before the cut step.
@@ -367,4 +367,68 @@ async fn sqlite_stores_a_run_dropped_on_one_branch_again() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path().join("run.db")).await.unwrap();
     a_dropped_run_is_restored_after_a_crash(&store).await;
+}
+
+/// A `#child` row of the run `held`, put at the first child branch plus `at`.
+async fn plant_child(store: &Store, held: RunId, at: u32, row: Value) {
+    let step = newest(store, held).await.unwrap();
+    let write = BranchWrite::new((1 << 31) + at, "#child", row);
+    store.save_branch(held, step, write).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_child_named_by_many_rows_is_dropped_once() {
+    let (io, _model, _gates) = setup(levels(&[false, false, false]));
+    let store = Store::default();
+    let id = cut(&io, &store, (1, 3), (3, false)).await;
+    let skipped = below(id, 3);
+    for &held in &skipped[..2] {
+        for at in 1..36 {
+            plant_child(&store, held, at, json!({"node": "a", "nth": 0})).await;
+        }
+    }
+    let (run, names) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert_eq!(names, ["a/a/a/k"]);
+    assert_eq!(run.debts().iter().map(|d| d.1).sum::<u64>(), 50);
+}
+
+#[tokio::test]
+async fn a_child_row_that_does_not_decode_is_named_by_its_run() {
+    let (io, _model, _gates) = setup(levels(&[false, false]));
+    let store = Store::default();
+    let id = cut(&io, &store, (1, 2), (2, false)).await;
+    for held in below(id, 2) {
+        plant_child(&store, held, 9, json!({"x": 1})).await;
+        plant_child(&store, held, 10, json!({"x": 2})).await;
+    }
+    let (mut run, mut names) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    names.sort();
+    assert_eq!(names, ["a", "a/a", "a/a/k"]);
+    save_dropped(&run, &store).await;
+    finish(&mut run, &io, &store).await;
+}
+
+#[tokio::test]
+async fn a_child_row_no_step_can_have_written_is_not_followed() {
+    let (io, _model, _gates) = setup(levels(&[true, false]));
+    let store = Store::default();
+    let id = cut(&io, &store, (2, 2), (1, false)).await;
+    let kid = below(id, 1)[0];
+    let far = 1_u64 << 33;
+    let mut phantom = Vec::new();
+    for (at, node, nth) in [(5, "l", 1), (6, "a", far)] {
+        plant_child(&store, kid, at, json!({"node": node, "nth": nth})).await;
+        let run = RunId::derived(kid, &format!("{node}:child:{nth}"));
+        let write = BranchWrite::new(0, "zz", kept_tool(&[7]));
+        store.save_branch(run, 1, write).await.unwrap();
+        phantom.push(run);
+    }
+    let (run, names) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+    assert!(!names.iter().any(|n| n.ends_with("zz")), "{names:?}");
+    assert_eq!(run.debts().iter().map(|d| d.1).sum::<u64>(), 50);
+    let dropped = run.child_writes();
+    assert!(
+        dropped.iter().all(|d| !phantom.contains(&d.0)),
+        "{dropped:?}"
+    );
 }
