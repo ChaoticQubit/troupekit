@@ -7,7 +7,8 @@ use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use troupekit_trace::view::{ViewLimits, read_jsonl};
 use troupekit_trace::{
-    JsonlSink, Level, LogLevel, MemorySink, Trace, TraceSet, Tracer, content, trace, trace_span,
+    JsonlSink, Level, LogLevel, MemorySink, Trace, TraceSet, TraceSink, Tracer, content, trace,
+    trace_span,
 };
 
 const CASE: &str = "TROUPEKIT_TEST_LOG_CASE";
@@ -102,6 +103,35 @@ fn race() {
             }
         });
     }
+}
+
+struct Slow(MemorySink);
+
+impl TraceSink for Slow {
+    fn write(&self, line: &str) {
+        std::thread::sleep(Duration::from_millis(20));
+        self.0.write(line);
+    }
+
+    fn flush(&self) {}
+}
+
+fn slow_sink() {
+    let dir = PathBuf::from(std::env::var_os("TROUPEKIT_LOG_DIR").unwrap());
+    let sink = Arc::new(Slow(MemorySink::default()));
+    let tracer = Tracer::builder()
+        .content(true)
+        .sink(sink.clone())
+        .log(LogLevel::Info)
+        .build()
+        .unwrap();
+    flood(&tracer, 1);
+    let lines = sink.0.lines();
+    let event = lines
+        .iter()
+        .find(|l| l.contains("\"t\":\"event\""))
+        .unwrap();
+    fs::write(dir.join("sink-line"), event).unwrap();
 }
 
 #[test]
@@ -226,6 +256,7 @@ fn child() {
         }
         "env-off" => assert_eq!(LogLevel::from_env(), Some(LogLevel::Off)),
         "race" => race(),
+        "slow" => slow_sink(),
         other => panic!("unknown case {other}"),
     }
 }
@@ -550,5 +581,19 @@ fn threads_that_start_a_trace_together_log_its_header_first() {
         assert_eq!(header, !seen, "{line}");
     }
     assert_eq!(headed.len(), RACED);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn both_outputs_give_an_event_the_same_time() {
+    let dir = scratch_dir("log-time");
+    run("slow", &dir);
+    let sunk = fs::read_to_string(dir.join("sink-line")).unwrap();
+    let text = log_text(&dir);
+    let logged = text
+        .lines()
+        .find(|l| l.contains("\"t\":\"event\""))
+        .unwrap();
+    assert_eq!(field(&sunk, "ts_us"), field(logged, "ts_us"));
     fs::remove_dir_all(dir).unwrap();
 }

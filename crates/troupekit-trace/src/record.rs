@@ -103,6 +103,7 @@ pub(crate) fn event(
     cat: Trace,
     level: Level,
     name: &str,
+    ts_us: u64,
     fields: Vec<(&'static str, Value)>,
 ) -> String {
     let mut out = String::with_capacity(160);
@@ -114,7 +115,7 @@ pub(crate) fn event(
         cat,
         level,
         name,
-        now_us(),
+        ts_us,
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)),
     );
     out

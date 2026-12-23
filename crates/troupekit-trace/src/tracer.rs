@@ -570,9 +570,10 @@ pub fn point(cat: Trace, name: &'static str, fields: Vec<(&'static str, Value)>)
 #[doc(hidden)]
 pub fn point_at(cat: Trace, level: Level, name: &'static str, fields: Vec<(&'static str, Value)>) {
     let Some(ctx) = current() else { return };
+    let ts_us = record::now_us();
     ctx.alert(level, name, None, fields.iter().map(|(k, v)| (*k, v)));
     ctx.emit(level, fields, |pass, fields| {
-        record::event(&ctx, pass, cat, level, name, fields)
+        record::event(&ctx, pass, cat, level, name, ts_us, fields)
     });
 }
 
