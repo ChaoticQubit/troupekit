@@ -885,7 +885,7 @@ mod tests {
         assert_eq!(claim(&first, 7, dir.clone()), Ok(()));
         assert!(!dir.exists());
         let parent = slot(&first, 7, || unreachable!("the folder is chosen"));
-        let _held = locked(&parent.files);
+        let held = locked(&parent.files);
         assert_eq!(
             claim(&first, 8, base.join("other")),
             Err(TraceError::LogDirInUse)
@@ -895,6 +895,8 @@ mod tests {
         assert!(!child.folder.default_dir);
         assert_eq!(locked(&child.files).write("{}"), None);
         assert_eq!(names(&dir).iter().filter(|n| is_log_name(n)).count(), 1);
+        drop(held);
+        drop(first);
         std::fs::remove_dir_all(base).unwrap();
     }
 
