@@ -488,14 +488,14 @@ impl Ctx {
 
     /// Writes `line` to the log, after this trace's header the first time.
     pub(crate) fn log_line(&self, line: &str) {
-        if !self.inner.shared.logged.swap(true, Ordering::Relaxed) {
+        let header = || {
             let pass = Pass {
                 content: false,
                 count: false,
             };
-            log::write(&record::header(&self.inner, pass));
-        }
-        log::write(line);
+            record::header(&self.inner, pass)
+        };
+        log::write_headed(&self.inner.shared.logged, header, line);
     }
 
     /// Shows a kept warning or error on stderr. The reason is `err`, or else

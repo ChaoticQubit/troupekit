@@ -6,6 +6,7 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -103,9 +104,26 @@ impl FromStr for LogLevel {
     }
 }
 
-/// Appends one record line to the process-wide log. The folder is chosen and
-/// the file opened on the first call.
+/// Appends one record line to the process-wide log.
 pub(crate) fn write(line: &str) {
+    with_files(|files| files.write(line));
+}
+
+/// Appends `line`, after `header()` when `headed` is still unset. Both are
+/// written under the log's lock, so no other record of the trace comes first.
+pub(crate) fn write_headed(headed: &AtomicBool, header: impl FnOnce() -> String, line: &str) {
+    with_files(|files| {
+        let failure = if headed.swap(true, Ordering::Relaxed) {
+            None
+        } else {
+            files.write(&header())
+        };
+        failure.or_else(|| files.write(line))
+    });
+}
+
+/// Runs `f` on the process-wide log. The folder is chosen on the first call.
+fn with_files(f: impl FnOnce(&mut LogFiles) -> Option<String>) {
     static FILES: OnceLock<Mutex<LogFiles>> = OnceLock::new();
     let files = FILES.get_or_init(|| {
         let dir = std::env::var_os("TROUPEKIT_LOG_DIR")
@@ -114,7 +132,7 @@ pub(crate) fn write(line: &str) {
         let dir = std::path::absolute(&dir).unwrap_or(dir);
         Mutex::new(LogFiles::new(dir, FILE_BYTES_MAX, DIR_BYTES_MAX))
     });
-    let failure = locked(files).write(line);
+    let failure = f(&mut locked(files));
     if let Some(failure) = failure {
         say(&failure);
     }

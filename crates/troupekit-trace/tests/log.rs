@@ -1,8 +1,9 @@
 use crate::support::scratch_dir;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 use troupekit_trace::view::{ViewLimits, read_jsonl};
 use troupekit_trace::{
@@ -13,6 +14,7 @@ const CASE: &str = "TROUPEKIT_TEST_LOG_CASE";
 const PEER: &str = "TROUPEKIT_TEST_LOG_PEER";
 const SECRET: &str = "sk-planted-0123456789";
 const PROMPT: &str = "planted prompt about the merger";
+const RACED: usize = 500;
 
 fn command(case: &str, dir: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -54,6 +56,13 @@ fn log_text(dir: &Path) -> String {
         .collect()
 }
 
+fn field<'a>(line: &'a str, key: &str) -> &'a str {
+    let start = line.find(&format!("\"{key}\":")).unwrap() + key.len() + 3;
+    let rest = &line[start..];
+    let end = rest.find([',', '}']).unwrap();
+    rest[..end].trim_matches('"')
+}
+
 fn logger(name: &str, level: LogLevel) -> Tracer {
     Tracer::builder()
         .name(name)
@@ -77,6 +86,22 @@ fn flood(tracer: &Tracer, events: u64) {
             trace!(Trace::Tools, "tool.result", n = n);
         }
     });
+}
+
+fn race() {
+    const THREADS: usize = 4;
+    for _ in 0..RACED {
+        let tracer = logger("race", LogLevel::Info);
+        let start = Barrier::new(THREADS);
+        std::thread::scope(|scope| {
+            for _ in 0..THREADS {
+                scope.spawn(|| {
+                    start.wait();
+                    flood(&tracer, 1);
+                });
+            }
+        });
+    }
 }
 
 #[test]
@@ -200,6 +225,7 @@ fn child() {
             assert_eq!(LogLevel::from_env(), None);
         }
         "env-off" => assert_eq!(LogLevel::from_env(), Some(LogLevel::Off)),
+        "race" => race(),
         other => panic!("unknown case {other}"),
     }
 }
@@ -505,5 +531,24 @@ fn the_level_parses_and_a_wrong_value_warns_once() {
         .env("TROUPEKIT_LOG", "off")
         .output();
     assert_eq!(stderr_of(off.unwrap()), "");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn threads_that_start_a_trace_together_log_its_header_first() {
+    let dir = scratch_dir("log-race");
+    run("race", &dir);
+    let text = log_text(&dir);
+    let mut headed = HashMap::new();
+    for line in text.lines() {
+        let trace = field(line, "trace");
+        if line.contains("\"name\":\"troupekit-log\"") {
+            continue;
+        }
+        let header = line.contains("\"t\":\"header\"");
+        let seen = headed.insert(trace.to_owned(), ()).is_some();
+        assert_eq!(header, !seen, "{line}");
+    }
+    assert_eq!(headed.len(), RACED);
     fs::remove_dir_all(dir).unwrap();
 }
