@@ -286,11 +286,16 @@ impl TracerBuilder {
     /// its own file, which counts toward the 200. The log always withholds
     /// content, also with [`TracerBuilder::content`], and removes the secrets
     /// of [`TracerBuilder::scrub`]. Warnings and errors also go to stderr, one
-    /// line each. A warning waits for stderr only for a short time. When nobody
-    /// reads it, lines that no longer fit a short queue are dropped from
-    /// stderr, never from the log file, and a later line says how many. Lines
+    /// line each, cut to 512 bytes. A warning waits for stderr only for a
+    /// short time. When more lines wait than a short queue holds, or stderr
+    /// refuses a line, it is left out of stderr, and a later line says how
+    /// many were. They are in the log file while it can be written. Lines
     /// still queued when the program ends are lost. A log that cannot be
     /// written is reported once on stderr and never fails the caller.
+    ///
+    /// A forked process that gets the id of a dead ancestor shares that
+    /// ancestor's stderr writer, whose thread it does not have: its lines may
+    /// not reach stderr, and it may hang.
     ///
     /// On Unix `./logs` is refused, and the log reported as unavailable, when
     /// it is a symlink, belongs to a user other than this one or root, or is

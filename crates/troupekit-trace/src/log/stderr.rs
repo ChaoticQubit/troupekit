@@ -83,8 +83,8 @@ pub(super) fn say_once(line: &str) {
 }
 
 /// The writer of `process`, which is the last of the chain or a new one. It is
-/// built before it is set, so a child forked meanwhile has no half-set cell to
-/// wait on.
+/// built before it is set, which keeps the cell half-set only for a moment. A
+/// child forked in that moment can still wait on it for ever.
 fn writer(first: &'static OnceLock<Box<Writer>>, process: u32) -> &'static Writer {
     let mut link = first;
     loop {
