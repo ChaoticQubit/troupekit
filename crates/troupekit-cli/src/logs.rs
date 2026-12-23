@@ -23,6 +23,7 @@ const VALUES_MAX: usize = 256;
 const CHUNK_BYTES: usize = 64 << 10;
 const TRACE_SCAN_BYTES_MAX: u64 = 16 << 20;
 const OPEN_SPANS_MAX: usize = 4096;
+const LIST_TRIES_MAX: usize = 16;
 const FIELDS_SHOWN_MAX: usize = 8;
 const NAME_CHARS_MAX: usize = 120;
 const VALUE_CHARS_MAX: usize = 80;
@@ -51,51 +52,68 @@ pub fn run(call: &LogsArgs) -> Result<(), String> {
             .map(PathBuf::from)
     });
     let place = named.unwrap_or_else(|| PathBuf::from("logs"));
-    let (dir, path, key) = find(&place, call.path.is_some())?;
-    let cannot_read = |e: io::Error| format!("cannot read {}: {e}", shown_path(&path));
-    let (mut file, _) = open_regular(&path).map_err(cannot_read)?;
+    let Opened {
+        dir,
+        path,
+        key,
+        mut file,
+    } = find(&place, call.path.is_some())?;
     announce(&path);
-    let several = several_traces(&mut file).map_err(cannot_read)?;
+    let several =
+        several_traces(&mut file).map_err(|e| format!("cannot read {}: {e}", shown_path(&path)))?;
     let mut printer = Printer::new(call.level, several);
     let mut out = BufWriter::new(io::stdout().lock());
     let result = if call.follow {
-        follow(&dir, (file, key), &mut printer, &mut out)
+        follow(&dir, (file, path, key), &mut printer, &mut out)
     } else {
-        print_once(file, &mut printer, &mut out)
+        print_once(file, &mut printer, &mut out).map_err(cannot("show", &path))
     };
     match result {
-        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => {
-            Err(format!("cannot show {}: {e}", shown_path(&path)))
-        }
+        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.to_string()),
         _ => Ok(()),
     }
 }
 
-/// Returns the folder to follow, the file to read and, when its name has the
-/// log's shape, its place in the order. Only a file the user named may have
-/// another name.
-fn find(place: &Path, by_user: bool) -> Result<(PathBuf, PathBuf, Option<Key>), String> {
+/// Says what could not be done to `path`, keeping the error's kind.
+fn cannot(verb: &str, path: &Path) -> impl FnOnce(io::Error) -> io::Error {
+    move |e| {
+        let text = format!("cannot {verb} {}: {e}", shown_path(path));
+        io::Error::new(e.kind(), text)
+    }
+}
+
+/// The file to read, already open, the folder to follow and, when the file's
+/// name has the log's shape, its place in the order.
+struct Opened {
+    dir: PathBuf,
+    path: PathBuf,
+    key: Option<Key>,
+    file: File,
+}
+
+/// Opens the file `place` names, or the newest log in it. Only a file the
+/// user named may have a name of another shape.
+fn find(place: &Path, by_user: bool) -> Result<Opened, String> {
     if by_user && place.is_file() {
         let parent = place.parent().filter(|p| !p.as_os_str().is_empty());
-        let dir = parent.unwrap_or(Path::new(".")).to_path_buf();
-        let key = place.file_name().and_then(|n| n.to_str()).and_then(key_of);
-        return Ok((dir, place.to_path_buf(), key));
+        let (file, _) = open_regular(place)
+            .map_err(cannot("read", place))
+            .map_err(|e| e.to_string())?;
+        return Ok(Opened {
+            dir: parent.unwrap_or(Path::new(".")).to_path_buf(),
+            path: place.to_path_buf(),
+            key: place.file_name().and_then(|n| n.to_str()).and_then(key_of),
+            file,
+        });
     }
     let me = current_user().map_err(|e| format!("cannot tell the current user: {e}"))?;
-    let newest = match log_files(place) {
-        Ok(files) => newest(files, me),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-            ) =>
-        {
-            None
-        }
-        Err(e) => return Err(format!("cannot read {}: {e}", shown_path(place))),
-    };
-    match newest {
-        Some(found) => Ok((place.to_path_buf(), found.path, Some(found.key))),
+    match open_newest(|| log_files(place), place, me).map_err(|e| e.to_string())? {
+        Some((found, file)) => Ok(Opened {
+            dir: place.to_path_buf(),
+            path: found.path,
+            key: Some(found.key),
+            file,
+        }),
         None => Err(format!(
             "no log in {}; turn logging on with .logging(true) or TROUPEKIT_LOG=info",
             shown_path(place)
@@ -103,19 +121,61 @@ fn find(place: &Path, by_user: bool) -> Result<(PathBuf, PathBuf, Option<Key>), 
     }
 }
 
+/// Opens the newest file `list` finds in `place`, listing again when that
+/// file is gone by the time it is opened.
+fn open_newest(
+    mut list: impl FnMut() -> io::Result<Vec<Found>>,
+    place: &Path,
+    me: u32,
+) -> io::Result<Option<(Found, File)>> {
+    for _ in 0..LIST_TRIES_MAX {
+        let files = match list() {
+            Ok(files) => files,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Vec::new()
+            }
+            Err(e) => return Err(cannot("read", place)(e)),
+        };
+        let Some(found) = newest(files.into_iter(), me) else {
+            return Ok(None);
+        };
+        match open_regular(&found.path) {
+            Ok((file, _)) => return Ok(Some((found, file))),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(cannot("read", &found.path)(e)),
+        }
+    }
+    let gone = io::Error::other("its files keep disappearing");
+    Err(cannot("read", place)(gone))
+}
+
 /// The regular files of `dir` that are named like a log. Links are skipped.
-fn log_files(dir: &Path) -> io::Result<impl Iterator<Item = Found>> {
-    let entries = std::fs::read_dir(dir)?;
-    Ok(entries.filter_map(|entry| {
-        let entry = entry.ok()?;
-        let key = key_of(entry.file_name().to_str()?)?;
-        let metadata = entry.metadata().ok()?;
-        metadata.is_file().then(|| Found {
-            key,
-            path: entry.path(),
-            owner: owner_of(&metadata),
-        })
-    }))
+fn log_files(dir: &Path) -> io::Result<Vec<Found>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let Some(key) = entry.file_name().to_str().and_then(key_of) else {
+            continue;
+        };
+        let metadata = match entry.metadata() {
+            Ok(metadata) => metadata,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        if metadata.is_file() {
+            files.push(Found {
+                key,
+                path: entry.path(),
+                owner: owner_of(&metadata),
+            });
+        }
+    }
+    Ok(files)
 }
 
 #[cfg(unix)]
@@ -387,32 +447,32 @@ fn print_once(file: File, printer: &mut Printer, out: &mut impl Write) -> io::Re
 /// process rolls over to. Returns only on an error.
 fn follow(
     dir: &Path,
-    (mut file, mut key): (File, Option<Key>),
+    (mut file, mut path, mut key): (File, PathBuf, Option<Key>),
     printer: &mut Printer,
     out: &mut impl Write,
 ) -> io::Result<()> {
     let mut lines = Lines::default();
     loop {
-        let owner = owner_of(&file.metadata()?);
-        let next = key.as_ref().and_then(|key| {
-            let files = log_files(dir).ok()?;
-            successors(files, key, owner).pop_front()
+        let owner = owner_of(&file.metadata().map_err(cannot("read", &path))?);
+        let listed = key.as_ref().map(|key| {
+            log_files(dir).map(|files| successors(files.into_iter(), key, owner).pop_front())
         });
-        lines.read(&mut file, |line| printer.line(line, out))?;
-        out.flush()?;
+        lines
+            .read(&mut file, |line| printer.line(line, out))
+            .and_then(|()| out.flush())
+            .map_err(cannot("show", &path))?;
         printer.report_skipped();
-        match next.and_then(|next| {
-            let (file, metadata) = open_regular(&next.path).ok()?;
-            (owner_of(&metadata) == owner).then(|| {
+        let next = listed.transpose().map_err(cannot("list", dir))?.flatten();
+        match next.map(|next| (open_regular(&next.path), next)) {
+            Some((Ok((next_file, metadata)), next)) if owner_of(&metadata) == owner => {
                 announce(&next.path);
-                (next.key, file)
-            })
-        }) {
-            Some((next_key, next_file)) => {
-                (file, key) = (next_file, Some(next_key));
+                (file, path, key) = (next_file, next.path, Some(next.key));
                 lines = Lines::default();
             }
-            None => std::thread::sleep(POLL),
+            Some((Err(e), next)) if e.kind() != io::ErrorKind::NotFound => {
+                return Err(cannot("read", &next.path)(e));
+            }
+            _ => std::thread::sleep(POLL),
         }
     }
 }
@@ -709,6 +769,21 @@ mod tests {
         let next = successors(files.into_iter(), &found(1, 0, 501).key, 501);
         let parts: Vec<u64> = next.iter().map(|found| found.key.2).collect();
         assert_eq!(parts, [2, 3]);
+    }
+
+    #[test]
+    fn the_newest_file_is_looked_for_again_when_it_is_gone_before_the_open() {
+        let tmp = tempfile::tempdir().unwrap();
+        let kept = tmp.path().join("kept");
+        std::fs::write(&kept, "").unwrap();
+        let mut listings = [tmp.path().join("gone"), kept.clone()].into_iter();
+        let list = || {
+            let mut file = found(1, 0, 501);
+            file.path = listings.next().unwrap();
+            Ok(vec![file])
+        };
+        let opened = open_newest(list, tmp.path(), 501).unwrap();
+        assert_eq!(opened.map(|(found, _)| found.path), Some(kept));
     }
 
     #[cfg(unix)]

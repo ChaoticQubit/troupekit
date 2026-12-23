@@ -1,7 +1,7 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
 use std::time::{Duration, Instant};
 
 use troupekit_trace::{Level, LogLevel, Trace, Tracer};
@@ -227,10 +227,11 @@ impl Follower {
     fn new(dir: &Path) -> Follower {
         let mut child = logs(&[path_str(dir), "--follow"])
             .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         let stdout = child.stdout.take().unwrap();
-        let (send, lines) = channel();
+        let (send, lines) = sync_channel(0);
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if send.send(line).is_err() {
@@ -243,6 +244,24 @@ impl Follower {
 
     fn next(&self) -> String {
         self.lines.recv_timeout(WAIT).expect("a followed line")
+    }
+
+    /// Waits for the follower to give up and returns what it last wrote to
+    /// stdout and all of stderr.
+    fn failed(mut self) -> (Vec<String>, String) {
+        let mut rest = Vec::new();
+        loop {
+            match self.lines.recv_timeout(WAIT) {
+                Ok(line) => rest.push(line),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => panic!("still following"),
+            }
+        }
+        let mut err = String::new();
+        let stderr = self.child.stderr.take().unwrap();
+        { stderr }.read_to_string(&mut err).unwrap();
+        assert_eq!(self.child.wait().unwrap().code(), Some(1), "{err}");
+        (rest, err)
     }
 }
 
@@ -529,4 +548,60 @@ fn logs_names_the_file_it_reads_on_stderr() {
     assert_eq!(out_of(&out).lines().count(), 1);
     let shown = path_str(&file).replace('\u{1b}', "\\u{1b}");
     assert_eq!(text(&out.stderr), format!("troupekit: reading {shown}\n"));
+}
+
+fn part(n: u64) -> String {
+    format!("troupekit-2026010{n}T000000.000000Z-7-{n}.jsonl")
+}
+
+#[cfg(unix)]
+fn mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_follow_reports_a_successor_it_cannot_open() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), &part(1), &[event(1, "info", "one")]);
+    let follower = Follower::new(tmp.path());
+    assert!(follower.next().ends_with("tools one"));
+    let hidden = write(tmp.path(), "hidden", &[event(1, "info", "two")]);
+    mode(&hidden, 0o000);
+    let next = tmp.path().join(part(2));
+    std::fs::rename(&hidden, &next).unwrap();
+    let (_, err) = follower.failed();
+    let reason = format!("troupekit: cannot read {}: ", next.display());
+    assert!(err.contains(&reason), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_follow_reports_a_folder_it_cannot_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), &part(1), &[event(1, "info", "one")]);
+    let follower = Follower::new(tmp.path());
+    assert!(follower.next().ends_with("tools one"));
+    mode(tmp.path(), 0o300);
+    let (_, err) = follower.failed();
+    mode(tmp.path(), 0o700);
+    let reason = format!("troupekit: cannot list {}: ", tmp.path().display());
+    assert!(err.contains(&reason), "{err}");
+}
+
+#[test]
+fn logs_follow_lists_again_when_a_successor_disappears() {
+    let tmp = tempfile::tempdir().unwrap();
+    let many: Vec<String> = (0..20_000).map(|_| event(1, "info", "many")).collect();
+    write(tmp.path(), &part(1), &many);
+    let gone = write(tmp.path(), &part(2), &[event(1, "info", "gone")]);
+    write(tmp.path(), &part(3), &[event(1, "info", "kept")]);
+    let follower = Follower::new(&tmp.path().join(part(1)));
+    assert!(follower.next().ends_with("tools many"));
+    std::fs::remove_file(gone).unwrap();
+    for _ in 1..many.len() {
+        assert!(follower.next().ends_with("tools many"));
+    }
+    assert!(follower.next().ends_with("tools kept"));
 }
