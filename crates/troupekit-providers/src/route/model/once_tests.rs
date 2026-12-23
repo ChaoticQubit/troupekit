@@ -162,6 +162,7 @@ async fn a_write_that_landed_and_lost_its_answer_is_counted_once() {
     route.charge().await;
     assert_eq!(route.ledger.total(&key), 100);
     assert_eq!(route.parked(&key), 100);
+    assert!(!route.nothing_parked(), "a waiting batch is parked spend");
     route.charge().await;
     assert_eq!(route.ledger.total(&key), 200);
     assert!(route.nothing_parked());
