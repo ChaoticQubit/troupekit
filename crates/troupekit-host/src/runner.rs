@@ -182,8 +182,9 @@ fn runner_log() -> Option<Tracer> {
 /// Why a claim failed its run or job, for its `graph.job` span.
 type Why = Option<&'static str>;
 
-/// The `graph.job` span of a claim. Dropped before the claim ended, as when
-/// its step panics or a runtime shutdown cancels it, it fails as `panic`.
+/// The `graph.job` span of a claim. Dropped before the claim ended, it fails
+/// as `panic` when its step panics, else as `cancelled`, as when a runtime
+/// shutdown drops it.
 struct JobSpan {
     span: Span,
     ended: bool,
@@ -193,7 +194,12 @@ impl Drop for JobSpan {
     fn drop(&mut self) {
         if !self.ended {
             self.span.fail("job failed");
-            self.span.record("reason", "panic");
+            let reason = if std::thread::panicking() {
+                "panic"
+            } else {
+                "cancelled"
+            };
+            self.span.record("reason", reason);
         }
     }
 }

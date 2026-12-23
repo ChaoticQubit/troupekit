@@ -2223,7 +2223,7 @@ fn a_job_cancelled_by_a_runtime_shutdown_is_recorded_as_failed() {
         entered.notified().await;
     });
     drop(runtime);
-    assert_eq!(failed_job_reasons(&sink), ["panic"]);
+    assert_eq!(failed_job_reasons(&sink), ["cancelled"]);
 }
 
 /// A queue that claims nothing. Each claim takes the next step of its
