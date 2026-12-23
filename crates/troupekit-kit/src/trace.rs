@@ -68,6 +68,10 @@ impl TraceConfig {
         self.log = Some(if on { LogLevel::Info } else { LogLevel::Off });
     }
 
+    pub(crate) fn follow_log(&mut self, leader: &TraceConfig) {
+        self.log = leader.log.or(self.log);
+    }
+
     fn log_level(&self, env: Option<LogLevel>, default: LogLevel) -> LogLevel {
         if env == Some(LogLevel::Off) {
             LogLevel::Off
@@ -279,6 +283,10 @@ impl Agent {
     /// [`trace_content`](Self::trace_content), and never makes `build` or a
     /// run fail: a log that cannot start is left off with one warning. It
     /// has no [`trace_path`](crate::BuiltAgent::trace_path).
+    ///
+    /// [Tool members](Self::agent_tool) and [delegates](Self::delegates)
+    /// follow their leader: its setting also holds while they are built, and
+    /// a member's own setting has no effect on its runs.
     ///
     /// A graph does not read the log setting of a node's agent; set it on
     /// the graph.

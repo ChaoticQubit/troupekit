@@ -145,6 +145,10 @@ impl Agent {
     /// run's lease, so a resumed leader resumes its member runs; one with
     /// its own storage keeps it. Nested members inherit the same way.
     /// Transient member failures come back as a tool error.
+    ///
+    /// The member follows the leader's log setting: it holds while the
+    /// member is built, and the member's own
+    /// [`log_level`](Self::log_level) has no effect on its runs.
     pub fn agent_tool(mut self, member: Agent) -> Self {
         self.members.agent_tools.push(member);
         self
@@ -199,7 +203,11 @@ impl Agent {
     /// the leader with no members left and the tool names recorded.
     /// Fails with the first member build error or a members limit.
     pub(crate) async fn attach_members(mut self) -> Result<Agent, KitError> {
-        let members = std::mem::take(&mut self.members);
+        let mut members = std::mem::take(&mut self.members);
+        let tools = members.agent_tools.iter_mut();
+        for member in tools.chain(&mut members.delegates) {
+            member.trace.follow_log(&self.trace);
+        }
         let leader = self.name().to_string();
         let shared = self
             .ledger

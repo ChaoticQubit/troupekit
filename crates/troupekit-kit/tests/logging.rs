@@ -283,6 +283,30 @@ async fn crowd(keys: &str) {
     graph.build().await.unwrap();
 }
 
+async fn build_members(leader: &str, member: &str) {
+    let helper = |name: &str| set_agent(echo(name), member).law("ok");
+    set_agent(echo("lead"), leader)
+        .agent_tool(helper("mid").agent_tool(helper("deep")))
+        .delegates([helper("coworker")])
+        .build()
+        .await
+        .unwrap();
+}
+
+async fn run_quiet_member() {
+    let member = echo("quiet")
+        .logging(false)
+        .model_client(calc_model())
+        .tool(leak("from the member".into()));
+    echo("lead")
+        .logging(true)
+        .model_client(calls("quiet"))
+        .agent_tool(member)
+        .run("hi")
+        .await
+        .unwrap();
+}
+
 async fn run_case(case: &str) {
     let (kind, ops) = case.split_once(':').unwrap_or((case, ""));
     match kind {
@@ -347,6 +371,11 @@ async fn run_case(case: &str) {
         }
         "nested" => nested().await,
         "crowd" => crowd(ops).await,
+        "members" => {
+            let (leader, member) = ops.split_once('/').unwrap();
+            build_members(leader, member).await;
+        }
+        "quiet-member" => run_quiet_member().await,
         "brings" => {
             let (_, count) = BRINGS.iter().find(|(kind, _)| *kind == ops).unwrap();
             brings(ops, *count).await;
@@ -655,4 +684,31 @@ fn a_log_that_cannot_start_is_reported_once_and_does_not_fail_build() {
         assert!(!text.contains("sk-planted"), "a planted key was written");
     }
     assert!(!ran.log().contains("law.load"));
+}
+
+#[test]
+fn a_leaders_log_setting_holds_while_its_members_are_built() {
+    let rows = [
+        ("off/", false),
+        ("off/on", false),
+        ("error/", false),
+        ("error/debug", false),
+        ("on/", true),
+        ("on/off", true),
+        ("/", true),
+    ];
+    for (ops, logged) in rows {
+        let ran = child_log(&format!("members:{ops}"), Some("info"));
+        let log = ran.log();
+        for name in ["mid", "deep", "coworker"] {
+            let built = log.contains(&format!("\"owner\":\"{name}\""));
+            assert_eq!(built, logged, "[{ops}] {name}: {log}");
+        }
+    }
+}
+
+#[test]
+fn a_members_own_log_setting_does_not_change_its_runs() {
+    let ran = child_log("quiet-member", None);
+    assert!(ran.log().contains("\"probe\""), "{}", ran.log());
 }
