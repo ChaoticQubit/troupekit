@@ -1,13 +1,15 @@
 use crate::agent::Agent;
 use crate::error::KitError;
-use crate::graph::Graph;
+use crate::graph::{Graph, Node};
+use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use troupekit_core::ids::RunId;
 use troupekit_core::secret::Secret;
 use troupekit_trace::{
-    JsonlSink, LogLevel, Span, Trace, TraceSet, TraceSink, Tracer, default_trace_path, trace_span,
+    JsonlSink, Level, LogLevel, Span, Trace, TraceError, TraceSet, TraceSink, Tracer,
+    default_trace_path, trace, trace_span,
 };
 
 const DEFAULT_LOG_LEVEL: LogLevel = LogLevel::Off;
@@ -27,6 +29,32 @@ pub(crate) struct Traced {
     pub path: Option<PathBuf>,
 }
 
+pub(crate) enum Brought<'a> {
+    Agent(&'a Agent),
+    Graph(&'a Graph),
+}
+
+pub(crate) fn model_keys(root: Brought<'_>) -> Vec<Secret> {
+    let mut keys = Vec::new();
+    let mut unread = vec![root];
+    while let Some(brought) = unread.pop() {
+        match brought {
+            Brought::Agent(agent) => {
+                keys.extend(agent.trace_secret());
+                unread.extend(agent.members.agents().map(Brought::Agent));
+            }
+            Brought::Graph(graph) => {
+                unread.extend(graph.nodes.iter().filter_map(|(_, node)| match node {
+                    Node::Agent(agent) => Some(Brought::Agent(agent)),
+                    Node::Step(_) => None,
+                    Node::Sub(sub) => Some(Brought::Graph(&sub.graph)),
+                }));
+            }
+        }
+    }
+    keys
+}
+
 impl TraceConfig {
     pub(crate) fn is_on(&self) -> bool {
         !self.categories.is_empty()
@@ -38,6 +66,14 @@ impl TraceConfig {
 
     fn set_logging(&mut self, on: bool) {
         self.log = Some(if on { LogLevel::Info } else { LogLevel::Off });
+    }
+
+    pub(crate) fn sets_log(&self) -> bool {
+        self.log.is_some()
+    }
+
+    pub(crate) fn follow_log(&mut self, leader: &TraceConfig) {
+        self.log = leader.log.or(self.log);
     }
 
     fn log_level(&self, env: Option<LogLevel>, default: LogLevel) -> LogLevel {
@@ -61,14 +97,15 @@ impl TraceConfig {
             return Ok(None);
         }
         let mut builder = Tracer::builder().name(name);
-        for secret in secrets {
-            builder = builder.scrub(secret.expose());
+        let distinct: BTreeSet<&str> = secrets.iter().map(Secret::expose).collect();
+        for secret in distinct {
+            builder = builder.scrub(secret);
         }
         if let Some(level) = log {
             builder = builder.log(level);
         }
         let Some(categories) = categories else {
-            let only_log = builder.build().ok();
+            let only_log = builder.build().inspect_err(warn_log_unavailable).ok();
             return Ok(only_log.map(|tracer| Traced { tracer, path: None }));
         };
         builder = builder.categories(categories).content(self.content);
@@ -95,6 +132,20 @@ impl TraceConfig {
             "the tracer keeps the categories"
         );
         Ok(Some(Traced { tracer, path }))
+    }
+}
+
+fn warn_log_unavailable(error: &TraceError) {
+    let plain = Tracer::builder().name("troupekit").log(LogLevel::Warn);
+    if let Ok(tracer) = plain.build() {
+        tracer.enter(|| {
+            trace!(
+                level: Level::Warn,
+                Trace::Agents,
+                "log.unavailable",
+                reason = error.to_string()
+            );
+        });
     }
 }
 
@@ -203,9 +254,8 @@ impl Agent {
     /// Turns the process-wide log on at [`LogLevel::Info`], or off.
     /// The same as [`log_level`](Self::log_level); the last call wins.
     ///
-    /// A graph does not read this setting of a node's agent and reports
-    /// nothing, unlike [`tracing`](Self::tracing), which it refuses there:
-    /// set it on the graph.
+    /// [`Graph::build`](crate::Graph::build) refuses a node agent with this
+    /// set, on or off: set it on the graph. A team refuses it on a member.
     ///
     /// # Examples
     ///
@@ -234,10 +284,17 @@ impl Agent {
     /// [`trace`](Self::trace) limits only the trace file or sink. The log
     /// withholds content, also with
     /// [`trace_content`](Self::trace_content), and never makes `build` or a
-    /// run fail. It has no [`trace_path`](crate::BuiltAgent::trace_path).
+    /// run fail: a log that cannot start is left off with one warning. It
+    /// has no [`trace_path`](crate::BuiltAgent::trace_path).
     ///
-    /// A graph does not read the log setting of a node's agent; set it on
-    /// the graph.
+    /// [Tool members](Self::agent_tool) and [delegates](Self::delegates)
+    /// follow their leader: its setting also holds while they are built, and
+    /// a member's own setting has no effect on its runs.
+    ///
+    /// [`Graph::build`](crate::Graph::build) refuses a node agent with a log
+    /// setting: set it on the graph. A team refuses one on a
+    /// [member](Self::members) or [handoff](Self::handoffs): set it on the
+    /// leader.
     ///
     /// # Examples
     ///
@@ -260,8 +317,13 @@ impl Agent {
     }
 
     /// Keeps prompt, reply, tool argument, query and document text in
-    /// spans. Default off: spans then hold only byte counts. Secrets are
-    /// scrubbed either way.
+    /// spans. Default off: spans then hold only byte counts.
+    ///
+    /// Either way, and in the log too, the model API keys are scrubbed: the
+    /// agent's own and those of every member and of every member's members.
+    /// The key of a finished [`BuiltAgent`](crate::BuiltAgent) passed as a
+    /// tool is not removed. A key held inside a tool closure, an embedder, a
+    /// store or a model client is not known here.
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self
@@ -309,8 +371,7 @@ impl Graph {
     /// Turns the process-wide log on at [`LogLevel::Info`], or off.
     /// The same as [`log_level`](Self::log_level); the last call wins.
     ///
-    /// The outer graph does not read this setting of a subgraph and reports
-    /// nothing, unlike [`tracing`](Self::tracing), which it refuses there:
+    /// `build` refuses a node agent or a subgraph with this set, on or off:
     /// set it on the outer graph.
     ///
     /// # Examples
@@ -340,10 +401,11 @@ impl Graph {
     /// [`trace`](Self::trace) limits only the trace file or sink. The log
     /// withholds content, also with
     /// [`trace_content`](Self::trace_content), and never makes `build` or a
-    /// run fail. It has no [`trace_path`](crate::BuiltGraph::trace_path).
+    /// run fail: a log that cannot start is left off with one warning. It
+    /// has no [`trace_path`](crate::BuiltGraph::trace_path).
     ///
-    /// The graph's setting covers its agent nodes and subgraphs; the log
-    /// setting of a node's own agent or of a subgraph is not read.
+    /// The graph's setting covers its agent nodes and subgraphs; `build`
+    /// refuses a log setting on a node's agent or on a subgraph.
     ///
     /// # Examples
     ///
@@ -366,8 +428,13 @@ impl Graph {
     }
 
     /// Keeps prompt, reply, tool argument, query and document text in
-    /// spans. Default off: spans then hold only byte counts. Secrets are
-    /// scrubbed either way.
+    /// spans. Default off: spans then hold only byte counts.
+    ///
+    /// Either way, and in the log too, the model API keys are scrubbed: those
+    /// of every agent node, in subgraphs too. The key of a finished
+    /// [`BuiltAgent`](crate::BuiltAgent) passed as a tool is not removed. A
+    /// key held inside a tool closure, an embedder, a store or a model client
+    /// is not known here.
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self
@@ -420,15 +487,22 @@ mod tests {
     }
 
     #[test]
-    fn a_log_that_cannot_be_set_up_is_skipped() {
+    fn a_traced_build_over_the_secret_limit_is_refused() {
         let mut config = TraceConfig::default();
-        config.set_logging(true);
         let secrets: Vec<Secret> = (0..=1024)
             .map(|n| Secret::new(format!("k{n}")).unwrap())
             .collect();
-        assert!(matches!(config.open("o", "n", &secrets), Ok(None)));
         config.set_categories(TraceSet::all());
         config.sink = Some(Arc::new(troupekit_trace::MemorySink::default()));
         assert!(config.open("o", "n", &secrets).is_err());
+    }
+
+    #[test]
+    fn a_repeated_secret_is_counted_once() {
+        let mut config = TraceConfig::default();
+        config.set_categories(TraceSet::all());
+        config.sink = Some(Arc::new(troupekit_trace::MemorySink::default()));
+        let secrets = vec![Secret::new("k".to_string()).unwrap(); 1025];
+        assert!(matches!(config.open("o", "n", &secrets), Ok(Some(_))));
     }
 }

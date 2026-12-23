@@ -345,7 +345,7 @@ impl Graph {
     /// Adds node `id` that runs `graph` as one step of this graph: the child
     /// reads what feeds `id` as its input and answers with its one last
     /// node's output. The child keeps no storage, limits, ledger, laws,
-    /// tracing or human nodes of its own; `build` refuses them.
+    /// tracing, log setting or human nodes of its own; `build` refuses them.
     pub fn subgraph(mut self, id: impl Into<String>, graph: Graph) -> Self {
         let sub = Sub {
             graph,

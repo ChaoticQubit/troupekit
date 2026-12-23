@@ -101,14 +101,30 @@ impl Members {
     /// tools, then delegates, team members and handoffs. `None` when every
     /// member is private or there is none. Read only.
     pub(crate) fn first_not_private(&self) -> Option<&str> {
-        let team = self.team.iter().flat_map(|(_, list)| list);
-        self.agent_tools
+        self.agents().find(|a| !a.route.private).map(Agent::name)
+    }
+
+    /// Returns every member waiting to be built: agent tools, then
+    /// delegates, team members and handoffs. Names each field, so a new
+    /// kind of member cannot be left out.
+    pub(crate) fn agents(&self) -> impl Iterator<Item = &Agent> {
+        let Members {
+            agent_tools,
+            delegates,
+            delegating: _,
+            tool_names: _,
+            nest: _,
+            team,
+            mode_clash: _,
+            tree_builds: _,
+            handoffs,
+        } = self;
+        let team = team.iter().flat_map(|(_, list)| list);
+        agent_tools
             .iter()
-            .chain(&self.delegates)
+            .chain(delegates)
             .chain(team)
-            .chain(&self.handoffs)
-            .find(|a| !a.route.private)
-            .map(Agent::name)
+            .chain(handoffs)
     }
 
     /// Returns the names of the tools the members became at build.
@@ -129,6 +145,10 @@ impl Agent {
     /// run's lease, so a resumed leader resumes its member runs; one with
     /// its own storage keeps it. Nested members inherit the same way.
     /// Transient member failures come back as a tool error.
+    ///
+    /// The member follows the leader's log setting: it holds while the
+    /// member is built, and the member's own
+    /// [`log_level`](Self::log_level) has no effect on its runs.
     pub fn agent_tool(mut self, member: Agent) -> Self {
         self.members.agent_tools.push(member);
         self
@@ -149,7 +169,8 @@ impl Agent {
     /// Makes this agent the leader of `members`, working in `mode`. The
     /// agent and its members build into one flow from the team pattern and
     /// run as a graph behind `run` and `run_with`. Members run under the
-    /// leader's limits, ledger and storage, so `build` refuses their own.
+    /// leader's limits, ledger, storage, tracing and log setting, so `build`
+    /// refuses their own.
     /// Later calls add members; one in another mode, or `manages` after a
     /// mode other than `Coordinate`, makes `build` fail.
     pub fn members(mut self, members: impl IntoIterator<Item = Agent>, mode: TeamMode) -> Self {
@@ -183,7 +204,11 @@ impl Agent {
     /// the leader with no members left and the tool names recorded.
     /// Fails with the first member build error or a members limit.
     pub(crate) async fn attach_members(mut self) -> Result<Agent, KitError> {
-        let members = std::mem::take(&mut self.members);
+        let mut members = std::mem::take(&mut self.members);
+        let tools = members.agent_tools.iter_mut();
+        for member in tools.chain(&mut members.delegates) {
+            member.trace.follow_log(&self.trace);
+        }
         let leader = self.name().to_string();
         let shared = self
             .ledger
@@ -365,7 +390,10 @@ impl Agent {
     /// Builds a team agent: the leader alone, for its persona, limits and
     /// storage, then the team flow over leader and members. Fails on the
     /// first problem: mode, members, a member's own settings, or the flow.
-    pub(crate) async fn build_team(mut self) -> Result<BuiltAgent, KitError> {
+    pub(crate) async fn build_team(
+        mut self,
+        traced: Option<crate::trace::Traced>,
+    ) -> Result<BuiltAgent, KitError> {
         let name = self.name().to_string();
         let (text, members, answer, tasks) = self.pattern()?;
         assert!(!self.members.is_team(), "the pattern took every member");
@@ -403,7 +431,7 @@ impl Agent {
             );
             return Err(KitError::config(&name, m));
         }
-        let leader = Box::pin(self.clone().build()).await?;
+        let leader = Box::pin(self.clone().build_in(traced)).await?;
         if leader.has_preamble() {
             let m = "a team leader with memory or knowledge is not built yet";
             return Err(KitError::config(&name, m));

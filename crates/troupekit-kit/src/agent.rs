@@ -79,7 +79,7 @@ pub struct Agent {
     display_name: Option<String>,
     role: Option<String>,
     goal: Option<String>,
-    tools: Vec<Arc<dyn Tool>>,
+    pub(crate) tools: Vec<Arc<dyn Tool>>,
     evals: Vec<String>,
     eval_fns: Vec<(String, EvalFn)>,
     limits: Limits,
@@ -536,8 +536,8 @@ impl Agent {
     pub async fn build(self) -> Result<BuiltAgent, KitError> {
         let floor = troupekit_core::store::check_lease_ms(self.lease_ms);
         floor.map_err(|m| KitError::config(&self.name, m))?;
-        let secrets: Vec<Secret> = self.trace_secret().into_iter().collect();
-        let traced = self.trace.open(&self.name, &self.name, &secrets)?;
+        let keys = crate::trace::model_keys(crate::trace::Brought::Agent(&self));
+        let traced = self.trace.open(&self.name, &self.name, &keys)?;
         match traced {
             Some(t) => {
                 let tracer = t.tracer.clone();
@@ -555,7 +555,10 @@ impl Agent {
         )
     }
 
-    async fn build_in(self, traced: Option<crate::trace::Traced>) -> Result<BuiltAgent, KitError> {
+    pub(crate) async fn build_in(
+        self,
+        traced: Option<crate::trace::Traced>,
+    ) -> Result<BuiltAgent, KitError> {
         if self.retries > MAX_RETRIES {
             return Err(KitError::config(
                 &self.name,
@@ -573,10 +576,10 @@ impl Agent {
         }
         if self.members.has_tools() {
             let flat = self.attach_members().await?;
-            return Box::pin(flat.build()).await;
+            return Box::pin(flat.build_in(traced)).await;
         }
         if self.members.is_team() {
-            return self.build_team().await;
+            return self.build_team(traced).await;
         }
         #[cfg(feature = "local")]
         let this = self.load_local(&mut crate::local::Loads::new()).await?;
@@ -709,6 +712,8 @@ impl Agent {
             Some("ledger; set it on the graph")
         } else if self.trace.is_on() {
             Some("tracing; set it on the graph")
+        } else if self.trace.sets_log() {
+            Some("logging; set it on the graph")
         } else if self.has_context() {
             Some("memory or knowledge; graphs do not take them in 0.2")
         } else {
