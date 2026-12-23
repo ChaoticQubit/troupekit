@@ -1004,10 +1004,12 @@ fn action(step: &str) -> Option<&str> {
 /// Whether an expression names the `secrets` context. GitHub ignores its case.
 fn reads_secrets(text: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    text.to_ascii_lowercase().split("${{").skip(1).any(|part| {
+    let text = text.to_ascii_lowercase();
+    let in_expression = text.split("${{").skip(1).any(|part| {
         let expression = part.split("}}").next().unwrap_or(part);
         expression.split(|c| !word(c)).any(|w| w == "secrets")
-    })
+    });
+    in_expression || text.contains("secrets.")
 }
 
 /// Whether the line's value is a YAML anchor or alias, which copies a key to
@@ -2032,6 +2034,8 @@ fn every_way_to_read_a_secret_counts_as_a_key() {
         "${{ SECRETS.ANTHROPIC_API_KEY }}",
         "${{ toJSON(secrets) }}",
         "${{ secrets }}",
+        r#"${{ format('{{"k":"{0}"}}', secrets.ANTHROPIC_API_KEY) }}"#,
+        r#""\u0024{{ secrets.ANTHROPIC_API_KEY }}""#,
     ] {
         let step = format!(
             "      - name: one more\n        if: always()\n        env:\n          K: {key}\n        run: echo\n"
