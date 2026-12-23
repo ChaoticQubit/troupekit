@@ -11,7 +11,7 @@ use troupekit_core::redact::{RedactConfig, Redactor};
 use troupekit_providers::CacheMode;
 use troupekit_providers::model::valid_model_id;
 use troupekit_tools::valid_tool_name;
-use troupekit_trace::{JsonlOptions, JsonlSink, TraceSpec, Tracer, default_trace_path};
+use troupekit_trace::{JsonlOptions, JsonlSink, LogLevel, TraceSpec, Tracer, default_trace_path};
 
 /// Model calls a run may make when the persona sets no `max_turns`.
 /// Counts every agent model call, the repair call included;
@@ -609,6 +609,49 @@ pub fn open_trace(spec: &TraceSpec, name: &str, run_id: RunId) -> Result<Tracer,
         .sink(Arc::new(sink))
         .build()
         .map_err(|e| e.to_string())
+}
+
+/// A tracer named `name` that only feeds the process log, for a run that
+/// steps outside any trace scope. `None` when [`LogLevel::for_process`] is
+/// off or the tracer cannot be built.
+#[doc(hidden)]
+pub fn open_log(name: &str) -> Option<Tracer> {
+    let level = LogLevel::for_process();
+    if level == LogLevel::Off {
+        return None;
+    }
+    Tracer::builder().name(name).log(level).build().ok()
+}
+
+/// The log tracer of one run, opened by its first step outside any trace
+/// scope. Kept in this process only: a clone shares the tracer, and two of
+/// these compare equal whatever they hold.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct RunLog(Option<Option<Tracer>>);
+
+impl RunLog {
+    /// The tracer to step in, opened by [`open_log`] on the first call.
+    /// `None` inside a trace scope or when the run does not log.
+    pub fn tracer(&mut self, name: &str) -> Option<Tracer> {
+        if matches!(self.0, Some(None)) || troupekit_trace::current().is_some() {
+            return None;
+        }
+        self.0.get_or_insert_with(|| open_log(name)).clone()
+    }
+}
+
+impl std::fmt::Debug for RunLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let open = matches!(self.0, Some(Some(_)));
+        f.debug_tuple("RunLog").field(&open).finish()
+    }
+}
+
+impl PartialEq for RunLog {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Reports whether `name` is a safe persona name: 1 to 64 of
