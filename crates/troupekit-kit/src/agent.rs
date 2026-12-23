@@ -555,7 +555,10 @@ impl Agent {
         )
     }
 
-    async fn build_in(self, traced: Option<crate::trace::Traced>) -> Result<BuiltAgent, KitError> {
+    pub(crate) async fn build_in(
+        self,
+        traced: Option<crate::trace::Traced>,
+    ) -> Result<BuiltAgent, KitError> {
         if self.retries > MAX_RETRIES {
             return Err(KitError::config(
                 &self.name,
@@ -573,10 +576,10 @@ impl Agent {
         }
         if self.members.has_tools() {
             let flat = self.attach_members().await?;
-            return Box::pin(flat.build()).await;
+            return Box::pin(flat.build_in(traced)).await;
         }
         if self.members.is_team() {
-            return self.build_team().await;
+            return self.build_team(traced).await;
         }
         #[cfg(feature = "local")]
         let this = self.load_local(&mut crate::local::Loads::new()).await?;

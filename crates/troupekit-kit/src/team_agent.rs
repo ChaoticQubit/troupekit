@@ -365,7 +365,10 @@ impl Agent {
     /// Builds a team agent: the leader alone, for its persona, limits and
     /// storage, then the team flow over leader and members. Fails on the
     /// first problem: mode, members, a member's own settings, or the flow.
-    pub(crate) async fn build_team(mut self) -> Result<BuiltAgent, KitError> {
+    pub(crate) async fn build_team(
+        mut self,
+        traced: Option<crate::trace::Traced>,
+    ) -> Result<BuiltAgent, KitError> {
         let name = self.name().to_string();
         let (text, members, answer, tasks) = self.pattern()?;
         assert!(!self.members.is_team(), "the pattern took every member");
@@ -403,7 +406,7 @@ impl Agent {
             );
             return Err(KitError::config(&name, m));
         }
-        let leader = Box::pin(self.clone().build()).await?;
+        let leader = Box::pin(self.clone().build_in(traced)).await?;
         if leader.has_preamble() {
             let m = "a team leader with memory or knowledge is not built yet";
             return Err(KitError::config(&name, m));
