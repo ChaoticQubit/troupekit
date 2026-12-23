@@ -5,11 +5,11 @@ use common::planner_model;
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
-use troupekit_core::store::{CheckpointStore, MIN_LEASE_MS, UsageLedger};
+use troupekit_core::store::{CheckpointStore, LeaseKeeper, MIN_LEASE_MS, UsageLedger};
 use troupekit_graph::testing::FnTool;
 use troupekit_graph::{GraphRun, Workflow};
 use troupekit_host::{InMemQueue, JobQueue, JobState, Lease, Runner, TickOptions, TickReport};
@@ -83,10 +83,24 @@ fn tick(runner: Runner) -> tokio::task::JoinHandle<TickReport> {
     tokio::spawn(async move { runner.tick(TickOptions::default()).await.unwrap() })
 }
 
-/// Delegates to an in-memory queue; renew fails while `refuse` is set.
+/// Delegates to an in-memory queue; renew fails while `refuse` is set and
+/// does not answer while `hang` is set. `asked` counts the renews.
 struct Flaky {
     inner: Arc<InMemQueue>,
     refuse: AtomicBool,
+    hang: AtomicBool,
+    asked: AtomicUsize,
+}
+
+impl Flaky {
+    fn over(inner: Arc<InMemQueue>) -> Arc<Flaky> {
+        Arc::new(Flaky {
+            inner,
+            refuse: AtomicBool::new(false),
+            hang: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
+        })
+    }
 }
 
 #[async_trait]
@@ -120,6 +134,10 @@ impl JobQueue for Flaky {
         true
     }
     async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        while self.hang.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         if self.refuse.load(Ordering::SeqCst) {
             return Err(CoreError::Store("renew refused".into()));
         }
@@ -208,17 +226,14 @@ async fn a_step_longer_than_its_lease_keeps_the_job_and_its_spend() {
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
 }
 
-/// A renew that fails while the step runs ends it as lost before its
+/// Renews that fail until the lease's time is over while the step runs end it as lost before its
 /// result is saved: the run stays at its last step, and the spend the
 /// step made is in the ledger once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_renew_mid_step_loses_the_step_unsaved_and_records_once() {
     let gate = Arc::new(Gate::default());
     let (s, ledger, id) = gated(gate.clone()).await;
-    let flaky = Arc::new(Flaky {
-        inner: s.queue.clone(),
-        refuse: AtomicBool::new(false),
-    });
+    let flaky = Flaky::over(s.queue.clone());
     let runner =
         Runner::new(flaky.clone(), s.checkpoints.clone(), s.io.clone()).with_lease_ms(LEASE_MS);
     let stepping = tick(runner);
@@ -235,6 +250,84 @@ async fn a_failed_renew_mid_step_loses_the_step_unsaved_and_records_once() {
     assert_eq!(latest.step, 0);
     assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
+}
+
+const OUTAGE_LEASE_MS: i64 = 3_000;
+
+/// A store that refuses or does not answer renews for half a lease keeps
+/// the lease: the step is saved, its one call is paid once and no second
+/// worker takes the job.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outage_shorter_than_the_lease_keeps_it_and_pays_once() {
+    for hang in [false, true] {
+        let gate = Arc::new(Gate::default());
+        let (s, ledger, id) = gated(gate.clone()).await;
+        let flaky = Flaky::over(s.queue.clone());
+        let runner = Runner::new(flaky.clone(), s.checkpoints.clone(), s.io.clone())
+            .with_lease_ms(OUTAGE_LEASE_MS);
+        let stepping = tick(runner);
+        tokio::time::timeout(Duration::from_secs(5), gate.entered.notified())
+            .await
+            .expect("the step started");
+        let down = if hang { &flaky.hang } else { &flaky.refuse };
+        down.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        down.store(false, Ordering::SeqCst);
+        gate.open.notify_one();
+        let report = stepping.await.unwrap();
+        assert_eq!((report.processed, report.lost), (1, 0), "{hang} {report:?}");
+        s.clock.advance(OUTAGE_LEASE_MS + 1);
+        let other = s.runner().tick(TickOptions::default()).await.unwrap();
+        assert_eq!(other.processed, 0, "{hang} a second worker took the job");
+        assert_eq!(gate.calls.load(Ordering::SeqCst), 1, "{hang}");
+        assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
+        assert_eq!(s.queue.job(id), Some(JobState::Done), "{hang}");
+    }
+}
+
+/// Starts a keeper on a fresh claimed job over `flaky`. Output: the keeper.
+async fn kept(s: &common::Stack, flaky: Arc<Flaky>) -> LeaseKeeper {
+    let lease = s.queue.claim_due(1, OUTAGE_LEASE_MS).await.unwrap();
+    let lease = lease.into_iter().next().expect("one due job");
+    LeaseKeeper::start(flaky, lease, OUTAGE_LEASE_MS)
+        .await
+        .unwrap()
+}
+
+/// An outage that does not end gives the lease up after most of it, and
+/// before its end, whether the store refuses renews or never answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_outage_longer_than_the_lease_gives_it_up_before_its_end() {
+    for hang in [false, true] {
+        let (s, _ledger, _id) = gated(Arc::new(Gate::default())).await;
+        let flaky = Flaky::over(s.queue.clone());
+        let started = Instant::now();
+        let keeper = kept(&s, flaky.clone()).await;
+        let down = if hang { &flaky.hang } else { &flaky.refuse };
+        down.store(true, Ordering::SeqCst);
+        let checked = tokio::time::timeout(Duration::from_secs(10), keeper.check()).await;
+        let held = started.elapsed();
+        let checked = checked.expect("check outlived the lease");
+        assert!(matches!(checked, Err(CoreError::Conflict { .. })), "{hang}");
+        assert!(held >= Duration::from_millis(2_000), "{hang} {held:?}");
+        assert!(held < Duration::from_millis(3_000), "{hang} {held:?}");
+    }
+}
+
+/// A store that answers that another holder has the job ends the keeper on
+/// that one renew.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_lease_the_store_calls_lost_is_given_up_at_once() {
+    let (s, _ledger, id) = gated(Arc::new(Gate::default())).await;
+    let flaky = Flaky::over(s.queue.clone());
+    let keeper = kept(&s, flaky.clone()).await;
+    s.clock.advance(OUTAGE_LEASE_MS + 1);
+    let other = s.queue.claim(id, OUTAGE_LEASE_MS).await.unwrap();
+    assert!(other.is_some(), "the second holder");
+    let before = flaky.asked.load(Ordering::SeqCst);
+    let checked = keeper.check().await;
+    assert!(matches!(checked, Err(CoreError::Conflict { .. })));
+    assert_eq!(flaky.asked.load(Ordering::SeqCst), before + 1);
 }
 
 /// A queue that cannot renew leases is refused before the step: the job
@@ -321,10 +414,7 @@ async fn lost_while_refused(refusals: usize) -> (TickReport, Arc<Shaky>) {
     let gate = Arc::new(Gate::default());
     let ledger = Arc::new(Shaky::default());
     let (s, _id) = gated_on(gate.clone(), ledger.clone()).await;
-    let flaky = Arc::new(Flaky {
-        inner: s.queue.clone(),
-        refuse: AtomicBool::new(false),
-    });
+    let flaky = Flaky::over(s.queue.clone());
     let runner =
         Runner::new(flaky.clone(), s.checkpoints.clone(), s.io.clone()).with_lease_ms(LEASE_MS);
     let stepping = tick(runner);

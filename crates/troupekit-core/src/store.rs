@@ -541,19 +541,70 @@ pub fn check_lease_ms(lease_ms: i64) -> Result<(), String> {
 /// Keeps a lease alive while its holder steps the run: `start` renews it
 /// once, so a queue that cannot renew is refused before any step, then a
 /// task renews it every third of `lease_ms`. `check` renews it before a
-/// save. Clones share one keeper; dropping the last stops the renewals,
-/// also on a panic.
+/// save. A renew that fails or does not answer is tried again while nine
+/// tenths of `lease_ms` have not passed, by the local clock, since the last
+/// good one was asked. The lease is given up then, or at once when the
+/// queue answers `Conflict` or `NotFound`. Clones share one keeper;
+/// dropping the last stops the renewals, also on a panic.
 #[derive(Clone)]
 pub struct LeaseKeeper {
     kept: std::sync::Arc<Kept>,
 }
 
 struct Kept {
+    term: std::sync::Arc<Term>,
+    beat: tokio::task::AbortHandle,
+}
+
+struct Term {
     queue: std::sync::Arc<dyn JobQueue>,
     lease: Lease,
     lease_ms: i64,
-    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    beat: tokio::task::AbortHandle,
+    until: std::sync::Mutex<tokio::time::Instant>,
+    lost: std::sync::atomic::AtomicBool,
+}
+
+impl Term {
+    fn length(lease_ms: i64) -> Duration {
+        Duration::from_millis(u64::try_from(lease_ms).expect("a lease lasts some time"))
+    }
+
+    /// The local time to give up a lease renewed by a call made at `asked`:
+    /// a tenth of its length before the queue can end it.
+    fn end(asked: tokio::time::Instant, lease_ms: i64) -> tokio::time::Instant {
+        let length = Term::length(lease_ms);
+        asked + (length - length / 10)
+    }
+
+    /// Renews the lease, retrying until its local end. Output: `false`
+    /// once it is given up, for every later call too.
+    async fn renew(&self) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let length = Term::length(self.lease_ms);
+        while !self.lost.load(SeqCst) {
+            let until = *self.until.lock().expect("no holder panics");
+            let asked = tokio::time::Instant::now();
+            if asked >= until {
+                break;
+            }
+            let answer_by = until.min(asked + length / 3);
+            let renew = self.queue.renew(&self.lease, self.lease_ms);
+            match tokio::time::timeout_at(answer_by, renew).await {
+                Ok(Ok(())) => {
+                    let mut until = self.until.lock().expect("no holder panics");
+                    *until = (*until).max(Term::end(asked, self.lease_ms));
+                    return true;
+                }
+                Ok(Err(CoreError::Conflict { .. } | CoreError::NotFound(_))) => break,
+                Ok(Err(_)) | Err(_) => {
+                    let again = tokio::time::Instant::now() + length / 20;
+                    tokio::time::sleep_until(until.min(again)).await;
+                }
+            }
+        }
+        self.lost.store(true, SeqCst);
+        false
+    }
 }
 
 impl Drop for Kept {
@@ -573,18 +624,22 @@ impl LeaseKeeper {
         lease_ms: i64,
     ) -> Result<LeaseKeeper, CoreError> {
         assert!(lease_ms > 0, "a lease lasts some time");
+        let asked = tokio::time::Instant::now();
         queue.renew(&lease, lease_ms).await?;
-        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let term = std::sync::Arc::new(Term {
+            queue,
+            lease,
+            lease_ms,
+            until: std::sync::Mutex::new(Term::end(asked, lease_ms)),
+            lost: std::sync::atomic::AtomicBool::new(false),
+        });
         let every = Duration::from_millis(u64::try_from(lease_ms / 3).unwrap_or(0).max(1));
         let beat = tokio::spawn({
-            let queue = queue.clone();
-            let lease = lease.clone();
-            let lost = lost.clone();
+            let term = term.clone();
             async move {
                 loop {
                     tokio::time::sleep(every).await;
-                    if queue.renew(&lease, lease_ms).await.is_err() {
-                        lost.store(true, std::sync::atomic::Ordering::SeqCst);
+                    if !term.renew().await {
                         return;
                     }
                 }
@@ -592,33 +647,23 @@ impl LeaseKeeper {
         })
         .abort_handle();
         Ok(LeaseKeeper {
-            kept: std::sync::Arc::new(Kept {
-                queue,
-                lease,
-                lease_ms,
-                lost,
-                beat,
-            }),
+            kept: std::sync::Arc::new(Kept { term, beat }),
         })
     }
 
-    /// Renews the lease now, before its holder saves a step. Output: `Ok`
-    /// while the lease is held, or `Conflict` once any renew failed, so
-    /// the step is not saved over a run another holder may step.
+    /// Renews the lease now, before its holder saves a step, waiting out a
+    /// failing queue as long as the lease has time. Output: `Ok` while the
+    /// lease is held, or `Conflict` once it was given up, so the step is
+    /// not saved over a run another holder may step.
     pub async fn check(&self) -> Result<(), CoreError> {
-        let kept = &self.kept;
-        let lost = || CoreError::Conflict {
+        let term = &self.kept.term;
+        if term.renew().await {
+            return Ok(());
+        }
+        Err(CoreError::Conflict {
             expected: 0,
-            actual: kept.lease.token,
-        };
-        if kept.lost.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(lost());
-        }
-        if kept.queue.renew(&kept.lease, kept.lease_ms).await.is_err() {
-            kept.lost.store(true, std::sync::atomic::Ordering::SeqCst);
-            return Err(lost());
-        }
-        Ok(())
+            actual: term.lease.token,
+        })
     }
 
     /// Stops the renewals, before the holder ends the lease. Output: none.
@@ -628,7 +673,7 @@ impl LeaseKeeper {
 
     /// Returns the kept lease. Read only.
     pub fn lease(&self) -> &Lease {
-        &self.kept.lease
+        &self.kept.term.lease
     }
 }
 
