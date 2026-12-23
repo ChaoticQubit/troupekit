@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use troupekit::prelude::Trace;
 use troupekit::{Agent, Graph};
+use troupekit_core::message::Message;
 use troupekit_trace::MemorySink;
 
 fn echo(name: &str) -> Agent {
@@ -73,6 +74,25 @@ async fn tracing_true_writes_jsonl_with_all_categories_enabled() {
         .expect("the run span ends");
     assert!(end["fields"]["run_id"].as_str().unwrap().len() > 8);
     assert!(names(&records, "start").contains(&"model.call".to_owned()));
+}
+
+#[tokio::test]
+async fn a_streamed_run_that_does_not_start_records_a_reason() {
+    let sink = Arc::new(MemorySink::default());
+    let built = echo("echo")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    assert!(built.stream(Vec::<Message>::new()).await.is_err());
+    drop(built);
+    let records = records(&sink.lines());
+    let reasons: Vec<&Value> = records
+        .iter()
+        .filter_map(|record| record["fields"].get("reason"))
+        .collect();
+    assert_eq!(reasons, ["agent"], "{records:#?}");
 }
 
 #[tokio::test]
