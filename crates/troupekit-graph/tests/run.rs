@@ -1895,7 +1895,11 @@ pub(crate) fn in_child(name: &str, dir: &std::path::Path) -> (String, String) {
 }
 
 /// Runs `in_child` with `TROUPEKIT_LOG` set to `level`, or unset.
-fn in_child_at(name: &str, dir: &std::path::Path, level: Option<&str>) -> (String, String) {
+pub(crate) fn in_child_at(
+    name: &str,
+    dir: &std::path::Path,
+    level: Option<&str>,
+) -> (String, String) {
     let logs = dir.join("log");
     std::fs::create_dir(&logs).unwrap();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
@@ -2217,6 +2221,19 @@ async fn a_trace_with_content_keeps_restored_node_ids() {
     for (_, odd) in ODD_NAMES {
         assert!(lines.contains(odd), "{lines}");
     }
+}
+
+#[tokio::test]
+async fn a_trace_file_with_content_keeps_a_restored_workflow_name() {
+    let (f, _) = linear();
+    let mut run = restored_odd(&f.io).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("trace.jsonl");
+    let spec = troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all());
+    run.set_trace(spec.with_content(true).with_file(file.to_str().unwrap()));
+    drive(&mut run, &f.io).await;
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("\"name\":\"PLANTED flow\""), "{text}");
 }
 
 fn answers_on_the_second_try() -> Fixture {
