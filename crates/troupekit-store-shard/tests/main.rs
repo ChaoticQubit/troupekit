@@ -1,6 +1,8 @@
 use async_trait::async_trait;
 use std::collections::BTreeSet;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use troupekit_agent::{PersonaLoader, SimpleIo};
 use troupekit_core::clock::{Clock, FixedClock};
 use troupekit_core::error::CoreError;
 use troupekit_core::ids::RunId;
@@ -9,9 +11,11 @@ use troupekit_core::message::{Message, Role};
 use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, JobQueue, Lease, MemoryLog,
 };
-use troupekit_host::InMemQueue;
+use troupekit_graph::SimpleGraphIo;
+use troupekit_host::{InMemQueue, Runner, TickOptions, WorkOptions};
 use troupekit_store_conformance::{Cap, Cases, Opened, START_MS, StoreFactory, Stores, run};
 use troupekit_store_shard::{Directory, Router, Shard, ShardOpener, Sharded};
+use troupekit_tools::ToolRegistry;
 
 /// The one suite case that assumes a single queue: it expects due jobs
 /// earliest first across runs, while shards are visited in rotation.
@@ -1458,4 +1462,135 @@ async fn a_dead_shard_is_logged_while_a_healthy_one_gives_a_lease() {
         assert_eq!(failed[0]["fields"]["shard"], "s1", "{out}");
         assert_eq!(failed[0]["fields"]["reason"], "store", "{out}");
     }
+}
+
+/// A queue whose claims always fail with the planted text. It shuts the
+/// worker down on its `rounds`th claim.
+struct DeadQueue {
+    claims: AtomicUsize,
+    rounds: usize,
+    shutdown: tokio::sync::watch::Sender<bool>,
+}
+
+#[async_trait]
+impl JobQueue for DeadQueue {
+    async fn enqueue(&self, _: RunId, _: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn claim_due(&self, _: usize, _: i64) -> Result<Vec<Lease>, CoreError> {
+        if self.claims.fetch_add(1, Ordering::SeqCst) + 1 >= self.rounds {
+            let _ = self.shutdown.send(true);
+        }
+        Err(CoreError::Store(PLANTED.join(" ")))
+    }
+    async fn complete(&self, _: &Lease) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn fail(&self, _: &Lease, _: &str) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn retry(&self, _: &Lease, _: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn reschedule(&self, _: &Lease, _: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
+    async fn claim(
+        &self,
+        _: RunId,
+        _: i64,
+    ) -> Result<Option<(Lease, Option<troupekit_host::JobState>)>, CoreError> {
+        Ok(None)
+    }
+}
+
+/// Runs a worker with no trace scope over two shards for 500 rounds, with
+/// `s1` dead and `s0` dead too unless `healthy`.
+async fn work_over_dead_shards(healthy: bool) {
+    let (shutdown, stopped) = tokio::sync::watch::channel(false);
+    let clock = Arc::new(FixedClock::new(START_MS));
+    let shard = |name: &str, dead: bool| {
+        let queue: Arc<dyn JobQueue> = if dead {
+            Arc::new(DeadQueue {
+                claims: AtomicUsize::new(0),
+                rounds: 500,
+                shutdown: shutdown.clone(),
+            })
+        } else {
+            Arc::new(InMemQueue::new(clock.clone()))
+        };
+        Shard::from_parts(
+            name,
+            Arc::new(InMemCheckpoints::with_history()),
+            Arc::new(InMemMemory::default()),
+            Arc::new(InMemBlobs::default()),
+            queue,
+        )
+    };
+    let shards = vec![shard("s0", !healthy), shard("s1", true)];
+    let store = Sharded::open(shards, Router::Hash).await.unwrap();
+    let agent = SimpleIo::new(ToolRegistry::new());
+    let io = SimpleGraphIo::new(Arc::new(agent), PersonaLoader::new(vec![]));
+    let checkpoints = Arc::new(InMemCheckpoints::with_history());
+    let runner = Runner::new(Arc::new(store), checkpoints, Arc::new(io));
+    let opts = WorkOptions {
+        tick: TickOptions::default(),
+        idle_ms: 0,
+    };
+    runner.work(opts, stopped).await;
+}
+
+#[tokio::test]
+async fn a_worker_records_dead_shards_once_each_not_every_round() {
+    if std::env::var_os(LOG_CHILD).is_some() {
+        work_over_dead_shards(true).await;
+        work_over_dead_shards(false).await;
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let name = "a_worker_records_dead_shards_once_each_not_every_round";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(LOG_CHILD, dir.path())
+        .env("TROUPEKIT_LOG_DIR", dir.path().join("logs"))
+        .env("TROUPEKIT_LOG", "info")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}{stderr}"
+    );
+    let log: String = std::fs::read_dir(dir.path().join("logs"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    for needle in PLANTED {
+        assert!(
+            !log.contains(needle) && !stderr.contains(needle),
+            "{needle}"
+        );
+    }
+    let mut said: Vec<String> = log
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|r| r["t"] == "event")
+        .map(|r| {
+            let shard = r["fields"]["shard"].as_str().unwrap_or("-");
+            format!("{} {shard}", r["name"].as_str().unwrap())
+        })
+        .collect();
+    said.sort();
+    let expected = [
+        "queue.claim_failed -",
+        "queue.claim_failed -",
+        "shard_claim_failed s0",
+        "shard_claim_failed s1",
+        "shard_claim_failed s1",
+    ];
+    assert_eq!(said, expected, "{log}");
 }
