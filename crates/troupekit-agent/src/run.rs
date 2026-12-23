@@ -28,7 +28,7 @@ use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason,
 };
 use troupekit_tools::{OwedEntry, StopFlag, ToolContext, ToolError, ToolOutput};
-use troupekit_trace::{Level, Trace, TraceSpec, content, trace, trace_span};
+use troupekit_trace::{Ctx, Instrumented, Level, Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized run.
 /// [`AgentRun::from_checkpoint`] refuses any other, so a deploy never resumes
@@ -1119,6 +1119,7 @@ impl AgentRun {
     /// no model failure asked for is the ledger's.
     fn incomplete_code(&self, outcome: &StepOutcome) -> &'static str {
         match outcome {
+            StepOutcome::Paused(PauseReason::Budget { limit }) => budget::refusal_codes(limit).0,
             StepOutcome::Paused(_) => "over_budget",
             StepOutcome::Retry { .. } => self.why.0.unwrap_or("store"),
             StepOutcome::Continue | StepOutcome::Done(_) | StepOutcome::Failed(_) => {
@@ -1706,26 +1707,48 @@ impl AgentRun {
     /// abort, so dropping their futures only stops the run after the step
     /// in flight.
     pub async fn step(&mut self, io: &dyn AgentIo) -> StepOutcome {
-        if let Some(log) = self.log.tracer(&self.spec.persona) {
-            return log.in_scope(self.step(io)).await;
+        match self.step_scope() {
+            Some(scope) => self.step_in(&scope, io).await,
+            None => self.step_once(io).await,
         }
+    }
+
+    /// Returns [`AgentRun::step_once`] wrapped in `scope`. Built outside
+    /// `step`, so that `step` holds no copy of the future on the stack.
+    fn step_in<'a>(
+        &'a mut self,
+        scope: &Ctx,
+        io: &'a dyn AgentIo,
+    ) -> Instrumented<impl Future<Output = StepOutcome> + 'a> {
+        scope.in_scope(self.step_once(io))
+    }
+
+    /// Returns the scope a step runs under when it is not the current one.
+    /// With no scope current the run's log is entered first.
+    fn step_scope(&mut self) -> Option<Ctx> {
+        match self.log.tracer(&self.spec.persona) {
+            Some(log) => log.enter(|| self.spec_scope().or_else(troupekit_trace::current)),
+            None => self.spec_scope(),
+        }
+    }
+
+    /// Returns the scope of the run's trace spec, when it has one and the
+    /// run can work: nested in a current scope that has a sink, or else
+    /// writing its own file.
+    fn spec_scope(&self) -> Option<Ctx> {
         let working = !matches!(
             self.state,
             RunState::Done { .. } | RunState::Failed { .. } | RunState::Paused { .. }
         );
-        let Some(spec) = self.trace().filter(|_| working) else {
-            return self.step_once(io).await;
-        };
+        let spec = self.trace().filter(|_| working)?;
         if let Some(scope) = troupekit_trace::current().filter(|s| s.has_sink()) {
             let content = scope.content() && spec.content();
             let nested = scope.nest(spec.categories(), Some(content));
             assert!(!nested.content() || scope.content());
-            return nested.in_scope(self.step_once(io)).await;
+            return Some(nested);
         }
-        match open_trace(&spec, &self.spec.persona, self.run_id) {
-            Ok(tracer) => tracer.in_scope(self.step_once(io)).await,
-            Err(_) => self.step_once(io).await,
-        }
+        let tracer = open_trace(&spec, &self.spec.persona, self.run_id).ok()?;
+        tracer.enter(troupekit_trace::current)
     }
 
     async fn step_once(&mut self, io: &dyn AgentIo) -> StepOutcome {
@@ -2445,7 +2468,8 @@ impl AgentRun {
         let reservation = match admitted {
             Ok(Ok(reservation)) => reservation,
             Ok(Err(layer)) => {
-                trace!(level: Level::Warn, Trace::Agents, "cache.embed_refused", layer = layer, reason = "over_budget");
+                let (reason, _) = budget::refusal_codes(layer);
+                trace!(level: Level::Warn, Trace::Agents, "cache.embed_refused", layer = layer, reason = reason);
                 return None;
             }
             Err(e) => {

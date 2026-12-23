@@ -7,12 +7,12 @@ use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo, VecSink};
 use troupekit_core::clock::FixedClock;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::{EventBody, PauseReason};
-use troupekit_core::message::{Message, Role};
+use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{
     Ask, Conditions, GraphError, GraphOutcome, GraphRun, GraphStatus, SimpleGraphIo, Stop, Workflow,
 };
-use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, Price};
+use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, Price, StopReason};
 use troupekit_tools::{ToolError, ToolOutput, ToolRegistry};
 
 const PRICE: Price = Price {
@@ -2022,4 +2022,131 @@ async fn a_graph_run_without_a_scope_feeds_the_log_once() {
     let out = drive(&mut resumed, &f.io).await;
     assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
     assert_eq!(dir.read_dir().unwrap().count(), 1, "only the log folder");
+}
+
+/// A delegate tool `name` around a member that asks `inner` once, if it has
+/// one, and then answers. Output: the tool and the member's model.
+fn teammate(
+    name: &str,
+    inner: Option<troupekit_agent::AgentTool>,
+) -> (troupekit_agent::AgentTool, Arc<FnModel>) {
+    let (mut tools, mut allowed, mut asks) = (ToolRegistry::new(), "", None);
+    if let Some(inner) = inner {
+        (allowed, asks) = ("tools = ['inner']\n", Some("inner"));
+        tools.register(Arc::new(inner)).unwrap();
+    }
+    let model = asks_once(asks);
+    let io = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+    let (file, text) = persona("helper", allowed);
+    let persona = troupekit_agent::Persona::parse(&file, &text).unwrap();
+    let settings = troupekit_agent::DelegateSettings::default();
+    let tool =
+        troupekit_agent::AgentTool::new(name, "Asks a helper.", persona, Arc::new(io), settings);
+    (tool.unwrap(), model)
+}
+
+/// A model that calls `tool`, if given, until it has a result, then answers.
+fn asks_once(tool: Option<&'static str>) -> Arc<FnModel> {
+    Arc::new(FnModel::new("fake/m", move |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        let Some(tool) = tool.filter(|_| !answered) else {
+            return text_reply("answer", 10);
+        };
+        let call = ContentPart::ToolCall {
+            id: "c1".into(),
+            name: tool.into(),
+            arguments: json!({"task": "Go"}),
+        };
+        let mut reply = text_reply("answer", 10)?;
+        reply.message = Message::new(Role::Assistant, vec![call]).unwrap();
+        reply.stop = StopReason::ToolUse;
+        Ok(reply)
+    }))
+}
+
+/// Runs a graph whose agent node's member asks a member of its own.
+async fn graph_delegates_two_members_deep() {
+    let (inner, inner_model) = teammate("inner", None);
+    let (middle, _) = teammate("helper", Some(inner));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(middle)).unwrap();
+    let agent = SimpleIo::new(tools).with_model("fake/m", asks_once(Some("helper")), PRICE);
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [persona("writer", "tools = ['helper']\n")],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let flow = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\n\
+                kind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'x'\n\
+                [[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let mut run = GraphRun::new(wf(flow), input(&[]), Limits::default(), &io)
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        if run.step(&io).await != GraphOutcome::Continue {
+            break;
+        }
+    }
+    assert_eq!(inner_model.calls(), 1, "the inner member never ran");
+    assert_eq!(run.status(), &GraphStatus::Done);
+}
+
+#[test]
+fn a_graph_delegating_two_members_deep_fits_a_2_mib_stack_with_the_log_on() {
+    let Some(_) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _) = in_child_at(
+            "run::a_graph_delegating_two_members_deep_fits_a_2_mib_stack_with_the_log_on",
+            dir.path(),
+            Some("info"),
+        );
+        assert!(log.contains("\"name\":\"graph.step\""), "{log}");
+        return;
+    };
+    let thread = std::thread::Builder::new().stack_size(2 << 20);
+    let done = thread.spawn(|| {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(graph_delegates_two_members_deep());
+    });
+    done.unwrap().join().unwrap();
+}
+
+/// A run its step check failed is coded `max_steps`, reloaded or not.
+#[tokio::test]
+async fn a_run_past_max_steps_is_coded_max_steps_after_a_reload() {
+    let text = "name = 'spin'\nstart = 'a'\nmax_steps = 2\n[state]\nagain = 'bool'\n[[nodes]]\n\
+                id = 'a'\nkind = 'tool'\ntool = 'spin'\nwrites = 'again'\n[[nodes]]\nid = 'r'\n\
+                kind = 'router'\ncondition = 'flag(again)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n\
+                [[edges]]\nfrom = 'a'\nto = 'r'\n[[edges]]\nfrom = 'r'\nto = 'a'\nwhen = 'true'\n\
+                [[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'false'\n";
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("spin", |_, _| async {
+            Ok(ToolOutput::text("true"))
+        }))
+        .unwrap();
+    let io = SimpleGraphIo::new(
+        Arc::new(SimpleIo::new(tools)),
+        PersonaLoader::new(Vec::new()),
+    );
+    let mut run = GraphRun::new(wf(text), input(&[]), Limits::default(), &io)
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        if run.step(&io).await != GraphOutcome::Continue {
+            break;
+        }
+    }
+    let max = GraphStatus::Failed {
+        error: "max_steps 2 reached".into(),
+    };
+    assert_eq!(run.status(), &max);
+    assert_eq!(run.failure_code(), "max_steps");
+    let reloaded = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert_eq!(reloaded.failure_code(), "max_steps");
 }

@@ -2072,6 +2072,38 @@ async fn eval_emits_span() {
 }
 
 #[tokio::test]
+async fn a_judge_refused_for_an_unconfirmed_price_says_so() {
+    let s = setup(vec![text("a short plan")], PRICE);
+    let (tracer, sink) = traced(false);
+    let p = persona("evals = [\"judge('Plan is short', 7, 'fake/j')\"]");
+    let unconfirmed = Price {
+        verified: false,
+        ..PRICE
+    };
+    let io = SimpleIo::new(ToolRegistry::new())
+        .with_model("fake/m", s.model.clone(), PRICE)
+        .with_model("fake/j", s.model.clone(), unconfirmed);
+    let limits = Limits {
+        user: Some(PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&p, ask(), limits, &io).await.unwrap();
+    let out = tracer.in_scope(run_to_end(&mut run, &io)).await;
+    drop(tracer);
+    let refused = StepOutcome::Paused(PauseReason::Budget {
+        limit: "unverified_price".into(),
+    });
+    assert_eq!(out, refused);
+    let records = trace_records(&sink);
+    let judge = starts(&records, "eval.judge")[0];
+    let end = end_of(&records, judge);
+    assert_eq!(end["fields"]["reason"], "unverified_price");
+}
+
+#[tokio::test]
 async fn judge_model_error_text_is_content() {
     let s = setup(vec![text("a short plan")], PRICE);
     let (tracer, sink) = traced(false);
@@ -3542,7 +3574,7 @@ pub(crate) fn in_child(name: &str, dir: &Path) -> (String, String) {
 }
 
 /// Runs `in_child` with `TROUPEKIT_LOG` set to `level` and returns the log.
-fn log_at(name: &str, dir: &Path, level: &str) -> String {
+pub(crate) fn log_at(name: &str, dir: &Path, level: &str) -> String {
     let logs = dir.join("log");
     std::fs::create_dir(&logs).unwrap();
     let mut command = child(name, dir);
@@ -3551,6 +3583,17 @@ fn log_at(name: &str, dir: &Path, level: &str) -> String {
         .env("TROUPEKIT_LOG_DIR", &logs);
     passed(command);
     log_text(&logs)
+}
+
+/// Runs the future of `work` to its end on a new thread with a 2 MiB stack,
+/// the default of a test thread and of a tokio worker.
+pub(crate) fn on_2_mib<F: Future<Output = ()>>(work: impl FnOnce() -> F + Send + 'static) {
+    let thread = std::thread::Builder::new().stack_size(2 << 20);
+    let done = thread.spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().build().unwrap().block_on(work());
+    });
+    done.unwrap().join().unwrap();
 }
 
 /// A tracer that only feeds the process log.

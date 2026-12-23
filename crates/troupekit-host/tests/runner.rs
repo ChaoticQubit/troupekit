@@ -608,6 +608,8 @@ async fn an_owing_graph_whose_saves_fail_keeps_its_job() {
     assert!(s.saved(id).await.owes());
 }
 
+const ONE_TOOL: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+
 /// Starts a one-tool graph whose tool spends 700 micro-dollars under
 /// `user-1` on a ledger that refuses every record, and enqueues it.
 /// Output: the stack and the run id.
@@ -625,8 +627,7 @@ async fn owing_done_graph() -> (common::Stack, RunId) {
         }))
         .unwrap();
     let s = common::stack_with_ledger(planner_model(), tools, ledger);
-    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
-    let wf = troupekit_graph::Workflow::parse("test/wf.toml", text).unwrap();
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", ONE_TOOL).unwrap();
     let run = troupekit_graph::GraphRun::new(wf, Default::default(), owing_limits(), s.io.as_ref())
         .await
         .unwrap();
@@ -2023,4 +2024,194 @@ fn reasons(log: &str, name: &str) -> Vec<String> {
                 .to_owned()
         })
         .collect()
+}
+
+/// Each failed `graph.job` in `sink` as the reason it was given.
+fn failed_job_reasons(sink: &troupekit_trace::MemorySink) -> Vec<String> {
+    let lines = records(&sink.lines().join("\n"));
+    let jobs = lines
+        .iter()
+        .filter(|l| l["t"] == "start" && l["name"] == "graph.job");
+    jobs.filter_map(|start| {
+        let end = lines
+            .iter()
+            .find(|l| l["t"] == "end" && l["trace"] == start["trace"] && l["span"] == start["span"])
+            .expect("a job span ends");
+        (end["err"] == "job failed").then(|| end["fields"]["reason"].as_str().unwrap().to_owned())
+    })
+    .collect()
+}
+
+/// One tick under a tracer that writes to `sink`, then a clock step past
+/// every owed backoff.
+async fn traced_tick(s: &common::Stack, sink: &Arc<troupekit_trace::MemorySink>) {
+    let tracer = troupekit_trace::Tracer::builder()
+        .categories(troupekit_trace::TraceSet::all())
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    tracer
+        .in_scope(s.runner().tick(TickOptions::default()))
+        .await
+        .unwrap();
+    s.clock.advance(600_000);
+}
+
+/// Enqueues a linear graph of at most `max_steps` steps whose agent's cost
+/// the ledger refuses, and ticks it until the run failed.
+async fn failed_owing_graph(
+    max_steps: u32,
+    sink: &Arc<troupekit_trace::MemorySink>,
+) -> (common::Stack, Arc<Downable>, RunId) {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tools, _) = saving_tools(false);
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let text = format!("max_steps = {max_steps}{LINEAR}");
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", &text).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::new(wf, input, owing_limits(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    for _ in 0..40 {
+        if matches!(s.saved(id).await.status(), GraphStatus::Failed { .. }) {
+            break;
+        }
+        traced_tick(&s, sink).await;
+    }
+    assert!(s.saved(id).await.owes(), "the refused cost is owed");
+    (s, ledger, id)
+}
+
+/// A failed run that keeps owing is not a new failure of its job at every
+/// claim: the job is logged failed once, when its tries are used up.
+#[tokio::test]
+async fn a_failed_graph_that_owes_is_logged_failed_once_when_its_tries_are_used_up() {
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let (s, _, id) = failed_owing_graph(200, &sink).await;
+    for _ in 0..400 {
+        if !matches!(s.queue.job(id), Some(JobState::Pending { .. })) {
+            break;
+        }
+        traced_tick(&s, &sink).await;
+    }
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
+    assert!(s.saved(id).await.steps() > 200, "claims added steps");
+    assert_eq!(failed_job_reasons(&sink), ["unrecorded_spend"]);
+}
+
+/// The claims that record an owed cost add steps past `max_steps`, which
+/// does not change why the run failed.
+#[tokio::test]
+async fn a_failed_graph_keeps_its_reason_past_max_steps_once_its_debt_is_recorded() {
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let (s, ledger, id) = failed_owing_graph(10, &sink).await;
+    for _ in 0..12 {
+        traced_tick(&s, &sink).await;
+    }
+    assert!(s.saved(id).await.steps() > 10, "claims added steps");
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    traced_tick(&s, &sink).await;
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
+    assert_eq!(failed_job_reasons(&sink), ["retries_exhausted"]);
+}
+
+/// The level and reason of each `graph.job_panicked` record of `text`.
+fn panic_records(text: &str) -> Vec<(serde_json::Value, serde_json::Value)> {
+    let records = records(text).into_iter();
+    let panics = records.filter(|r| r["name"] == "graph.job_panicked");
+    panics
+        .map(|r| (r["level"].clone(), r["fields"]["reason"].clone()))
+        .collect()
+}
+
+fn memory_tracer() -> (troupekit_trace::Tracer, Arc<troupekit_trace::MemorySink>) {
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .categories(troupekit_trace::TraceSet::all())
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    (tracer, sink)
+}
+
+#[tokio::test]
+async fn a_panicked_job_is_recorded_as_failed_in_the_callers_scope() {
+    let (tools, _) = saving_tools(false);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s = stack(panicking_model("boom", calls), tools);
+    s.start(LINEAR, "run 5k").await;
+    let (tracer, sink) = memory_tracer();
+    let report = tracer
+        .in_scope(s.runner().tick(TickOptions::default()))
+        .await
+        .unwrap();
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    assert_eq!(failed_job_reasons(&sink), ["panic"]);
+    let text = sink.lines().join("\n");
+    assert_eq!(panic_records(&text), [(json!("error"), json!("panic"))]);
+}
+
+#[tokio::test]
+async fn a_panicked_job_is_logged_as_failed_without_a_callers_scope() {
+    let Some(dir) = log_child() else {
+        let name = "runner::a_panicked_job_is_logged_as_failed_without_a_callers_scope";
+        std::fs::remove_dir_all(in_logging_child(name, Some("error"))).unwrap();
+        return;
+    };
+    let (tools, _) = saving_tools(false);
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let s = stack(panicking_model("boom", calls), tools);
+    s.start(LINEAR, "run 5k").await;
+    let runner = s.runner();
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    drop(runner);
+    let log = log_text(&dir);
+    let jobs = job_spans(&records(&log));
+    let ends: Vec<_> = jobs
+        .iter()
+        .map(|(_, end)| (end["level"].clone(), end["fields"]["reason"].clone()))
+        .collect();
+    assert_eq!(ends, [(json!("error"), json!("panic"))], "{log}");
+    assert_eq!(panic_records(&log), [(json!("error"), json!("panic"))]);
+}
+
+/// A runtime shutdown drops the step task, so its job did not succeed.
+#[test]
+fn a_job_cancelled_by_a_runtime_shutdown_is_recorded_as_failed() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let mut tools = troupekit_tools::ToolRegistry::new();
+    let signal = entered.clone();
+    tools
+        .register(troupekit_graph::testing::FnTool::new("t", move |_, _| {
+            let signal = signal.clone();
+            async move {
+                signal.notify_one();
+                std::future::pending().await
+            }
+        }))
+        .unwrap();
+    let s = stack(planner_model(), tools);
+    let (tracer, sink) = memory_tracer();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let wf = troupekit_graph::Workflow::parse("test/wf.toml", ONE_TOOL).unwrap();
+        let limits = troupekit_agent::Limits::default();
+        let run = troupekit_graph::GraphRun::new(wf, Default::default(), limits, s.io.as_ref());
+        s.runner().enqueue(&run.await.unwrap()).await.unwrap();
+        let runner = s.runner();
+        let tick = async move { runner.tick(TickOptions::default()).await };
+        let _ticking = tokio::spawn(tracer.in_scope(tick));
+        entered.notified().await;
+    });
+    drop(runtime);
+    assert_eq!(failed_job_reasons(&sink), ["panic"]);
 }

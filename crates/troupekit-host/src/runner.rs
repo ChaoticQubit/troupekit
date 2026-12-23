@@ -16,7 +16,7 @@ use troupekit_core::join::join_all;
 use troupekit_core::store::{CheckpointStore, ForkLink, LeaseKeeper, check_lease_ms};
 use troupekit_graph::settle::{lost_text, settle_lost};
 use troupekit_graph::{ChildStep, GraphError, GraphIo, GraphOutcome, GraphRun, Stop};
-use troupekit_trace::{Level, Trace, TraceSink, Tracer, trace, trace_span};
+use troupekit_trace::{Level, Span, Trace, TraceSink, Tracer, trace, trace_span};
 
 const DEFAULT_LEASE_MS: i64 = 300_000;
 const STORE_RETRY_MS: i64 = 1_000;
@@ -137,15 +137,31 @@ const STEP_FIXED_TEXT: &str = "the step failed";
 /// Why a claim failed its run or job, for its `graph.job` span.
 type Why = Option<&'static str>;
 
+/// The `graph.job` span of a claim. Dropped before the claim ended, as when
+/// its step panics or a runtime shutdown cancels it, it fails as `panic`.
+struct JobSpan {
+    span: Span,
+    ended: bool,
+}
+
+impl Drop for JobSpan {
+    fn drop(&mut self) {
+        if !self.ended {
+            self.span.fail("job failed");
+            self.span.record("reason", "panic");
+        }
+    }
+}
+
 /// Returns why the step that ended in `outcome` failed `run` or its job,
-/// `None` when it did neither.
+/// `None` when it did neither. A run that ended and still owes is claimed
+/// again until `OWED_TRIES_MAX`, so only its last claim fails the job.
 fn job_failure(outcome: &GraphOutcome, run: &GraphRun) -> Why {
     match outcome {
-        GraphOutcome::Failed(_) => Some(run.failure_code()),
-        GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => {
-            (run.owes() && run.owed_tries() >= OWED_TRIES_MAX).then_some("unrecorded_spend")
-        }
         GraphOutcome::Continue | GraphOutcome::RetryAt { .. } => None,
+        _ if run.owes() => (run.owed_tries() >= OWED_TRIES_MAX).then_some("unrecorded_spend"),
+        GraphOutcome::Failed(_) => Some(run.failure_code()),
+        GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => None,
     }
 }
 
@@ -456,7 +472,7 @@ impl Runner {
             let runner = runner.clone();
             let lease = lease.clone();
             let task = async move { runner.process_traced(&lease).await };
-            match scope {
+            match &scope {
                 Some(scope) => tokio::spawn(scope.in_scope(task)),
                 None => tokio::spawn(task),
             }
@@ -465,8 +481,8 @@ impl Runner {
             let _claim = claim;
             runner.supervise(step, &lease).await
         };
-        let supervisor = match log {
-            Some(log) => tokio::spawn(log.in_scope(supervised)),
+        let supervisor = match scope {
+            Some(scope) => tokio::spawn(scope.in_scope(supervised)),
             None => tokio::spawn(supervised),
         };
         match supervisor.await {
@@ -523,9 +539,15 @@ impl Runner {
     }
 
     async fn process_traced(&self, lease: &Lease) -> Result<Processed, HostError> {
-        let mut span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
+        let span = trace_span!(Trace::Graphs, "graph.job", run = lease.run_id.to_string());
+        let mut job = JobSpan { span, ended: false };
         let mut why = None;
-        let result = span.instrument(self.process_leased(lease, &mut why)).await;
+        let result = job
+            .span
+            .instrument(self.process_leased(lease, &mut why))
+            .await;
+        job.ended = true;
+        let span = &mut job.span;
         match &result {
             Ok(Processed::Stepped(_)) => span.record("outcome", "stepped"),
             Ok(Processed::Unchanged(_)) => span.record("outcome", "unchanged"),

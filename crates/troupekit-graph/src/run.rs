@@ -27,7 +27,9 @@ use troupekit_tools::{
     HeldRoom, OwedEntry, StopFlag, ToolContext, ToolError, ToolOutput, ToolRegistry,
     fence_untrusted,
 };
-use troupekit_trace::{Level, Span, Trace, TraceSpec, content, trace, trace_span};
+use troupekit_trace::{
+    Ctx, Instrumented, Level, Span, Trace, TraceSpec, content, trace, trace_span,
+};
 
 /// Version of the serialized graph run of a 0.1 workflow.
 /// A run of a flow that uses a 0.5 feature writes `GRAPH_FORMAT_FLOW` (2).
@@ -1136,7 +1138,7 @@ impl GraphRun {
     pub fn failure_code(&self) -> &'static str {
         if let Some(stop) = &self.stopped {
             stop.code()
-        } else if self.steps > u64::from(self.workflow.max_steps) {
+        } else if self.failed_its_step_check() {
             "max_steps"
         } else if self.retries > self.workflow.max_retries {
             "retries_exhausted"
@@ -1144,6 +1146,18 @@ impl GraphRun {
             let kind = || self.failure.map_or("failed", Failure::code);
             self.why.0.unwrap_or_else(kind)
         }
+    }
+
+    /// Returns the error the step check fails a run past `max_steps` with.
+    fn step_check_error(&self) -> String {
+        format!("max_steps {} reached", self.workflow.max_steps)
+    }
+
+    /// Reports whether the step check failed the run. Steps taken after that,
+    /// to record owed costs, do not count.
+    fn failed_its_step_check(&self) -> bool {
+        let check = self.scrub(&self.step_check_error());
+        matches!(&self.status, GraphStatus::Failed { error } if *error == check)
     }
 
     /// Stops the run for `why`: it becomes `failed` and takes no step until
@@ -2621,33 +2635,53 @@ impl GraphRun {
         Ok(out)
     }
 
-    /// Runs `step_with_once`, under the run's trace spec when it has one and
-    /// can work: the step nests in an active scope that has a sink, keeping content only
-    /// when both the scope and the spec keep it, or writes its own file.
-    /// Returns what `step_with_once` returns. With no scope current the
-    /// run's log tracer is entered first.
+    /// Runs `step_with_once` under the scope `step_scope` picks, and returns
+    /// what it returns.
     async fn step_with(
         &mut self,
         io: &dyn GraphIo,
         store: Option<&dyn CheckpointStore>,
     ) -> Result<GraphOutcome, GraphError> {
-        if let Some(log) = self.log.tracer(&self.workflow.name) {
-            return log.in_scope(self.step_with(io, store)).await;
+        match self.step_scope() {
+            Some(scope) => self.step_in(&scope, io, store).await,
+            None => self.step_with_once(io, store).await,
         }
+    }
+
+    /// Returns `step_with_once` wrapped in `scope`. Built outside
+    /// `step_with`, so that it holds no copy of the future on the stack.
+    fn step_in<'a>(
+        &'a mut self,
+        scope: &Ctx,
+        io: &'a dyn GraphIo,
+        store: Option<&'a dyn CheckpointStore>,
+    ) -> Instrumented<impl Future<Output = Result<GraphOutcome, GraphError>> + 'a> {
+        scope.in_scope(self.step_with_once(io, store))
+    }
+
+    /// Returns the scope a step runs under when it is not the current one.
+    /// With no scope current the run's log is entered first.
+    fn step_scope(&mut self) -> Option<Ctx> {
+        match self.log.tracer(&self.workflow.name) {
+            Some(log) => log.enter(|| self.spec_scope().or_else(troupekit_trace::current)),
+            None => self.spec_scope(),
+        }
+    }
+
+    /// Returns the scope of the run's trace spec, when it has one and the run
+    /// can work: nested in a current scope that has a sink, keeping content
+    /// only when both the scope and the spec keep it, or writing its own file.
+    fn spec_scope(&self) -> Option<Ctx> {
         let working = matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed);
-        let Some(spec) = self.trace().filter(|_| working) else {
-            return self.step_with_once(io, store).await;
-        };
+        let spec = self.trace().filter(|_| working)?;
         if let Some(scope) = troupekit_trace::current().filter(|s| s.has_sink()) {
             let content = scope.content() && spec.content();
             let nested = scope.nest(spec.categories(), Some(content));
             assert!(!nested.content() || scope.content());
-            return nested.in_scope(self.step_with_once(io, store)).await;
+            return Some(nested);
         }
-        match open_trace(&spec, &self.workflow.name, self.run_id) {
-            Ok(tracer) => tracer.in_scope(self.step_with_once(io, store)).await,
-            Err(_) => self.step_with_once(io, store).await,
-        }
+        let tracer = open_trace(&spec, &self.workflow.name, self.run_id).ok()?;
+        tracer.enter(troupekit_trace::current)
     }
 
     async fn step_with_once(
@@ -3008,10 +3042,7 @@ impl GraphRun {
             max_steps = self.workflow.max_steps,
         );
         if !held {
-            return Ok(GraphOutcome::Failed(format!(
-                "max_steps {} reached",
-                self.workflow.max_steps
-            )));
+            return Ok(GraphOutcome::Failed(self.step_check_error()));
         }
         let had: BTreeSet<RunId> = self
             .branches
