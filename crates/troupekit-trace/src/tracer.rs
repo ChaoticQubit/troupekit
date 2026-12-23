@@ -237,6 +237,18 @@ impl TracerBuilder {
     /// line each. A log that cannot be written is reported once on stderr and
     /// never fails the caller.
     ///
+    /// On Unix `./logs` is refused, and the log reported as unavailable, when
+    /// it is a symlink, belongs to a user other than this one or root, or is
+    /// writable by everyone. A folder named by `TROUPEKIT_LOG_DIR` is used as
+    /// it is, so it must not be writable by untrusted users. On Unix only
+    /// files of this process's user are counted or deleted.
+    ///
+    /// A process file size limit, such as `ulimit -f`, can end the program
+    /// when a write passes it. In a program that takes its level from
+    /// [`LogLevel::from_env`], `TROUPEKIT_LOG=off` avoids that. On Android the
+    /// size and count limits of the folder hold only when built with Rust 1.98
+    /// or later.
+    ///
     /// A tracer with no sink that is entered inside another keeps the outer
     /// trace; one with a sink entered inside a log-only tracer still writes
     /// its records to that sink, under the outer trace id.
