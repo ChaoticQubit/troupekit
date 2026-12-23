@@ -8,6 +8,7 @@ use crate::sink::TraceSink;
 use crate::switch;
 use crate::value::{Value, cut_to};
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -268,9 +269,10 @@ impl TracerBuilder {
     /// file a process still writes is not deleted. A file a killed process
     /// left empty, or cut off before the log's name in its first line, stays
     /// and counts toward neither limit: it cannot be told from one another
-    /// process has just created. The log always withholds content, also with
-    /// [`TracerBuilder::content`], and removes the secrets of
-    /// [`TracerBuilder::scrub`]. Warnings and errors also go to stderr, one
+    /// process has just created. Each forked process that logs writes
+    /// its own file, which counts toward the 200. The log always withholds
+    /// content, also with [`TracerBuilder::content`], and removes the secrets
+    /// of [`TracerBuilder::scrub`]. Warnings and errors also go to stderr, one
     /// line each. A log that cannot be written is reported once on stderr and
     /// never fails the caller.
     ///
@@ -305,8 +307,9 @@ impl TracerBuilder {
     }
 
     /// Adds a secret value, such as an API key, replaced by `[redacted]`
-    /// in every record. An empty value is ignored. More than 1024 secrets
-    /// make [`TracerBuilder::build`] fail.
+    /// in every record of this tracer's scope and of the scopes entered
+    /// inside it, not in the records of an outer scope. An empty value is
+    /// ignored. More than 1024 secrets make [`TracerBuilder::build`] fail.
     pub fn scrub(mut self, secret: &str) -> TracerBuilder {
         if !secret.is_empty() {
             self.scrub.push(secret.to_owned());
@@ -458,7 +461,8 @@ impl Ctx {
             _ => (union, replaced),
         };
         let mut scrub = self.inner.scrub.clone();
-        scrub.extend(other.scrub.iter().cloned());
+        let mut known: HashSet<&str> = self.inner.scrub.iter().map(String::as_str).collect();
+        scrub.extend(other.scrub.iter().filter(|s| known.insert(s)).cloned());
         let inner = Inner::new(
             self.inner.shared.clone(),
             categories,
@@ -808,6 +812,21 @@ mod tests {
     #[should_panic(expected = "not opened before")]
     fn parent_after_child_panics() {
         check_parent(5, 3);
+    }
+
+    #[test]
+    fn entering_a_tracer_again_does_not_repeat_its_secrets() {
+        let tracer = |secrets: [&str; 2]| {
+            let builder = Tracer::builder().log(LogLevel::Off);
+            let builder = builder.scrub(secrets[0]).scrub(secrets[1]);
+            builder.build().unwrap()
+        };
+        let outer = tracer(["shared", "outer"]);
+        let inner = tracer(["shared", "inner"]);
+        let secrets = outer.enter(|| {
+            inner.enter(|| inner.enter(|| inner.enter(|| current().unwrap().inner.scrub.clone())))
+        });
+        assert_eq!(secrets, ["shared", "outer", "inner"]);
     }
 
     #[test]
