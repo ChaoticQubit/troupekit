@@ -1138,7 +1138,7 @@ impl GraphRun {
     pub fn failure_code(&self) -> &'static str {
         if let Some(stop) = &self.stopped {
             stop.code()
-        } else if self.steps > u64::from(self.workflow.max_steps) {
+        } else if self.failed_its_step_check() {
             "max_steps"
         } else if self.retries > self.workflow.max_retries {
             "retries_exhausted"
@@ -1146,6 +1146,18 @@ impl GraphRun {
             let kind = || self.failure.map_or("failed", Failure::code);
             self.why.0.unwrap_or_else(kind)
         }
+    }
+
+    /// Returns the error the step check fails a run past `max_steps` with.
+    fn step_check_error(&self) -> String {
+        format!("max_steps {} reached", self.workflow.max_steps)
+    }
+
+    /// Reports whether the step check failed the run. Steps taken after that,
+    /// to record owed costs, do not count.
+    fn failed_its_step_check(&self) -> bool {
+        let check = self.scrub(&self.step_check_error());
+        matches!(&self.status, GraphStatus::Failed { error } if *error == check)
     }
 
     /// Stops the run for `why`: it becomes `failed` and takes no step until
@@ -3030,10 +3042,7 @@ impl GraphRun {
             max_steps = self.workflow.max_steps,
         );
         if !held {
-            return Ok(GraphOutcome::Failed(format!(
-                "max_steps {} reached",
-                self.workflow.max_steps
-            )));
+            return Ok(GraphOutcome::Failed(self.step_check_error()));
         }
         let had: BTreeSet<RunId> = self
             .branches

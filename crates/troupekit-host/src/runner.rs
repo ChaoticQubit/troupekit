@@ -138,14 +138,14 @@ const STEP_FIXED_TEXT: &str = "the step failed";
 type Why = Option<&'static str>;
 
 /// Returns why the step that ended in `outcome` failed `run` or its job,
-/// `None` when it did neither.
+/// `None` when it did neither. A run that ended and still owes is claimed
+/// again until `OWED_TRIES_MAX`, so only its last claim fails the job.
 fn job_failure(outcome: &GraphOutcome, run: &GraphRun) -> Why {
     match outcome {
-        GraphOutcome::Failed(_) => Some(run.failure_code()),
-        GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => {
-            (run.owes() && run.owed_tries() >= OWED_TRIES_MAX).then_some("unrecorded_spend")
-        }
         GraphOutcome::Continue | GraphOutcome::RetryAt { .. } => None,
+        _ if run.owes() => (run.owed_tries() >= OWED_TRIES_MAX).then_some("unrecorded_spend"),
+        GraphOutcome::Failed(_) => Some(run.failure_code()),
+        GraphOutcome::Waiting(_) | GraphOutcome::Done(_) => None,
     }
 }
 

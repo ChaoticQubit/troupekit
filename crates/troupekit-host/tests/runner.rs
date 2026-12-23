@@ -2024,3 +2024,97 @@ fn reasons(log: &str, name: &str) -> Vec<String> {
         })
         .collect()
 }
+
+/// Each failed `graph.job` in `sink` as the reason it was given.
+fn failed_job_reasons(sink: &troupekit_trace::MemorySink) -> Vec<String> {
+    let lines = records(&sink.lines().join("\n"));
+    let jobs = lines
+        .iter()
+        .filter(|l| l["t"] == "start" && l["name"] == "graph.job");
+    jobs.filter_map(|start| {
+        let end = lines
+            .iter()
+            .find(|l| l["t"] == "end" && l["trace"] == start["trace"] && l["span"] == start["span"])
+            .expect("a job span ends");
+        (end["err"] == "job failed").then(|| end["fields"]["reason"].as_str().unwrap().to_owned())
+    })
+    .collect()
+}
+
+/// One tick under a tracer that writes to `sink`, then a clock step past
+/// every owed backoff.
+async fn traced_tick(s: &common::Stack, sink: &Arc<troupekit_trace::MemorySink>) {
+    let tracer = troupekit_trace::Tracer::builder()
+        .categories(troupekit_trace::TraceSet::all())
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    tracer
+        .in_scope(s.runner().tick(TickOptions::default()))
+        .await
+        .unwrap();
+    s.clock.advance(600_000);
+}
+
+/// Enqueues a linear graph of at most `max_steps` steps whose agent's cost
+/// the ledger refuses, and ticks it until the run failed.
+async fn failed_owing_graph(
+    max_steps: u32,
+    sink: &Arc<troupekit_trace::MemorySink>,
+) -> (common::Stack, Arc<Downable>, RunId) {
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let (tools, _) = saving_tools(false);
+    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+    let text = format!("max_steps = {max_steps}{LINEAR}");
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", &text).unwrap();
+    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+    let run = troupekit_graph::GraphRun::new(wf, input, owing_limits(), s.io.as_ref())
+        .await
+        .unwrap();
+    let id = run.run_id();
+    s.runner().enqueue(&run).await.unwrap();
+    for _ in 0..40 {
+        if matches!(s.saved(id).await.status(), GraphStatus::Failed { .. }) {
+            break;
+        }
+        traced_tick(&s, sink).await;
+    }
+    assert!(s.saved(id).await.owes(), "the refused cost is owed");
+    (s, ledger, id)
+}
+
+/// A failed run that keeps owing is not a new failure of its job at every
+/// claim: the job is logged failed once, when its tries are used up.
+#[tokio::test]
+async fn a_failed_graph_that_owes_is_logged_failed_once_when_its_tries_are_used_up() {
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let (s, _, id) = failed_owing_graph(200, &sink).await;
+    for _ in 0..400 {
+        if !matches!(s.queue.job(id), Some(JobState::Pending { .. })) {
+            break;
+        }
+        traced_tick(&s, &sink).await;
+    }
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
+    assert!(s.saved(id).await.steps() > 200, "claims added steps");
+    assert_eq!(failed_job_reasons(&sink), ["unrecorded_spend"]);
+}
+
+/// The claims that record an owed cost add steps past `max_steps`, which
+/// does not change why the run failed.
+#[tokio::test]
+async fn a_failed_graph_keeps_its_reason_past_max_steps_once_its_debt_is_recorded() {
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let (s, ledger, id) = failed_owing_graph(10, &sink).await;
+    for _ in 0..12 {
+        traced_tick(&s, &sink).await;
+    }
+    assert!(s.saved(id).await.steps() > 10, "claims added steps");
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    traced_tick(&s, &sink).await;
+    assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
+    assert_eq!(failed_job_reasons(&sink), ["retries_exhausted"]);
+}

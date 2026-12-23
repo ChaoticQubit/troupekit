@@ -2115,3 +2115,38 @@ fn a_graph_delegating_two_members_deep_fits_a_2_mib_stack_with_the_log_on() {
     });
     done.unwrap().join().unwrap();
 }
+
+/// A run its step check failed is coded `max_steps`, reloaded or not.
+#[tokio::test]
+async fn a_run_past_max_steps_is_coded_max_steps_after_a_reload() {
+    let text = "name = 'spin'\nstart = 'a'\nmax_steps = 2\n[state]\nagain = 'bool'\n[[nodes]]\n\
+                id = 'a'\nkind = 'tool'\ntool = 'spin'\nwrites = 'again'\n[[nodes]]\nid = 'r'\n\
+                kind = 'router'\ncondition = 'flag(again)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n\
+                [[edges]]\nfrom = 'a'\nto = 'r'\n[[edges]]\nfrom = 'r'\nto = 'a'\nwhen = 'true'\n\
+                [[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'false'\n";
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("spin", |_, _| async {
+            Ok(ToolOutput::text("true"))
+        }))
+        .unwrap();
+    let io = SimpleGraphIo::new(
+        Arc::new(SimpleIo::new(tools)),
+        PersonaLoader::new(Vec::new()),
+    );
+    let mut run = GraphRun::new(wf(text), input(&[]), Limits::default(), &io)
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        if run.step(&io).await != GraphOutcome::Continue {
+            break;
+        }
+    }
+    let max = GraphStatus::Failed {
+        error: "max_steps 2 reached".into(),
+    };
+    assert_eq!(run.status(), &max);
+    assert_eq!(run.failure_code(), "max_steps");
+    let reloaded = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert_eq!(reloaded.failure_code(), "max_steps");
+}
