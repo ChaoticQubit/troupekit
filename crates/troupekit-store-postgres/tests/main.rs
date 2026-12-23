@@ -377,7 +377,7 @@ async fn hosts_opening_together_migrate_once() {
     store.put("k", vec![1]).await.unwrap();
 }
 
-/// A schema one step behind the newest, holding a pending and a leased
+/// A schema from before private jobs, holding a pending and a leased
 /// job, migrates to `SCHEMA_VERSION` with both jobs kept and neither
 /// private, so workers still take them. A fresh schema is at
 /// `SCHEMA_VERSION` with the private job column.
@@ -393,7 +393,7 @@ async fn a_schema_before_private_jobs_keeps_its_jobs_for_workers() {
     store.enqueue(pending, 0).await.unwrap();
     store.enqueue(leased, 0).await.unwrap();
     drop(store);
-    let before = troupekit_store_postgres::SCHEMA_VERSION - 1;
+    let before = 4;
     raw(
         &url,
         &format!(

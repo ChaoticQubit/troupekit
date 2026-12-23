@@ -20,6 +20,8 @@ mod member_replay;
 mod offline;
 #[cfg(feature = "sqlite")]
 mod parallel_kill;
+#[cfg(feature = "postgres")]
+mod postgres_restore;
 #[cfg(all(feature = "kit", feature = "sqlite"))]
 mod route_flow;
 #[cfg(feature = "knowledge")]
