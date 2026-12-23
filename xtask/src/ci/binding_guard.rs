@@ -1001,15 +1001,15 @@ fn action(step: &str) -> Option<&str> {
     value.map(str::trim)
 }
 
-/// Whether an expression names the `secrets` context. GitHub ignores its case.
+/// Whether the word `secrets`, in any case, stands outside a `- name:` or
+/// `name:` line. `-` is part of a word, so `scan-secrets` does not count.
 fn reads_secrets(text: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
-    let text = text.to_ascii_lowercase();
-    let in_expression = text.split("${{").skip(1).any(|part| {
-        let expression = part.split("}}").next().unwrap_or(part);
-        expression.split(|c| !word(c)).any(|w| w == "secrets")
-    });
-    in_expression || text.contains("secrets.")
+    text.lines()
+        .map(|line| line.trim_start().trim_start_matches("- "))
+        .filter(|line| !line.starts_with("name:"))
+        .flat_map(|line| line.split(|c| !word(c)))
+        .any(|w| w.eq_ignore_ascii_case("secrets"))
 }
 
 /// Whether the line's value is a YAML anchor or alias, which copies a key to
@@ -2036,6 +2036,10 @@ fn every_way_to_read_a_secret_counts_as_a_key() {
         "${{ secrets }}",
         r#"${{ format('{{"k":"{0}"}}', secrets.ANTHROPIC_API_KEY) }}"#,
         r#""\u0024{{ secrets.ANTHROPIC_API_KEY }}""#,
+        r#"${{ format('{{"k":"{0}"}}', secrets['ANTHROPIC_API_KEY']) }}"#,
+        r#"${{ format('{{"k":{0}}}', toJSON(secrets)) }}"#,
+        r#""\u0024{{ secrets['ANTHROPIC_API_KEY'] }}""#,
+        r#""\u0024{{ toJSON(secrets) }}""#,
     ] {
         let step = format!(
             "      - name: one more\n        if: always()\n        env:\n          K: {key}\n        run: echo\n"
@@ -2049,6 +2053,8 @@ fn every_way_to_read_a_secret_counts_as_a_key() {
         let outside = format!("env:\n  K: {key}\n");
         stops(key, "env:\n", &outside, "outside");
     }
+    let unkeyed = "      - name: scan for secrets\n        run: cargo xtask scan-secrets\n";
+    assert!(!reads_secrets(unkeyed), "a name is not a key");
 }
 
 #[test]
