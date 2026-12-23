@@ -589,7 +589,9 @@ impl SavedTrace {
 
 /// Opens a tracer for a run that steps outside any trace scope: a JSONL
 /// file at the spec's `trace_file`, else [`default_trace_path`] named after
-/// `name` and `run_id`, appended to on every step.
+/// `name` and `run_id`, appended to on every step. The file's header holds
+/// `name` when [`valid_name`] passes it or the spec keeps content, else
+/// nothing.
 ///
 /// # Errors
 ///
@@ -600,12 +602,17 @@ pub fn open_trace(spec: &TraceSpec, name: &str, run_id: RunId) -> Result<Tracer,
         || default_trace_path(name, u128::from_be_bytes(run_id.to_bytes()) as u64),
         std::path::PathBuf::from,
     );
+    let header = if valid_name(name) || spec.content() {
+        name
+    } else {
+        ""
+    };
     let options = JsonlOptions::default().with_append(true);
     let sink = JsonlSink::with_options(&path, options).map_err(|e| e.to_string())?;
     Tracer::builder()
         .categories(spec.categories())
         .content(spec.content())
-        .name(name)
+        .name(header)
         .sink(Arc::new(sink))
         .build()
         .map_err(|e| e.to_string())

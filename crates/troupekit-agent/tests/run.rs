@@ -4320,3 +4320,26 @@ async fn a_restored_hold_handed_twice_is_refused() {
     assert!(refused_at_load(&cp, &s.io).await);
     assert!(s.model.seen().is_empty());
 }
+
+#[tokio::test]
+async fn a_trace_file_names_a_restored_persona_by_the_records_rule() {
+    use troupekit_trace::view::{ViewLimits, read_jsonl};
+    for (name, content, header) in [
+        ("coach", false, "coach"),
+        (ODD_PERSONA, false, ""),
+        (ODD_PERSONA, true, ODD_PERSONA),
+    ] {
+        let s = setup(vec![text("done")], PRICE);
+        let mut run = restored_as(&s.io, name).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("trace.jsonl");
+        let spec = troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all());
+        run.set_trace(spec.with_content(content).with_file(file.to_str().unwrap()));
+        step_to_end(&mut run, &s.io).await;
+        let written = std::fs::read_to_string(file).unwrap();
+        let tree = read_jsonl(written.as_bytes(), ViewLimits::default()).unwrap();
+        assert_eq!(tree.name(), Some(header), "{written}");
+        assert!(!tree.nodes().is_empty(), "{written}");
+        assert_eq!(written.contains("PLANTED"), content, "{written}");
+    }
+}

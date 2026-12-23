@@ -2236,6 +2236,22 @@ async fn a_trace_file_with_content_keeps_a_restored_workflow_name() {
     assert!(text.contains("\"name\":\"PLANTED flow\""), "{text}");
 }
 
+#[tokio::test]
+async fn a_trace_file_without_content_withholds_a_restored_workflow_name() {
+    let (f, _) = linear();
+    let mut run = restored_odd(&f.io).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("trace.jsonl");
+    let spec = troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all());
+    run.set_trace(spec.with_content(false).with_file(file.to_str().unwrap()));
+    drive(&mut run, &f.io).await;
+    let written = std::fs::read_to_string(file).unwrap();
+    let limits = troupekit_trace::view::ViewLimits::default();
+    let tree = troupekit_trace::view::read_jsonl(written.as_bytes(), limits).unwrap();
+    assert_eq!(tree.name(), Some(""), "{written}");
+    assert!(!written.contains("PLANTED"), "{written}");
+}
+
 const ROUTED: &str = "name = 'routed'\nstart = 'pick'\n[state]\nok = 'bool'\n\
     [[nodes]]\nid = 'pick'\nkind = 'router'\ncondition = 'said(ok)'\n\
     [[nodes]]\nid = 'done'\nkind = 'end'\n\
