@@ -1576,3 +1576,57 @@ async fn a_panicked_steps_claim_is_held_until_its_job_is_failed() {
     assert!(first.is_err(), "{first:?}");
     assert!(matches!(s.queue.job(id), Some(JobState::Failed { .. })));
 }
+
+#[tokio::test]
+async fn a_scope_that_only_logs_still_feeds_the_host_trace_sink() {
+    use troupekit_trace::{LogLevel, MemorySink, TraceSet, TraceSpec, Tracer};
+    const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+    let Some(dir) = std::env::var_os(LOG_CHILD).map(std::path::PathBuf::from) else {
+        let dir = std::env::temp_dir().join(format!("troupekit-host-log-{}", std::process::id()));
+        let logs = dir.join("log");
+        std::fs::create_dir_all(&logs).unwrap();
+        let name = "runner::a_scope_that_only_logs_still_feeds_the_host_trace_sink";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(LOG_CHILD, &dir)
+            .env("TROUPEKIT_LOG_DIR", &logs)
+            .env_remove("TROUPEKIT_LOG")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "child failed: {stderr}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        let file = std::fs::read_to_string(dir.join("trace.jsonl")).unwrap();
+        let log: String = std::fs::read_dir(&logs)
+            .unwrap()
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(file.contains("\"name\":\"graph.step\""), "{file}");
+        assert!(!log.contains("\"name\":\"graph.step\""), "{log}");
+        return;
+    };
+    let (tools, _) = saving_tools(false);
+    let s = stack(planner_model(), tools);
+    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+    let input = [("goal".to_string(), json!("run 5k"))]
+        .into_iter()
+        .collect();
+    let mut run = troupekit_graph::GraphRun::new(
+        wf,
+        input,
+        troupekit_agent::Limits::default(),
+        s.io.as_ref(),
+    )
+    .await
+    .unwrap();
+    run.set_trace(TraceSpec::new(TraceSet::all()));
+    s.runner().enqueue(&run).await.unwrap();
+    let sink = Arc::new(MemorySink::default());
+    let runner = s.runner().with_trace_sink(sink.clone());
+    let log = Tracer::builder().log(LogLevel::Warn).build().unwrap();
+    log.in_scope(runner.tick(TickOptions::default()))
+        .await
+        .unwrap();
+    std::fs::write(dir.join("trace.jsonl"), sink.lines().join("\n")).unwrap();
+}

@@ -1880,3 +1880,70 @@ async fn a_budget_paused_node_that_owes_is_charged_before_the_graph_waits() {
         "no paid call is made again"
     );
 }
+
+const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+
+/// The folder of this process's case when it is a child of `in_child`.
+pub(crate) fn child_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os(LOG_CHILD).map(std::path::PathBuf::from)
+}
+
+/// Runs test `name` again in a process whose log goes to `dir/log`.
+/// Returns the text of that log and the child's stderr.
+pub(crate) fn in_child(name: &str, dir: &std::path::Path) -> (String, String) {
+    let logs = dir.join("log");
+    std::fs::create_dir(&logs).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(LOG_CHILD, dir)
+        .env("TROUPEKIT_LOG_DIR", &logs)
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "child failed: {stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    let log = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    (log, stderr)
+}
+
+/// A tracer that only feeds the process log.
+pub(crate) fn log_only() -> troupekit_trace::Tracer {
+    troupekit_trace::Tracer::builder()
+        .log(troupekit_trace::LogLevel::Info)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_scope_that_only_logs_still_writes_the_graph_trace_file() {
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _) = in_child(
+            "run::a_scope_that_only_logs_still_writes_the_graph_trace_file",
+            dir.path(),
+        );
+        let file = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+        assert!(file.contains("\"name\":\"graph.step\""), "{file}");
+        assert!(log.contains("\"name\":\"graph.step\""), "{log}");
+        return;
+    };
+    let (f, _) = linear();
+    let mut run = GraphRun::new(
+        wf(LINEAR),
+        input(&[("goal", json!("run 5k"))]),
+        Limits::default(),
+        &f.io,
+    )
+    .await
+    .unwrap();
+    let file = dir.join("trace.jsonl");
+    run.set_trace(
+        troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all())
+            .with_file(file.to_str().unwrap()),
+    );
+    log_only().in_scope(drive(&mut run, &f.io)).await;
+}

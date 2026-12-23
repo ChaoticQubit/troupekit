@@ -1558,9 +1558,9 @@ impl AgentRun {
     /// Runs one step: one model call, one tool batch, one output check or
     /// one repair prompt, emitting its events through `io`. Final and paused
     /// runs return their outcome again and change nothing. With a trace
-    /// spec the step nests in the active scope, keeping content only when
-    /// both the scope and the spec keep it, or writes its trace file. After
-    /// a failed save, drop the in-memory run and restore it from the store;
+    /// spec the step nests in an active scope that has a sink, keeping content
+    /// only when both the scope and the spec keep it, or writes its trace
+    /// file. After a failed save, drop the in-memory run and restore it from the store;
     /// stepping it on records its debt under ops a restore will not reproduce.
     /// A ledger write that commits and then errors stays owed under its
     /// call op or hold, so a ledger that overrides `record_once` and
@@ -1589,7 +1589,7 @@ impl AgentRun {
         let Some(spec) = self.trace().filter(|_| working) else {
             return self.step_once(io).await;
         };
-        if let Some(scope) = troupekit_trace::current() {
+        if let Some(scope) = troupekit_trace::current().filter(|s| s.has_sink()) {
             let content = scope.content() && spec.content();
             let nested = scope.nest(spec.categories(), Some(content));
             assert!(!nested.content() || scope.content());
