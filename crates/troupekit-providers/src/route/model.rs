@@ -387,6 +387,10 @@ impl RoutedModelBuilder {
     /// shares nothing with another process, so each process has the whole
     /// cap to itself.
     ///
+    /// A call that outlives its store hold is not counted while it runs, on
+    /// one `Arc` either, so up to one more cap can be spent per hold time.
+    /// Set the store's `hold_ms` above the longest call.
+    ///
     /// To keep one cap, set it on every model of the policy name and build
     /// them on clones of one `Arc`, not on clones of the store. Between
     /// processes, use a store that keeps holds and set the cap in each.
