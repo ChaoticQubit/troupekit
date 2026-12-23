@@ -1,4 +1,4 @@
-use crate::run::{FakeModel, PRICE, Reply, calls, setup, text};
+use crate::run::{FakeModel, PRICE, Reply, calls, child_dir, log_at, on_2_mib, setup, text};
 use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -1088,4 +1088,66 @@ async fn a_cancel_reaches_a_member_two_levels_down() {
         1,
         "the member two levels down makes no call after the cancel"
     );
+}
+
+/// A delegate tool `name` around a member that asks `inner` once, if it has
+/// one, and then answers. Output: the tool and the member's model.
+fn teammate(name: &str, inner: Option<AgentTool>) -> (AgentTool, Arc<FakeModel>) {
+    let mut tools = ToolRegistry::new();
+    let mut replies = vec![text("member answer")];
+    let mut allowed = String::new();
+    if let Some(inner) = inner {
+        replies.insert(0, tool_call("m1", "inner", json!({"task": "Go"})));
+        allowed = "tools = ['inner']\n".into();
+        tools.register(Arc::new(inner)).unwrap();
+    }
+    let model = FakeModel::new(replies);
+    let io = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+    let persona = member("helper", "fake/m", &allowed);
+    let settings = DelegateSettings::default();
+    let tool = AgentTool::new(name, "Asks a helper.", persona, Arc::new(io), settings);
+    (tool.unwrap(), model)
+}
+
+/// Runs a caller whose member asks a member of its own to its end.
+async fn delegate_two_members_deep() {
+    let (inner, inner_model) = teammate("inner", None);
+    let (middle, _) = teammate("helper", Some(inner));
+    let mut side = setup(
+        vec![
+            tool_call("c1", "helper", json!({"task": "Go"})),
+            text("done"),
+        ],
+        PRICE,
+    );
+    side.io.tools.register(Arc::new(middle)).unwrap();
+    let mut run = troupekit_agent::AgentRun::new(
+        &crate::run::persona("tools = ['helper']"),
+        vec![Message::text(Role::User, "Plan it")],
+        Limits::default(),
+        &side.io,
+    )
+    .await
+    .unwrap();
+    crate::run::step_to_end(&mut run, &side.io).await;
+    assert_eq!(inner_model.seen().len(), 1, "the inner member never ran");
+    assert!(matches!(
+        run.state(),
+        troupekit_agent::run::RunState::Done { .. }
+    ));
+}
+
+#[test]
+fn delegation_two_members_deep_fits_a_2_mib_stack_with_the_log_on() {
+    let Some(_) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_at(
+            "delegate::delegation_two_members_deep_fits_a_2_mib_stack_with_the_log_on",
+            dir.path(),
+            "info",
+        );
+        assert!(log.contains("\"name\":\"coach\""), "{log}");
+        return;
+    };
+    on_2_mib(delegate_two_members_deep);
 }

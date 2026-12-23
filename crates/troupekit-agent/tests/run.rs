@@ -3542,7 +3542,7 @@ pub(crate) fn in_child(name: &str, dir: &Path) -> (String, String) {
 }
 
 /// Runs `in_child` with `TROUPEKIT_LOG` set to `level` and returns the log.
-fn log_at(name: &str, dir: &Path, level: &str) -> String {
+pub(crate) fn log_at(name: &str, dir: &Path, level: &str) -> String {
     let logs = dir.join("log");
     std::fs::create_dir(&logs).unwrap();
     let mut command = child(name, dir);
@@ -3551,6 +3551,17 @@ fn log_at(name: &str, dir: &Path, level: &str) -> String {
         .env("TROUPEKIT_LOG_DIR", &logs);
     passed(command);
     log_text(&logs)
+}
+
+/// Runs the future of `work` to its end on a new thread with a 2 MiB stack,
+/// the default of a test thread and of a tokio worker.
+pub(crate) fn on_2_mib<F: Future<Output = ()>>(work: impl FnOnce() -> F + Send + 'static) {
+    let thread = std::thread::Builder::new().stack_size(2 << 20);
+    let done = thread.spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().build().unwrap().block_on(work());
+    });
+    done.unwrap().join().unwrap();
 }
 
 /// A tracer that only feeds the process log.
