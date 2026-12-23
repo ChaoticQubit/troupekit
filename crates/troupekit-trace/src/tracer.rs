@@ -290,9 +290,10 @@ impl TracerBuilder {
     /// most 50 ms in any second. When more lines wait than a short queue
     /// holds, or stderr refuses a line, it is left out of stderr, and a later
     /// line says how many were. They are in the log file while it can be
-    /// written. Lines still queued when the program ends are lost, so after a
-    /// burst of warnings an error logged right before the end can be missing
-    /// from stderr. A log that cannot be written is reported once on stderr
+    /// written. Lines still queued when the program ends are lost, so an error
+    /// logged right before the end can be missing from stderr, after a burst
+    /// of warnings or while another thread waits for its own line. A log that
+    /// cannot be written is reported once on stderr
     /// and never fails the caller.
     ///
     /// While the process has no free file descriptor, the log writes through

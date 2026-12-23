@@ -163,8 +163,9 @@ fn writer(first: &'static OnceLock<Box<Writer>>, process: u32) -> &'static Write
 }
 
 impl Writer {
-    /// Queues `line` and waits for it as long as [`Waits`] allows. The line is
-    /// dropped when `queued_max` lines wait or no thread can be started.
+    /// Queues `line` and waits for it as long as [`Waits`] allows, or until
+    /// `out` refuses a notice that it then stands behind. The line is dropped
+    /// when `queued_max` lines wait or no thread can be started.
     fn hand_over(&'static self, line: &str, queued_max: usize) {
         let mut state = locked(&self.state);
         if !state.running {
@@ -172,6 +173,7 @@ impl Writer {
             state.running = thread.spawn(move || self.run(Stderr)).is_ok();
         }
         state.arrived += 1;
+        let arrival = state.arrived;
         if !state.running || state.lines.len() >= queued_max {
             state.dropped += 1;
             self.queued.notify_one();
@@ -190,7 +192,9 @@ impl Writer {
         };
         let (mut state, _) = self
             .written
-            .wait_timeout_while(state, left, |state| state.done < number)
+            .wait_timeout_while(state, left, |state| {
+                state.done < number && state.held_at.is_none_or(|at| at < arrival)
+            })
             .unwrap_or_else(PoisonError::into_inner);
         state.waits.give_back(Instant::now(), started.elapsed());
     }
@@ -447,6 +451,22 @@ mod tests {
         assert_eq!(out.writes.load(Ordering::SeqCst), 2);
         let state = locked(&own.state);
         assert_eq!((state.lines.len(), state.done, state.dropped), (2, 0, 0));
+    }
+
+    #[test]
+    fn nobody_waits_for_a_notice_that_stderr_has_refused() {
+        let quickest = (0..5)
+            .map(|_| {
+                let own = writing_to(Scripted {
+                    refuses: true,
+                    ..Scripted::default()
+                });
+                let started = Instant::now();
+                own.hand_over("notice", usize::MAX);
+                started.elapsed()
+            })
+            .min();
+        assert!(quickest < Some(WAIT / 2), "{quickest:?}");
     }
 
     #[test]
