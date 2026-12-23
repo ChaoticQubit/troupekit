@@ -570,8 +570,8 @@ impl Graph {
     ///
     /// A trace can remove at most 1024 different keys. With more, `build`
     /// fails when tracing is on. Otherwise the runs keep the process log off
-    /// and `build` warns once with `log.unavailable`, unless the log is
-    /// turned off. A trace scope that is already there still decides what is
+    /// and `build` warns once with `log.unavailable`, unless the graph's own
+    /// log is turned off. A trace scope that is already there still decides what is
     /// written, and it is told none of the graph's keys.
     ///
     /// A finished agent with its own log or trace file, run by a tool or a

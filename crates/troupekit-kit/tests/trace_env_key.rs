@@ -2,6 +2,7 @@ extern crate troupekit_kit as troupekit;
 
 use std::sync::Arc;
 use troupekit::Agent;
+use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_graph::testing::{FnModel, text_reply};
 use troupekit_trace::MemorySink;
 
@@ -18,30 +19,43 @@ fn toml_persona_env_key_is_scrubbed_from_spans() {
         .enable_all()
         .build()
         .unwrap();
-    let echo = Arc::new(FnModel::new("fake/m", |req| {
-        let asked = req
-            .messages
-            .last()
-            .map(|m| m.text_content())
-            .unwrap_or_default();
+    for model in ["anthropic/claude-haiku-5-5", "fast"] {
+        runtime.block_on(key_is_removed(model, key, var));
+    }
+}
+
+async fn key_is_removed(model: &str, key: &'static str, var: &str) {
+    let agent = |client: FnModel| {
+        Agent::from_toml(format!(
+            "name = \"echo\"\ndisplay_name = \"Echo\"\nrole = \"Echoes.\"\ngoal = \"Echo.\"\n\
+             instructions = \"Echo the user.\"\nmodel = \"{model}\"\n"
+        ))
+        .model_client(Arc::new(client))
+        .api_key_env(var)
+        .retries(0)
+    };
+    let echo = FnModel::new("fake/m", |req| {
+        let asked = req.messages.last().map(|m| m.text_content());
+        let asked = asked.unwrap_or_default();
         text_reply(&format!("Hello! You said: {asked}"), 10)
-    }));
+    });
     let sink = Arc::new(MemorySink::default());
-    runtime
-        .block_on(
-            Agent::from_toml(
-                "name = \"echo\"\ndisplay_name = \"Echo\"\nrole = \"Echoes.\"\ngoal = \"Echo.\"\n\
-                 instructions = \"Echo the user.\"\nmodel = \"anthropic/claude-haiku-5-5\"\n",
-            )
-            .model_client(echo)
-            .api_key_env(var)
-            .tracing(true)
-            .trace_content(true)
-            .trace_to(sink.clone())
-            .run(format!("my key is {key}")),
-        )
-        .unwrap();
+    let traced = agent(echo)
+        .tracing(true)
+        .trace_content(true)
+        .trace_to(sink.clone());
+    traced.run(format!("my key is {key}")).await.unwrap();
     let lines = sink.lines();
-    assert!(lines.iter().all(|l| !l.contains(key)), "key leaked");
-    assert!(lines.iter().any(|l| l.contains("[redacted]")));
+    assert!(
+        lines.iter().all(|l| !l.contains(key)),
+        "{model}: key leaked"
+    );
+    assert!(lines.iter().any(|l| l.contains("[redacted]")), "{model}");
+
+    let refusing = FnModel::new("fake/m", move |_| {
+        let message = format!("Incorrect API key provided: {key}");
+        Err(ProviderError::new(ProviderErrorKind::Auth, message))
+    });
+    let said = agent(refusing).run("hi").await.unwrap_err().to_string();
+    assert!(said.contains("[redacted]"), "{model}: {said}");
 }

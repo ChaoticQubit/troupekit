@@ -236,7 +236,7 @@ pub(crate) fn trace_secret(
 ) -> Option<Secret> {
     match selector.split_once('/') {
         Some((vendor, _)) => key_for(vendor, key, env).ok(),
-        None => key,
+        None => key.or_else(|| env_key(env?)),
     }
 }
 
@@ -245,11 +245,14 @@ fn key_for(vendor: &str, key: Option<Secret>, env: Option<&str>) -> Result<Secre
         return Ok(key);
     }
     let env = env.map_or_else(|| default_key_env(vendor), str::to_string);
-    let value = std::env::var(&env).ok().and_then(|v| Secret::new(v).ok());
-    value.ok_or_else(|| KitError::MissingKey {
+    env_key(&env).ok_or_else(|| KitError::MissingKey {
         vendor: vendor.to_string(),
         env,
     })
+}
+
+fn env_key(name: &str) -> Option<Secret> {
+    std::env::var(name).ok().and_then(|v| Secret::new(v).ok())
 }
 
 fn default_key_env(vendor: &str) -> String {
