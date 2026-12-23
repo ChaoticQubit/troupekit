@@ -969,14 +969,7 @@ impl UsageLedger for SqliteStore {
         let clock = std::sync::Arc::clone(&self.inner.clock);
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            let id = insert_hold(&tx, held_amount, i64::MAX)?;
-            for key in &keys {
-                tx.execute(
-                    "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
-                    params![id, key],
-                )
-                .map_err(db)?;
-            }
+            let id = insert_hold(&tx, held_amount, i64::MAX, &keys)?;
             let now_ms = clock.now_ms();
             for key in &keys {
                 assert!(read_held(&tx, key, now_ms)? >= amount, "the debt counts");
@@ -1078,17 +1071,10 @@ fn take_hold(
             return Ok(Hold::Crossed(at));
         }
     }
-    let id = insert_hold(&tx, held_amount, expires_at_ms)?;
     let mut keys: Vec<&str> = caps.iter().map(|(k, _)| k.as_str()).collect();
     keys.sort_unstable();
     keys.dedup();
-    for key in &keys {
-        tx.execute(
-            "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
-            params![id, key],
-        )
-        .map_err(db)?;
-    }
+    let id = insert_hold(&tx, held_amount, expires_at_ms, &keys)?;
     for key in &keys {
         assert!(read_held(&tx, key, now_ms)? >= amount, "the hold counts");
     }
@@ -1115,13 +1101,19 @@ fn random_hold_id() -> i64 {
     }
 }
 
-/// Inserts a hold row under a random id, so no caller can name the hold of
-/// another run by counting, and returns the id. An id already taken is
+/// Inserts a hold row under a random id and one key row for each of `keys`,
+/// which hold no repeats, and returns the id. The id is random so no caller
+/// can name the hold of another run by counting. An id already taken is
 /// drawn again. A row is deleted only `HOLD_RETENTION_MS` after its end, and
 /// a draw of 63 random bits lands on a deleted id with a chance of 2^-63
 /// per row, so an id is never reused in practice. Fails after
 /// `HOLD_ID_TRIES` taken ids.
-fn insert_hold(tx: &Transaction<'_>, amount: i64, expires_at_ms: i64) -> Result<i64, CoreError> {
+fn insert_hold(
+    tx: &Transaction<'_>,
+    amount: i64,
+    expires_at_ms: i64,
+    keys: &[impl AsRef<str>],
+) -> Result<i64, CoreError> {
     for _ in 0..HOLD_ID_TRIES {
         let id = random_hold_id();
         let added = tx
@@ -1132,6 +1124,13 @@ fn insert_hold(tx: &Transaction<'_>, amount: i64, expires_at_ms: i64) -> Result<
             )
             .map_err(db)?;
         if added == 1 {
+            for key in keys {
+                tx.execute(
+                    "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
+                    params![id, key.as_ref()],
+                )
+                .map_err(db)?;
+            }
             return Ok(id);
         }
     }
