@@ -1,21 +1,44 @@
-use crate::category::Trace;
+use crate::category::{Trace, TraceSet};
 use crate::json::{push_f64, push_i64, push_key, push_str, push_u64};
 use crate::level::Level;
 use crate::redact::{self, Clean, FIELDS_MAX, Policy};
 use crate::span::Open;
-use crate::tracer::{Ctx, Inner, Shared};
+use crate::tracer::{Ctx, Inner};
 use crate::value::Value;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERSION: u64 = 1;
 
-/// How one build of a record treats content, and whether what it drops or
-/// cuts counts towards the footer.
+/// The `dropped` and `truncated` counts of one output's footer.
+#[derive(Default)]
+pub(crate) struct Counts {
+    dropped: AtomicU64,
+    truncated: AtomicU64,
+}
+
+impl Counts {
+    pub(crate) fn add(&self, dropped: u64, truncated: u64) {
+        self.dropped.fetch_add(dropped, Ordering::Relaxed);
+        self.truncated.fetch_add(truncated, Ordering::Relaxed);
+    }
+}
+
+/// How one build of a record treats content, which parent it names, and the
+/// counts of the outputs it is built for.
 #[derive(Clone, Copy)]
-pub(crate) struct Pass {
+pub(crate) struct Pass<'a> {
     pub(crate) content: bool,
-    pub(crate) count: bool,
+    pub(crate) parent: u64,
+    pub(crate) counts: [Option<&'a Counts>; 2],
+}
+
+impl Pass<'_> {
+    fn count(&self, dropped: u64, truncated: u64) {
+        for counts in self.counts.into_iter().flatten() {
+            counts.add(dropped, truncated);
+        }
+    }
 }
 
 /// Returns wall-clock microseconds since the Unix epoch, 0 before it.
@@ -47,7 +70,7 @@ fn push_level(out: &mut String, level: Level) {
 }
 
 /// Returns the `header` record line of a new tracer.
-pub(crate) fn header(inner: &Inner, pass: Pass) -> String {
+pub(crate) fn header(inner: &Inner, categories: TraceSet, pass: Pass) -> String {
     let mut out = String::with_capacity(256);
     open_record(&mut out, "header", inner.shared.trace_id);
     push_key(&mut out, "name", false);
@@ -55,7 +78,7 @@ pub(crate) fn header(inner: &Inner, pass: Pass) -> String {
     push_num(&mut out, "started_us", inner.shared.started_us);
     push_key(&mut out, "categories", false);
     out.push('[');
-    for (i, t) in inner.categories.iter().enumerate() {
+    for (i, t) in categories.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -70,7 +93,7 @@ pub(crate) fn header(inner: &Inner, pass: Pass) -> String {
     out
 }
 
-/// Returns the `start` record line of span `span` under the scope's span.
+/// Returns the `start` record line of span `span` under the pass's parent.
 pub(crate) fn start(
     (scope, pass): (&Ctx, Pass),
     span: u64,
@@ -80,7 +103,7 @@ pub(crate) fn start(
     name: &str,
     fields: Vec<(&'static str, Value)>,
 ) -> String {
-    assert!(span > scope.span_id());
+    assert!(span > pass.parent);
     let mut out = String::with_capacity(160);
     open_record(&mut out, "start", scope.trace_id());
     push_num(&mut out, "span", span);
@@ -96,7 +119,7 @@ pub(crate) fn start(
     out
 }
 
-/// Returns an `event` record line under the scope's current span.
+/// Returns an `event` record line under the pass's parent.
 pub(crate) fn event(
     scope: &Ctx,
     pass: Pass,
@@ -130,7 +153,7 @@ fn point_tail(
     ts_us: u64,
     fields: impl Iterator<Item = (String, Value)>,
 ) {
-    push_num(out, "parent", scope.span_id());
+    push_num(out, "parent", pass.parent);
     push_key(out, "cat", false);
     push_str(out, cat.as_str());
     push_key(out, "name", false);
@@ -165,14 +188,14 @@ pub(crate) fn end(open: &Open, pass: Pass, ts_us: u64, dur_us: u64) -> String {
 /// Returns the `footer` record line written when a trace ends.
 /// `dropped` counts fields dropped past the per-record cap and `truncated`
 /// counts string values cut at the size cap.
-pub(crate) fn footer(shared: &Shared) -> String {
+pub(crate) fn footer(trace_id: u64, counts: &Counts) -> String {
     let mut out = String::with_capacity(96);
-    open_record(&mut out, "footer", shared.trace_id);
-    push_num(&mut out, "dropped", shared.dropped.load(Ordering::Relaxed));
+    open_record(&mut out, "footer", trace_id);
+    push_num(&mut out, "dropped", counts.dropped.load(Ordering::Relaxed));
     push_num(
         &mut out,
         "truncated",
-        shared.truncated.load(Ordering::Relaxed),
+        counts.truncated.load(Ordering::Relaxed),
     );
     out.push('}');
     out
@@ -190,6 +213,7 @@ fn push_fields(
     };
     let mut written = 0usize;
     let mut dropped = 0u64;
+    let mut truncated = 0u64;
     let mut names: Vec<String> = Vec::new();
     for (key, value) in fields {
         if written == FIELDS_MAX {
@@ -203,9 +227,7 @@ fn push_fields(
         out.push(':');
         let (clean, was_cut) = redact::value(&key, value, &policy);
         push_clean(out, clean);
-        if was_cut && pass.count {
-            inner.shared.truncated.fetch_add(1, Ordering::Relaxed);
-        }
+        truncated += u64::from(was_cut);
         written += 1;
     }
     if written > 0 {
@@ -213,9 +235,7 @@ fn push_fields(
     }
     assert!(written <= FIELDS_MAX);
     assert_eq!(names.len(), written);
-    if pass.count {
-        inner.shared.dropped.fetch_add(dropped, Ordering::Relaxed);
-    }
+    pass.count(dropped, truncated);
 }
 
 fn push_clean(out: &mut String, clean: Clean) {
@@ -235,9 +255,7 @@ fn push_clean(out: &mut String, clean: Clean) {
 
 fn scrub(inner: &Inner, pass: Pass, text: &str) -> String {
     let (clean, was_cut) = redact::scrub_cut(text, &inner.scrub);
-    if was_cut && pass.count {
-        inner.shared.truncated.fetch_add(1, Ordering::Relaxed);
-    }
+    pass.count(0, u64::from(was_cut));
     clean
 }
 

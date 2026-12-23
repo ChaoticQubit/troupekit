@@ -2,11 +2,10 @@ use crate::category::Trace;
 use crate::level::Level;
 use crate::record::{self, Pass};
 use crate::redact::FIELDS_MAX;
-use crate::tracer::{Ctx, current};
+use crate::tracer::{Ctx, current, holds_content};
 use crate::value::Value;
 use std::future::{Future, poll_fn};
 use std::pin::pin;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 /// A span guard: writes a `start` record when opened and an `end` record
@@ -22,7 +21,10 @@ pub struct Span {
 
 pub(crate) struct Open {
     pub(crate) ctx: Ctx,
-    pub(crate) parent: u64,
+    /// The span this one was opened under.
+    parent: u64,
+    /// The sink was given this span and no span around it.
+    sink_root: bool,
     pub(crate) level: Level,
     pub(crate) started: Instant,
     cat: Trace,
@@ -31,6 +33,8 @@ pub(crate) struct Open {
     /// Start fields of a span the log skipped, kept in case it fails.
     held: Vec<(&'static str, Value)>,
     pub(crate) fields: Vec<(String, Value)>,
+    /// Fields recorded past the cap.
+    lost: u64,
     pub(crate) err: Option<String>,
 }
 
@@ -54,14 +58,18 @@ impl Span {
             Vec::new()
         };
         let started_us = record::now_us();
-        scope.emit(level, fields, |pass, fields| {
+        let sunk = scope.sinks(cat);
+        let outputs = (sunk, scope.logs(level));
+        let content = holds_content(fields.iter().map(|(_, value)| value));
+        scope.emit(outputs, content, fields, |pass, fields| {
             record::start((&scope, pass), id, started_us, cat, level, name, fields)
         });
-        let ctx = scope.child(id);
+        let ctx = scope.child(id, sunk);
         assert_eq!(ctx.span_id(), id);
         let open = Open {
             ctx,
             parent: scope.span_id(),
+            sink_root: sunk && scope.sink_at_root(),
             level,
             started: Instant::now(),
             cat,
@@ -69,6 +77,7 @@ impl Span {
             started_us,
             held,
             fields: Vec::new(),
+            lost: 0,
             err: None,
         };
         Span { open: Some(open) }
@@ -97,11 +106,7 @@ impl Span {
             return;
         };
         if open.fields.len() == FIELDS_MAX {
-            open.ctx
-                .inner
-                .shared
-                .dropped
-                .fetch_add(1, Ordering::Relaxed);
+            open.lost += 1;
             return;
         }
         open.fields.push((key.to_owned(), value.into()));
@@ -144,14 +149,14 @@ impl Span {
 impl Open {
     /// Writes the start the log skipped, so a failure has a span to end.
     fn log_start(&mut self) {
-        let scope = self.ctx.child(self.parent);
         let fields = std::mem::take(&mut self.held);
         let pass = Pass {
             content: false,
-            count: !scope.has_sink(),
+            parent: self.parent,
+            counts: [None, Some(self.ctx.log_counts())],
         };
-        scope.log_line(&record::start(
-            (&scope, pass),
+        self.ctx.log_line(&record::start(
+            (&self.ctx, pass),
             self.ctx.span_id(),
             self.started_us,
             self.cat,
@@ -172,7 +177,8 @@ impl Drop for Span {
         } else {
             open.level
         };
-        if open.ctx.logs(level) && !open.ctx.logs(open.level) {
+        let logged = open.ctx.logs(level);
+        if logged && !open.ctx.logs(open.level) {
             open.log_start();
         }
         let fields = open.fields.iter().map(|(k, v)| (k.as_str(), v));
@@ -180,10 +186,13 @@ impl Drop for Span {
             .alert(level, open.name, open.err.as_deref(), fields);
         let ts_us = record::now_us();
         let dur_us = u64::try_from(open.started.elapsed().as_micros()).unwrap_or(u64::MAX);
-        open.ctx.emit(level, (), |pass, ()| {
+        let outputs = (open.ctx.span_is_sunk(), logged);
+        open.ctx.count_dropped(outputs, open.lost);
+        let content = holds_content(open.fields.iter().map(|(_, value)| value));
+        open.ctx.emit(outputs, content, (), |pass, ()| {
             record::end(&open, pass, ts_us, dur_us)
         });
-        if open.parent == 0 {
+        if open.sink_root {
             open.ctx.flush();
         }
     }

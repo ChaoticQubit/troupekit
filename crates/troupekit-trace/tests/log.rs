@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use troupekit_trace::view::{ViewLimits, read_jsonl};
 use troupekit_trace::{
     JsonlSink, Level, LogLevel, MemorySink, Span, Trace, TraceSet, TraceSink, Tracer, content,
-    trace, trace_span,
+    current, enabled, live_categories, trace, trace_span,
 };
 
 const CASE: &str = "TROUPEKIT_TEST_LOG_CASE";
@@ -151,6 +151,162 @@ fn replays() {
     }
 }
 
+fn agents() -> TraceSet {
+    TraceSet::none().with(Trace::Agents)
+}
+
+fn crowded(cat: Trace, name: &'static str) -> Span {
+    if !enabled(cat) {
+        return Span::none();
+    }
+    let fields = (0..40).map(|_| ("n", 1u64.into())).collect();
+    let mut span = Span::open(cat, Level::Info, name, fields);
+    for _ in 0..34 {
+        span.record("r", 1u64);
+    }
+    span
+}
+
+fn workload() {
+    let long = "y".repeat(20 * 1024);
+    let root = trace_span!(Trace::Agents, "agent.run");
+    root.enter(|| {
+        trace!(Trace::Agents, "agent.note", text = long.as_str());
+        let tool = trace_span!(Trace::Tools, "tool.call");
+        tool.enter(|| {
+            trace!(Trace::Agents, "agent.under_tool");
+            let sub = trace_span!(Trace::Agents, "agent.sub");
+            sub.enter(|| {
+                trace!(Trace::Tools, "tool.note", text = long.as_str());
+                let mut model = crowded(Trace::Models, "model.call");
+                model.enter(|| {
+                    let deep = trace_span!(Trace::Agents, "agent.deep");
+                    deep.enter(|| trace!(Trace::Laws, "law.check"));
+                });
+                model.fail("model refused");
+            });
+        });
+        crowded(Trace::Agents, "agent.step").fail("step broke");
+        let mut quiet = trace_span!(
+            level: Level::Debug, Trace::Agents, "agent.debug", text = long.as_str()
+        );
+        quiet.fail("debug broke");
+        let mut hush = trace_span!(
+            level: Level::Debug, Trace::Tools, "tool.debug", text = long.as_str()
+        );
+        hush.fail("tool broke");
+    });
+    let outer = trace_span!(Trace::Tools, "tool.root");
+    outer.enter(|| trace!(Trace::Agents, "agent.late"));
+}
+
+fn write_lines(sink: &MemorySink) {
+    let dir = PathBuf::from(std::env::var_os("TROUPEKIT_LOG_DIR").unwrap());
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("sink.txt"), sink.lines().join("\n")).unwrap();
+}
+
+fn selected(placement: &str) {
+    let sink = Arc::new(MemorySink::default());
+    let mut builder = Tracer::builder()
+        .name("deciding")
+        .categories(agents())
+        .sink(sink.clone());
+    if placement == "beside" {
+        builder = builder.log(LogLevel::Info);
+    }
+    let tracer = builder.build().unwrap();
+    if placement == "within" {
+        let outer = logger("outer", LogLevel::Info);
+        outer.enter(|| {
+            let span = trace_span!(Trace::Store, "store.outer");
+            span.enter(|| tracer.enter(workload));
+        });
+    } else {
+        tracer.enter(workload);
+    }
+    drop(tracer);
+    write_lines(&sink);
+}
+
+fn scopes() {
+    let sink = Arc::new(MemorySink::default());
+    let filed = Tracer::builder()
+        .categories(agents())
+        .sink(sink)
+        .build()
+        .unwrap();
+    let logged = Tracer::builder()
+        .categories(TraceSet::none().with(Trace::Laws))
+        .content(true)
+        .log(LogLevel::Info)
+        .build()
+        .unwrap();
+    assert_eq!(logged.categories(), TraceSet::none().with(Trace::Laws));
+    logged.enter(|| {
+        assert!(enabled(Trace::Tools));
+        filed.enter(|| {
+            let merged = current().unwrap();
+            assert_eq!(merged.categories(), agents());
+            trace!(Trace::Tools, "tool.note");
+        });
+    });
+    filed.enter(|| {
+        logged.enter(|| {
+            let merged = current().unwrap();
+            assert_eq!(merged.categories(), agents());
+            assert!(enabled(Trace::Tools));
+        });
+    });
+}
+
+fn switched() {
+    let sinking = |level| {
+        Tracer::builder()
+            .categories(agents())
+            .sink(Arc::new(MemorySink::default()))
+            .log(level)
+            .build()
+            .unwrap()
+    };
+    let quiet = sinking(LogLevel::Off);
+    let check_off = || {
+        assert_eq!(live_categories(), agents());
+        quiet.enter(|| {
+            assert!(!enabled(Trace::Tools));
+            assert!(!trace_span!(Trace::Tools, "tool.call").is_enabled());
+        });
+    };
+    check_off();
+    let both = sinking(LogLevel::Info);
+    assert_eq!(live_categories(), TraceSet::all());
+    both.enter(|| assert!(enabled(Trace::Tools)));
+    assert_eq!(both.categories(), agents());
+    drop(both);
+    check_off();
+    drop(quiet);
+    assert_eq!(live_categories(), TraceSet::none());
+}
+
+fn lost_to_the_log() {
+    let sink = Arc::new(MemorySink::default());
+    let tracer = Tracer::builder()
+        .categories(agents())
+        .sink(sink.clone())
+        .log(LogLevel::Info)
+        .build()
+        .unwrap();
+    tracer.enter(|| {
+        let mut span = trace_span!(Trace::Models, "model.call");
+        for _ in 0..33 {
+            span.record("r", 1u64);
+        }
+        trace!(Trace::Models, "model.note", text = "y".repeat(20 * 1024));
+    });
+    drop(tracer);
+    write_lines(&sink);
+}
+
 #[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
@@ -272,6 +428,10 @@ fn child() {
             assert_eq!(LogLevel::from_env(), None);
         }
         "env-off" => assert_eq!(LogLevel::from_env(), Some(LogLevel::Off)),
+        "alone" | "beside" | "within" => selected(&case),
+        "scopes" => scopes(),
+        "switched" => switched(),
+        "lost" => lost_to_the_log(),
         "race" => race(),
         "slow" => slow_sink(),
         "replay" => replays(),
@@ -734,4 +894,143 @@ fn a_group_writable_default_folder_and_a_named_open_one_are_used() {
     assert_eq!(run("one", &link), "");
     assert_eq!(log_files(&dir).len(), 2);
     fs::remove_dir_all(base).unwrap();
+}
+
+/// The records with trace ids and times removed, and span ids numbered in
+/// the order they first appear.
+fn comparable(lines: &str) -> Vec<serde_json::Value> {
+    let mut ids = HashMap::from([(0, 0)]);
+    lines
+        .lines()
+        .map(|line| {
+            let mut record: serde_json::Value = serde_json::from_str(line).unwrap();
+            let fields = record.as_object_mut().unwrap();
+            for key in ["trace", "ts_us", "dur_us", "started_us"] {
+                fields.remove(key);
+            }
+            for key in ["span", "parent"] {
+                if let Some(id) = fields.get(key).map(|id| id.as_u64().unwrap()) {
+                    let next = ids.len();
+                    fields.insert(key.to_owned(), (*ids.entry(id).or_insert(next)).into());
+                }
+            }
+            record
+        })
+        .collect()
+}
+
+#[test]
+fn a_trace_file_is_the_same_with_the_log_on_off_or_around_it() {
+    let base = scratch_dir("log-deciding");
+    let runs = ["alone", "beside", "within"].map(|placement| {
+        let dir = base.join(placement);
+        run(placement, &dir);
+        let sunk = fs::read_to_string(dir.join("sink.txt")).unwrap();
+        (placement, dir, sunk)
+    });
+    let alone = comparable(&runs[0].2);
+    for (placement, dir, sunk) in &runs {
+        assert_eq!(comparable(sunk), alone, "{placement}");
+        let tree = read_jsonl(sunk.as_bytes(), ViewLimits::default()).unwrap();
+        assert_eq!((tree.bad_lines(), tree.unmatched_ends()), (0, 0));
+        assert!(!sunk.contains("tool."), "{placement}: {sunk}");
+        if *placement == "alone" {
+            continue;
+        }
+        let log = log_text(dir);
+        for name in [
+            "agent.run",
+            "agent.note",
+            "agent.under_tool",
+            "agent.sub",
+            "agent.deep",
+            "agent.step",
+            "agent.debug",
+            "agent.late",
+            "tool.call",
+            "tool.note",
+            "tool.debug",
+            "tool.root",
+            "model.call",
+            "law.check",
+        ] {
+            let wanted = format!("\"name\":\"{name}\"");
+            assert!(log.contains(&wanted), "{placement}: no {name}");
+        }
+    }
+    let started: Vec<(&str, &str)> = alone
+        .iter()
+        .filter(|r| r["t"] == "start" || r["t"] == "event")
+        .map(|r| {
+            let parent = alone
+                .iter()
+                .find(|p| p["t"] == "start" && p["span"] == r["parent"]);
+            let parent = parent.map_or("", |p| p["name"].as_str().unwrap());
+            assert!(r["parent"] == 0 || !parent.is_empty(), "{r}");
+            (r["name"].as_str().unwrap(), parent)
+        })
+        .collect();
+    assert_eq!(
+        started,
+        [
+            ("agent.run", ""),
+            ("agent.note", "agent.run"),
+            ("agent.under_tool", "agent.run"),
+            ("agent.sub", "agent.run"),
+            ("agent.deep", "agent.sub"),
+            ("agent.step", "agent.run"),
+            ("agent.debug", "agent.run"),
+            ("agent.late", ""),
+        ]
+    );
+    let footer = alone.last().unwrap();
+    assert_eq!(
+        (&footer["dropped"], &footer["truncated"]),
+        (&10.into(), &2.into())
+    );
+    assert_eq!(alone[0]["categories"], serde_json::json!(["agents"]));
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn a_log_only_scope_neither_widens_nor_limits_a_sink() {
+    let dir = scratch_dir("log-scopes");
+    run("scopes", &dir);
+    let text = log_text(&dir);
+    let headers: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("\"name\":\"trace\"") && l.contains("\"t\":\"header\""))
+        .collect();
+    assert!(!headers.is_empty(), "{text}");
+    for header in headers {
+        assert!(
+            header.contains("\"laws\",") && header.contains("\"tools\""),
+            "{header}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_log_switches_every_category_on_and_off_again() {
+    let base = scratch_dir("log-switched");
+    let dir = base.join("logs");
+    run("switched", &dir);
+    assert!(!dir.exists());
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+fn what_only_the_log_lost_is_not_in_the_sinks_footer() {
+    let dir = scratch_dir("log-lost");
+    run("lost", &dir);
+    let sunk = fs::read_to_string(dir.join("sink.txt")).unwrap();
+    let footer = sunk.lines().last().unwrap();
+    let counts = (field(footer, "dropped"), field(footer, "truncated"));
+    assert_eq!(counts, ("0", "0"), "{footer}");
+    let text = log_text(&dir);
+    let footer = text.lines().last().unwrap();
+    let counts = (field(footer, "dropped"), field(footer, "truncated"));
+    assert_eq!(counts, ("1", "1"), "{footer}");
+    fs::remove_dir_all(dir).unwrap();
 }

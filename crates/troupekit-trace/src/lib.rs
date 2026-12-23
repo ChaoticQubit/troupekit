@@ -1,11 +1,11 @@
 //! Trace spans for every Troupekit crate, with no dependencies.
 //!
-//! A [`Tracer`] switches categories on and sends records to a
-//! [`TraceSink`] as JSON lines; the [`trace!`] and [`trace_span!`] macros
-//! write points and spans inside its scope. A disabled trace point costs
-//! one atomic load and a branch. Secrets given to the builder are scrubbed,
-//! and user content is withheld unless the scope keeps it. The [`view`]
-//! module reads trace files back and renders them.
+//! A [`Tracer`] switches categories on and sends records as JSON lines to a
+//! [`TraceSink`], the process-wide log, or both; the [`trace!`] and
+//! [`trace_span!`] macros write points and spans inside its scope. A disabled
+//! trace point costs one atomic load and a branch. Secrets given to the
+//! builder are scrubbed, and user content is withheld unless the scope's sink
+//! keeps it. The [`view`] module reads trace files back and renders them.
 //!
 //! Most applications reach this crate as `troupekit::trace` through the
 //! `troupekit` facade; depend on it directly to instrument a crate without
