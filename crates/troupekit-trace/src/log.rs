@@ -1,3 +1,5 @@
+mod stderr;
+
 use crate::error::TraceError;
 use crate::level::Level;
 use crate::sink::{create_private_dirs, locked};
@@ -7,9 +9,10 @@ use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, Once, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
+use stderr::{say, say_once};
 
 const FILE_BYTES_MAX: u64 = 16 * 1024 * 1024;
 const DIR_BYTES_MAX: u64 = 128 * 1024 * 1024;
@@ -65,7 +68,7 @@ impl LogLevel {
     /// the caller's default applies. The first such wrong value of the
     /// process writes one warning to stderr.
     pub fn from_env() -> Option<LogLevel> {
-        static WARNED: Once = Once::new();
+        static WARNED: AtomicBool = AtomicBool::new(false);
         let value = std::env::var_os("TROUPEKIT_LOG").filter(|value| !value.is_empty())?;
         let text = value.to_string_lossy();
         let word = text.trim();
@@ -74,14 +77,12 @@ impl LogLevel {
         } else {
             word.parse().ok()
         };
-        if level.is_none() {
-            WARNED.call_once(|| {
-                say(&format!(
-                    "troupekit: TROUPEKIT_LOG is `{}`, not off, error, warn, info or debug; \
-                     using the default",
-                    escape(&text)
-                ));
-            });
+        if level.is_none() && !WARNED.swap(true, Ordering::Relaxed) {
+            say_once(&format!(
+                "troupekit: TROUPEKIT_LOG is `{}`, not off, error, warn, info or debug; \
+                 using the default",
+                escape(&text)
+            ));
         }
         level
     }
@@ -220,7 +221,7 @@ pub(crate) fn write_headed(headed: &AtomicU32, header: impl FnOnce() -> String, 
         failure.or_else(|| files.write(line))
     };
     if let Some(failure) = failure {
-        say(&failure);
+        say_once(&failure);
     }
 }
 
@@ -233,7 +234,7 @@ pub(crate) fn write_closing(headed: &AtomicU32, line: impl FnOnce() -> String) {
     };
     let failure = locked(&slot.files).write(&line());
     if let Some(failure) = failure {
-        say(&failure);
+        say_once(&failure);
     }
 }
 
@@ -349,12 +350,6 @@ fn alert_line(
         }
     }
     Some(line)
-}
-
-fn say(line: &str) {
-    let _ = io::stderr()
-        .lock()
-        .write_all(format!("{line}\n").as_bytes());
 }
 
 struct LogFiles {

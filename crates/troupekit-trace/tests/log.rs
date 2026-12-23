@@ -5,9 +5,16 @@ use crate::switch::first_stuck_child;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Barrier};
+use std::process::{Child, Command, Output, Stdio};
+#[cfg(unix)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, mpsc};
 use std::time::{Duration, Instant};
 use troupekit_trace::view::{ViewLimits, read_jsonl};
 use troupekit_trace::{
@@ -20,9 +27,20 @@ const PEER: &str = "TROUPEKIT_TEST_LOG_PEER";
 const SECRET: &str = "sk-planted-0123456789";
 const PROMPT: &str = "planted prompt about the merger";
 const RACED: usize = 500;
+/// How long a child that floods stderr may take. A child that hangs, or whose
+/// every warning waits, takes longer also on an idle machine.
+const CHILD_LIMIT: Duration = Duration::from_secs(90);
+/// Warnings of [`warn`] that are far more bytes of stderr than a pipe and the
+/// log's queue hold.
+const WARNINGS: usize = 1000;
+const WARNERS: usize = 4;
 
 fn command(case: &str, dir: &Path) -> Command {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    set_up(Command::new(std::env::current_exe().unwrap()), case, dir)
+}
+
+/// `command`, told to run `case` of this file with its log in `dir`.
+fn set_up(mut command: Command, case: &str, dir: &Path) -> Command {
     command
         .args(["--exact", "log::child", "--nocapture", "--test-threads=1"])
         .env(CASE, case)
@@ -32,6 +50,16 @@ fn command(case: &str, dir: &Path) -> Command {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     command
+}
+
+/// Like [`command`], in a process that may hold 64 descriptors.
+#[cfg(unix)]
+fn command_with_few_descriptors(case: &str, dir: &Path) -> Command {
+    let mut shell = Command::new("sh");
+    shell
+        .args(["-c", "ulimit -n 64 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap());
+    set_up(shell, case, dir)
 }
 
 fn run(case: &str, dir: &Path) -> String {
@@ -538,12 +566,405 @@ fn forked_step() {
     assert_eq!(first_stuck_child(1, child), None);
 }
 
+/// The reason of each warning of [`warn`], which makes its line long, so a few
+/// of them fill a pipe.
+fn padding() -> String {
+    "y".repeat(300)
+}
+
+fn warn(tracer: &Tracer, warnings: usize) {
+    let reason = padding();
+    tracer.enter(|| {
+        for _ in 0..warnings {
+            trace!(level: Level::Warn, Trace::Tools, "tool.retry", reason = reason.as_str());
+        }
+    });
+}
+
+fn named_dir() -> PathBuf {
+    PathBuf::from(std::env::var_os("TROUPEKIT_LOG_DIR").unwrap())
+}
+
+/// Warns from one thread and then from several while nobody reads stderr. It
+/// reports through a file, because a panic could not be written.
+fn flood_stuck() {
+    let tracer = logger("flood", LogLevel::Warn);
+    warn(&tracer, WARNINGS);
+    std::thread::scope(|scope| {
+        for _ in 0..WARNERS {
+            scope.spawn(|| warn(&tracer, WARNINGS / WARNERS));
+        }
+    });
+    fs::write(named_dir().join("flood"), "done").unwrap();
+}
+
+/// Forks once the warnings of another thread have filled stderr.
+#[cfg(unix)]
+fn forked_while_stuck() {
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = sent.clone();
+    std::thread::spawn(move || {
+        let tracer = logger("flood", LogLevel::Warn);
+        for _ in 0..WARNINGS {
+            warn(&tracer, 1);
+            count.fetch_add(1, Ordering::Relaxed);
+        }
+    });
+    let mut seen = 0;
+    loop {
+        std::thread::sleep(Duration::from_millis(500));
+        let now = sent.load(Ordering::Relaxed);
+        if now == WARNINGS || (now == seen && now > 0) {
+            break;
+        }
+        seen = now;
+    }
+    let stuck = first_stuck_child(1, || warn(&logger("own", LogLevel::Warn), 1));
+    let verdict = if stuck.is_none() { "done" } else { "stuck" };
+    fs::write(named_dir().join("fork"), verdict).unwrap();
+    std::process::exit(0);
+}
+
+fn read_again() {
+    let dir = named_dir();
+    let tracer = logger("again", LogLevel::Warn);
+    warn(&tracer, WARNINGS);
+    fs::write(dir.join("stuck"), "").unwrap();
+    wait_for(&dir.join("drained"));
+    tracer.enter(|| trace!(level: Level::Error, Trace::Tools, "tool.after"));
+}
+
+/// Warns and reports a parked spend while no descriptor is free, also none
+/// for the log file.
+#[cfg(unix)]
+fn no_descriptor() {
+    let tracer = logger("starved", LogLevel::Info);
+    let held: Vec<fs::File> = std::iter::from_fn(|| fs::File::open("/dev/null").ok()).collect();
+    assert!(!held.is_empty());
+    warn(&tracer, 5);
+    tracer.enter(|| {
+        trace!(level: Level::Error, Trace::Laws, "law.check", law = "route_spend_recorded");
+    });
+}
+
+/// Fills stderr, then warns now and then while it is read slowly, and reports
+/// how long those warnings took in all. Each counts for 50 ms at most, the
+/// longest wait for stderr, so a slow log file cannot add to the sum.
+fn slow_reader() {
+    let dir = named_dir();
+    let tracer = logger("slow", LogLevel::Warn);
+    warn(&tracer, WARNINGS);
+    fs::write(dir.join("full"), "").unwrap();
+    wait_for(&dir.join("reading"));
+    let mut waited = Duration::ZERO;
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(60));
+        let started = Instant::now();
+        warn(&tracer, 1);
+        waited += started.elapsed().min(Duration::from_millis(50));
+    }
+    fs::write(dir.join("waited"), waited.as_millis().to_string()).unwrap();
+}
+
+/// Fills stderr, which nobody reads, then causes the warning about a wrong
+/// `TROUPEKIT_LOG`, and waits for the caller to have read it.
+fn late_notice() {
+    let dir = named_dir();
+    let tracer = logger("late", LogLevel::Warn);
+    warn(&tracer, WARNINGS);
+    assert_eq!(LogLevel::from_env(), None);
+    fs::write(dir.join("stuck"), "").unwrap();
+    wait_for(&dir.join("end"));
+}
+
+/// Fills a stderr that does not block, and logs an error once it was read.
+#[cfg(unix)]
+fn read_late() {
+    let dir = named_dir();
+    let tracer = logger("late", LogLevel::Warn);
+    warn(&tracer, WARNINGS);
+    fs::write(dir.join("stuck"), "").unwrap();
+    wait_for(&dir.join("drained"));
+    tracer.enter(|| trace!(level: Level::Error, Trace::Tools, "tool.after"));
+    wait_for(&dir.join("end"));
+}
+
+/// The lines of `pipe`, read on a thread until it ends.
+fn lines_of(pipe: impl Read + Send + 'static) -> mpsc::Receiver<String> {
+    let (send, lines) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(pipe).lines() {
+            if send.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    lines
+}
+
+/// Whether `line` is a whole line of [`warn`], whose reason is `padding`.
+fn is_warning(line: &str, padding: &str) -> bool {
+    line.contains(" warn tool.retry: ") && line.ends_with(padding)
+}
+
+/// The warnings shown on stderr and those its notices count.
+fn accounted(lines: &[String]) -> usize {
+    let padding = padding();
+    let shown = lines.iter().filter(|l| is_warning(l, &padding));
+    let left_out: usize = lines
+        .iter()
+        .filter_map(|l| l.strip_prefix("troupekit: lines left out of stderr: "))
+        .map(|count| count.parse::<usize>().unwrap())
+        .sum();
+    shown.count() + left_out
+}
+
+/// Adds lines to `seen` until `done` says so or none comes for `quiet`.
+/// Returns whether `done` said so.
+fn read_until(
+    lines: &mpsc::Receiver<String>,
+    seen: &mut Vec<String>,
+    quiet: Duration,
+    done: impl Fn(&[String]) -> bool,
+) -> bool {
+    while !done(seen) {
+        match lines.recv_timeout(quiet) {
+            Ok(line) => seen.push(line),
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+/// Causes the warning about a long wrong `TROUPEKIT_LOG`, then warns with a
+/// long reason.
+fn long_lines() {
+    assert_eq!(LogLevel::from_env(), None);
+    let tracer = logger("long", LogLevel::Warn);
+    let reason = "é".repeat(600);
+    tracer.enter(|| {
+        trace!(level: Level::Warn, Trace::Tools, "tool.retry", reason = reason.as_str());
+    });
+}
+
+/// Waits for `child`, and kills it when it has not ended within `limit`.
+fn finish(mut child: Child, limit: Duration) -> Output {
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > limit {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the child did not end within {limit:?}");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    child.wait_with_output().unwrap()
+}
+
+/// A child whose stderr is a pipe, which the caller reads or leaves to fill.
+fn piped(case: &str, dir: &Path) -> Child {
+    command(case, dir).stdout(Stdio::null()).spawn().unwrap()
+}
+
+fn warning_records(dir: &Path) -> usize {
+    log_text(dir).matches("\"name\":\"tool.retry\"").count()
+}
+
+#[test]
+fn warnings_return_when_nobody_reads_stderr() {
+    let dir = scratch_dir("log-stderr-full");
+    let output = finish(piped("flood-stuck", &dir), CHILD_LIMIT);
+    let stderr = stderr_of(output);
+    assert_eq!(fs::read_to_string(dir.join("flood")).unwrap(), "done");
+    let sent = WARNINGS + WARNERS * (WARNINGS / WARNERS);
+    assert_eq!(warning_records(&dir), sent);
+    let shown = stderr.matches(" warn tool.retry: ").count();
+    assert!(shown < sent, "stderr never filled");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn an_error_logged_right_before_the_exit_reaches_stderr() {
+    let dir = scratch_dir("log-stderr-exit");
+    for run in 0..100 {
+        let output = finish(piped("log-and-exit", &dir), Duration::from_secs(30));
+        let stderr = stderr_of(output);
+        assert!(
+            stderr.contains(" error tool.lost\n"),
+            "run {run}: {stderr:?}"
+        );
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_child_forked_while_stderr_is_stuck_logs_and_ends() {
+    let dir = scratch_dir("log-stderr-fork");
+    stderr_of(finish(piped("fork-stuck", &dir), CHILD_LIMIT));
+    assert_eq!(fs::read_to_string(dir.join("fork")).unwrap(), "done");
+    let files = records(&dir);
+    assert_eq!(files.len(), 2);
+    let own = ["header troupekit-log", "header own", "event", "footer"];
+    assert_eq!(files[1], own);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn stderr_read_again_gets_later_lines_and_the_number_left_out() {
+    let dir = scratch_dir("log-stderr-again");
+    let mut child = piped("read-again", &dir);
+    let started = Instant::now();
+    while !dir.join("stuck").exists() {
+        if started.elapsed() > CHILD_LIMIT {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("the warnings did not return");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let lines = lines_of(child.stderr.take().unwrap());
+    let mut seen = Vec::new();
+    let quiet = Duration::from_secs(20);
+    let all = read_until(&lines, &mut seen, quiet, |seen| accounted(seen) >= WARNINGS);
+    fs::write(dir.join("drained"), "").unwrap();
+    assert!(all, "{} warnings accounted for", accounted(&seen));
+    read_until(&lines, &mut seen, quiet, |_| false);
+    assert!(finish(child, quiet).status.success());
+    let after = seen.iter().filter(|l| l.ends_with(" error tool.after"));
+    assert_eq!((accounted(&seen), after.count()), (WARNINGS, 1));
+    assert_eq!(warning_records(&dir), WARNINGS);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn warnings_reach_stderr_when_no_descriptor_is_free() {
+    let dir = scratch_dir("log-stderr-no-descriptor");
+    let output = command_with_few_descriptors("no-descriptor", &dir).output();
+    let stderr = stderr_of(output.unwrap());
+    assert_eq!(stderr.matches(" warn tool.retry: ").count(), 5, "{stderr}");
+    assert_eq!(stderr.matches(" error law.check\n").count(), 1, "{stderr}");
+    assert_eq!(
+        stderr.matches("log file unavailable").count(),
+        1,
+        "{stderr}"
+    );
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn warnings_behind_a_slow_reader_do_not_add_up_their_waits() {
+    let dir = scratch_dir("log-stderr-slow");
+    let mut child = piped("slow-reader", &dir);
+    let mut pipe = child.stderr.take().unwrap();
+    let (waited, full, reading) = (dir.join("waited"), dir.join("full"), dir.join("reading"));
+    let reader = std::thread::spawn(move || {
+        wait_for(&full);
+        fs::write(reading, "").unwrap();
+        let mut bytes = [0; 512];
+        while !waited.exists() && pipe.read(&mut bytes).unwrap() > 0 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::io::copy(&mut pipe, &mut std::io::sink()).unwrap();
+    });
+    assert!(finish(child, Duration::from_secs(90)).status.success());
+    reader.join().unwrap();
+    let waited = fs::read_to_string(dir.join("waited")).unwrap();
+    let waited: u64 = waited.parse().unwrap();
+    assert!(waited < 1500, "40 warnings took {waited} ms");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_one_time_notice_is_kept_while_stderr_is_stuck() {
+    let dir = scratch_dir("log-stderr-notice");
+    let mut command = command("late-notice", &dir);
+    let mut child = command
+        .env("TROUPEKIT_LOG", "loud")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&dir.join("stuck"));
+    let lines = lines_of(child.stderr.take().unwrap());
+    let mut seen = Vec::new();
+    read_until(&lines, &mut seen, Duration::from_secs(5), |seen| {
+        accounted(seen) >= WARNINGS
+            && seen
+                .iter()
+                .any(|l| l.starts_with("troupekit: TROUPEKIT_LOG is `loud`"))
+    });
+    fs::write(dir.join("end"), "").unwrap();
+    assert!(finish(child, Duration::from_secs(20)).status.success());
+    let notices = seen
+        .iter()
+        .filter(|l| l.contains("TROUPEKIT_LOG is"))
+        .count();
+    assert_eq!((notices, accounted(&seen)), (1, WARNINGS));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_stderr_that_does_not_block_has_every_refused_line_counted() {
+    let dir = scratch_dir("log-stderr-nonblocking");
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    theirs.set_nonblocking(true).unwrap();
+    let mut command = command("read-late", &dir);
+    command.stdout(Stdio::null()).stderr(OwnedFd::from(theirs));
+    let child = command.spawn().unwrap();
+    drop(command);
+    wait_for(&dir.join("stuck"));
+    let lines = lines_of(ours);
+    let mut seen = Vec::new();
+    read_until(&lines, &mut seen, Duration::from_secs(1), |_| false);
+    fs::write(dir.join("drained"), "").unwrap();
+    read_until(&lines, &mut seen, Duration::from_secs(5), |seen| {
+        accounted(seen) >= WARNINGS && seen.iter().any(|l| l.ends_with(" error tool.after"))
+    });
+    fs::write(dir.join("end"), "").unwrap();
+    assert!(finish(child, Duration::from_secs(20)).status.success());
+    assert_eq!(accounted(&seen), WARNINGS);
+    let joined = seen.iter().find(|l| l.matches(" tool.").count() > 1);
+    assert_eq!(joined, None);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_long_line_of_a_record_is_cut_and_a_notice_is_not() {
+    let dir = scratch_dir("log-stderr-long");
+    let word = "x".repeat(600);
+    let mut command = command("long-lines", &dir);
+    let stderr = stderr_of(command.env("TROUPEKIT_LOG", &word).output().unwrap());
+    let notice = stderr
+        .lines()
+        .find(|l| l.contains("TROUPEKIT_LOG"))
+        .unwrap();
+    assert!(notice.contains(&word) && notice.ends_with("using the default"));
+    let line = stderr
+        .lines()
+        .find(|l| l.contains(" warn tool.retry: "))
+        .unwrap();
+    let bytes = line.len() + 1;
+    assert!((511..=512).contains(&bytes), "{bytes} bytes");
+    assert!(line.ends_with("é..."), "{line}");
+    assert!(log_text(&dir).contains(&"é".repeat(600)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
         return;
     };
     match case.as_str() {
+        #[cfg(unix)]
+        "no-descriptor" => no_descriptor(),
+        "slow-reader" => slow_reader(),
+        "late-notice" => late_notice(),
+        #[cfg(unix)]
+        "read-late" => read_late(),
+        "long-lines" => long_lines(),
         "one" => {
             let tracer = logger("demo", LogLevel::Info);
             tracer.enter(|| {
@@ -677,6 +1098,15 @@ fn child() {
         "forked-other" => forked_other(),
         #[cfg(unix)]
         "forked-step" => forked_step(),
+        "flood-stuck" => flood_stuck(),
+        "log-and-exit" => {
+            let tracer = logger("exit", LogLevel::Info);
+            tracer.enter(|| trace!(level: Level::Error, Trace::Tools, "tool.lost"));
+            std::process::exit(0);
+        }
+        #[cfg(unix)]
+        "fork-stuck" => forked_while_stuck(),
+        "read-again" => read_again(),
         "in-turn" => shared_sink(false),
         "at-once" => shared_sink(true),
         other => panic!("unknown case {other}"),

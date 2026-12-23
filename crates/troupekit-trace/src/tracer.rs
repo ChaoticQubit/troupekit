@@ -286,8 +286,23 @@ impl TracerBuilder {
     /// its own file, which counts toward the 200. The log always withholds
     /// content, also with [`TracerBuilder::content`], and removes the secrets
     /// of [`TracerBuilder::scrub`]. Warnings and errors also go to stderr, one
-    /// line each. A log that cannot be written is reported once on stderr and
-    /// never fails the caller.
+    /// line each, cut to 512 bytes. All callers together wait for stderr at
+    /// most 50 ms in any second. When more lines wait than a short queue
+    /// holds, or stderr refuses a line, it is left out of stderr, and a later
+    /// line says how many were. They are in the log file while it can be
+    /// written. Lines still queued when the program ends are lost, so an error
+    /// logged right before the end can be missing from stderr, after a burst
+    /// of warnings or while another thread waits for its own line. A log that
+    /// cannot be written is reported once on stderr
+    /// and never fails the caller.
+    ///
+    /// While the process has no free file descriptor, the log writes through
+    /// Rust's stderr handle. A child forked at that moment can hang when it
+    /// writes to stderr itself, for example with `eprintln!`.
+    ///
+    /// A forked process that gets the id of a dead ancestor shares that
+    /// ancestor's stderr writer, whose thread it does not have: its lines may
+    /// not reach stderr, and it may hang.
     ///
     /// On Unix `./logs` is refused, and the log reported as unavailable, when
     /// it is a symlink, belongs to a user other than this one or root, or is
@@ -295,8 +310,7 @@ impl TracerBuilder {
     /// `set_log_dir` is used as it is, so it must not be writable by untrusted
     /// users. On Unix only
     /// files of this process's user are counted or deleted. The working folder
-    /// must not belong to, or be writable by, untrusted users. A child forked
-    /// while another thread writes to stderr can block on Rust's stderr lock.
+    /// must not belong to, or be writable by, untrusted users.
     ///
     /// A process file size limit, such as `ulimit -f`, can end the program
     /// when a write passes it. In a program that takes its level from
