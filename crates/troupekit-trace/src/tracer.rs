@@ -3,10 +3,11 @@ use crate::error::TraceError;
 use crate::level::Level;
 use crate::log::{self, LogLevel};
 use crate::record::{self, Counts, Pass};
-use crate::redact::{self, Clean, Policy};
+use crate::redact::{self, Clean, LEARNED_MAX, Learned, Policy};
 use crate::sink::TraceSink;
 use crate::switch;
 use crate::value::{Value, cut_to};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::future::Future;
@@ -35,6 +36,21 @@ pub(crate) struct Shared {
     logged: AtomicBool,
     /// What the log dropped or cut.
     log_counts: Counts,
+    learned: Learned,
+}
+
+impl Shared {
+    /// Keeps a secret of a tracer entered inside this trace for the records
+    /// of every scope, and warns once when there is no room for one.
+    fn learn(&self, secret: &str) {
+        if self.learned.add(secret) {
+            let reason = format!(
+                "more than {LEARNED_MAX} secrets from inner tracers; \
+                 the rest are removed only inside their own scopes"
+            );
+            log::alert(Level::Warn, "trace.secrets_full", Some(&reason));
+        }
+    }
 }
 
 impl Drop for Shared {
@@ -99,6 +115,19 @@ impl Inner {
             sink,
             log_min,
         }
+    }
+}
+
+impl Inner {
+    /// What a record of this scope removes: the secrets of the scope and
+    /// those its trace has learned since from tracers entered inside it.
+    pub(crate) fn secrets(&self) -> Cow<'_, [String]> {
+        let mut learned = self.shared.learned.iter().peekable();
+        if learned.peek().is_none() {
+            return Cow::Borrowed(&self.scrub);
+        }
+        let own = self.scrub.iter().cloned();
+        Cow::Owned(own.chain(learned.map(str::to_owned)).collect())
     }
 }
 
@@ -196,8 +225,9 @@ impl Tracer {
     /// Returns the result of `f`.
     ///
     /// Inside an active scope of another tracer the trace id and parents of
-    /// that scope go on, both tracers' secrets are removed, and the log takes
-    /// the lower of their levels. A sink's records have the trace id of its
+    /// that scope go on, both tracers' secrets are removed, from then on also
+    /// from what outer scopes write, and the log takes the lower of their
+    /// levels. A sink's records have the trace id of its
     /// header: where only this tracer has a sink, that is this tracer's id,
     /// while the log's records keep the outer one. Where only one of the two
     /// has a sink, the sink, its categories and its content setting are that
@@ -303,8 +333,14 @@ impl TracerBuilder {
 
     /// Adds a secret value, such as an API key, replaced by `[redacted]`
     /// in every record of this tracer's scope and of the scopes entered
-    /// inside it, not in the records of an outer scope. An empty value is
-    /// ignored. More than 1024 secrets make [`TracerBuilder::build`] fail.
+    /// inside it. An empty value is ignored. More than 1024 secrets make
+    /// [`TracerBuilder::build`] fail.
+    ///
+    /// A tracer entered inside another one's scope also has its secrets
+    /// removed from every record that trace writes from then on, in outer
+    /// scopes too. Records written before keep them. A trace holds 64 such
+    /// secrets that the scope around did not have; one past that is removed
+    /// only inside its own scope, and one warning goes to stderr.
     pub fn scrub(mut self, secret: &str) -> TracerBuilder {
         if !secret.is_empty() {
             self.scrub.push(secret.to_owned());
@@ -360,6 +396,7 @@ impl TracerBuilder {
             started_us: record::now_us(),
             logged: AtomicBool::new(false),
             log_counts: Counts::default(),
+            learned: Learned::new(),
         });
         let output = self.sink.map(|sink| {
             Arc::new(Output {
@@ -457,7 +494,10 @@ impl Ctx {
         };
         let mut scrub = self.inner.scrub.clone();
         let mut known: HashSet<&str> = self.inner.scrub.iter().map(String::as_str).collect();
-        scrub.extend(other.scrub.iter().filter(|s| known.insert(s)).cloned());
+        for secret in other.scrub.iter().filter(|s| known.insert(s)) {
+            self.inner.shared.learn(secret);
+            scrub.push(secret.clone());
+        }
         let inner = Inner::new(
             self.inner.shared.clone(),
             categories,
@@ -636,8 +676,9 @@ impl Ctx {
         if level < Level::Warn || !self.logs(level) {
             return;
         }
+        let secrets = self.inner.secrets();
         let policy = Policy {
-            secrets: &self.inner.scrub,
+            secrets: &secrets,
             content: false,
         };
         let plain = |key: &str| {
@@ -648,10 +689,10 @@ impl Ctx {
             }
         };
         let reason = match err {
-            Some(err) => Some(redact::scrub_cut(err, &self.inner.scrub).0),
+            Some(err) => Some(redact::scrub_cut(err, &secrets).0),
             None => plain("reason").or_else(|| plain("error")),
         };
-        let name = redact::scrub(name, &self.inner.scrub);
+        let name = redact::scrub(name, &secrets);
         log::alert(level, &name, reason.as_deref());
     }
 

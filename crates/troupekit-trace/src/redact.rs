@@ -1,5 +1,9 @@
 use crate::value::{Value, cut_to};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+/// How many secrets a trace can learn from tracers entered inside it.
+pub(crate) const LEARNED_MAX: usize = 64;
 pub(crate) const FIELD_BYTES_MAX: usize = 16 * 1024;
 pub(crate) const FIELDS_MAX: usize = 32;
 pub(crate) const NAME_BYTES_MAX: usize = 64;
@@ -29,6 +33,50 @@ pub(crate) enum Clean {
 pub(crate) struct Policy<'a> {
     pub(crate) secrets: &'a [String],
     pub(crate) content: bool,
+}
+
+/// The secrets a trace learned from tracers entered inside its outermost one.
+/// A counter claims each slot, so it has one writer, and readers only `get`
+/// it: nothing here waits, also in a forked child.
+pub(crate) struct Learned {
+    slots: Box<[OnceLock<String>]>,
+    claimed: AtomicUsize,
+    full: AtomicBool,
+}
+
+impl Learned {
+    pub(crate) fn new() -> Learned {
+        Learned {
+            slots: (0..LEARNED_MAX).map(|_| OnceLock::new()).collect(),
+            claimed: AtomicUsize::new(0),
+            full: AtomicBool::new(false),
+        }
+    }
+
+    /// Keeps `secret` unless a slot holds it already. Returns `true` for the
+    /// first secret that finds no slot, and only for that one.
+    pub(crate) fn add(&self, secret: &str) -> bool {
+        assert!(!secret.is_empty(), "an empty secret would match everywhere");
+        if self.full.load(Ordering::Relaxed) || self.iter().any(|known| known == secret) {
+            return false;
+        }
+        let at = self.claimed.fetch_add(1, Ordering::Relaxed);
+        let Some(slot) = self.slots.get(at) else {
+            return !self.full.swap(true, Ordering::Relaxed);
+        };
+        let set = slot.set(secret.to_owned());
+        assert!(set.is_ok(), "a claimed slot has one writer");
+        false
+    }
+
+    /// The secrets set so far. A slot claimed and not yet set is passed over.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
+        let claimed = self.claimed.load(Ordering::Relaxed);
+        self.slots[..claimed.min(self.slots.len())]
+            .iter()
+            .filter_map(OnceLock::get)
+            .map(String::as_str)
+    }
 }
 
 /// Replaces every occurrence of every secret in `text` with `[redacted]`.
@@ -338,6 +386,55 @@ mod tests {
         let straddle = format!("{}{}", "x".repeat(FIELD_BYTES_MAX - 3), "pass-word-1");
         let clean = clean_text(&straddle, &["pass-word-1".to_owned()]);
         assert!(!clean.contains("pas"), "a secret across the cut was kept");
+    }
+
+    #[test]
+    fn the_order_of_secrets_does_not_change_the_result() {
+        for (secrets, text, clean) in [
+            (
+                ["key", "key-long"],
+                "a key-long b key",
+                "a [redacted] b [redacted]",
+            ),
+            (["abcd", "cdef"], "x abcdef y", "x [redacted] y"),
+            (["inner", "an inner one"], "an inner one", "[redacted]"),
+        ] {
+            let mut secrets = secrets.map(str::to_owned);
+            assert_eq!(scrub(text, &secrets), clean);
+            secrets.reverse();
+            assert_eq!(scrub(text, &secrets), clean);
+        }
+    }
+
+    #[test]
+    fn a_learned_secret_takes_one_slot_and_a_full_list_says_so_once() {
+        let learned = Learned::new();
+        for n in 0..LEARNED_MAX {
+            assert!(!learned.add(&format!("key-{n}")));
+            assert!(!learned.add("key-0"));
+        }
+        assert_eq!(learned.iter().count(), LEARNED_MAX);
+        assert!(learned.add("one too many"));
+        assert!(!learned.add("two too many"));
+        assert!(learned.iter().all(|secret| secret.starts_with("key-")));
+    }
+
+    #[test]
+    fn a_slot_claimed_and_not_set_hides_no_later_one() {
+        let learned = Learned::new();
+        learned.claimed.store(1, Ordering::Relaxed);
+        assert!(!learned.add("after the gap"));
+        assert_eq!(learned.iter().collect::<Vec<_>>(), ["after the gap"]);
+    }
+
+    #[test]
+    #[should_panic(expected = "one writer")]
+    fn a_slot_with_two_writers_is_a_bug() {
+        let learned = Learned::new();
+        learned.slots[0]
+            .set("first".to_owned())
+            .expect("an unused slot");
+        learned.add("second");
     }
 
     #[test]

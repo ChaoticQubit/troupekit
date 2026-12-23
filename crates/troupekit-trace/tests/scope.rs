@@ -266,3 +266,56 @@ fn two_sinks_keep_content_only_when_neither_tracer_refuses_it() {
     assert!(outer_sink_keeps_prompt(Some(true), Some(true)));
     assert!(outer_sink_keeps_prompt(Some(true), None));
 }
+
+/// A tracer whose only secret is `secret`, with a sink of its own.
+fn keeper(secret: &str) -> Tracer {
+    Tracer::builder()
+        .scrub(secret)
+        .sink(Collect::new())
+        .build()
+        .unwrap()
+}
+
+#[test]
+fn an_outer_scope_removes_the_secrets_of_tracers_entered_on_other_threads() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let outer = tracer(&sink, TraceSet::all());
+    let secrets: Vec<String> = (0..8).map(|n| format!("thread-key-{n}")).collect();
+    outer.enter(|| {
+        let start = Barrier::new(secrets.len());
+        std::thread::scope(|threads| {
+            for secret in &secrets {
+                let (scope, start) = (current().unwrap(), &start);
+                threads.spawn(move || {
+                    let inner = keeper(secret);
+                    start.wait();
+                    scope.enter(|| inner.enter(|| ()));
+                });
+            }
+        });
+        for secret in &secrets {
+            trace!(Trace::Store, "outer.note", text = secret.as_str());
+        }
+    });
+    let lines = sink.lines().join("\n");
+    assert!(!lines.contains("thread-key-"), "{lines}");
+    assert_eq!(lines.matches("[redacted]").count(), secrets.len());
+}
+
+#[test]
+fn a_secret_learned_before_takes_no_more_room() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let outer = tracer(&sink, TraceSet::all());
+    let (again, later) = (keeper("repeated-key"), keeper("later-key"));
+    outer.enter(|| {
+        for _ in 0..1000 {
+            again.enter(|| ());
+        }
+        later.enter(|| ());
+        trace!(Trace::Store, "outer.note", text = "later-key");
+    });
+    let lines = sink.lines().join("\n");
+    assert!(!lines.contains("later-key"), "{lines}");
+}
