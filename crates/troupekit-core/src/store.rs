@@ -545,12 +545,13 @@ pub fn check_lease_ms(lease_ms: i64) -> Result<(), String> {
 /// Keeps a lease alive while its holder steps the run: `start` renews it
 /// once, so a queue that cannot renew is refused before any step, then a
 /// task renews it every third of `lease_ms`, sooner after a failed renew.
-/// `check` renews it before a save. Every renew asks the queue at least once, and one that fails or
-/// does not answer is tried again while nine tenths of `lease_ms` have not
-/// passed, by the local clock, since the last good one was asked. The lease
-/// is given up for good only when a `check` fails or the queue answers
-/// `Conflict` or `NotFound`; until then the task keeps asking. Clones share
-/// one keeper; dropping the last stops the renewals, also on a panic.
+/// `check` renews it before a save. Every renew asks the queue at least
+/// once, and one that fails or does not answer is tried again while nine
+/// tenths of `lease_ms` have not passed, by the local clock, since the last
+/// good one was asked. The lease is given up for good only when a `check`
+/// fails or the queue answers `Conflict` or `NotFound`; until then the task
+/// keeps asking. Clones share one keeper; dropping the last stops the
+/// renewals, also on a panic.
 #[derive(Clone)]
 pub struct LeaseKeeper {
     kept: std::sync::Arc<Kept>,
@@ -1041,7 +1042,7 @@ mod tests {
         assert_eq!(queue.0.load(Ordering::SeqCst), 2, "a yes needs the store");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn a_store_back_in_the_last_tenth_of_a_lease_keeps_it() {
         let begun = tokio::time::Instant::now();
         let length = Duration::from_millis(6_000);
