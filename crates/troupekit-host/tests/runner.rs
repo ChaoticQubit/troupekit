@@ -1829,9 +1829,10 @@ async fn jobs_that_fail_or_are_lost_are_logged_without_their_error_text() {
         let found = jobs.iter().find(|(run, _)| *run == id.to_string());
         found.expect("every job has a span").1.clone()
     };
-    for failed in [missing, refused] {
+    for (failed, why) in [(missing, "no_checkpoint"), (refused, "not_found")] {
         assert_eq!(end(failed)["level"], "error", "{log}");
         assert_eq!(end(failed)["err"], "job failed", "{log}");
+        assert_eq!(end(failed)["fields"]["reason"], why, "{log}");
     }
     if info {
         assert_eq!(end(lost)["fields"]["outcome"], "lost", "{log}");
@@ -1914,4 +1915,112 @@ async fn a_job_writes_the_same_trace_file_with_the_log_on_and_off() {
     runner.enqueue(&run).await.unwrap();
     let report = runner.tick(TickOptions::default()).await.unwrap();
     assert_eq!((report.processed, report.errors.len()), (3, 0));
+}
+
+fn failing_model() -> troupekit_graph::testing::FnModel {
+    use troupekit_core::error::{ProviderError, ProviderErrorKind};
+    use troupekit_core::message::Role;
+    troupekit_graph::testing::FnModel::new("fake/m", |req| {
+        let asked = req.messages.iter().rev().find(|m| m.role == Role::User);
+        let asked = asked.map(|m| m.text_content()).unwrap_or_default();
+        assert!(!asked.contains("explode"), "planted-panic");
+        if asked.contains("locked out") {
+            return Err(ProviderError::new(
+                ProviderErrorKind::Auth,
+                "planted-model-error",
+            ));
+        }
+        troupekit_graph::testing::text_reply(r#"{"steps": ["warm up", "run"]}"#, 10)
+    })
+}
+
+fn planted_tools() -> troupekit_tools::ToolRegistry {
+    let mut tools = troupekit_tools::ToolRegistry::new();
+    let tool = troupekit_graph::testing::FnTool::new("save_plan", |_, _| async {
+        Ok::<_, troupekit_tools::ToolError>(troupekit_tools::ToolOutput::error(
+            "planted-tool-error",
+        ))
+    });
+    tools.register(tool).unwrap();
+    tools
+}
+
+#[tokio::test]
+async fn a_failed_job_says_why_in_the_log_without_its_error_text() {
+    let Some(dir) = log_child() else {
+        let name = "runner::a_failed_job_says_why_in_the_log_without_its_error_text";
+        std::fs::remove_dir_all(in_logging_child(name, Some("error"))).unwrap();
+        return;
+    };
+    let s = stack(failing_model(), planted_tools());
+    let runner = s.runner();
+    let model = s.start(LINEAR, "planted prompt, locked out").await;
+    let tool = s.start(LINEAR, "planted prompt").await;
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!((report.processed, report.errors.len()), (4, 0));
+    let stored = s.start(LINEAR, "planted prompt").await;
+    let broken = runner.clone().ledger_for(|_| async {
+        Err(troupekit_core::error::CoreError::Store(
+            "planted-store-error".into(),
+        ))
+    });
+    broken.tick(TickOptions::default()).await.unwrap();
+    let capped = s.start(LINEAR, "planted prompt").await;
+    for _ in 0..5 {
+        assert_eq!(s.queue.claim_due(1, 1).await.unwrap()[0].run_id, capped);
+        s.clock.advance(2);
+    }
+    let lease = s.queue.claim_due(1, 60_000).await.unwrap().remove(0);
+    assert!(runner.process(&lease).await.is_err());
+    s.start(LINEAR, "planted prompt, explode").await;
+    let report = runner.tick(TickOptions::default()).await.unwrap();
+    assert_eq!(report.errors.len(), 1, "{report:?}");
+    drop((runner, broken));
+    let log = log_text(&dir);
+    assert!(!log.contains("planted"), "{log}");
+    let jobs = job_spans(&records(&log));
+    let why = |id: RunId| {
+        let failed = jobs
+            .iter()
+            .filter(|(run, end)| *run == id.to_string() && end["level"] == "error");
+        let why: Vec<_> = failed
+            .map(|(_, end)| end["fields"]["reason"].clone())
+            .collect();
+        why
+    };
+    assert_eq!(why(model), [json!("auth")], "{log}");
+    assert_eq!(why(tool), [json!("tool_error")], "{log}");
+    assert_eq!(why(stored), [json!("store")], "{log}");
+    assert_eq!(why(capped), [json!("claim_cap")], "{log}");
+    let mut steps = reasons(&log, "graph.step");
+    steps.sort();
+    assert_eq!(steps, ["auth", "tool_error"], "{log}");
+    assert_eq!(reasons(&log, "tool.call"), ["tool_error"], "{log}");
+    let panics: Vec<_> = records(&log)
+        .into_iter()
+        .filter(|r| r["name"] == "graph.job_panicked")
+        .map(|r| (r["level"].clone(), r["fields"]["reason"].clone()))
+        .collect();
+    assert_eq!(panics, [(json!("error"), json!("panic"))], "{log}");
+}
+
+/// The reason of each `name` span of `log` that ended at level error.
+fn reasons(log: &str, name: &str) -> Vec<String> {
+    let records = records(log);
+    records
+        .iter()
+        .filter(|start| start["t"] == "start" && start["name"] == name)
+        .filter_map(|start| {
+            records
+                .iter()
+                .find(|end| end["t"] == "end" && end["span"] == start["span"])
+        })
+        .filter(|end| end["level"] == "error")
+        .map(|end| {
+            end["fields"]["reason"]
+                .as_str()
+                .unwrap_or("none")
+                .to_owned()
+        })
+        .collect()
 }
