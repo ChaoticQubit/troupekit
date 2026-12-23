@@ -55,6 +55,23 @@ fn dropping_last_tracer_clears_mask() {
 }
 
 #[test]
+fn a_category_stays_on_while_other_threads_release_it() {
+    let _guard = lock();
+    let held = TraceSet::none().with(Trace::Tools);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..2000 {
+                    let own = tracer(held);
+                    own.enter(|| assert!(enabled(Trace::Tools), "a live tracer was off"));
+                }
+            });
+        }
+    });
+    assert_eq!(live_categories(), TraceSet::none());
+}
+
+#[test]
 fn builder_without_sink_is_an_error() {
     let _guard = lock();
     assert!(Tracer::builder().build().is_err());

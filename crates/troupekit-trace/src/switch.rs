@@ -1,18 +1,18 @@
 use crate::category::{Trace, TraceSet};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, PoisonError};
 
 const COUNT: usize = Trace::ALL.len();
 
-static MASK: AtomicU32 = AtomicU32::new(0);
-static COUNTS: Mutex<[u32; COUNT]> = Mutex::new([0; COUNT]);
+/// How many live scopes switch each category on. A counter each and no lock,
+/// so a child forked while other threads count never waits on one of them.
+static COUNTS: [AtomicU32; COUNT] = [const { AtomicU32::new(0) }; COUNT];
 
 /// Returns whether a point of category `t` records anything here.
-/// One relaxed atomic load and a bit test when no live tracer has `t`;
+/// One relaxed atomic load and a comparison when no live tracer has `t`;
 /// otherwise also a check of the current scope on this thread.
 #[inline]
 pub fn enabled(t: Trace) -> bool {
-    if MASK.load(Ordering::Relaxed) & t.bit() == 0 {
+    if COUNTS[t.index()].load(Ordering::Relaxed) == 0 {
         return false;
     }
     scope_enabled(t)
@@ -24,67 +24,73 @@ fn scope_enabled(t: Trace) -> bool {
     crate::tracer::scope_contains(t)
 }
 
-/// Returns the union of the categories of every live tracer, empty when no
-/// tracer is alive.
+/// Returns the union of the categories that live tracers and their scopes
+/// switch on: a sink's categories, or all of them for one that feeds the log.
+/// Empty when none is alive. Each category is read on its own, so a tracer
+/// built or dropped meanwhile may show for some of its categories only.
 pub fn live_categories() -> TraceSet {
-    TraceSet::from_bits(MASK.load(Ordering::Relaxed))
+    Trace::ALL
+        .into_iter()
+        .filter(|t| COUNTS[t.index()].load(Ordering::Relaxed) > 0)
+        .fold(TraceSet::none(), TraceSet::with)
 }
 
 pub(crate) fn acquire(set: TraceSet) {
-    let mut counts = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
-    add_counts(&mut counts, set);
-    MASK.store(mask_of(&counts), Ordering::Relaxed);
+    add_counts(&COUNTS, set);
 }
 
 pub(crate) fn release(set: TraceSet) {
-    let mut counts = COUNTS.lock().unwrap_or_else(PoisonError::into_inner);
-    sub_counts(&mut counts, set);
-    MASK.store(mask_of(&counts), Ordering::Relaxed);
+    sub_counts(&COUNTS, set);
 }
 
-fn add_counts(counts: &mut [u32; COUNT], set: TraceSet) {
+fn add_counts(counts: &[AtomicU32; COUNT], set: TraceSet) {
     for t in set.iter() {
-        let count = &mut counts[t.index()];
-        *count = count.checked_add(1).expect("trace count overflow");
+        counts[t.index()]
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+            .expect("trace count overflow");
     }
 }
 
-fn sub_counts(counts: &mut [u32; COUNT], set: TraceSet) {
+fn sub_counts(counts: &[AtomicU32; COUNT], set: TraceSet) {
     for t in set.iter() {
-        let count = &mut counts[t.index()];
-        assert!(*count > 0, "trace count underflow for {t}");
-        *count -= 1;
+        let held =
+            counts[t.index()].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                n.checked_sub(1)
+            });
+        assert!(held.is_ok(), "trace count underflow for {t}");
     }
-}
-
-fn mask_of(counts: &[u32; COUNT]) -> u32 {
-    let mask = Trace::ALL
-        .into_iter()
-        .filter(|t| counts[t.index()] > 0)
-        .fold(TraceSet::none(), TraceSet::with)
-        .bits();
-    assert_eq!(mask & !TraceSet::all().bits(), 0);
-    mask
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    #[should_panic(expected = "trace count underflow")]
-    fn releasing_an_unheld_category_panics() {
-        let mut counts = [0; COUNT];
-        sub_counts(&mut counts, TraceSet::none().with(Trace::Laws));
+    fn zeroes() -> [AtomicU32; COUNT] {
+        [const { AtomicU32::new(0) }; COUNT]
     }
 
     #[test]
-    fn mask_follows_counts() {
-        let mut counts = [0; COUNT];
+    #[should_panic(expected = "trace count underflow")]
+    fn releasing_an_unheld_category_panics() {
+        sub_counts(&zeroes(), TraceSet::none().with(Trace::Laws));
+    }
+
+    #[test]
+    #[should_panic(expected = "trace count overflow")]
+    fn a_count_at_its_limit_panics() {
+        let counts = zeroes();
+        counts[Trace::Laws.index()].store(u32::MAX, Ordering::Relaxed);
+        add_counts(&counts, TraceSet::none().with(Trace::Laws));
+    }
+
+    #[test]
+    fn counts_follow_holds() {
+        let counts = zeroes();
         let set = TraceSet::none().with(Trace::Tools).with(Trace::Store);
-        add_counts(&mut counts, set);
-        add_counts(&mut counts, TraceSet::none().with(Trace::Tools));
-        sub_counts(&mut counts, set);
-        assert_eq!(mask_of(&counts), TraceSet::none().with(Trace::Tools).bits());
+        add_counts(&counts, set);
+        add_counts(&counts, TraceSet::none().with(Trace::Tools));
+        sub_counts(&counts, set);
+        let held = |t: Trace| counts[t.index()].load(Ordering::Relaxed);
+        assert_eq!((held(Trace::Tools), held(Trace::Store)), (1, 0));
     }
 }
