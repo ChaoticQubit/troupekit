@@ -837,6 +837,7 @@ fn stderr_read_again_gets_later_lines_and_the_number_left_out() {
     fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
 #[test]
 fn warnings_reach_stderr_when_no_descriptor_is_free() {
     let dir = scratch_dir("log-stderr-no-descriptor");
