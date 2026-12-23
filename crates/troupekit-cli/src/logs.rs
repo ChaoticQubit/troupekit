@@ -1,6 +1,6 @@
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{self, BufWriter, Read, Write};
+use std::fs::{File, Metadata, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -45,8 +45,10 @@ pub fn run(call: &LogsArgs) -> Result<(), String> {
     });
     let place = named.unwrap_or_else(|| PathBuf::from("logs"));
     let (dir, path, key) = find(&place, call.path.is_some())?;
-    let file = open(&path)?;
-    let mut printer = Printer::new(call.level, several_traces(&path)?);
+    let cannot_read = |e: io::Error| format!("cannot read {}: {e}", shown_path(&path));
+    let (mut file, _) = open_regular(&path).map_err(cannot_read)?;
+    let several = several_traces(&mut file).map_err(cannot_read)?;
+    let mut printer = Printer::new(call.level, several);
     let mut out = BufWriter::new(io::stdout().lock());
     let result = if call.follow {
         follow(&dir, (file, key), &mut printer, &mut out)
@@ -136,8 +138,78 @@ fn successor(dir: &Path, key: &Key) -> Option<(Key, PathBuf)> {
         .min_by(|a, b| a.0.cmp(&b.0))
 }
 
-fn open(path: &Path) -> Result<File, String> {
-    File::open(path).map_err(|e| format!("cannot read {}: {e}", shown_path(path)))
+/// `O_NONBLOCK` of the targets std builds for, since this crate has no
+/// `libc` edge: 4 on the BSD family, 0o4000 on Linux and Android. On any
+/// other target it is 0, and a FIFO swapped in after the check can block.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const O_NONBLOCK: i32 = 0x0004;
+/// `O_NONBLOCK` on Linux and Android for every architecture except the
+/// MIPS, SPARC, Alpha and PA-RISC families, which number it differently.
+/// Opening a FIFO with it returns at once instead of waiting for a writer.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+))]
+const O_NONBLOCK: i32 = 0o4000;
+/// No known `O_NONBLOCK` value for this target, so open stays blocking.
+/// The opened handle is still checked to be a regular file before reading.
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )),
+    not(all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+            target_arch = "x86",
+            target_arch = "x86_64",
+            target_arch = "arm",
+            target_arch = "aarch64",
+            target_arch = "riscv64",
+            target_arch = "powerpc",
+            target_arch = "powerpc64",
+            target_arch = "s390x",
+            target_arch = "loongarch64"
+        )
+    ))
+))]
+const O_NONBLOCK: i32 = 0;
+
+/// Opens `path` without waiting on a FIFO and refuses anything but a regular
+/// file, judged on the opened handle.
+fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("not a regular file"));
+    }
+    Ok((file, metadata))
 }
 
 fn shown_path(path: &Path) -> String {
@@ -213,13 +285,12 @@ fn too_many_values(line: &str) -> bool {
     false
 }
 
-fn several_traces(path: &Path) -> Result<bool, String> {
-    let file = open(path)?;
-    let length = file.metadata().map_or(0, |m| m.len());
-    let length = length.min(TRACE_SCAN_BYTES_MAX);
+/// Tells whether the start of `file` holds two trace ids, and rewinds it.
+fn several_traces(file: &mut File) -> io::Result<bool> {
+    let length = file.metadata()?.len().min(TRACE_SCAN_BYTES_MAX);
     let mut first: Option<String> = None;
     let mut several = false;
-    let read = Lines::default().read(file.take(length), |line| {
+    Lines::default().read((&*file).take(length), |line| {
         let id = line
             .and_then(|line| std::str::from_utf8(line).ok())
             .and_then(trace_of)
@@ -228,8 +299,8 @@ fn several_traces(path: &Path) -> Result<bool, String> {
             several |= first.get_or_insert_with(|| id.to_owned()) != id;
         }
         Ok(())
-    });
-    read.map_err(|e| format!("cannot read {}: {e}", shown_path(path)))?;
+    })?;
+    file.rewind()?;
     Ok(several)
 }
 
@@ -255,7 +326,7 @@ fn follow(
         lines.read(&mut file, |line| printer.line(line, out))?;
         out.flush()?;
         printer.report_skipped();
-        match next.and_then(|(key, path)| Some((key, File::open(path).ok()?))) {
+        match next.and_then(|(key, path)| Some((key, open_regular(&path).ok()?.0))) {
             Some((next_key, next_file)) => {
                 (file, key) = (next_file, Some(next_key));
                 lines = Lines::default();
@@ -527,4 +598,21 @@ fn joined(fields: &[String]) -> String {
         out.push_str(" ...");
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn open_regular_refuses_a_fifo_without_waiting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("fifo");
+        let made = std::process::Command::new("mkfifo").arg(&path).status();
+        assert!(made.unwrap().success());
+        let (send, answer) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(open_regular(&path).is_err()));
+        assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(true));
+    }
 }
