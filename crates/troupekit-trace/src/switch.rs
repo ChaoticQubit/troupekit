@@ -45,20 +45,29 @@ pub(crate) fn release(set: TraceSet) {
 
 fn add_counts(counts: &[AtomicU32; COUNT], set: TraceSet) {
     for t in set.iter() {
-        counts[t.index()]
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-            .expect("trace count overflow");
+        let added = step(&counts[t.index()], |n| n.checked_add(1));
+        assert!(added, "trace count overflow for {t}");
     }
 }
 
 fn sub_counts(counts: &[AtomicU32; COUNT], set: TraceSet) {
     for t in set.iter() {
-        let held =
-            counts[t.index()].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                n.checked_sub(1)
-            });
-        assert!(held.is_ok(), "trace count underflow for {t}");
+        let released = step(&counts[t.index()], |n| n.checked_sub(1));
+        assert!(released, "trace count underflow for {t}");
     }
+}
+
+/// Moves `count` to `next` of its value, leaving it alone and returning
+/// `false` when there is none. Retries only when another thread moved it.
+fn step(count: &AtomicU32, next: impl Fn(u32) -> Option<u32>) -> bool {
+    let mut held = count.load(Ordering::Relaxed);
+    while let Some(new) = next(held) {
+        match count.compare_exchange_weak(held, new, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return true,
+            Err(seen) => held = seen,
+        }
+    }
+    false
 }
 
 #[cfg(test)]
