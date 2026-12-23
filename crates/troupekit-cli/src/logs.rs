@@ -3,7 +3,7 @@ mod text;
 
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{self, BufWriter, Read, Seek, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -11,12 +11,10 @@ use crate::args::LogsArgs;
 
 use files::{
     Found, Identity, Key, cannot, current_user, follows, key_of, log_files, newest, open_regular,
-    successors,
+    several_traces, successors,
 };
-use text::{Lines, Printer, REASON_CHARS_MAX, clean, trace_of};
+use text::{Lines, Printer, REASON_CHARS_MAX, clean};
 
-const TRACE_SCAN_BYTES_MAX: u64 = 16 << 20;
-const NO_TRACE: &str = "0000000000000000";
 const LIST_TRIES_MAX: usize = 16;
 const POLL: Duration = Duration::from_millis(250);
 
@@ -136,25 +134,6 @@ fn announce(path: &Path) {
     let _ = writeln!(io::stderr(), "troupekit: reading {path}");
 }
 
-/// Tells whether the start of `file` holds two trace ids, and rewinds it.
-fn several_traces(file: &mut File) -> io::Result<bool> {
-    let length = file.metadata()?.len().min(TRACE_SCAN_BYTES_MAX);
-    let mut first: Option<String> = None;
-    let mut several = false;
-    Lines::default().read((&*file).take(length), &mut io::sink(), |line, _| {
-        let id = line
-            .and_then(|line| std::str::from_utf8(line).ok())
-            .and_then(trace_of)
-            .filter(|&id| id != NO_TRACE);
-        if let Some(id) = id {
-            several |= first.get_or_insert_with(|| id.to_owned()) != id;
-        }
-        Ok(())
-    })?;
-    file.rewind()?;
-    Ok(several)
-}
-
 fn print_once(file: File, printer: &mut Printer, out: &mut impl Write) -> io::Result<()> {
     let length = file.metadata()?.len();
     Lines::default().read(file.take(length), out, |line, out| printer.line(line, out))?;
@@ -221,6 +200,7 @@ fn open_next(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Seek;
 
     fn found(day: u32, part: u64, owner: u32) -> Found {
         let name = format!("troupekit-202601{day:02}T000000.000000Z-7-{part}.jsonl");

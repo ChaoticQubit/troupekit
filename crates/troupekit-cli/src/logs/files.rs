@@ -1,13 +1,15 @@
 use std::collections::VecDeque;
 use std::fs::{File, Metadata, OpenOptions};
-use std::io;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::shown_path;
-use super::text::time;
+use super::text::{Lines, time, trace_of};
 
 const DAY_US: u64 = 86_400 * 1_000_000;
+const TRACE_SCAN_BYTES_MAX: u64 = 16 << 20;
+const NO_TRACE: &str = "0000000000000000";
 
 /// The order of two log files: time stamp, process id, part number.
 pub(super) type Key = (String, u64, u64);
@@ -50,6 +52,25 @@ pub(super) fn cannot(verb: &str, path: &Path) -> impl FnOnce(io::Error) -> io::E
         let text = format!("cannot {verb} {}: {e}", shown_path(path));
         io::Error::new(e.kind(), text)
     }
+}
+
+/// Tells whether the start of `file` holds two trace ids, and rewinds it.
+pub(super) fn several_traces(file: &mut File) -> io::Result<bool> {
+    let length = file.metadata()?.len().min(TRACE_SCAN_BYTES_MAX);
+    let mut first: Option<String> = None;
+    let mut several = false;
+    Lines::default().read((&*file).take(length), &mut io::sink(), |line, _| {
+        let id = line
+            .and_then(|line| std::str::from_utf8(line).ok())
+            .and_then(trace_of)
+            .filter(|&id| id != NO_TRACE);
+        if let Some(id) = id {
+            several |= first.get_or_insert_with(|| id.to_owned()) != id;
+        }
+        Ok(())
+    })?;
+    file.rewind()?;
+    Ok(several)
 }
 
 /// The regular files of `dir` that are named like a log and pass `keep`.
