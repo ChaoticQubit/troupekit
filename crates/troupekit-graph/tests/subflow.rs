@@ -12,6 +12,8 @@ use troupekit_graph::{
 use troupekit_providers::Price;
 use troupekit_tools::{ToolOutput, ToolRegistry};
 
+use crate::run::{child_dir, in_child_at};
+
 const PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,
     output_usd_micros_per_mtok: 2_000_000,
@@ -994,4 +996,32 @@ async fn a_top_level_ask_has_an_empty_path_and_resumes_by_name() {
     assert!(run.pending_human()[0].path.is_empty());
     run.resume("h", json!(true)).unwrap();
     assert!(matches!(drive(&mut run, &io).await, GraphOutcome::Done(_)));
+}
+
+#[tokio::test]
+async fn the_log_withholds_an_odd_node_id_and_name_of_a_restored_child_flow() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "subflow::the_log_withholds_an_odd_node_id_and_name_of_a_restored_child_flow";
+        let (log, _) = in_child_at(name, dir.path(), Some("debug"));
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(log.contains("\"from\":\"sub\""), "{log}");
+        return;
+    };
+    let gates = GatedTool::new();
+    let io = asking_flows(&gates);
+    let mut run = start("parent", &io).await.unwrap();
+    let out = drive(&mut run, &io).await;
+    assert!(matches!(out, GraphOutcome::Waiting(_)), "{out:?}");
+    let mut cp = run.checkpoint();
+    let child = &mut cp.state["branches"][0]["at"]["run"];
+    let odd = child
+        .to_string()
+        .replace("\"h\"", "\"PLANTED node\"")
+        .replace("\"asks\"", "\"PLANTED child\"");
+    *child = serde_json::from_str(&odd).unwrap();
+    let mut run = GraphRun::from_checkpoint(&cp).unwrap();
+    run.resume("PLANTED node", json!(true)).unwrap();
+    let out = drive(&mut run, &io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
 }

@@ -679,7 +679,7 @@ pub fn valid_relative_path(path: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
 }
 
-fn valid_model(model: &str) -> bool {
+pub(crate) fn valid_model(model: &str) -> bool {
     match model.split_once('/') {
         Some((vendor, rest)) => !vendor.is_empty() && !rest.is_empty() && valid_model_id(model),
         None => {
