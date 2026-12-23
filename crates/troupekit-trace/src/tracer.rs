@@ -205,7 +205,8 @@ impl Tracer {
     /// sink, its categories and its content setting are that one's; a tracer
     /// entered without a sink can still withhold content with
     /// [`TracerBuilder::content`]. Where both have one, the outer sink stays,
-    /// the categories are added up and this tracer's content setting wins.
+    /// the categories are added up and this tracer's content setting wins when
+    /// it has one.
     pub fn enter<R>(&self, f: impl FnOnce() -> R) -> R {
         self.scope_ctx().enter(f)
     }
