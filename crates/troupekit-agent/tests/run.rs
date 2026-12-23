@@ -4296,3 +4296,27 @@ async fn a_checkpoint_an_older_release_saved_with_a_judge_eval_still_loads() {
         StepOutcome::Done(json!("Done."))
     );
 }
+
+#[tokio::test]
+async fn a_restored_tool_step_without_a_call_is_refused() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let empty = json!({"state": "call_tools", "calls": []});
+    cp.state["state"] = empty.clone();
+    assert!(refused_at_load(&cp, &s.io).await);
+    let reason = json!({"kind": "budget", "limit": "run"});
+    cp.state["state"] = json!({"state": "paused", "reason": reason, "resume": empty});
+    assert!(refused_at_load(&cp, &s.io).await);
+}
+
+#[tokio::test]
+async fn a_restored_hold_handed_twice_is_refused() {
+    let s = setup(vec![text("done")], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["unrecorded"] = json!([["user:ada", Usage::default(), 5]]);
+    cp.state["handed"] = json!([5, 5]);
+    assert!(refused_at_load(&cp, &s.io).await);
+    assert!(s.model.seen().is_empty());
+}

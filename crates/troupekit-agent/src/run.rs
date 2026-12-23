@@ -1105,6 +1105,23 @@ impl AgentRun {
         }
         check_spec(run.spec.cache, &run.spec.evals)
             .map_err(|e| AgentError::Checkpoint(format!("run {}: {e}", run.run_id)))?;
+        let mut state = &run.state;
+        while let RunState::Paused { resume, .. } = state {
+            state = resume;
+        }
+        if matches!(state, RunState::CallTools { calls } if calls.is_empty()) {
+            return Err(AgentError::Checkpoint(format!(
+                "run {}: a tool step without a call",
+                run.run_id
+            )));
+        }
+        let mut handed = std::collections::HashSet::new();
+        if !run.handed.iter().all(|id| handed.insert(id)) {
+            return Err(AgentError::Checkpoint(format!(
+                "run {}: a hold handed twice",
+                run.run_id
+            )));
+        }
         Ok(run)
     }
 
