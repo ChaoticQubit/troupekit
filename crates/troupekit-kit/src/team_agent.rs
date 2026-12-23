@@ -356,7 +356,8 @@ impl Tool for BuiltAgent {
                 self.persona().name
             )));
         }
-        self.agent_tool().call(args, ctx).await
+        let call = self.agent_tool().call(args, ctx);
+        crate::trace::in_trace(self.run_trace().bare_scope(), call).await
     }
 
     fn uses_network(&self) -> bool {

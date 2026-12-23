@@ -1,6 +1,6 @@
 use crate::error::KitError;
 use crate::laws::Laws;
-use crate::trace::{Traced, path_of, root_span};
+use crate::trace::{Traced, Tracing, path_of, root_span};
 use serde_json::Value;
 use std::fmt;
 use std::future::Future;
@@ -173,7 +173,7 @@ struct Inner {
     retries: u32,
     private: bool,
     laws: Laws,
-    trace: Option<Traced>,
+    trace: Tracing,
     #[cfg(feature = "knowledge")]
     preamble: Option<troupekit_context::tools::KnowledgeKit>,
 }
@@ -214,7 +214,7 @@ impl BuiltAgent {
                 retries,
                 private: false,
                 laws,
-                trace: None,
+                trace: Tracing::default(),
                 #[cfg(feature = "knowledge")]
                 preamble: None,
             }),
@@ -275,8 +275,18 @@ impl BuiltAgent {
 
     pub(crate) fn with_trace(mut self, trace: Option<Traced>) -> Self {
         let inner = Arc::get_mut(&mut self.inner).expect("a fresh BuiltAgent is not shared");
-        inner.trace = trace;
+        inner.trace.traced = trace;
         self
+    }
+
+    pub(crate) fn with_bare(mut self, bare: Option<troupekit_trace::Tracer>) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("a fresh BuiltAgent is not shared");
+        inner.trace.bare = bare;
+        self
+    }
+
+    pub(crate) fn run_trace(&self) -> &Tracing {
+        &self.inner.trace
     }
 
     /// Returns the trace file this agent writes, one root span for each call
@@ -284,7 +294,7 @@ impl BuiltAgent {
     /// `None` when tracing is off or goes to a custom sink.
     /// The file is created at `build`.
     pub fn trace_path(&self) -> Option<&Path> {
-        path_of(&self.inner.trace)
+        path_of(&self.inner.trace.traced)
     }
 
     pub(crate) async fn traced<T>(
@@ -294,9 +304,8 @@ impl BuiltAgent {
         id_of: impl Fn(&T) -> RunId,
     ) -> Result<T, KitError> {
         let owner = self.inner.persona.name.as_str();
-        let traced = self.inner.trace.as_ref();
         root_span(
-            traced,
+            &self.inner.trace,
             Trace::Agents,
             "agent.run",
             owner,

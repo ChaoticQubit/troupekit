@@ -29,6 +29,26 @@ pub(crate) struct Traced {
     pub path: Option<PathBuf>,
 }
 
+#[derive(Clone, Default)]
+pub(crate) struct Tracing {
+    pub traced: Option<Traced>,
+    pub bare: Option<Tracer>,
+}
+
+impl Tracing {
+    pub(crate) fn scope(&self) -> Option<Tracer> {
+        match &self.traced {
+            Some(traced) => Some(traced.tracer.clone()),
+            None => self.bare_scope(),
+        }
+    }
+
+    pub(crate) fn bare_scope(&self) -> Option<Tracer> {
+        let outermost = troupekit_trace::current().is_none();
+        self.bare.clone().filter(|_| outermost)
+    }
+}
+
 pub(crate) enum Brought<'a> {
     Agent(&'a Agent),
     Graph(&'a Graph),
@@ -82,6 +102,16 @@ impl TraceConfig {
         } else {
             self.log.or(env).unwrap_or(default)
         }
+    }
+
+    pub(crate) fn bare(&self, owner: &str) -> Result<Option<Tracer>, KitError> {
+        if self.log != Some(LogLevel::Off) {
+            return Ok(None);
+        }
+        let tracer = Tracer::builder().name(owner).log(LogLevel::Off).build();
+        tracer
+            .map(Some)
+            .map_err(|e| KitError::config(owner, format!("tracer: {e}")))
     }
 
     pub(crate) fn open(
@@ -166,12 +196,12 @@ pub(crate) fn open_root(
     }
 }
 
-/// Runs `fut` with `traced` as the current trace scope, or as it is when
-/// tracing is off, so spans of a category the root span lacks still reach
-/// the sink. Input: the trace and the future. Output: its output.
-pub(crate) async fn in_trace<F: Future>(traced: Option<Traced>, fut: F) -> F::Output {
-    match traced {
-        Some(traced) => traced.tracer.in_scope(fut).await,
+/// Runs `fut` with `scope` as the current trace scope, or as it is without
+/// one, so spans of a category the root span lacks still reach the sink.
+/// Input: the scope and the future. Output: its output.
+pub(crate) async fn in_trace<F: Future>(scope: Option<Tracer>, fut: F) -> F::Output {
+    match scope {
+        Some(tracer) => tracer.in_scope(fut).await,
         None => fut.await,
     }
 }
@@ -190,11 +220,11 @@ pub(crate) async fn close_root<T>(
     result
 }
 
-/// Runs `work` as one root span `span_name` in `traced`, or untraced when
-/// tracing is off. `run_id` is known for a resume; otherwise it is read
+/// Runs `work` as one root span `span_name` in `tracing`, or without a span
+/// when tracing is off. `run_id` is known for a resume; otherwise it is read
 /// from the result. Returns the result of `work` unchanged.
 pub(crate) async fn root_span<T>(
-    traced: Option<&Traced>,
+    tracing: &Tracing,
     cat: Trace,
     span_name: &'static str,
     owner: &str,
@@ -202,8 +232,11 @@ pub(crate) async fn root_span<T>(
     work: impl Future<Output = Result<T, KitError>>,
     id_of: impl Fn(&T) -> RunId,
 ) -> Result<T, KitError> {
-    let Some(traced) = traced else {
-        return work.await;
+    let Some(traced) = &tracing.traced else {
+        return match tracing.bare_scope() {
+            Some(tracer) => tracer.in_scope(work).await,
+            None => work.await,
+        };
     };
     let scoped = async {
         let mut span = trace_span!(cat, span_name, name = owner);
@@ -277,6 +310,8 @@ impl Agent {
     /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
     /// code says; otherwise the code wins over the variable. Without a call,
     /// a level in the variable turns it on, and without either it is off.
+    /// Off in the code also holds while a run steps: it starts no log of its
+    /// own. Inside a trace scope that is already there, that scope decides.
     /// Turning [`tracing`](Self::tracing) off, or an empty
     /// [`trace`](Self::trace) list, leaves the log as it is.
     ///
@@ -394,6 +429,8 @@ impl Graph {
     /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
     /// code says; otherwise the code wins over the variable. Without a call,
     /// a level in the variable turns it on, and without either it is off.
+    /// Off in the code also holds while a run steps: it starts no log of its
+    /// own. Inside a trace scope that is already there, that scope decides.
     /// Turning [`tracing`](Self::tracing) off, or an empty
     /// [`trace`](Self::trace) list, leaves the log as it is.
     ///

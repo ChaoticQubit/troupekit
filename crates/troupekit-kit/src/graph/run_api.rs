@@ -266,9 +266,9 @@ impl BuiltGraph {
             },
             store: inner.io.checkpoints(),
         };
-        let traced = inner.trace.clone();
+        let scope = inner.trace.scope();
         let mut span = open_root(
-            traced.as_ref(),
+            inner.trace.traced.as_ref(),
             Trace::Graphs,
             "graph.run",
             inner.workflow.name.as_str(),
@@ -288,7 +288,7 @@ impl BuiltGraph {
             self.keep(&run).await?;
             Ok::<_, KitError>((run, busy, claim))
         };
-        let (mut run, busy, claim) = match in_trace(traced.clone(), span.instrument(setup)).await {
+        let (mut run, busy, claim) = match in_trace(scope.clone(), span.instrument(setup)).await {
             Ok(ready) => ready,
             Err(err) => {
                 span.fail("run did not start");
@@ -300,7 +300,7 @@ impl BuiltGraph {
         let graph = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
-        let task = in_trace(traced, async move {
+        let task = in_trace(scope, async move {
             let _claim = claim;
             let lessor = graph.clone();
             let work = Box::pin(lessor.with_lease(run_id, move |keeper| async move {

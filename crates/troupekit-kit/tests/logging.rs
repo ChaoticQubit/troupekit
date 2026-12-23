@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use troupekit::prelude::{LogLevel, Trace};
-use troupekit::{Agent, Graph, KitError, Storage, TeamMode, Tool, tool};
+use troupekit::{Agent, Graph, KitError, Storage, TeamMode, Tool, ToolContext, tool};
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_graph::testing::{FnModel, text_reply};
@@ -66,6 +66,7 @@ fn child_run(case: &str, env: Option<&str>, log_dir: &str) -> Ran {
         .env(CASE, case)
         .env(KEY_VAR, KEY)
         .env("TROUPEKIT_LOG_DIR", dir.path().join(log_dir))
+        .env("RUST_MIN_STACK", "8388608")
         .env_remove("TROUPEKIT_LOG");
     if let Some(level) = env {
         command.env("TROUPEKIT_LOG", level);
@@ -104,6 +105,7 @@ fn set_agent(mut agent: Agent, ops: &str) -> Agent {
         agent = match op {
             "on" => agent.logging(true),
             "off" => agent.logging(false),
+            "level-off" => agent.log_level(LogLevel::Off),
             "untraced" => agent.tracing(false),
             level => agent.log_level(level.parse::<LogLevel>().unwrap()),
         };
@@ -116,6 +118,7 @@ fn set_graph(mut graph: Graph, ops: &str) -> Graph {
         graph = match op {
             "on" => graph.logging(true),
             "off" => graph.logging(false),
+            "level-off" => graph.log_level(LogLevel::Off),
             "untraced" => graph.tracing(false),
             level => graph.log_level(level.parse::<LogLevel>().unwrap()),
         };
@@ -391,6 +394,8 @@ async fn run_case(case: &str) {
         }
         "windows" if ops == "agent" => Box::pin(windows_agent()).await,
         "windows" => Box::pin(windows_graph()).await,
+        "enter" => Box::pin(enter(ops)).await,
+        "quiet-inside" => quiet_inside().await,
         other => panic!("unknown case {other}"),
     }
 }
@@ -780,4 +785,126 @@ fn a_run_taken_in_windows_or_forked_is_traced_and_logged_like_run() {
             assert!(!text.contains(KEY), "{case} {output}: the key");
         }
     }
+}
+
+const ENTRIES: &[&str] = &[
+    "agent",
+    "stream",
+    "batch",
+    "start",
+    "members",
+    "team",
+    "graph",
+    "graph-stream",
+    "graph-start",
+    "tool-call",
+];
+
+async fn enter(case: &str) {
+    let (entry, ops) = case.split_once('/').unwrap();
+    match entry {
+        "agent" | "stream" | "batch" | "tool-call" => Box::pin(enter_agent(entry, ops)).await,
+        "start" => Box::pin(enter_start(ops)).await,
+        "members" | "team" => Box::pin(enter_leader(entry, ops)).await,
+        _ => Box::pin(enter_graph(entry, ops)).await,
+    }
+}
+
+async fn enter_agent(entry: &str, ops: &str) {
+    let agent = set_agent(echo("lead"), ops);
+    match entry {
+        "agent" => drop(Box::pin(agent.run("hi")).await.unwrap()),
+        "stream" => {
+            let stream = Box::pin(agent.stream("hi")).await.unwrap();
+            stream.finish().await.unwrap();
+        }
+        "batch" => {
+            let built = Box::pin(agent.build()).await.unwrap();
+            let runs = built.batch(["a", "b"], 2).await.unwrap();
+            assert!(runs.iter().all(Result::is_ok));
+        }
+        _ => {
+            let built = Box::pin(agent.build()).await.unwrap();
+            let task = json!({"task": "go"});
+            let context = ToolContext::default();
+            Box::pin(built.call(task, &context)).await.unwrap();
+        }
+    }
+}
+
+async fn enter_start(ops: &str) {
+    let agent = set_agent(echo("lead"), ops).checkpoints(Storage::sqlite("runs.db"));
+    let (built, run_id) = Box::pin(agent.start("hi")).await.unwrap();
+    let window = Duration::from_secs(60);
+    built.resume_for(run_id, window).await.unwrap();
+}
+
+async fn enter_leader(entry: &str, ops: &str) {
+    let agent = set_agent(echo("lead"), ops);
+    let lead = match entry {
+        "members" => agent.model_client(calls("m0")).agent_tool(echo("m0")),
+        _ => agent.members([echo("m0"), echo("m1")], TeamMode::Broadcast),
+    };
+    Box::pin(lead.run("hi")).await.unwrap();
+}
+
+async fn enter_graph(entry: &str, ops: &str) {
+    let part = Graph::new("c").agent("b", echo("b"));
+    let graph = set_graph(Graph::new("g"), ops)
+        .agent("a", echo("a"))
+        .subgraph("s", part);
+    match entry {
+        "graph" => drop(Box::pin(graph.run("hi")).await.unwrap()),
+        "graph-stream" => {
+            let stream = Box::pin(graph.stream("hi")).await.unwrap();
+            stream.finish().await.unwrap();
+        }
+        "graph-start" => {
+            let stored = graph.checkpoints(Storage::sqlite("runs.db"));
+            let built = Box::pin(stored.build()).await.unwrap();
+            let run_id = built.start("hi").await.unwrap();
+            let window = Duration::from_secs(60);
+            built.resume_for(run_id, window).await.unwrap();
+        }
+        other => panic!("unknown entry {other}"),
+    }
+}
+
+async fn quiet_inside() {
+    let quiet = echo("quiet")
+        .logging(false)
+        .model_client(calc_model())
+        .tool(leak("from the quiet agent".into()));
+    let built = quiet.build().await.unwrap();
+    let step = tool("ask", "Asks the quiet agent", move |args: InnerArgs| {
+        let built = built.clone();
+        async move { built.run(args.input).await.unwrap() }
+    });
+    Graph::new("outer")
+        .logging(true)
+        .step("ask", step)
+        .run("hi")
+        .await
+        .unwrap();
+}
+
+#[test]
+fn logging_off_in_code_holds_however_a_run_steps() {
+    let mut wrong = Vec::new();
+    let settings = [("", true), ("off", false), ("level-off", false)];
+    for entry in ENTRIES {
+        for (ops, logs) in settings {
+            let ran = child_log(&format!("enter:{entry}/{ops}"), Some("info"));
+            if ran.dir.path().join("log").exists() != logs {
+                wrong.push(format!("{entry} with `{ops}`: log folder is not {logs}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_scope_that_is_already_there_decides_for_an_agent_with_logging_off() {
+    let ran = child_log("quiet-inside", None);
+    assert!(ran.log().contains("from the quiet agent"));
 }
