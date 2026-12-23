@@ -348,8 +348,14 @@ async fn a_refused_graph_that_owes_names_the_whole_debt_once() {
         (CHILD_RUN, "owed", &[4]),
         (CHILD_AGENT, "unrecorded", &[8]),
     ];
-    for refused in [header, status, agent, child] {
-        assert!(!refusal(&refused).contains("owed"), "nothing owed");
+    for (refused, reason) in [
+        (header, "checkpoint header does not match its state"),
+        (status, "a checkpoint never holds a running step"),
+        (agent, "a tool step without a call"),
+        (child, "a tool step without a call"),
+    ] {
+        let clean = refusal(&refused);
+        assert!(clean.ends_with(reason), "{clean}");
         for (debt, count, sum) in debts
             .iter()
             .map(|debt| (*debt, 1, 20))
@@ -360,6 +366,7 @@ async fn a_refused_graph_that_owes_names_the_whole_debt_once() {
                 bad.state.pointer_mut(path).unwrap()[*field] = owed(costs);
             }
             let why = refusal(&bad);
+            assert!(why.contains(reason), "{why}");
             let named = format!(
                 "; {count} owed entries of {sum} micro-USD, one for each call and \
                  ledger key, are not recorded"
@@ -388,5 +395,26 @@ async fn a_refused_graph_quotes_no_saved_trace_setting() {
             assert!(why.ends_with(named), "{path}: {why}");
             assert!(!why.contains("PLANTED"), "{path}: {why}");
         }
+    }
+}
+
+#[tokio::test]
+async fn a_refused_kept_result_that_owes_names_its_debt_once() {
+    for node in [KEPT_AGENT, KEPT_FLOW] {
+        let (io, model, gates) = setup();
+        let change = |write: &mut Value| {
+            let agent = find(write, "spec").unwrap();
+            agent["state"] = json!({"state": "call_tools", "calls": []});
+            agent["unrecorded"] = owed(&[20, 30]);
+        };
+        let out = resumed(node, change, &io, &model, &gates).await;
+        let Err(GraphError::Checkpoint(why)) = out else {
+            panic!("{node}: {out:?}");
+        };
+        let named = "a tool step without a call; 2 owed entries of 50 micro-USD, \
+                     one for each call and ledger key, are not recorded";
+        assert!(why.ends_with(named), "{node}: {why}");
+        assert_eq!(why.matches("owed entries").count(), 1, "{why}");
+        assert!(!why.contains("PLANTED"), "{why}");
     }
 }
