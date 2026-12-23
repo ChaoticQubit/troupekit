@@ -1,6 +1,6 @@
 use crate::record;
 use std::collections::VecDeque;
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -56,9 +56,13 @@ impl Default for JsonlOptions {
 }
 
 impl JsonlOptions {
-    /// Appends to an existing file instead of refusing it. The file must be
-    /// empty or start with a trace header line, and must not be a symlink;
-    /// it is made private (mode 0600 on Unix) before the first write.
+    /// Appends to an existing file instead of refusing it. It must be a
+    /// regular file, not a symlink, FIFO or device, and be empty or start
+    /// with a trace header line; it is made private (on Unix, group, other
+    /// and special mode bits are cleared) before the first write. On Unix,
+    /// a file with more than one hard link, a file whose mode this process
+    /// may not set, and a path that names another file by the time it is
+    /// open are refused.
     /// A file already at or over the byte limit opens stopped: nothing more
     /// is written to it.
     pub fn with_append(mut self, append: bool) -> JsonlOptions {
@@ -129,7 +133,9 @@ impl JsonlSink {
     ///
     /// Returns the I/O error when the missing folders or the file cannot be
     /// created or opened. Without append, an existing file fails with
-    /// [`io::ErrorKind::AlreadyExists`]. With append, a symlink fails with
+    /// [`io::ErrorKind::AlreadyExists`]. With append, a path that is not a
+    /// regular file, or on Unix one with more than one hard link or that
+    /// changes while it is opened, fails with
     /// [`io::ErrorKind::InvalidInput`], a non-empty file that does not start
     /// with a trace header line fails with [`io::ErrorKind::InvalidData`],
     /// and making the file private or ending its last line can fail too.
@@ -244,34 +250,85 @@ pub(crate) fn create_private_dirs(dir: &Path) -> io::Result<()> {
 }
 
 fn open_private(path: &Path, append: bool) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    if append {
-        let is_link = std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink());
-        if is_link {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "trace file is a symlink",
-            ));
-        }
-        options.read(true).append(true).create(true);
-    } else {
-        options.write(true).create_new(true);
+    if !append {
+        return private_options().write(true).create_new(true).open(path);
     }
+    if let Ok(found) = std::fs::symlink_metadata(path) {
+        refuse_unless_regular(&found)?;
+    }
+    let file = open_append(path)?;
+    check_opened(&file, path)?;
+    Ok(file)
+}
+
+fn private_options() -> OpenOptions {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut options = OpenOptions::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(path)
+    options
+}
+
+fn open_append(path: &Path) -> io::Result<File> {
+    private_options()
+        .read(true)
+        .append(true)
+        .create_new(true)
+        .open(path)
+        .or_else(|error| match error.kind() {
+            io::ErrorKind::AlreadyExists => private_options().read(true).append(true).open(path),
+            _ => Err(error),
+        })
+}
+
+fn refused(why: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, why)
+}
+
+fn refuse_unless_regular(found: &Metadata) -> io::Result<()> {
+    if found.file_type().is_symlink() {
+        return Err(refused("trace file is a symlink"));
+    }
+    if !found.is_file() {
+        return Err(refused("trace file is not a regular file"));
+    }
+    Ok(())
+}
+
+/// Refuses an opened file that is not the regular file `path` names now,
+/// or that has more than one hard link.
+#[cfg(unix)]
+fn check_opened(file: &File, path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = file.metadata()?;
+    let named = std::fs::symlink_metadata(path)?;
+    refuse_unless_regular(&opened)?;
+    refuse_unless_regular(&named)?;
+    if (opened.dev(), opened.ino()) != (named.dev(), named.ino()) {
+        return Err(refused("trace file changed while it was opened"));
+    }
+    if opened.nlink() != 1 {
+        return Err(refused("trace file has more than one hard link"));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_opened(_file: &File, _path: &Path) -> io::Result<()> {
+    Ok(())
 }
 
 /// Checks a file opened for appending before the first write: an existing
-/// file must start with a trace header line and is made private, and a
-/// last line without its newline gets one, so no new record joins it.
+/// file must be empty or start with a trace header line and is made
+/// private, and a last line without its newline gets one, so no new record joins it.
 /// Returns the file length after the fix.
 fn prepare_existing(file: &mut File) -> io::Result<u64> {
     let len = file.metadata()?.len();
     if len == 0 {
+        make_private(file)?;
         return Ok(0);
     }
     let mut first = String::new();
@@ -297,9 +354,6 @@ fn prepare_existing(file: &mut File) -> io::Result<u64> {
 fn make_private(file: &File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mode = file.metadata()?.permissions().mode();
-    if mode & 0o077 == 0 {
-        return Ok(());
-    }
     file.set_permissions(std::fs::Permissions::from_mode(mode & 0o700))
 }
 
@@ -464,4 +518,66 @@ fn file_stem(name: &str) -> String {
     assert!(stem.len() <= PATH_NAME_BYTES_MAX);
     assert!(!stem.contains(['/', '\\', '.']));
     stem
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_opened_file_must_be_the_one_the_path_names() {
+        let name = format!("troupekit-trace-opened-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path, other) = (dir.join("t.jsonl"), dir.join("other.jsonl"));
+        std::fs::write(&path, "").unwrap();
+        std::fs::write(&other, "").unwrap();
+        let file = File::open(&path).unwrap();
+        assert!(check_opened(&file, &path).is_ok());
+        std::fs::rename(&other, &path).unwrap();
+        let kind = check_opened(&file, &path).err().map(|error| error.kind());
+        assert_eq!(kind, Some(io::ErrorKind::InvalidInput));
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink("/dev/null", &path).unwrap();
+        assert!(check_opened(&file, &path).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opening_for_append_creates_nothing_through_a_link() {
+        let name = format!("troupekit-trace-append-{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (link, target) = (dir.join("t.jsonl"), dir.join("elsewhere"));
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(open_append(&link).is_err());
+        assert!(!target.exists());
+        std::fs::write(&target, "kept").unwrap();
+        assert!(open_append(&target).is_ok());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "kept");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_write_stops_the_sink_without_charging_bytes() {
+        let full = OpenOptions::new().append(true).open("/dev/full").unwrap();
+        let state = JsonlState {
+            out: BufWriter::new(full),
+            written: 0,
+            pending: 0,
+            stopped: false,
+        };
+        let sink = JsonlSink {
+            state: Mutex::new(state),
+            options: JsonlOptions::default(),
+            errors: AtomicU64::new(0),
+            path: PathBuf::from("/dev/full"),
+        };
+        sink.write(&"x".repeat(64 * 1024));
+        assert!(sink.errors() >= 1);
+        assert_eq!(sink.bytes_written(), 0);
+        sink.write("{}");
+        assert_eq!(sink.bytes_written(), 0);
+    }
 }

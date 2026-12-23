@@ -13,14 +13,28 @@ pub(crate) const FIELD_BYTES_MAX: usize = 16 * 1024;
 pub(crate) const FIELDS_MAX: usize = 32;
 pub(crate) const NAME_BYTES_MAX: usize = 64;
 const REDACTED: &str = "[redacted]";
-const DENIED_NAMES: [&str; 7] = [
+const DENIED_NAMES: [&str; 21] = [
     "authorization",
-    "api_key",
     "apikey",
     "token",
     "secret",
     "password",
     "cookie",
+    "passwd",
+    "passphrase",
+    "credential",
+    "privatekey",
+    "accesskey",
+    "bearer",
+    "jwt",
+    "signature",
+    "sessionkey",
+    "pwd",
+    "passcode",
+    "connectionstring",
+    "sshkey",
+    "signingkey",
+    "encryptionkey",
 ];
 
 /// A field value after redaction, ready for the JSON writer.
@@ -233,19 +247,15 @@ pub(crate) fn scrub_cut(text: &str, secrets: &[&str]) -> (String, bool) {
 }
 
 /// Returns whether a field named `name` must never show a string value.
-/// ASCII case-insensitive, and `-` counts as `_`, so `X-Api-Key` matches.
+/// ASCII case-insensitive, and `_` and `-` are skipped, so `X-Api-Key` and
+/// `apiKey` match.
 pub(crate) fn is_denied(name: &str) -> bool {
     let folded: String = name
         .chars()
-        .map(|c| {
-            if c == '-' {
-                '_'
-            } else {
-                c.to_ascii_lowercase()
-            }
-        })
+        .filter(|c| !matches!(c, '_' | '-'))
+        .map(|c| c.to_ascii_lowercase())
         .collect();
-    assert_eq!(folded.len(), name.len());
+    assert!(folded.len() <= name.len());
     DENIED_NAMES.iter().any(|denied| folded.contains(denied))
 }
 
@@ -312,10 +322,14 @@ pub(crate) fn value(name: &str, value: Value, policy: &Policy<'_>) -> (Clean, bo
 /// Returns `url` with only scheme, host, port and path: user info, query
 /// and fragment are dropped. The text is first cleaned as URL parsers do
 /// (C0 controls and spaces trimmed at both ends, tab, LF and CR removed),
-/// then reduced until a further pass changes nothing, so no reading of
-/// the result holds userinfo. A malformed authority, such as a password
-/// cut by `/`, `?` or `#` before its `@`, becomes `[redacted]` with the
-/// path dropped. Use it for every URL written to a trace.
+/// then reduced until a further pass changes nothing. Where it is not clear
+/// that the host is not a piece of userinfo, such as a password cut by `/`,
+/// `\\`, `?` or `#` before its `@`, a percent-encoded or full-width marked
+/// host, or a name without a dot (other than `localhost`) followed by an
+/// `@`, the host and path become `[redacted]`. These are rules on the text,
+/// not a proof that no secret is left: the path is otherwise kept as
+/// written, so a secret or a second URL inside it stays.
+/// Use it for every URL written to a trace.
 ///
 /// # Examples
 ///
@@ -346,29 +360,69 @@ pub fn url_for_trace(url: &str) -> String {
 
 /// One reduction step of `url_for_trace` on cleaned text: drops query and
 /// fragment, skips any run of `/` or `\\` before the authority, ends it at
-/// `/` or `\\` and drops it through its last `@`.
+/// `/` or `\\` and drops it through its last `@`. Text that may still hold
+/// userinfo is replaced by `[redacted]`.
 fn reduce_once(url: &str) -> String {
     let end = url.find(['?', '#']).unwrap_or(url.len());
-    let url = &url[..end];
+    let (url, dropped) = url.split_at(end);
     let (scheme, rest) = split_scheme(url).unwrap_or(("", url));
     let after = rest.trim_start_matches(['/', '\\']);
+    let slashes = rest.len() - after.len();
     let lead = match scheme {
-        "" => &rest[..rest.len() - after.len()],
+        "" => &rest[..slashes],
         _ => "//",
     };
     let authority_end = after.find(['/', '\\']).unwrap_or(after.len());
     let (authority, path) = after.split_at(authority_end);
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    let cut_userinfo = match port_of(host) {
-        None => true,
-        Some(port) => !port.is_empty() && path.contains('@'),
-    };
-    if cut_userinfo {
+    let userinfo_end = authority.rsplit_once('@');
+    let host = userinfo_end.map_or(authority, |(_, host)| host);
+    if userinfo_end.is_some() && slashes < 2 && !scheme.is_empty() && !is_web(scheme) {
+        return REDACTED.to_owned();
+    }
+    let relative = scheme.is_empty() && slashes == 1;
+    if may_hold_userinfo(authority, relative, path, dropped) {
         return format!("{scheme}{lead}{REDACTED}");
     }
     format!("{scheme}{lead}{host}{path}")
+}
+
+/// Whether `scheme`, with its `:`, is one whose URLs have an authority
+/// however many slashes follow.
+fn is_web(scheme: &str) -> bool {
+    ["http:", "https:", "ws:", "wss:", "ftp:", "file:"]
+        .iter()
+        .any(|web| scheme.eq_ignore_ascii_case(web))
+}
+
+/// Whether the host of `authority` may be a piece of userinfo: it is
+/// percent-encoded or full-width marked or has no readable port, or an `@`
+/// comes later. In the path it counts after a port or a bare name, or when
+/// the path starts with `\\`. In the query or fragment it counts after a
+/// bare name or an empty port, or when the authority has a colon and no
+/// path. A `relative` path has no host, so its first segment counts as
+/// percent-encoded only when it holds `%40`.
+fn may_hold_userinfo(authority: &str, relative: bool, path: &str, dropped: &str) -> bool {
+    let (userinfo, host) = authority.rsplit_once('@').unwrap_or(("", authority));
+    if host.contains(['\u{ff20}', '\u{ff1a}']) {
+        return true;
+    }
+    let Some(port) = port_of(host) else {
+        return true;
+    };
+    let encoded = host.contains(if relative { "%40" } else { "%" });
+    if encoded && !host.starts_with('[') {
+        return true;
+    }
+    let has_at = |text: &str| text.contains('@') || text.contains("%40");
+    let colon = !port.is_empty() || host.ends_with(':');
+    let name = host.split(':').next().unwrap_or(host);
+    let bare = !relative
+        && !host.starts_with('[')
+        && !name.contains('.')
+        && !name.eq_ignore_ascii_case("localhost");
+    let cut_short = path.is_empty() && (colon || userinfo.contains(':'));
+    (has_at(path) && (colon || bare || path.starts_with('\\')))
+        || (has_at(dropped) && (bare || host.ends_with(':') || cut_short))
 }
 
 /// Returns the port text of `host` when it reads as a host with an
