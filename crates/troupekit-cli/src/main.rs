@@ -1,5 +1,6 @@
 //! The `troupekit` binary: `ingest` a folder into a SQLite vector index,
-//! or view a `trace` file as a tree and timeline or an HTML page.
+//! view a `trace` file as a tree and timeline or an HTML page, or read the
+//! process-wide log with `logs`.
 //!
 //! Install it with `cargo install troupekit-cli`; programs use the
 //! `troupekit` crate instead. The binary has no features.
@@ -11,9 +12,11 @@
 //! ```text
 //! troupekit ingest docs --embedder hashing:256
 //! troupekit trace run.jsonl --html
+//! troupekit logs --level warn --follow
 //! ```
 
 mod args;
+mod logs;
 mod trace;
 
 use std::io::IsTerminal;
@@ -35,10 +38,12 @@ fn main() -> ExitCode {
     let call = match args::command(&argv) {
         Ok(Command::Ingest(call)) => call,
         Ok(Command::Trace(call)) => return trace_main(&call),
+        Ok(Command::Logs(call)) => return logs_main(&call),
         Err(message) => {
             eprintln!("troupekit: {message}");
             eprintln!("{}", args::USAGE);
             eprintln!("{}", args::TRACE_USAGE);
+            eprintln!("{}", args::LOGS_USAGE);
             return ExitCode::from(2);
         }
     };
@@ -82,6 +87,18 @@ fn trace_main(call: &args::TraceArgs) -> ExitCode {
             }
             ExitCode::SUCCESS
         }
+        Err(message) => {
+            eprintln!("troupekit: {message}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+/// Runs `troupekit logs` and maps the result to an exit code:
+/// 0 after printing, 1 when there is no log or it cannot be read.
+fn logs_main(call: &args::LogsArgs) -> ExitCode {
+    match logs::run(call) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             eprintln!("troupekit: {message}");
             ExitCode::from(1)

@@ -1,0 +1,355 @@
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
+
+use troupekit_trace::{Level, LogLevel, Trace, Tracer};
+
+const WAIT: Duration = Duration::from_secs(20);
+const HEADER: &str = r#"{"v":1,"t":"header","trace":"0000000000000000","name":"troupekit-log","started_us":0,"categories":[],"content":false,"troupekit":"0"}"#;
+const OLD: &str = "troupekit-20260101T000000.000000Z-7-0.jsonl";
+const NEW: &str = "troupekit-20260102T000000.000000Z-7-1.jsonl";
+const TS: u64 = 1_767_323_045_006_000;
+
+fn logs(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_troupekit"));
+    command
+        .arg("logs")
+        .args(args)
+        .env_remove("TROUPEKIT_LOG_DIR");
+    command
+}
+
+fn run(args: &[&str]) -> Output {
+    logs(args).output().expect("run binary")
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn event(trace: u8, level: &str, name: &str) -> String {
+    format!(
+        r#"{{"v":1,"t":"event","trace":"00000000000000a{trace}","span":0,"parent":0,"cat":"tools","name":"{name}","level":"{level}","ts_us":{TS}}}"#
+    )
+}
+
+fn start(span: u64, name: &str) -> String {
+    format!(
+        r#"{{"v":1,"t":"start","trace":"00000000000000a1","span":{span},"parent":0,"cat":"models","name":"{name}","level":"info","ts_us":{TS},"fields":{{"model":"m1"}}}}"#
+    )
+}
+
+fn end(span: u64, err: Option<&str>) -> String {
+    let (ok, level, err) = match err {
+        Some(err) => (false, "error", format!(r#","err":"{err}""#)),
+        None => (true, "info", String::new()),
+    };
+    format!(
+        r#"{{"v":1,"t":"end","trace":"00000000000000a1","span":{span},"ts_us":{TS},"dur_us":1500,"ok":{ok},"level":"{level}"{err},"fields":{{"tokens":42}}}}"#
+    )
+}
+
+fn write(dir: &Path, name: &str, records: &[String]) -> PathBuf {
+    let path = dir.join(name);
+    let mut body = format!("{HEADER}\n");
+    for record in records {
+        body.push_str(record);
+        body.push('\n');
+    }
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+fn append(path: &Path, bytes: &str) {
+    let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+    file.write_all(bytes.as_bytes()).unwrap();
+}
+
+fn out_of(output: &Output) -> String {
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        text(&output.stderr)
+    );
+    text(&output.stdout)
+}
+
+fn path_str(path: &Path) -> &str {
+    path.to_str().unwrap()
+}
+
+#[test]
+fn logs_prints_the_newest_file_of_the_default_and_the_env_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("logs");
+    std::fs::create_dir(&dir).unwrap();
+    write(&dir, OLD, &[event(1, "info", "older")]);
+    write(&dir, NEW, &[event(1, "info", "newer")]);
+    write(&dir, "zzz.jsonl", &[event(1, "info", "stranger")]);
+    let out = out_of(&logs(&[]).current_dir(tmp.path()).output().unwrap());
+    assert_eq!(out, "2026-01-02T03:04:05.006Z info  tools newer\n");
+    let out = out_of(&logs(&[]).env("TROUPEKIT_LOG_DIR", &dir).output().unwrap());
+    assert!(
+        out.contains("tools newer") && !out.contains("older"),
+        "{out}"
+    );
+    let out = out_of(
+        &logs(&[])
+            .env("TROUPEKIT_LOG_DIR", "")
+            .current_dir(tmp.path())
+            .output()
+            .unwrap(),
+    );
+    assert!(out.contains("tools newer"), "{out}");
+}
+
+#[test]
+fn logs_reads_a_named_folder_or_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), NEW, &[event(1, "info", "in_folder")]);
+    let named = write(tmp.path(), "mine.txt", &[event(1, "info", "in_file")]);
+    assert!(out_of(&run(&[path_str(tmp.path())])).contains("in_folder"));
+    assert!(out_of(&run(&[path_str(&named)])).contains("in_file"));
+}
+
+#[test]
+fn logs_shows_a_span_once_and_filters_by_level() {
+    let tmp = tempfile::tempdir().unwrap();
+    let records = [
+        start(1, "model.call"),
+        event(1, "debug", "noise"),
+        event(1, "warn", "model.retry"),
+        end(1, None),
+        start(2, "tool.call"),
+        end(2, Some("broke")),
+    ];
+    let file = write(tmp.path(), NEW, &records);
+    let at = "2026-01-02T03:04:05.006Z";
+    let warn = format!("{at} warn  tools model.retry\n");
+    let ok = format!("{at} info  models model.call ok 1.500ms model=m1 tokens=42\n");
+    let failed =
+        format!("{at} error models tool.call failed 1.500ms model=m1 tokens=42 error=\"broke\"\n");
+    let shown = |level: &[&str]| out_of(&run(&[&[path_str(&file)][..], level].concat()));
+    assert_eq!(shown(&[]), format!("{warn}{ok}{failed}"));
+    assert_eq!(shown(&["--level", "warn"]), format!("{warn}{failed}"));
+    assert_eq!(shown(&["--level", "error"]), failed);
+    let debug = shown(&["--level", "debug"]);
+    assert_eq!(debug.lines().count(), 6, "{debug}");
+    assert!(
+        debug.starts_with(&format!("{at} info  models model.call start model=m1\n")),
+        "{debug}"
+    );
+}
+
+#[test]
+fn logs_shows_a_trace_id_only_among_several_traces() {
+    let tmp = tempfile::tempdir().unwrap();
+    let file = write(
+        tmp.path(),
+        NEW,
+        &[event(1, "info", "one"), event(2, "info", "two")],
+    );
+    let out = out_of(&run(&[path_str(&file)]));
+    assert!(out.contains(" [000000a1] tools one\n"), "{out}");
+    assert!(out.contains(" [000000a2] tools two\n"), "{out}");
+}
+
+#[test]
+fn logs_without_a_log_says_where_it_looked() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), "zzz.jsonl", &[event(1, "info", "stranger")]);
+    for folder in [tmp.path().to_path_buf(), tmp.path().join("absent")] {
+        let out = run(&[path_str(&folder)]);
+        let err = text(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        assert!(out.stdout.is_empty());
+        assert_eq!(err.lines().count(), 1, "{err}");
+        assert!(err.contains(path_str(&folder)), "{err}");
+        assert!(
+            err.contains(".logging(true)") && err.contains("TROUPEKIT_LOG=info"),
+            "{err}"
+        );
+    }
+    for args in [&["--level", "loud"][..], &["--nope"], &["a", "b"]] {
+        assert_eq!(run(args).status.code(), Some(2), "{args:?}");
+    }
+}
+
+#[test]
+fn logs_counts_bad_lines_and_leaves_a_torn_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let records = [
+        "not json".to_owned(),
+        "x".repeat(3 << 20),
+        event(1, "info", "good"),
+    ];
+    let file = write(tmp.path(), NEW, &records);
+    append(&file, &event(1, "info", "torn")[..40]);
+    let before = std::fs::read(&file).unwrap();
+    let out = run(&[path_str(&file)]);
+    let stdout = out_of(&out);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    assert!(stdout.contains("good"));
+    assert_eq!(text(&out.stderr), "troupekit: skipped 2 bad lines\n");
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+}
+
+#[test]
+fn logs_writes_no_control_character() {
+    let tmp = tempfile::tempdir().unwrap();
+    let records = [
+        event(1, "info", r"evil\u001b[2Jname\nline"),
+        start(1, "model.call").replace("m1", r"\u001b]0;x\u0007\u009b"),
+        end(1, Some(r"\u001b[31mred")),
+    ];
+    let file = write(tmp.path(), NEW, &records);
+    let out = run(&[path_str(&file)]);
+    let stdout = out_of(&out);
+    assert_eq!(stdout.lines().count(), 2, "{stdout}");
+    assert!(!stdout.chars().any(|c| c != '\n' && c.is_control()));
+    assert!(stdout.contains(r"evil\u{1b}[2Jname\nline"), "{stdout}");
+}
+
+struct Follower {
+    child: Child,
+    lines: Receiver<String>,
+}
+
+impl Follower {
+    fn new(dir: &Path) -> Follower {
+        let mut child = logs(&[path_str(dir), "--follow"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (send, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Follower { child, lines }
+    }
+
+    fn next(&self) -> String {
+        self.lines.recv_timeout(WAIT).expect("a followed line")
+    }
+}
+
+impl Drop for Follower {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn logs_follow_continues_over_a_rollover_of_the_same_process() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = write(tmp.path(), OLD, &[start(1, "model.call")]);
+    let whole = event(1, "info", "appended");
+    append(&first, &event(1, "info", "present"));
+    append(&first, "\n");
+    let follower = Follower::new(tmp.path());
+    assert!(follower.next().ends_with("tools present"));
+    append(&first, &whole[..30]);
+    std::thread::sleep(Duration::from_millis(600));
+    append(&first, &format!("{}\n", &whole[30..]));
+    assert!(follower.next().ends_with("tools appended"));
+    write(
+        tmp.path(),
+        "troupekit-20260103T000000.000000Z-8-0.jsonl",
+        &[event(1, "info", "other_process")],
+    );
+    append(&first, &format!("{}\n", event(1, "info", "last_of_old")));
+    write(tmp.path(), NEW, &[end(1, None)]);
+    assert!(follower.next().ends_with("tools last_of_old"));
+    let ended = follower.next();
+    assert!(ended.contains("models model.call ok"), "{ended}");
+}
+
+#[test]
+fn logs_ends_cleanly_when_stdout_closes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let records: Vec<String> = (0..20_000).map(|_| event(1, "info", "many")).collect();
+    let file = write(tmp.path(), NEW, &records);
+    for args in [&[path_str(&file)][..], &[path_str(&file), "--follow"]] {
+        let mut child = logs(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut first = [0u8; 1];
+        child.stdout.take().unwrap().read_exact(&mut first).unwrap();
+        let deadline = Instant::now() + WAIT;
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() > deadline {
+                child.kill().unwrap();
+                panic!("still running after stdout closed");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let mut err = String::new();
+        child
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut err)
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{err}");
+        assert!(err.is_empty(), "{err}");
+    }
+}
+
+#[test]
+fn write_a_real_log_when_asked() {
+    if std::env::var_os("TROUPEKIT_LOGS_CHILD").is_none() {
+        return;
+    }
+    let tracer = Tracer::builder().log(LogLevel::Info).build().unwrap();
+    tracer.enter(|| {
+        let _agent = troupekit_trace::trace_span!(Trace::Agents, "agent.run", run = "r1");
+        troupekit_trace::trace!(level: Level::Warn, Trace::Models, "model.retry", attempt = 2u64);
+        let mut tool = troupekit_trace::trace_span!(Trace::Tools, "tool.call", tool = "search");
+        tool.fail("connection refused");
+    });
+}
+
+#[test]
+fn logs_reads_what_the_tracer_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let written = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "logs::write_a_real_log_when_asked"])
+        .env("TROUPEKIT_LOGS_CHILD", "1")
+        .env("TROUPEKIT_LOG_DIR", tmp.path())
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    assert!(written.status.success(), "{}", text(&written.stdout));
+    let out = run(&[path_str(tmp.path())]);
+    let stdout = out_of(&out);
+    println!("{stdout}");
+    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    assert_eq!(stdout.lines().count(), 3, "{stdout}");
+    assert!(
+        stdout.contains(" warn  models model.retry attempt=2\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(" error tools tool.call failed "),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(" tool=search error=\"connection refused\"\n"),
+        "{stdout}"
+    );
+    assert!(stdout.contains(" info  agents agent.run ok "), "{stdout}");
+}
