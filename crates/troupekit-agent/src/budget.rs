@@ -16,7 +16,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::store::Hold;
 pub use troupekit_core::store::PeriodLimit;
 use troupekit_providers::{CompletionRequest, Price, RESEND_NOTE_BYTES};
-use troupekit_trace::{Trace, content, trace_span};
+use troupekit_trace::{Level, Trace, content, trace, trace_span};
 
 /// The layered limits a run checks before every model call: one call,
 /// the whole run, the scope's period and the user's period. `None` is no
@@ -524,19 +524,58 @@ pub async fn check(
             crossed(limits, price, run_spent, estimate, ledger, id),
         ))
         .await;
-    traced(&mut span, &result);
+    traced(&mut span, result.as_ref().copied());
     result
 }
 
+/// Returns the fixed reason and cap codes of a refusal by `layer`, one of
+/// the layers [`check`] names. A `scope` cap is a period cap.
+fn refusal_codes(layer: &str) -> (&'static str, &'static str) {
+    match layer {
+        "unverified_price" => ("unverified_price", "none"),
+        "call" => ("over_budget", "call"),
+        "run" => ("over_budget", "run"),
+        "user" | "user_held" => ("over_budget", "user"),
+        "scope" | "scope_held" => ("over_budget", "period"),
+        _ => unreachable!("every crossed layer has codes"),
+    }
+}
+
+/// Traces a refusal by `layer` that no `budget.check` span reports.
+fn trace_refusal(layer: &str) {
+    let (reason, cap) = refusal_codes(layer);
+    trace!(
+        level: Level::Error,
+        Trace::Budget,
+        "budget.refused",
+        reason = reason,
+        cap = cap
+    );
+}
+
+/// Traces the refusal of a call whose run budget is spent and returns its
+/// layer, `run`.
+#[doc(hidden)]
+pub fn spent_run() -> &'static str {
+    trace_refusal("run");
+    "run"
+}
+
 /// Records on `span` the layer a check crossed, or the ledger's failure.
-fn traced<T>(span: &mut troupekit_trace::Span, result: &Result<Option<&'static str>, T>)
-where
-    T: std::fmt::Display,
-{
+fn traced(span: &mut troupekit_trace::Span, result: Result<Option<&'static str>, &CoreError>) {
     match result {
-        Ok(layer) => span.record("crossed", layer.unwrap_or("none")),
+        Ok(layer) => {
+            span.record("crossed", layer.unwrap_or("none"));
+            if let Some(layer) = layer {
+                let (reason, cap) = refusal_codes(layer);
+                span.fail("budget refused");
+                span.record("reason", reason);
+                span.record("cap", cap);
+            }
+        }
         Err(e) => {
             span.fail("usage ledger failed");
+            span.record("reason", e.code());
             span.record("error", content(e.to_string()));
         }
     }
@@ -576,7 +615,7 @@ pub(crate) async fn admit(
         ))
         .await;
     let layer = result.as_ref().map(|r| r.as_ref().err().copied());
-    traced(&mut span, &layer);
+    traced(&mut span, layer);
     result
 }
 
@@ -886,6 +925,7 @@ pub(crate) async fn spent_layer(
             if let Some(l) = cap
                 && ledger.period_total(&l.key).await? >= l.max_usd_micros
             {
+                trace_refusal(name);
                 return Ok(Some(name));
             }
         }

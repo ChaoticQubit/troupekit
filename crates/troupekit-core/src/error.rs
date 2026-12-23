@@ -22,6 +22,22 @@ pub enum CoreError {
     TooLarge(String),
 }
 
+impl CoreError {
+    /// Returns the fixed code of this error for trace records, which holds
+    /// none of its text.
+    #[doc(hidden)]
+    pub fn code(&self) -> &'static str {
+        match self {
+            CoreError::InvalidMessage(_) => "invalid_message",
+            CoreError::Conflict { .. } => "conflict",
+            CoreError::DimensionMismatch { .. } => "dimension_mismatch",
+            CoreError::NotFound(_) => "not_found",
+            CoreError::Store(_) => "store",
+            CoreError::TooLarge(_) => "too_large",
+        }
+    }
+}
+
 /// Kind of a failed model or provider call.
 ///
 /// The kind alone decides whether a retry middleware may repeat the call;
@@ -37,6 +53,23 @@ pub enum ProviderErrorKind {
     Stalled,
     Decode,
     Host,
+}
+
+impl ProviderErrorKind {
+    /// Returns the fixed code of this kind for trace records.
+    #[doc(hidden)]
+    pub fn code(self) -> &'static str {
+        match self {
+            ProviderErrorKind::RateLimited => "rate_limited",
+            ProviderErrorKind::Auth => "auth",
+            ProviderErrorKind::BadRequest => "bad_request",
+            ProviderErrorKind::Server => "server",
+            ProviderErrorKind::Network => "network",
+            ProviderErrorKind::Stalled => "stalled",
+            ProviderErrorKind::Decode => "decode",
+            ProviderErrorKind::Host => "host",
+        }
+    }
 }
 
 /// A failed provider call.

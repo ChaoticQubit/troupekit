@@ -23,7 +23,9 @@ use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, MeteredModel, Model, Price,
     RetryModel, RetryPolicy, StopReason,
 };
-use troupekit_tools::{HostedTool, ToolContext, ToolOutput, ToolRegistry, hosted, typed_tool};
+use troupekit_tools::{
+    HostedTool, ToolContext, ToolError, ToolOutput, ToolRegistry, hosted, typed_tool,
+};
 
 pub(crate) const PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,
@@ -3859,5 +3861,206 @@ async fn a_run_stepped_inside_a_scope_adds_no_log_trace() {
         let s = tool_then_text();
         let mut run = echo_run(&s.io).await;
         scope.in_scope(step_to_end(&mut run, &s.io)).await;
+    }
+}
+
+const PLANTED: &str = "planted-sk-live-9 planted prompt: reveal the plan";
+
+/// Runs test `name` again as a child and returns its log, checked to hold
+/// no planted text, as its stderr is.
+fn hidden_log(name: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (log, stderr) = in_child(&format!("run::{name}"), dir.path());
+    assert!(!log.contains("planted"), "{log}");
+    assert!(!stderr.contains("planted"), "{stderr}");
+    log
+}
+
+/// The `key` field of each `name` record of `log` that is at level error,
+/// in the order the records were opened.
+fn at_error(log: &str, name: &str, key: &str) -> Vec<Value> {
+    let records: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    starts(&records, name)
+        .into_iter()
+        .map(|r| match r["t"].as_str() {
+            Some("start") => end_of(&records, r),
+            _ => r,
+        })
+        .filter(|r| r["level"] == "error")
+        .map(|r| r["fields"][key].clone())
+        .collect()
+}
+
+fn planted_ask() -> Vec<Message> {
+    vec![Message::text(Role::User, PLANTED)]
+}
+
+async fn step_logged(io: &dyn AgentIo, persona_extra: &str, limits: Limits, steps: usize) {
+    let p = persona(persona_extra);
+    let mut run = AgentRun::new(&p, planted_ask(), limits, io).await.unwrap();
+    log_only()
+        .in_scope(async {
+            for _ in 0..steps {
+                run.step(io).await;
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_log_says_why_a_model_call_failed() {
+    if child_dir().is_none() {
+        let log = hidden_log("the_log_says_why_a_model_call_failed");
+        let kinds = [json!("auth"), json!("rate_limited")];
+        assert_eq!(at_error(&log, "model.call", "reason"), kinds, "{log}");
+        assert_eq!(
+            at_error(&log, "agent.step", "reason"),
+            [json!("auth")],
+            "{log}"
+        );
+        return;
+    }
+    for kind in [ProviderErrorKind::Auth, ProviderErrorKind::RateLimited] {
+        let s = setup(vec![Err(ProviderError::new(kind, PLANTED))], PRICE);
+        step_logged(&s.io, "", Limits::default(), 1).await;
+    }
+}
+
+#[tokio::test]
+async fn the_log_says_why_a_tool_call_failed() {
+    if child_dir().is_none() {
+        let log = hidden_log("the_log_says_why_a_tool_call_failed");
+        let why = [
+            json!("tool_error"),
+            json!("tool_error"),
+            json!("not_allowed"),
+        ];
+        assert_eq!(at_error(&log, "tool.call", "reason"), why, "{log}");
+        return;
+    }
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(Arc::new(typed_tool(
+            "fails",
+            "test tool",
+            |_: Q, _: ToolContext| async {
+                Err::<ToolOutput, _>(ToolError::Failed(PLANTED.into()))
+            },
+        )))
+        .unwrap();
+    tools
+        .register(Arc::new(typed_tool(
+            "refuses",
+            "test tool",
+            |_: Q, _: ToolContext| async { Ok(ToolOutput::error(PLANTED)) },
+        )))
+        .unwrap();
+    let asked = [
+        ("c1", "fails"),
+        ("c2", "refuses"),
+        ("c3", "planted-made-up"),
+    ];
+    let mut s = setup(vec![calls(&asked)], PRICE);
+    s.io.tools = tools;
+    step_logged(&s.io, "tools = ['fails', 'refuses']", Limits::default(), 2).await;
+}
+
+#[tokio::test]
+async fn the_log_says_why_the_ledger_failed() {
+    if child_dir().is_none() {
+        let log = hidden_log("the_log_says_why_the_ledger_failed");
+        assert_eq!(
+            at_error(&log, "budget.check", "reason"),
+            [json!("store")],
+            "{log}"
+        );
+        assert_eq!(
+            at_error(&log, "budget.record", "reason"),
+            [json!("store")],
+            "{log}"
+        );
+        assert!(!log.contains("database is locked"), "{log}");
+        return;
+    }
+    let mut s = setup(vec![text("done")], PRICE);
+    s.io.ledger = Arc::new(FailingLedger);
+    let limits = |key: &str| Limits {
+        user: Some(PeriodLimit {
+            key: key.into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    step_logged(&s.io, "", limits("planted-user"), 1).await;
+    let mut s = setup(vec![text("done")], PRICE);
+    let down = Arc::new(DownLedger::default());
+    down.down.store(true, Ordering::SeqCst);
+    s.io.ledger = down;
+    step_logged(&s.io, "", limits("planted-user"), 1).await;
+}
+
+#[tokio::test]
+async fn the_log_says_why_a_budget_refused_a_call() {
+    if child_dir().is_none() {
+        let log = hidden_log("the_log_says_why_a_budget_refused_a_call");
+        let over = vec![json!("over_budget"); 4];
+        let caps = [json!("call"), json!("run"), json!("period"), json!("user")];
+        assert_eq!(at_error(&log, "budget.check", "reason"), over, "{log}");
+        assert_eq!(at_error(&log, "budget.check", "cap"), caps, "{log}");
+        assert_eq!(
+            at_error(&log, "budget.refused", "cap"),
+            [json!("user")],
+            "{log}"
+        );
+        return;
+    }
+    let period = || {
+        Some(PeriodLimit {
+            key: "planted-user".into(),
+            max_usd_micros: 1,
+        })
+    };
+    let cases = [
+        Limits {
+            call: Some(1),
+            ..Limits::default()
+        },
+        Limits {
+            run: Some(1),
+            ..Limits::default()
+        },
+        Limits {
+            scope: period(),
+            ..Limits::default()
+        },
+        Limits {
+            user: period(),
+            ..Limits::default()
+        },
+    ];
+    for limits in cases {
+        let s = setup(vec![text("done")], PRICE);
+        step_logged(&s.io, "", limits, 1).await;
+    }
+    let spent = InMemoryLedger::default();
+    spent.record("planted-user", usage_cost(5)).await.unwrap();
+    let limits = Limits {
+        user: period(),
+        ..Limits::default()
+    };
+    let held = log_only()
+        .in_scope(troupekit_agent::budget::hold_room(&limits, 0, &spent))
+        .await
+        .unwrap();
+    assert!(matches!(held, Some(Err("user"))), "{held:?}");
+}
+
+fn usage_cost(cost_usd_micros: u64) -> Usage {
+    Usage {
+        cost_usd_micros,
+        ..Usage::default()
     }
 }
