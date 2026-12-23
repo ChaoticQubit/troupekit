@@ -1891,15 +1891,23 @@ pub(crate) fn child_dir() -> Option<std::path::PathBuf> {
 /// Runs test `name` again in a process whose log goes to `dir/log`.
 /// Returns the text of that log and the child's stderr.
 pub(crate) fn in_child(name: &str, dir: &std::path::Path) -> (String, String) {
+    in_child_at(name, dir, None)
+}
+
+/// Runs `in_child` with `TROUPEKIT_LOG` set to `level`, or unset.
+fn in_child_at(name: &str, dir: &std::path::Path, level: Option<&str>) -> (String, String) {
     let logs = dir.join("log");
     std::fs::create_dir(&logs).unwrap();
-    let out = std::process::Command::new(std::env::current_exe().unwrap())
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
         .args(["--exact", name, "--nocapture", "--test-threads=1"])
         .env(LOG_CHILD, dir)
         .env("TROUPEKIT_LOG_DIR", &logs)
-        .env_remove("TROUPEKIT_LOG")
-        .output()
-        .unwrap();
+        .env_remove("TROUPEKIT_LOG");
+    if let Some(level) = level {
+        child.env("TROUPEKIT_LOG", level);
+    }
+    let out = child.output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(out.status.success(), "child failed: {stderr}");
     assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
@@ -1946,4 +1954,72 @@ async fn a_scope_that_only_logs_still_writes_the_graph_trace_file() {
             .with_file(file.to_str().unwrap()),
     );
     log_only().in_scope(drive(&mut run, &f.io)).await;
+}
+
+async fn linear_run(f: &Fixture) -> GraphRun {
+    GraphRun::new(
+        wf(LINEAR),
+        input(&[("goal", json!("run 5k"))]),
+        Limits::default(),
+        &f.io,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_graph_run_without_a_scope_feeds_the_log_once() {
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _) = in_child_at(
+            "run::a_graph_run_without_a_scope_feeds_the_log_once",
+            dir.path(),
+            Some("info"),
+        );
+        let lines: Vec<Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let traces: Vec<&Value> = lines
+            .iter()
+            .filter(|l| l["t"] == "header" && l["name"] == "linear")
+            .collect();
+        assert_eq!(
+            traces.len(),
+            2,
+            "one for the run, one for the resume: {log}"
+        );
+        for header in traces {
+            let trace: Vec<&Value> = lines
+                .iter()
+                .filter(|l| l["trace"] == header["trace"])
+                .collect();
+            let count = |kind: &str| trace.iter().filter(|l| l["t"] == kind).count();
+            assert_eq!((count("header"), count("footer")), (1, 1), "{log}");
+            assert_eq!(trace.last().unwrap()["t"], "footer", "{log}");
+            let steps = trace
+                .iter()
+                .filter(|l| l["t"] != "end" && l["name"] == "graph.step");
+            assert!(steps.count() >= 2, "{log}");
+        }
+        return;
+    };
+    let (f, _) = linear();
+    let mut run = linear_run(&f).await;
+    let saved = run.checkpoint();
+    assert_eq!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(run.state().clone())
+    );
+    assert!(format!("{run:?}").contains("RunLog(true)"), "{run:?}");
+    assert_eq!(run, run.clone());
+    let last = run.checkpoint();
+    assert!(last.state.get("log").is_none(), "{}", last.state);
+    drop(run);
+
+    let (f, _) = linear();
+    let mut resumed = GraphRun::from_checkpoint(&saved).unwrap();
+    let out = drive(&mut resumed, &f.io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+    assert_eq!(dir.read_dir().unwrap().count(), 1, "only the log folder");
 }
