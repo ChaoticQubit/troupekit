@@ -4547,3 +4547,23 @@ async fn a_refused_trace_setting_is_not_quoted() {
         assert_eq!(why, named);
     }
 }
+
+#[tokio::test]
+async fn an_owed_entry_with_an_empty_or_too_long_op_does_not_parse() {
+    let mut s = setup(vec![text("done")], PRICE);
+    let ledger = Arc::new(OpLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    s.io.ledger = ledger.clone();
+    let mut run = AgentRun::new(&persona(""), ask(), period_caps("goal:1", None), &s.io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let saved = run.checkpoint().state;
+    assert!(serde_json::from_value::<AgentRun>(saved.clone()).is_ok());
+    for op in [String::new(), "o".repeat(513)] {
+        let mut bad = saved.clone();
+        bad["unrecorded"][0][4] = json!(op);
+        let got = serde_json::from_value::<AgentRun>(bad);
+        assert!(got.is_err(), "an op of {} chars parsed", op.len());
+    }
+}
