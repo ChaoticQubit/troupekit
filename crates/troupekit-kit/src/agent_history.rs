@@ -12,7 +12,8 @@ const INPUTS_MAX: usize = 10_000;
 
 impl BuiltAgent {
     /// Runs the agent once on each of `inputs`, at most `concurrency` runs
-    /// at a time, and returns one result per input, in input order. Fails
+    /// at a time, and returns one result per input, in input order. The runs
+    /// record in the trace scope around this call, if there is one. Fails
     /// as a whole only for `concurrency` outside 1 to 64, more than 10 000
     /// inputs, or a run task that panicked.
     pub async fn batch<I: Into<Input>>(
@@ -37,15 +38,20 @@ impl BuiltAgent {
         let count = inputs.len();
         let gate = Arc::new(Semaphore::new(concurrency));
         let mut runs = JoinSet::new();
+        let scope = troupekit_trace::current();
         for (index, input) in inputs.into_iter().enumerate() {
             let (agent, gate) = (self.clone(), gate.clone());
-            runs.spawn(async move {
+            let run = async move {
                 let _permit = gate
                     .acquire_owned()
                     .await
                     .expect("the batch gate is never closed");
                 (index, agent.run_with(input).await)
-            });
+            };
+            match &scope {
+                Some(scope) => runs.spawn(scope.in_scope(run)),
+                None => runs.spawn(run),
+            };
         }
         let mut slots: Vec<Option<Result<RunOutcome, KitError>>> =
             (0..count).map(|_| None).collect();

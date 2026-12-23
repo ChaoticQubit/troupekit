@@ -396,6 +396,7 @@ async fn run_case(case: &str) {
         "windows" => Box::pin(windows_graph()).await,
         "enter" => Box::pin(enter(ops)).await,
         "quiet-inside" => quiet_inside().await,
+        "batch-scope" => batch_scope().await,
         other => panic!("unknown case {other}"),
     }
 }
@@ -907,4 +908,28 @@ fn logging_off_in_code_holds_however_a_run_steps() {
 fn a_scope_that_is_already_there_decides_for_an_agent_with_logging_off() {
     let ran = child_log("quiet-inside", None);
     assert!(ran.log().contains("from the quiet agent"));
+}
+
+async fn batch_scope() {
+    let each = echo("each")
+        .model_client(calc_model())
+        .tool(leak("from the batch".into()));
+    let built = each.build().await.unwrap();
+    let step = tool("ask", "Asks in a batch", move |args: InnerArgs| {
+        let built = built.clone();
+        async move {
+            let inputs = [args.input.clone(), args.input];
+            built.batch(inputs, 2).await.unwrap().len()
+        }
+    });
+    let graph = watched_graph("outer").step("ask", step);
+    graph.run("hi").await.unwrap();
+}
+
+#[test]
+fn a_batch_inside_a_traced_scope_records_in_it() {
+    let ran = child_log("batch-scope", None);
+    assert!(ran.log().contains("from the batch"), "not in the log");
+    let file = ran.file("trace.jsonl");
+    assert!(file.contains("from the batch"), "not in the trace file");
 }
