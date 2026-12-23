@@ -111,11 +111,6 @@ pub fn spend_store(path: &std::path::Path) -> SqliteStoreBuilder {
     SqliteStore::builder(path).hold_ms(SPEND_HOLD_MS)
 }
 
-/// The run-wide spend cap, enforced by the framework itself: one SQLite
-/// usage ledger file shared by every test and child process of a CI run,
-/// and a scope limit of 5 USD on that run's key plus 0.20 USD per agent
-/// run. Every test in this process gets the same ledger value, so the
-/// framework's admission reservations hold across concurrent rows.
 /// Returns the ledger path `E2E_SPEND_DB` names.
 ///
 /// # Errors
@@ -180,6 +175,11 @@ fn a_padded_run_key_is_refused() {
     }
 }
 
+/// The run-wide spend cap, enforced by the framework itself: one SQLite
+/// usage ledger file shared by every test and child process of a CI run,
+/// and a scope limit of 5 USD on that run's key plus 0.20 USD per agent
+/// run. Every test in this process gets the same ledger value, so the
+/// framework's admission reservations hold across concurrent rows.
 #[derive(Clone)]
 pub struct Spend {
     pub ledger: Arc<dyn UsageLedger>,
