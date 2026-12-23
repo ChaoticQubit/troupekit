@@ -824,7 +824,8 @@ impl AgentRun {
     /// the ledger stays with the parent, so it is recorded once; a model call
     /// the parent's dropped step left in flight counts in the copy's usage at
     /// its estimate, as a checkpoint of the parent would. Tool calls
-    /// of the copy get new idempotency keys, which contain the run id.
+    /// of the copy get new idempotency keys, which contain the run id. The
+    /// copy opens its own log trace.
     /// Returns the copy.
     pub fn fork(&self) -> AgentRun {
         let mut child = self.clone();
@@ -832,6 +833,7 @@ impl AgentRun {
         child.steps = 0;
         child.seq = 0;
         child.parent = Some((self.run_id, self.steps));
+        child.log = RunLog::default();
         child.unrecorded.clear();
         if let Some(flight) = self.in_flight.as_ref() {
             child.usage += Usage {

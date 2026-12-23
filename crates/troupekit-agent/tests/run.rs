@@ -3706,6 +3706,33 @@ async fn a_run_stepped_without_a_scope_feeds_the_log_once() {
     assert_eq!(step_to_end(&mut resumed, &s.io).await, done);
 }
 
+#[tokio::test]
+async fn a_forked_run_feeds_the_log_under_its_own_trace() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::a_forked_run_feeds_the_log_under_its_own_trace";
+        let log = log_at(name, dir.path(), "info");
+        let traces = logged(&log, "coach");
+        assert_eq!(traces.len(), 2, "one for the run, one for its fork: {log}");
+        assert_ne!(traces[0][0]["trace"], traces[1][0]["trace"]);
+        let mut calls: Vec<usize> = traces
+            .iter()
+            .map(|trace| starts(trace, "model.call").len())
+            .collect();
+        calls.sort();
+        assert_eq!(calls, [1, 2], "{log}");
+        return;
+    };
+    let replies = vec![calls(&[("c1", "echo")]), text("done"), text("done")];
+    let s = setup(replies, PRICE);
+    let mut run = echo_run(&s.io).await;
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let mut child = run.fork();
+    let done = StepOutcome::Done(json!("done"));
+    assert_eq!(step_to_end(&mut run, &s.io).await, done);
+    assert_eq!(step_to_end(&mut child, &s.io).await, done);
+}
+
 /// The records of a trace file without what differs between two processes.
 fn comparable(file: &str, run_id: &str) -> Vec<Value> {
     let mut spans = vec![0];
