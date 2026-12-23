@@ -161,7 +161,9 @@ struct Slot {
 
 /// The log of `process`, which is the last slot of the chain or a new one.
 /// An earlier slot with the same id belongs to a dead ancestor. A new slot
-/// takes the folder of the one before it, and only the first calls `choose`.
+/// takes the folder of the one before it, and only a first slot calls `choose`.
+/// A slot is built before it is set, so a child forked meanwhile has no
+/// half-set cell to wait on.
 fn slot(
     first: &OnceLock<Box<Slot>>,
     process: u32,
@@ -170,19 +172,22 @@ fn slot(
     let mut link = first;
     let mut before: Option<&Box<Slot>> = None;
     loop {
-        let slot = link.get_or_init(|| {
-            if let Some(ancestor) = before {
-                close_inherited(&ancestor.files);
-            }
+        let slot = link.get().unwrap_or_else(|| {
             let folder = before.map_or_else(&choose, |slot| slot.folder.clone());
             let mut files = LogFiles::new(folder.dir.clone(), FILE_BYTES_MAX, DIR_BYTES_MAX);
             files.default_dir = folder.default_dir;
-            Box::new(Slot {
+            let built = Box::new(Slot {
                 process,
                 folder,
                 files: Mutex::new(files),
                 next: OnceLock::new(),
-            })
+            });
+            if link.set(built).is_ok()
+                && let Some(ancestor) = before
+            {
+                close_inherited(&ancestor.files);
+            }
+            link.get().expect("a slot was just set")
         });
         if slot.process == process && slot.next.get().is_none() {
             return &slot.files;
@@ -699,6 +704,29 @@ mod tests {
         assert!(std::ptr::eq(child, slot(&first, 8, open)));
         let reused = slot(&first, 7, open);
         assert!(!std::ptr::eq(parent, reused) && !std::ptr::eq(child, reused));
+    }
+
+    #[test]
+    fn a_second_caller_does_not_wait_for_the_first_to_build_its_slot() {
+        static FIRST: OnceLock<Box<Slot>> = OnceLock::new();
+        let folder = |dir: &str| Folder {
+            dir: PathBuf::from(dir),
+            default_dir: true,
+        };
+        let outer = slot(&FIRST, 7, || {
+            let (done, finished) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let inner = slot(&FIRST, 7, || folder("inner"));
+                done.send(locked(inner).dir.clone()).unwrap();
+            });
+            let dir = finished.recv_timeout(Duration::from_secs(5));
+            assert_eq!(
+                dir.expect("the second caller waits"),
+                PathBuf::from("inner")
+            );
+            folder("outer")
+        });
+        assert_eq!(locked(outer).dir, PathBuf::from("inner"));
     }
 
     #[test]
