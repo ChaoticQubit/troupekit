@@ -131,10 +131,10 @@ fn with_files(f: impl FnOnce(&mut LogFiles) -> Option<String>) {
         let dir = named
             .as_ref()
             .map_or_else(|| PathBuf::from("logs"), PathBuf::from);
-        let dir = std::path::absolute(&dir).unwrap_or(dir);
-        let mut files = LogFiles::new(dir, FILE_BYTES_MAX, DIR_BYTES_MAX);
-        files.default_dir = named.is_none();
-        files
+        Folder {
+            dir: std::path::absolute(&dir).unwrap_or(dir),
+            default_dir: named.is_none(),
+        }
     });
     let failure = f(&mut locked(files));
     if let Some(failure) = failure {
@@ -142,33 +142,49 @@ fn with_files(f: impl FnOnce(&mut LogFiles) -> Option<String>) {
     }
 }
 
+/// Where the log writes.
+#[derive(Clone)]
+struct Folder {
+    dir: PathBuf,
+    default_dir: bool,
+}
+
 /// The log of one process. A forked child adds its own behind its parent's,
 /// whose lock a thread that the child does not have may hold.
 struct Slot {
     process: u32,
+    /// Kept outside the lock, for a child to copy.
+    folder: Folder,
     files: Mutex<LogFiles>,
     next: OnceLock<Box<Slot>>,
 }
 
 /// The log of `process`, which is the last slot of the chain or a new one.
-/// An earlier slot with the same id belongs to a dead ancestor.
+/// An earlier slot with the same id belongs to a dead ancestor. A new slot
+/// takes the folder of the one before it, and only the first calls `choose`.
 fn slot(
     first: &OnceLock<Box<Slot>>,
     process: u32,
-    open: impl Fn() -> LogFiles,
+    choose: impl Fn() -> Folder,
 ) -> &Mutex<LogFiles> {
     let mut link = first;
+    let mut inherited = None;
     loop {
         let slot = link.get_or_init(|| {
+            let folder = inherited.map_or_else(&choose, Folder::clone);
+            let mut files = LogFiles::new(folder.dir.clone(), FILE_BYTES_MAX, DIR_BYTES_MAX);
+            files.default_dir = folder.default_dir;
             Box::new(Slot {
                 process,
-                files: Mutex::new(open()),
+                folder,
+                files: Mutex::new(files),
                 next: OnceLock::new(),
             })
         });
         if slot.process == process && slot.next.get().is_none() {
             return &slot.files;
         }
+        inherited = Some(&slot.folder);
         link = &slot.next;
     }
 }
@@ -659,11 +675,17 @@ mod tests {
     #[test]
     fn each_process_id_gets_its_own_log_whatever_its_parent_holds() {
         let first = OnceLock::new();
-        let open = || LogFiles::new(PathBuf::new(), 1, 2);
+        let folder = |dir: &str| Folder {
+            dir: PathBuf::from(dir),
+            default_dir: true,
+        };
+        let open = || folder("parent");
         let parent = slot(&first, 7, open);
         assert!(std::ptr::eq(parent, slot(&first, 7, open)));
         let _held = locked(parent);
-        let child = slot(&first, 8, open);
+        let child = slot(&first, 8, || folder("elsewhere"));
+        assert_eq!(locked(child).dir, PathBuf::from("parent"));
+        assert!(locked(child).default_dir);
         assert!(!std::ptr::eq(parent, child));
         assert!(child.try_lock().is_ok());
         assert!(std::ptr::eq(child, slot(&first, 8, open)));
