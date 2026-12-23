@@ -760,9 +760,11 @@ mod env_tests {
 
     #[test]
     fn both_variables_set_name_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
         assert_eq!(
-            env_target(os("/x/spend.db"), os("run-1")),
-            Ok(Some(("/x/spend.db".into(), "run-1".to_string())))
+            env_target(Some(path.clone().into()), os("run-1")),
+            Ok(Some((path, "run-1".to_string())))
         );
     }
 
@@ -792,7 +794,10 @@ mod env_tests {
     fn an_empty_path_is_refused_like_an_empty_key() {
         let why = env_target(os(""), os("run-1")).unwrap_err();
         assert!(why.contains("E2E_SPEND_DB is empty"), "{why}");
-        assert!(env_target(os("/x/spend.db"), os("")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let why = env_target(Some(path.into()), os("")).unwrap_err();
+        assert!(why.contains("E2E_RUN_KEY is empty"), "{why}");
     }
 
     #[test]
