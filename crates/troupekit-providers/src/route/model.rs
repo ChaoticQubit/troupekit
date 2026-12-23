@@ -7,8 +7,12 @@ use crate::model::{FailedCall, Model, RESEND_NOTE_BYTES};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
 use std::collections::{BTreeSet, HashMap};
+use std::future::{Future, poll_fn};
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
+use std::time::Duration;
 use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
@@ -955,6 +959,17 @@ async fn write_batch(shared: &Shared, key: &str, unwritten: &mut Unwritten) -> b
     true
 }
 
+/// Runs `work` until it ends or `limit` passes, and returns its result, or
+/// `None` past `limit`. The timer starts only once `work` pends, so a read
+/// that ends on its first poll needs no Tokio timers.
+async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> {
+    let mut work = pin!(work);
+    if let Poll::Ready(done) = poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await {
+        return Some(done);
+    }
+    tokio::time::timeout(limit, work).await.ok()
+}
+
 impl RoutedModel {
     /// Whether the ledger refuses the route's key, asked before a remote call
     /// without a cap: once, then again only after a refusal of the key or of
@@ -967,8 +982,8 @@ impl RoutedModel {
         }
         let key = self.day_key();
         let read = shared.ledger.period_total(&key);
-        let answer = tokio::time::timeout(shared.ledger.admission_timeout(), read).await;
-        let refused = matches!(answer, Ok(Err(CoreError::InvalidMessage(_))));
+        let answer = within(shared.ledger.admission_timeout(), read).await;
+        let refused = matches!(answer, Some(Err(CoreError::InvalidMessage(_))));
         if !refused {
             shared.key_asked.store(true, Ordering::Relaxed);
         }

@@ -1238,6 +1238,21 @@ async fn an_uncapped_route_asks_a_good_or_stuck_ledger_once_over_targets_and_cal
     }
 }
 
+#[test]
+fn an_uncapped_route_over_a_ledger_that_answers_at_once_needs_no_timers() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let cloud = counted("cloud");
+    let ledger = Arc::new(Reads::default());
+    let route = cloud_route(UNCAPPED, &cloud, ledger.clone());
+    runtime
+        .block_on(route.complete(&CompletionRequest::user("hi", 16)))
+        .unwrap();
+    assert_eq!(cloud.calls(), 1);
+    assert_eq!(ledger.count.load(Ordering::SeqCst), 1);
+}
+
 #[tokio::test]
 async fn a_ledger_that_turns_to_refusing_pays_one_more_call_and_sends_no_third() {
     let ledger = Arc::new(Reads::default());
