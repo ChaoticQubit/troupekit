@@ -125,9 +125,20 @@ impl BuiltAgent {
         message_index: usize,
         input: impl Into<Input>,
     ) -> Result<RunOutcome, KitError> {
+        let input = input.into();
+        let work = self.continue_untraced(run_id, message_index, input);
+        self.traced(None, work, RunOutcome::run_id).await
+    }
+
+    async fn continue_untraced(
+        &self,
+        run_id: RunId,
+        message_index: usize,
+        input: Input,
+    ) -> Result<RunOutcome, KitError> {
         let store = self.durable("continue_from")?;
         let name = &self.persona().name;
-        let mut messages = input.into().into_messages();
+        let mut messages = input.into_messages();
         if messages.len() > 1 {
             let m = "continue_from takes at most one message as input";
             return Err(KitError::config(name, m));

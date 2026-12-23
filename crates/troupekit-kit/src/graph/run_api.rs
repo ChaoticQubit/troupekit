@@ -54,9 +54,15 @@ impl BuiltGraph {
     /// [`KitError::Graph`] when the run cannot start, and
     /// [`KitError::Store`] when the first checkpoint cannot be saved.
     pub async fn start(&self, input: impl Into<String>) -> Result<RunId, KitError> {
+        let input = input.into();
+        self.traced(None, self.start_untraced(input), |run_id| *run_id)
+            .await
+    }
+
+    async fn start_untraced(&self, input: String) -> Result<RunId, KitError> {
         let inner = &self.inner;
         let store = self.durable("start")?;
-        let state = input_state(&input.into());
+        let state = input_state(&input);
         let run = start(
             &inner.workflow,
             inner.flow.as_ref(),
@@ -84,6 +90,15 @@ impl BuiltGraph {
     ///
     /// Same as [`resume`](Self::resume).
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
+        let work = self.resume_for_untraced(run_id, budget);
+        self.traced(Some(run_id), work, |_| run_id).await
+    }
+
+    async fn resume_for_untraced(
+        &self,
+        run_id: RunId,
+        budget: Duration,
+    ) -> Result<Progress, KitError> {
         let budget_ms = i64::try_from(budget.as_millis()).unwrap_or(i64::MAX);
         let deadline_ms = self
             .inner

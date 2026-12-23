@@ -4,8 +4,9 @@ use serde_json::{Value, json};
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
+use std::time::Duration;
 use troupekit::prelude::{LogLevel, Trace};
-use troupekit::{Agent, Graph, KitError, TeamMode, Tool, tool};
+use troupekit::{Agent, Graph, KitError, Storage, TeamMode, Tool, tool};
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_graph::testing::{FnModel, text_reply};
@@ -388,6 +389,8 @@ async fn run_case(case: &str) {
                 .await
                 .unwrap();
         }
+        "windows" if ops == "agent" => Box::pin(windows_agent()).await,
+        "windows" => Box::pin(windows_graph()).await,
         other => panic!("unknown case {other}"),
     }
 }
@@ -724,4 +727,57 @@ fn a_leaders_log_setting_holds_while_its_members_are_built() {
 fn a_members_own_log_setting_does_not_change_its_runs() {
     let ran = child_log("quiet-member", None);
     assert!(ran.log().contains("\"probe\""), "{}", ran.log());
+}
+
+async fn windows_agent() {
+    let agent = echo("w")
+        .api_key_env(KEY_VAR)
+        .model_client(calc_model())
+        .tool(leak(KEY.into()))
+        .logging(true)
+        .trace([Trace::Agents, Trace::Models, Trace::Tools])
+        .trace_file("trace.jsonl")
+        .checkpoints(Storage::sqlite("runs.db"));
+    let (built, run_id) = agent.start(PROMPT).await.unwrap();
+    let window = Duration::from_secs(60);
+    built.resume_for(run_id, window).await.unwrap();
+    let nothing = Vec::<Message>::new();
+    built.continue_from(run_id, 1, nothing).await.unwrap();
+}
+
+async fn windows_graph() {
+    let node = echo("a")
+        .api_key_env(KEY_VAR)
+        .model_client(calc_model())
+        .tool(leak(KEY.into()));
+    let graph = Graph::new("g")
+        .logging(true)
+        .tracing(true)
+        .trace_file("trace.jsonl")
+        .checkpoints(Storage::sqlite("runs.db"))
+        .agent("a", node);
+    let built = graph.build().await.unwrap();
+    let run_id = built.start(PROMPT).await.unwrap();
+    let window = Duration::from_secs(60);
+    built.resume_for(run_id, window).await.unwrap();
+}
+
+#[test]
+fn a_run_taken_in_windows_or_forked_is_traced_and_logged_like_run() {
+    for (case, root, calls) in [
+        ("windows:agent", "agent.run", 3),
+        ("windows:graph", "graph.run", 2),
+    ] {
+        let ran = child_log(case, None);
+        for (output, text) in [("log", ran.log()), ("file", ran.file("trace.jsonl"))] {
+            let roots = parsed(&text)
+                .iter()
+                .filter(|r| r["t"] == "start" && r["name"] == root)
+                .count();
+            assert_eq!(roots, calls, "{case} {output}");
+            assert!(text.contains("\"probe\""), "{case} {output}: no probe");
+            assert!(!text.contains(PROMPT), "{case} {output}: the prompt");
+            assert!(!text.contains(KEY), "{case} {output}: the key");
+        }
+    }
 }

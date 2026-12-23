@@ -279,14 +279,15 @@ impl BuiltAgent {
         self
     }
 
-    /// Returns the trace file this agent writes, one root span per run.
+    /// Returns the trace file this agent writes, one root span for each call
+    /// that runs, starts or continues a run.
     /// `None` when tracing is off or goes to a custom sink.
     /// The file is created at `build`.
     pub fn trace_path(&self) -> Option<&Path> {
         path_of(&self.inner.trace)
     }
 
-    async fn traced<T>(
+    pub(crate) async fn traced<T>(
         &self,
         run_id: Option<RunId>,
         work: impl Future<Output = Result<T, KitError>>,

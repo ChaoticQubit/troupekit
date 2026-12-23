@@ -1070,7 +1070,8 @@ impl BuiltGraph {
         )
     }
 
-    /// Returns the trace file this graph writes, one root span per run.
+    /// Returns the trace file this graph writes, one root span for each call
+    /// that runs, starts or continues a run.
     /// `None` when tracing is off or goes to a custom sink.
     /// The file is created at `build`.
     pub fn trace_path(&self) -> Option<&Path> {
