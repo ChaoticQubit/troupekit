@@ -25,6 +25,11 @@ const SECOND: Duration = Duration::from_secs(1);
 const SLOT: Duration = Duration::from_millis(100);
 /// The most lines that wait for the writer. One more is dropped and counted.
 const QUEUED_MAX: usize = 256;
+/// How long a refused notice waits for another line before stderr gets it
+/// again. Each such try that fails doubles the next wait, up to [`RETRY_MAX`].
+const RETRY: Duration = SECOND;
+/// The longest wait between two tries of a refused notice.
+const RETRY_MAX: Duration = Duration::from_secs(60);
 /// The queue's limit for a notice said once, which it therefore never drops.
 const UNBOUNDED: usize = usize::MAX;
 /// The most bytes of a record's line with its newline. A pipe takes that many
@@ -131,7 +136,7 @@ fn cut(line: &str) -> Cow<'_, str> {
 
 /// Like [`say`], for a notice that stands in no file: it is not cut, and the
 /// queue's limit does not drop it, and a stderr that takes nothing of it gets
-/// it again with the next line. One taken in part counts as left out, so it
+/// it again with the next line, or by itself at growing gaps. One taken in part counts as left out, so it
 /// does not hold up the lines behind it. The caller says each such notice once in a process, or
 /// once for each process's log, which bounds how many can wait.
 pub(super) fn say_once(line: &str) {
@@ -171,7 +176,7 @@ impl Writer {
         let mut state = locked(&self.state);
         if !state.running {
             let thread = thread::Builder::new().name("troupekit-stderr".to_owned());
-            state.running = thread.spawn(move || self.run(Stderr)).is_ok();
+            state.running = thread.spawn(move || self.run(Stderr, RETRY)).is_ok();
         }
         state.arrived += 1;
         let arrival = state.arrived;
@@ -202,17 +207,32 @@ impl Writer {
 
     /// Writes each queued line to `out`. Once none waits, it says how many
     /// were left out. A refused notice is tried again once another line was
-    /// handed over.
-    fn run(&self, mut out: impl Write) {
+    /// handed over, or after `retry`, which doubles while nothing else comes.
+    fn run(&self, mut out: impl Write, retry: Duration) {
         let mut torn = false;
+        let mut pause = retry;
         loop {
-            let mut state = self
-                .queued
-                .wait_while(locked(&self.state), |state| {
-                    state.held_at == Some(state.arrived)
-                        || (state.lines.is_empty() && state.dropped == 0)
-                })
-                .unwrap_or_else(PoisonError::into_inner);
+            let idle = |state: &mut State| {
+                state.held_at == Some(state.arrived)
+                    || (state.lines.is_empty() && state.dropped == 0)
+            };
+            let state = locked(&self.state);
+            let mut state = if state.held_at.is_some() {
+                let (state, waited) = self
+                    .queued
+                    .wait_timeout_while(state, pause, idle)
+                    .unwrap_or_else(PoisonError::into_inner);
+                pause = match waited.timed_out() {
+                    true => (pause * 2).min(RETRY_MAX),
+                    false => retry,
+                };
+                state
+            } else {
+                pause = retry;
+                self.queued
+                    .wait_while(state, idle)
+                    .unwrap_or_else(PoisonError::into_inner)
+            };
             let next = state.lines.pop_front();
             let counted = match next {
                 Some(_) => 0,
@@ -371,10 +391,15 @@ mod tests {
 
     /// A writer of its own, whose thread writes to `out`.
     fn writing_to(out: impl Write + Send + 'static) -> &'static Writer {
+        writing_again(out, Duration::from_secs(3600))
+    }
+
+    /// Like [`writing_to`], and tries a refused notice again after `retry`.
+    fn writing_again(out: impl Write + Send + 'static, retry: Duration) -> &'static Writer {
         let chain: &'static OnceLock<Box<Writer>> = Box::leak(Box::default());
         let own = writer(chain, 1);
         locked(&own.state).running = true;
-        thread::spawn(move || own.run(out));
+        thread::spawn(move || own.run(out, retry));
         own
     }
 
@@ -450,6 +475,29 @@ mod tests {
         assert!(!kept(&out).contains("notice"), "{}", kept(&out));
         let count = "\ntroupekit: lines left out of stderr: 1\n";
         wait_until(|| kept(&out).contains(count));
+    }
+
+    #[test]
+    fn a_refused_notice_and_the_lines_behind_it_come_out_without_another_line() {
+        let out = Scripted::default();
+        locked(&out.script).extend([None; 4]);
+        let own = writing_again(out.clone(), Duration::from_millis(20));
+        own.hand_over("notice", usize::MAX);
+        own.hand_over("two", QUEUED_MAX);
+        wait_until(|| kept(&out) == "notice\ntwo\n");
+    }
+
+    #[test]
+    fn a_stderr_that_refuses_a_notice_is_tried_at_growing_gaps() {
+        let out = Scripted {
+            refuses: true,
+            ..Scripted::default()
+        };
+        let own = writing_again(out.clone(), Duration::from_millis(20));
+        own.hand_over("notice", usize::MAX);
+        thread::sleep(Duration::from_millis(1200));
+        let writes = out.writes.load(Ordering::SeqCst);
+        assert!((3..=7).contains(&writes), "{writes} writes in 1.2 s");
     }
 
     #[test]
