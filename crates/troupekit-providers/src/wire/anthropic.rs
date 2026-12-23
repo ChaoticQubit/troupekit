@@ -110,7 +110,7 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
     let blocks = body["content"]
         .as_array()
         .ok_or_else(|| decode_error("reply has no content"))?;
-    let mut out = vec![usage(&body["usage"])];
+    let mut out = vec![body_usage(body)];
     for (i, b) in blocks.iter().enumerate() {
         let index = position(i)?;
         match str_at(b, "/type") {
@@ -195,9 +195,13 @@ fn write_split(
 }
 
 impl StreamDecoder {
-    /// Merges one usage object into the stream's running maxima and returns
-    /// the usage delta of the merged counts, with the write split decided
-    /// by [`write_split`].
+    /// Maps an Anthropic `usage` object to a usage delta, after merging it
+    /// into the running maxima. Anthropic reports the uncached prompt, cache
+    /// reads and cache writes apart; the delta's input is their sum and the
+    /// two cache counts say how much of it each cache part was. The write
+    /// split follows [`write_split`]: once a `cache_creation` object is seen,
+    /// every write token not labelled 5-minute is a 1-hour write; until
+    /// then, all writes are 1-hour. Counts no object has carried are `None`.
     fn usage(&mut self, u: &Value) -> Delta {
         let split = u.get("cache_creation").filter(|c| c.is_object());
         self.split_seen |= split.is_some();
@@ -382,36 +386,7 @@ fn started(index: u32, block: &Value) -> Delta {
 /// error, so a declared error is billed what it reported. The usage delta
 /// is empty when the body reports none.
 pub(crate) fn body_usage(body: &Value) -> Delta {
-    usage(&body["usage"])
-}
-
-/// Maps an Anthropic `usage` object to a usage delta. Anthropic reports
-/// the uncached prompt, cache reads and cache writes apart; the delta's
-/// input is their sum and the two cache counts say how much of it each
-/// cache part was. The write split follows [`write_split`]: with a
-/// `cache_creation` object, every write token not labelled 5-minute is a
-/// 1-hour write; without one, all writes are 1-hour. Counts the object does
-/// not carry are `None`.
-fn usage(u: &Value) -> Delta {
-    let read = u64_at(u, "/cache_read_input_tokens");
-    let split = u.get("cache_creation").filter(|c| c.is_object());
-    let (write, write_1h) = write_split(
-        u64_at(u, "/cache_creation_input_tokens"),
-        split.and_then(|c| u64_at(c, "/ephemeral_5m_input_tokens")),
-        split.and_then(|c| u64_at(c, "/ephemeral_1h_input_tokens")),
-        split.is_some(),
-    );
-    let input = [u64_at(u, "/input_tokens"), read, write]
-        .into_iter()
-        .flatten()
-        .reduce(u64::saturating_add);
-    Delta::Usage {
-        input_tokens: input,
-        output_tokens: u64_at(u, "/output_tokens"),
-        cache_read_tokens: read,
-        cache_write_tokens: write,
-        cache_write_1h_tokens: write_1h,
-    }
+    StreamDecoder::default().usage(&body["usage"])
 }
 
 fn stop_reason(reason: &str) -> StopReason {
