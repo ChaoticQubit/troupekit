@@ -247,3 +247,43 @@ async fn the_log_withholds_the_budget_keys_of_a_settle() {
         .await;
     std::fs::write(dir.join("trace.jsonl"), sink.lines().join("\n")).unwrap();
 }
+
+struct Planted;
+
+#[async_trait]
+impl UsageLedger for Planted {
+    async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+        Ok(0)
+    }
+
+    async fn record(&self, _key: &str, _usage: Usage) -> Result<(), CoreError> {
+        Err(CoreError::Store(
+            "/home/planted/secrets.db sk-planted-0000".into(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn a_refused_settle_is_an_error_with_a_reason_and_no_error_text() {
+    let sink = std::sync::Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    let entries = vec![OwedEntry::new("user-1", spend(), None, None)];
+    let settled = tracer.in_scope(settle_lost(RunId::new(), &Planted, entries));
+    let unsettled = settled.await;
+    drop(tracer);
+    assert!(unsettled[0].reason.contains("sk-planted-0000"));
+    let lines = sink.lines().join("\n");
+    assert!(!lines.contains("planted"), "{lines}");
+    let records: Vec<serde_json::Value> = sink
+        .lines()
+        .iter()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let refused = records.iter().find(|r| r["name"] == "budget.unsettled");
+    let refused = refused.expect("a refused entry is traced");
+    assert_eq!(refused["level"], "error", "{lines}");
+    assert_eq!(refused["fields"]["reason"], "store", "{lines}");
+}
