@@ -218,7 +218,7 @@ fn find<'a>(value: &'a mut Value, key: &str) -> Option<&'a mut Value> {
 }
 
 /// Puts an edited `write` back and returns what the next step says, after
-/// checking that it called no model.
+/// checking that it called no model and never ran the neighbour.
 async fn resumed(
     node: &str,
     change: impl FnOnce(&mut Value),
@@ -235,8 +235,10 @@ async fn resumed(
     let mut run = GraphRun::restore(&store, run.run_id()).await.unwrap();
     gates.open("b");
     let calls = model.calls();
+    let neighbour = gates.calls("b").len();
     let out = run.step_durable(io, &store).await;
     assert_eq!(model.calls(), calls);
+    assert_eq!(gates.calls("b").len(), neighbour);
     out
 }
 
@@ -256,7 +258,7 @@ async fn an_agent_run_inside_a_kept_child_result_is_checked_at_load() {
     }
 }
 
-/// Trace settings no restored run may write through.
+/// Trace settings a restored run is refused for.
 fn traced_to(file: &std::path::Path) -> Value {
     json!({"categories": ["agents"], "content": true, "file": file})
 }
