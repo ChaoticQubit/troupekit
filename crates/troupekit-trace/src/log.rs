@@ -1,9 +1,12 @@
+mod queue;
 mod stderr;
+mod waits;
 
 use crate::error::TraceError;
 use crate::level::Level;
 use crate::sink::{create_private_dirs, locked};
 use crate::view::escape;
+use queue::Queue;
 use std::ffi::OsString;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
@@ -207,34 +210,42 @@ fn folderless(first: &OnceLock<Box<Slot>>, named: impl FnOnce() -> bool, target_
     )
 }
 
-/// Appends `line`, after `header()` when this process's log has not had it.
-/// Both are written under the log's lock, so no other record of the trace comes
-/// first. `headed` keeps the generation of the log that got the header last.
-pub(crate) fn write_headed(headed: &AtomicU32, header: impl FnOnce() -> String, line: &str) {
+/// Queues `line` for this process's log, after `header()` when the log has not
+/// had it. `headed` keeps the generation of the log that got the header last. A
+/// warning or an error is written when this returns, within [`Queue::record`]'s
+/// waits. Returns `false` when the queue had no room and the line is dropped.
+pub(crate) fn write_headed(
+    headed: &AtomicU32,
+    header: impl FnOnce() -> String,
+    line: &str,
+    level: Level,
+) -> bool {
     let slot = slot(&FIRST, process_id(), || {
         unclaimed_folder(env_dir(), std::env::consts::OS)
     });
-    let failure = {
-        let mut files = locked(&slot.files);
-        let first = headed.swap(slot.generation, Ordering::Relaxed) != slot.generation;
-        let failure = first.then(|| files.write(&header())).flatten();
-        failure.or_else(|| files.write(line))
-    };
-    if let Some(failure) = failure {
-        say_once(&failure);
-    }
+    slot.since.get_or_init(SystemTime::now);
+    let to = (slot.generation, headed);
+    slot.queue.record(to, header, line, level, writer(slot))
 }
 
-/// Appends the closing `line()` of a trace, only to the log that got its
+/// Queues the closing `line()` of a trace, only for the log that got its
 /// header. It never chooses the folder or starts the log of a forked child.
 pub(crate) fn write_closing(headed: &AtomicU32, line: impl FnOnce() -> String) {
     let headed = headed.load(Ordering::Relaxed);
     let Some(slot) = own_slot(&FIRST, process_id()).filter(|slot| slot.generation == headed) else {
         return;
     };
-    let failure = locked(&slot.files).write(&line());
-    if let Some(failure) = failure {
-        say_once(&failure);
+    slot.queue.close(&line(), writer(slot));
+}
+
+/// What writes the queued lines of `slot` to its files.
+fn writer(slot: &'static Slot) -> impl Fn(&str) -> Option<String> + Copy + Send + 'static {
+    move |lines| {
+        let mut files = locked(&slot.files);
+        if files.part == 0 {
+            files.since = slot.since.get().copied();
+        }
+        files.write_lines(lines)
     }
 }
 
@@ -256,6 +267,11 @@ struct Slot {
     /// Kept outside the lock, for a child to copy.
     folder: Folder,
     files: Mutex<LogFiles>,
+    /// The lines on their way to `files`.
+    queue: Queue,
+    /// When the first record came, which names the first file. So files sort
+    /// by when their logs started, not by when a writer got to open them.
+    since: OnceLock<SystemTime>,
     next: OnceLock<Box<Slot>>,
 }
 
@@ -277,6 +293,8 @@ fn slot(first: &OnceLock<Box<Slot>>, process: u32, choose: impl Fn() -> Folder) 
             let built = Box::new(Slot {
                 process,
                 generation: before.map_or(1, |slot| slot.generation + 1),
+                queue: Queue::new(folder.dir.is_none()),
+                since: OnceLock::new(),
                 folder,
                 files: Mutex::new(files),
                 next: OnceLock::new(),
@@ -360,6 +378,8 @@ struct LogFiles {
     dir_max: u64,
     current: Option<(File, u64)>,
     part: u32,
+    /// The time in the next file's name, when it is not the time of its open.
+    since: Option<SystemTime>,
     failed: bool,
 }
 
@@ -373,16 +393,23 @@ impl LogFiles {
             dir_max,
             current: None,
             part: 0,
+            since: None,
             failed: false,
         }
     }
 
-    /// Appends `line`. Returns the message to show when the log stops.
+    #[cfg(test)]
     fn write(&mut self, line: &str) -> Option<String> {
+        self.write_lines(&format!("{line}\n"))
+    }
+
+    /// Appends the whole `lines`, each with its newline, in as few writes as
+    /// the file limit allows. Returns the message to show when the log stops.
+    fn write_lines(&mut self, lines: &str) -> Option<String> {
         if self.failed {
             return None;
         }
-        let error = self.append(line).err()?;
+        let error = self.append(lines.as_bytes()).err()?;
         self.failed = true;
         self.current = None;
         Some(format!(
@@ -392,20 +419,32 @@ impl LogFiles {
         ))
     }
 
-    fn append(&mut self, line: &str) -> io::Result<()> {
-        let bytes = format!("{line}\n").into_bytes();
-        let size = bytes.len() as u64;
-        let full = self
-            .current
-            .as_ref()
-            .is_none_or(|(_, written)| written + size > self.file_max);
-        if full {
-            self.current = None;
-            self.current = Some(self.open_next()?);
+    fn append(&mut self, mut rest: &[u8]) -> io::Result<()> {
+        assert!(rest.ends_with(b"\n"), "only whole lines are written");
+        let newline = |&byte: &u8| byte == b'\n';
+        while !rest.is_empty() {
+            let first = rest
+                .iter()
+                .position(newline)
+                .map_or(rest.len(), |at| at + 1);
+            let full = self
+                .current
+                .as_ref()
+                .is_none_or(|(_, written)| written + first as u64 > self.file_max);
+            if full {
+                self.current = None;
+                self.current = Some(self.open_next()?);
+            }
+            let (file, written) = self.current.as_mut().expect("a file was just opened");
+            let room = self.file_max.saturating_sub(*written);
+            let end = match rest.get(..usize::try_from(room).unwrap_or(usize::MAX)) {
+                Some(head) => head.iter().rposition(newline).map_or(first, |at| at + 1),
+                None => rest.len(),
+            };
+            file.write_all(&rest[..end])?;
+            *written += end as u64;
+            rest = &rest[end..];
         }
-        let (file, written) = self.current.as_mut().expect("a file was just opened");
-        file.write_all(&bytes)?;
-        *written += size;
         Ok(())
     }
 
@@ -415,7 +454,8 @@ impl LogFiles {
         make_dir(&self.dir)?;
         let mut tries = 0;
         let (path, file) = loop {
-            let name = file_name(SystemTime::now(), std::process::id(), self.part);
+            let at = self.since.take().unwrap_or_else(SystemTime::now);
+            let name = file_name(at, std::process::id(), self.part);
             self.part = self.part.wrapping_add(1);
             tries += 1;
             let path = self.dir.join(name);
@@ -691,6 +731,50 @@ mod tests {
         prune_owned(dir, bytes_keep, files_keep, None);
     }
 
+    #[test]
+    fn a_footer_counts_the_records_a_full_queue_dropped() {
+        const CHILD: &str = "TROUPEKIT_TEST_LOG_FULL_QUEUE";
+        const RECORDS: usize = 200_000;
+        if std::env::var_os(CHILD).is_none() {
+            let dir = scratch("full-queue");
+            let name = "a_footer_counts_the_records_a_full_queue_dropped";
+            let (_, module) = module_path!().split_once("::").unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{module}::{name}")])
+                .env(CHILD, "1")
+                .env("TROUPEKIT_LOG_DIR", &dir)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        let slot = slot(&FIRST, process_id(), || {
+            unclaimed_folder(env_dir(), std::env::consts::OS)
+        });
+        let stalled = locked(&slot.files);
+        let tracer = crate::Tracer::builder()
+            .name("full")
+            .log(LogLevel::Info)
+            .build()
+            .unwrap();
+        tracer.enter(|| {
+            for n in 0..RECORDS {
+                crate::trace!(crate::Trace::Tools, "tool.result", n = n);
+            }
+        });
+        drop(stalled);
+        drop(tracer);
+        let dir = slot.folder.dir.clone().unwrap();
+        let read = |name: &String| std::fs::read_to_string(dir.join(name)).unwrap();
+        let text: String = names(&dir).iter().map(read).collect();
+        let written = text.matches("\"name\":\"tool.result\"").count();
+        assert!(written < RECORDS, "nothing was dropped");
+        let dropped = format!("\"dropped\":{},", RECORDS - written);
+        let footer = text.lines().find(|l| l.contains("\"t\":\"footer\""));
+        assert!(footer.unwrap().contains(&dropped), "{footer:?} {dropped}");
+    }
+
     fn old(n: u32) -> String {
         file_name(UNIX_EPOCH + Duration::from_secs(u64::from(n)), 1, 0)
     }
@@ -741,6 +825,31 @@ mod tests {
         assert_eq!(names(&dir).len(), 3);
         drop(files);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn lines_written_at_once_split_at_the_file_limit() {
+        let dir = scratch("batch");
+        let mut files = LogFiles::new(dir.clone(), 1000, 100_000);
+        let lines: String = (0..100).map(|n| format!("{n:0>100}\n")).collect();
+        assert_eq!(files.write_lines(&lines), None);
+        let mut kept = String::new();
+        for name in names(&dir) {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap();
+            assert!(text.len() <= 1000 && text.ends_with('\n'), "{text}");
+            text.lines()
+                .filter(|line| !line.starts_with(FIRST_LINE))
+                .for_each(|line| kept = format!("{kept}{line}\n"));
+        }
+        assert_eq!(kept, lines);
+        drop(files);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "only whole lines are written")]
+    fn a_torn_line_is_a_bug() {
+        let _ = LogFiles::new(PathBuf::new(), 1, 1).append(b"torn");
     }
 
     #[test]

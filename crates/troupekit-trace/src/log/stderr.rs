@@ -6,7 +6,7 @@
 //! free descriptor, on a target that is neither Unix nor Windows, and on a
 //! Windows console, which garbles UTF-8 written to the handle.
 
-use super::process_id;
+use super::{process_id, waits};
 use crate::sink::locked;
 use crate::value::cut_to;
 use std::borrow::Cow;
@@ -21,8 +21,6 @@ use std::time::{Duration, Instant};
 const WAIT: Duration = Duration::from_millis(50);
 /// How long a wait counts against [`WAIT`] after it ended.
 const SECOND: Duration = Duration::from_secs(1);
-/// Waits that end this close together are counted as one.
-const SLOT: Duration = Duration::from_millis(100);
 /// The most lines that wait for the writer. One more is dropped and counted.
 const QUEUED_MAX: usize = 256;
 /// How long a refused notice waits for another line before stderr gets it
@@ -35,6 +33,8 @@ const UNBOUNDED: usize = usize::MAX;
 /// The most bytes of a record's line with its newline. A pipe takes that many
 /// in one piece on every Unix.
 const LINE_BYTES_MAX: usize = 512;
+/// What callers have waited for stderr lately.
+type Waits = waits::Waits<{ WAIT.as_millis() as u64 }, { SECOND.as_millis() as u64 }>;
 /// The chain of writers, one for each process.
 static FIRST: OnceLock<Box<Writer>> = OnceLock::new();
 
@@ -75,46 +75,6 @@ struct Line {
     text: String,
     /// A notice said once, which stays first in line until `out` takes it.
     once: bool,
-}
-
-/// What callers have waited lately.
-#[derive(Default)]
-struct Waits {
-    /// The waits of the last second summed by [`SLOT`], each with the time the
-    /// first of them ended.
-    slots: VecDeque<(Instant, Duration)>,
-    /// Whether a caller waits now. It may take all that is left, so no other
-    /// one waits meanwhile.
-    waiting: bool,
-}
-
-impl Waits {
-    /// How long one caller may wait from `now`, if at all. It hands the wait
-    /// back with [`Self::give_back`].
-    fn take(&mut self, now: Instant) -> Option<Duration> {
-        while let Some(&(first, _)) = self.slots.front()
-            && now.duration_since(first) >= SECOND + SLOT
-        {
-            self.slots.pop_front();
-        }
-        let spent = self.slots.iter().map(|&(_, waited)| waited).sum();
-        let left = WAIT.saturating_sub(spent);
-        if self.waiting || left.is_zero() {
-            return None;
-        }
-        self.waiting = true;
-        Some(left)
-    }
-
-    /// Counts the `waited` of a wait that ended at `now`.
-    fn give_back(&mut self, now: Instant, waited: Duration) {
-        assert!(self.waiting, "only a taken wait is given back");
-        self.waiting = false;
-        match self.slots.back_mut() {
-            Some((first, sum)) if now.duration_since(*first) < SLOT => *sum += waited,
-            _ => self.slots.push_back((now, waited)),
-        }
-    }
 }
 
 /// Writes `line` and a newline to stderr, cut to [`LINE_BYTES_MAX`] bytes. A

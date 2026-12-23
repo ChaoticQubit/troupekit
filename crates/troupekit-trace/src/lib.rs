@@ -7,6 +7,16 @@
 //! builder are scrubbed, and user content is withheld unless the scope's sink
 //! keeps it. The [`view`] module reads trace files back and renders them.
 //!
+//! The process log is written by a thread of its own. A warning or an error is
+//! written when the call returns, unless waits already took 50 ms of that
+//! second (warnings and errors each have their own 50 ms), another thread
+//! waits, or the disk is slow. Then it is written a moment later, and a process
+//! that is killed or aborts can lose it. Info and debug records do not wait
+//! unless 8 MiB are waiting. A program that ends normally loses none if its
+//! tracers are dropped first and the disk does not stall: the drop of a tracer
+//! that logs waits up to 1 s for the file, and after such a wait runs out,
+//! none waits for 10 s. [`TracerBuilder::log`] says the rest.
+//!
 //! Most applications reach this crate as `troupekit::trace` through the
 //! `troupekit` facade; depend on it directly to instrument a crate without
 //! the rest of Troupekit. It has no feature flags.
