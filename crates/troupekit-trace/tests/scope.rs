@@ -370,9 +370,9 @@ fn full_warnings(sink: &Collect) -> usize {
 }
 
 #[test]
-fn tracers_entered_by_many_threads_at_once_take_one_slot_each() {
+fn secrets_of_tracers_entered_by_many_threads_at_once_are_all_learned() {
     let _guard = lock();
-    let (shared, later) = (keys("shared", 8), keys("later", 56));
+    let (shared, later) = (keys("shared", 8), keys("later", 48));
     let keepers: Vec<Tracer> = shared.iter().map(|secret| keeper(secret)).collect();
     let followers: Vec<Tracer> = later.iter().map(|secret| keeper(secret)).collect();
     let text = [shared.join(" "), later.join(" ")].join(" ");
@@ -391,7 +391,7 @@ fn tracers_entered_by_many_threads_at_once_take_one_slot_each() {
             });
             followers.iter().for_each(|inner| inner.enter(|| ()));
             let kept = written(&sink, "outer.note", &text);
-            assert_eq!(kept, all_redacted(64), "round {round}");
+            assert_eq!(kept, all_redacted(56), "round {round}");
         });
     }
 }

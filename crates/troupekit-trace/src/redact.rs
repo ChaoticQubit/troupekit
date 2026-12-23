@@ -7,6 +7,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub(crate) const LEARNED_MAX: usize = 64;
 /// A shorter secret is not learned: it could blank common text in every record.
 const LEARNED_BYTES_MIN: usize = 8;
+/// How often `claim` looks at a slot of its tag that is not filled yet.
+const LEARNED_LOOKS_MAX: usize = 128;
 pub(crate) const FIELD_BYTES_MAX: usize = 16 * 1024;
 pub(crate) const FIELDS_MAX: usize = 32;
 pub(crate) const NAME_BYTES_MAX: usize = 64;
@@ -48,7 +50,9 @@ struct Group {
 /// The secrets a trace learned from tracers entered inside its outermost one,
 /// a group for each entry. A compare and exchange of the tag claims a slot, so
 /// it has one writer, and readers only `get` it: nothing here waits, also in a
-/// forked child. Entries that bring the same group at once meet at one slot.
+/// forked child. Entries that bring the same group at once usually meet at one
+/// slot; when its writer is late or was lost in a fork, another takes its own,
+/// so a group can be in more than one slot.
 pub(crate) struct Learned {
     slots: Box<[Group]>,
     keys: RandomState,
@@ -90,8 +94,8 @@ impl Learned {
     }
 
     /// Fills the first free slot from the one the hash of `group` names, or
-    /// finds the slot another entry claimed for it. `false` when neither is
-    /// there.
+    /// finds a slot already filled with it: `true` means `iter` gives the
+    /// group. `false` when neither is there.
     fn claim(&self, group: &[&str]) -> bool {
         let tag = self.keys.hash_one(group).max(1);
         let start = (tag % LEARNED_MAX as u64) as usize;
@@ -109,8 +113,7 @@ impl Learned {
                     return true;
                 }
                 Err(found) if found == tag => {
-                    let kept = slot.secrets.get();
-                    if kept.is_none_or(|kept| kept[..] == owned[..]) {
+                    if filled(slot).is_some_and(|kept| kept[..] == owned[..]) {
                         return true;
                     }
                 }
@@ -130,6 +133,18 @@ impl Learned {
             .flatten()
             .map(String::as_str)
     }
+}
+
+/// The secrets of a claimed slot, looked for at most `LEARNED_LOOKS_MAX`
+/// times; `None` when its writer has not filled it by then. Never waits.
+fn filled(slot: &Group) -> Option<&[String]> {
+    for _ in 0..LEARNED_LOOKS_MAX {
+        if let Some(kept) = slot.secrets.get() {
+            return Some(kept);
+        }
+        std::hint::spin_loop();
+    }
+    None
 }
 
 /// Replaces every occurrence of every secret in `text` with `[redacted]`.
@@ -391,23 +406,7 @@ fn split_scheme(url: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_slot_claimed_and_not_filled_hides_nothing_and_delays_nobody() {
-        let learned = Learned::new();
-        let tag = learned.keys.hash_one(["claimed-key"].as_slice()).max(1);
-        learned.slots[0].tag.store(!tag, Ordering::Relaxed);
-        let claimed = (tag % LEARNED_MAX as u64) as usize;
-        learned.slots[claimed].tag.store(tag, Ordering::Relaxed);
-        let later: Vec<String> = (0..32).map(|n| format!("later-key-{n:02}")).collect();
-        for secret in &later {
-            assert!(!learned.add(vec![secret]));
-        }
-        assert!(!learned.add(vec!["claimed-key"]));
-        let mut kept: Vec<&str> = learned.iter().collect();
-        kept.sort_unstable();
-        assert_eq!(kept, later);
-    }
+    use std::sync::Barrier;
 
     #[test]
     fn overlapping_secrets_are_redacted_against_the_original_text() {
@@ -473,6 +472,89 @@ mod tests {
             secrets.reverse();
             assert_eq!(scrub(text, &secrets), clean);
         }
+    }
+
+    /// Claims the slot the hash of `group` names and never fills it, as a fork
+    /// between the claim and the fill leaves it in the child.
+    fn leave_unfilled(learned: &Learned, group: &str) {
+        let tag = learned.keys.hash_one([group].as_slice()).max(1);
+        let slot = &learned.slots[(tag % LEARNED_MAX as u64) as usize];
+        slot.tag.store(tag, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_group_behind_an_unfilled_slot_takes_its_own_and_later_ones_fit() {
+        let learned = Learned::new();
+        leave_unfilled(&learned, "claimed-key");
+        assert!(!learned.add(vec!["claimed-key"]));
+        assert!(learned.iter().any(|secret| secret == "claimed-key"));
+        let later: Vec<String> = (2..LEARNED_MAX)
+            .map(|n| format!("later-key-{n:02}"))
+            .collect();
+        for secret in &later {
+            assert!(!learned.add(vec![secret]));
+        }
+        assert_eq!(learned.iter().count(), LEARNED_MAX - 1);
+        assert!(
+            later
+                .iter()
+                .all(|key| learned.iter().any(|kept| kept == key))
+        );
+    }
+
+    #[test]
+    fn an_unfilled_slot_and_no_free_one_counts_as_not_learned() {
+        let learned = Learned::new();
+        leave_unfilled(&learned, "claimed-key");
+        let others: Vec<String> = (1..LEARNED_MAX)
+            .map(|n| format!("other-key-{n:02}"))
+            .collect();
+        for secret in &others {
+            assert!(!learned.add(vec![secret]));
+        }
+        assert!(learned.add(vec!["claimed-key"]));
+        assert!(!learned.add(vec!["claimed-key"]));
+        assert!(learned.iter().all(|secret| secret != "claimed-key"));
+    }
+
+    #[test]
+    fn threads_that_bring_one_group_at_once_all_find_it_after_their_add() {
+        const THREADS: usize = 16;
+        for round in 0..500 {
+            let learned = Learned::new();
+            let start = Barrier::new(THREADS);
+            std::thread::scope(|threads| {
+                for _ in 0..THREADS {
+                    threads.spawn(|| {
+                        start.wait();
+                        assert!(!learned.add(vec!["raced-key"]));
+                        let found = learned.iter().any(|secret| secret == "raced-key");
+                        assert!(found, "not readable after add, round {round}");
+                    });
+                }
+            });
+            let used = learned
+                .slots
+                .iter()
+                .filter(|slot| slot.secrets.get().is_some())
+                .count();
+            assert!((1..=THREADS).contains(&used), "round {round}: {used}");
+        }
+    }
+
+    #[test]
+    fn a_group_in_two_slots_is_redacted_once_and_still_held() {
+        let learned = Learned::new();
+        for slot in &learned.slots[..2] {
+            slot.tag.store(1, Ordering::Relaxed);
+            let twice: Box<[String]> = Box::new(["twice-key".to_owned()]);
+            slot.secrets.set(twice).expect("an unused slot");
+        }
+        learned.used.store(true, Ordering::Relaxed);
+        assert!(!learned.add(vec!["twice-key"]));
+        let kept: Vec<&str> = learned.iter().collect();
+        assert_eq!(kept, ["twice-key", "twice-key"]);
+        assert_eq!(scrub("a twice-key b", &kept), "a [redacted] b");
     }
 
     #[test]
