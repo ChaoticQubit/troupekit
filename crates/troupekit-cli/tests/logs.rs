@@ -77,6 +77,10 @@ fn out_of(output: &Output) -> String {
     text(&output.stdout)
 }
 
+fn reading(path: &Path) -> String {
+    format!("troupekit: reading {}\n", path.display())
+}
+
 fn path_str(path: &Path) -> &str {
     path.to_str().unwrap()
 }
@@ -193,7 +197,8 @@ fn logs_counts_bad_lines_and_leaves_a_torn_one() {
     let stdout = out_of(&out);
     assert_eq!(stdout.lines().count(), 1, "{stdout}");
     assert!(stdout.contains("good"));
-    assert_eq!(text(&out.stderr), "troupekit: skipped 2 bad lines\n");
+    let skipped = "troupekit: skipped 2 bad lines\n";
+    assert_eq!(text(&out.stderr), reading(&file) + skipped);
     assert_eq!(std::fs::read(&file).unwrap(), before);
 }
 
@@ -305,7 +310,7 @@ fn logs_ends_cleanly_when_stdout_closes() {
             .read_to_string(&mut err)
             .unwrap();
         assert_eq!(status.code(), Some(0), "{err}");
-        assert!(err.is_empty(), "{err}");
+        assert_eq!(err, reading(&file));
     }
 }
 
@@ -337,7 +342,8 @@ fn logs_reads_what_the_tracer_writes() {
     let out = run(&[path_str(tmp.path())]);
     let stdout = out_of(&out);
     println!("{stdout}");
-    assert!(out.stderr.is_empty(), "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.starts_with("troupekit: reading ") && err.lines().count() == 1);
     assert_eq!(stdout.lines().count(), 3, "{stdout}");
     assert!(
         stdout.contains(" warn  models model.retry attempt=2\n"),
@@ -407,7 +413,8 @@ fn logs_counts_an_end_that_matches_no_start_as_bad() {
     let file = write(tmp.path(), NEW, &[reordered.to_owned()]);
     let out = run(&[path_str(&file)]);
     assert!(out_of(&out).is_empty());
-    assert_eq!(text(&out.stderr), "troupekit: skipped 1 bad line\n");
+    let skipped = "troupekit: skipped 1 bad line\n";
+    assert_eq!(text(&out.stderr), reading(&file) + skipped);
 }
 
 #[test]
@@ -479,5 +486,47 @@ fn logs_refuses_a_line_of_more_values_than_a_record_holds() {
     let stdout = out_of(&out);
     assert_eq!(stdout.lines().count(), 1, "{}", stdout.len());
     assert!(!stdout.contains("wide"));
-    assert_eq!(text(&out.stderr), "troupekit: skipped 1 bad line\n");
+    let skipped = "troupekit: skipped 1 bad line\n";
+    assert_eq!(text(&out.stderr), reading(&file) + skipped);
+}
+
+#[test]
+fn logs_ignores_a_name_with_an_impossible_date() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(
+        tmp.path(),
+        "troupekit-20280229T235959.000000Z-7-0.jsonl",
+        &[event(1, "info", "leap")],
+    );
+    for stamp in [
+        "99999999T999999.999999Z",
+        "20290229T000000.000000Z",
+        "20281301T000000.000000Z",
+        "20280431T000000.000000Z",
+        "20280300T000000.000000Z",
+        "20280301T240000.000000Z",
+        "20280301T006000.000000Z",
+        "20280301T000060.000000Z",
+    ] {
+        let name = format!("troupekit-{stamp}-7-1.jsonl");
+        write(tmp.path(), &name, &[event(1, "info", "planted")]);
+    }
+    let stdout = out_of(&run(&[path_str(tmp.path())]));
+    assert!(
+        stdout.contains("tools leap") && !stdout.contains("planted"),
+        "{stdout}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_names_the_file_it_reads_on_stderr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("a\u{1b}b");
+    std::fs::create_dir(&dir).unwrap();
+    let file = write(&dir, NEW, &[event(1, "info", "one")]);
+    let out = run(&[path_str(&dir)]);
+    assert_eq!(out_of(&out).lines().count(), 1);
+    let shown = path_str(&file).replace('\u{1b}', "\\u{1b}");
+    assert_eq!(text(&out.stderr), format!("troupekit: reading {shown}\n"));
 }

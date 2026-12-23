@@ -35,6 +35,13 @@ const NO_TRACE: &str = "0000000000000000";
 /// The order of two log files: time stamp, process id, part number.
 type Key = (String, u64, u64);
 
+/// A log file seen in a folder, with its owner's user id.
+struct Found {
+    key: Key,
+    path: PathBuf,
+    owner: u32,
+}
+
 /// Runs one `troupekit logs` call, writing records to stdout. A closed
 /// stdout ends it successfully. Returns a message for exit code 1.
 pub fn run(call: &LogsArgs) -> Result<(), String> {
@@ -47,6 +54,7 @@ pub fn run(call: &LogsArgs) -> Result<(), String> {
     let (dir, path, key) = find(&place, call.path.is_some())?;
     let cannot_read = |e: io::Error| format!("cannot read {}: {e}", shown_path(&path));
     let (mut file, _) = open_regular(&path).map_err(cannot_read)?;
+    announce(&path);
     let several = several_traces(&mut file).map_err(cannot_read)?;
     let mut printer = Printer::new(call.level, several);
     let mut out = BufWriter::new(io::stdout().lock());
@@ -73,8 +81,9 @@ fn find(place: &Path, by_user: bool) -> Result<(PathBuf, PathBuf, Option<Key>), 
         let key = place.file_name().and_then(|n| n.to_str()).and_then(key_of);
         return Ok((dir, place.to_path_buf(), key));
     }
+    let me = current_user().map_err(|e| format!("cannot tell the current user: {e}"))?;
     let newest = match log_files(place) {
-        Ok(files) => files.max_by(|a, b| a.0.cmp(&b.0)),
+        Ok(files) => newest(files, me),
         Err(e)
             if matches!(
                 e.kind(),
@@ -86,7 +95,7 @@ fn find(place: &Path, by_user: bool) -> Result<(PathBuf, PathBuf, Option<Key>), 
         Err(e) => return Err(format!("cannot read {}: {e}", shown_path(place))),
     };
     match newest {
-        Some((key, path)) => Ok((place.to_path_buf(), path, Some(key))),
+        Some(found) => Ok((place.to_path_buf(), found.path, Some(found.key))),
         None => Err(format!(
             "no log in {}; turn logging on with .logging(true) or TROUPEKIT_LOG=info",
             shown_path(place)
@@ -95,17 +104,52 @@ fn find(place: &Path, by_user: bool) -> Result<(PathBuf, PathBuf, Option<Key>), 
 }
 
 /// The regular files of `dir` that are named like a log. Links are skipped.
-fn log_files(dir: &Path) -> io::Result<impl Iterator<Item = (Key, PathBuf)>> {
+fn log_files(dir: &Path) -> io::Result<impl Iterator<Item = Found>> {
     let entries = std::fs::read_dir(dir)?;
     Ok(entries.filter_map(|entry| {
         let entry = entry.ok()?;
         let key = key_of(entry.file_name().to_str()?)?;
-        entry
-            .file_type()
-            .ok()?
-            .is_file()
-            .then(|| (key, entry.path()))
+        let metadata = entry.metadata().ok()?;
+        metadata.is_file().then(|| Found {
+            key,
+            path: entry.path(),
+            owner: owner_of(&metadata),
+        })
     }))
+}
+
+#[cfg(unix)]
+fn owner_of(metadata: &Metadata) -> u32 {
+    std::os::unix::fs::MetadataExt::uid(metadata)
+}
+
+#[cfg(not(unix))]
+fn owner_of(_: &Metadata) -> u32 {
+    0
+}
+
+/// The user id this process runs as, read from a socket it makes, since std
+/// has no call for it.
+#[cfg(unix)]
+fn current_user() -> io::Result<u32> {
+    let (end, _) = std::os::unix::net::UnixStream::pair()?;
+    let socket = File::from(std::os::fd::OwnedFd::from(end));
+    Ok(owner_of(&socket.metadata()?))
+}
+
+#[cfg(not(unix))]
+fn current_user() -> io::Result<u32> {
+    Ok(0)
+}
+
+/// Picks the newest file of the user `me` or of root, and another user's
+/// only when there is none, so a name planted in a shared folder does not
+/// take the log's place. Only numeric owner ids are compared, those of the
+/// files with the process's own and with 0; the folder's owner plays no part.
+/// Systems other than Unix have no owner check.
+fn newest(files: impl Iterator<Item = Found>, me: u32) -> Option<Found> {
+    let trusted = |found: &Found| found.owner == me || found.owner == 0;
+    files.max_by(|a, b| (trusted(a), &a.key).cmp(&(trusted(b), &b.key)))
 }
 
 /// Reads `troupekit-<stamp>-<pid>-<part>.jsonl`, the name the log gives.
@@ -127,15 +171,36 @@ fn key_of(name: &str) -> Option<Key> {
         digits.then(|| text.parse::<u64>().ok()).flatten()
     };
     let key = (stamp.to_owned(), number(pid)?, number(part)?);
-    (shaped && parts.next().is_none()).then_some(key)
+    (shaped && real_time(stamp) && parts.next().is_none()).then_some(key)
 }
 
-/// The file the same process rolled over to after `key`, if any.
-fn successor(dir: &Path, key: &Key) -> Option<(Key, PathBuf)> {
-    log_files(dir)
-        .ok()?
-        .filter(|(next, _)| next.1 == key.1 && next.2 > key.2 && next.0 >= key.0)
-        .min_by(|a, b| a.0.cmp(&b.0))
+/// Tells whether a stamp of the log's shape names a date and time that
+/// exist.
+fn real_time(stamp: &str) -> bool {
+    let at = |from: usize, to: usize| stamp[from..to].parse::<u32>().unwrap_or(u32::MAX);
+    let (year, month, day) = (at(0, 4), at(4, 6), at(6, 8));
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + u32::from(leap),
+        _ => 0,
+    };
+    (1..=days).contains(&day) && at(9, 11) < 24 && at(11, 13) < 60 && at(13, 15) < 60
+}
+
+/// Tells whether `next` is a later part of the process that wrote `key`.
+fn follows(next: &Key, key: &Key) -> bool {
+    next.1 == key.1 && next.2 > key.2 && next.0 >= key.0
+}
+
+/// The files of `files` that carry on from `key`, oldest first: those of the
+/// same owner id as the open file, which has `owner`.
+fn successors(files: impl Iterator<Item = Found>, key: &Key, owner: u32) -> VecDeque<Found> {
+    let carries_on = |found: &Found| found.owner == owner && follows(&found.key, key);
+    let mut next: Vec<Found> = files.filter(carries_on).collect();
+    next.sort_by(|a, b| a.key.cmp(&b.key));
+    next.into()
 }
 
 /// `O_NONBLOCK` of the targets std builds for, since this crate has no
@@ -210,6 +275,12 @@ fn open_regular(path: &Path) -> io::Result<(File, Metadata)> {
         return Err(io::Error::other("not a regular file"));
     }
     Ok((file, metadata))
+}
+
+/// Names on stderr a file that is read, so a wrong one is seen.
+fn announce(path: &Path) {
+    let path = clean(&path.display().to_string(), usize::MAX);
+    let _ = writeln!(io::stderr(), "troupekit: reading {path}");
 }
 
 fn shown_path(path: &Path) -> String {
@@ -322,11 +393,21 @@ fn follow(
 ) -> io::Result<()> {
     let mut lines = Lines::default();
     loop {
-        let next = key.as_ref().and_then(|key| successor(dir, key));
+        let owner = owner_of(&file.metadata()?);
+        let next = key.as_ref().and_then(|key| {
+            let files = log_files(dir).ok()?;
+            successors(files, key, owner).pop_front()
+        });
         lines.read(&mut file, |line| printer.line(line, out))?;
         out.flush()?;
         printer.report_skipped();
-        match next.and_then(|(key, path)| Some((key, open_regular(&path).ok()?.0))) {
+        match next.and_then(|next| {
+            let (file, metadata) = open_regular(&next.path).ok()?;
+            (owner_of(&metadata) == owner).then(|| {
+                announce(&next.path);
+                (next.key, file)
+            })
+        }) {
             Some((next_key, next_file)) => {
                 (file, key) = (next_file, Some(next_key));
                 lines = Lines::default();
@@ -603,6 +684,40 @@ fn joined(fields: &[String]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn found(day: u32, part: u64, owner: u32) -> Found {
+        let name = format!("troupekit-202601{day:02}T000000.000000Z-7-{part}.jsonl");
+        Found {
+            key: key_of(&name).unwrap(),
+            path: name.into(),
+            owner,
+        }
+    }
+
+    #[test]
+    fn the_newest_file_of_this_user_or_root_wins_over_another_users() {
+        let part = |files: Vec<Found>| newest(files.into_iter(), 501).unwrap().key.2;
+        assert_eq!(part(vec![found(1, 0, 501), found(2, 1, 502)]), 0);
+        assert_eq!(part(vec![found(1, 0, 0), found(2, 1, 502)]), 0);
+        assert_eq!(part(vec![found(1, 0, 0), found(2, 1, 501)]), 1);
+        assert_eq!(part(vec![found(1, 0, 502), found(2, 1, 503)]), 1);
+    }
+
+    #[test]
+    fn only_a_file_of_the_same_owner_carries_on() {
+        let files = vec![found(2, 1, 502), found(4, 3, 501), found(3, 2, 501)];
+        let next = successors(files.into_iter(), &found(1, 0, 501).key, 501);
+        let parts: Vec<u64> = next.iter().map(|found| found.key.2).collect();
+        assert_eq!(parts, [2, 3]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_current_user_owns_the_files_it_makes() {
+        let file = tempfile::tempfile().unwrap();
+        let owner = owner_of(&file.metadata().unwrap());
+        assert_eq!(current_user().unwrap(), owner);
+    }
 
     #[cfg(unix)]
     #[test]
