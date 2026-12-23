@@ -372,10 +372,11 @@ fn create_locked(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Deletes the oldest idle log files until the log's files number at most
-/// `files_keep` and hold at most `bytes_keep` bytes. Files the log did not
-/// make, files too short to name it and files of a user other than `user` are
-/// neither counted nor touched.
+/// Deletes the oldest idle log files until at most `files_keep` with a log's
+/// name remain, holding at most `bytes_keep` bytes. Only the files about to be
+/// deleted are opened: one the log did not make is kept and leaves the count,
+/// so one newer than the last deletion still counts. Files too short to name
+/// the log and files of a user other than `user` are never counted or touched.
 fn prune_owned(dir: &Path, bytes_keep: u64, files_keep: usize, user: Option<u32>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -392,18 +393,13 @@ fn prune_owned(dir: &Path, bytes_keep: u64, files_keep: usize, user: Option<u32>
         })
         .collect();
     let mut total: u64 = files.iter().map(|(_, meta)| meta.len()).sum();
-    if total <= bytes_keep && files.len() <= files_keep {
-        return;
-    }
-    files.retain(|(path, meta)| is_own(path, meta));
     files.sort_by(|a, b| a.0.cmp(&b.0));
-    total = files.iter().map(|(_, meta)| meta.len()).sum();
     let mut count = files.len();
     for (path, meta) in files {
         if total <= bytes_keep && count <= files_keep {
             break;
         }
-        if remove_idle(&path, &meta) {
+        if !is_own(&path, &meta) || remove_idle(&path, &meta) {
             total -= meta.len();
             count -= 1;
         }
