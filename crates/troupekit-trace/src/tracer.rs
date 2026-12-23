@@ -39,20 +39,6 @@ pub(crate) struct Shared {
     learned: Learned,
 }
 
-impl Shared {
-    /// Keeps a secret of a tracer entered inside this trace for the records
-    /// of every scope, and warns once when there is no room for one.
-    fn learn(&self, secret: &str) {
-        if self.learned.add(secret) {
-            let reason = format!(
-                "more than {LEARNED_MAX} secrets from inner tracers; \
-                 the rest are removed only inside their own scopes"
-            );
-            log::alert(Level::Warn, "trace.secrets_full", Some(&reason));
-        }
-    }
-}
-
 impl Drop for Shared {
     fn drop(&mut self) {
         if self.logged.load(Ordering::Relaxed) {
@@ -338,9 +324,15 @@ impl TracerBuilder {
     ///
     /// A tracer entered inside another one's scope also has its secrets
     /// removed from every record that trace writes from then on, in outer
-    /// scopes too. Records written before keep them. A trace holds 64 such
-    /// secrets that the scope around did not have; one past that is removed
-    /// only inside its own scope, and one warning goes to stderr.
+    /// scopes too. Records written before keep them. The secrets that one
+    /// entry brings and that the scope around did not have make one group.
+    ///
+    /// The outer trace remembers up to 64 groups for its whole life. A server
+    /// that runs work for many users should enter one tracer per request and
+    /// not one around all of them, because the list can fill up and is then no
+    /// longer complete. A further group is removed only inside its own scope,
+    /// and the outer scope writes one `trace.secrets_full` warning to its sink
+    /// and its log.
     pub fn scrub(mut self, secret: &str) -> TracerBuilder {
         if !secret.is_empty() {
             self.scrub.push(secret.to_owned());
@@ -493,10 +485,16 @@ impl Ctx {
             (None, None) => (union, replaced),
         };
         let mut scrub = self.inner.scrub.clone();
+        let theirs = other.secrets();
         let mut known: HashSet<&str> = self.inner.scrub.iter().map(String::as_str).collect();
-        for secret in other.scrub.iter().filter(|s| known.insert(s)) {
-            self.inner.shared.learn(secret);
-            scrub.push(secret.clone());
+        let brought: Vec<&str> = theirs
+            .iter()
+            .map(String::as_str)
+            .filter(|secret| known.insert(secret))
+            .collect();
+        scrub.extend(brought.iter().map(|&secret| secret.to_owned()));
+        if self.inner.shared.learned.add(brought) {
+            self.warn_secrets_full();
         }
         let inner = Inner::new(
             self.inner.shared.clone(),
@@ -694,6 +692,23 @@ impl Ctx {
         };
         let name = redact::scrub(name, &secrets);
         log::alert(level, &name, reason.as_deref());
+    }
+
+    /// Says once, as a warning of this scope in its sink and its log, that
+    /// the trace holds no more secrets. Stderr gets it only with the log.
+    fn warn_secrets_full(&self) {
+        const NAME: &str = "trace.secrets_full";
+        let reason = format!(
+            "more than {LEARNED_MAX} groups of secrets from inner tracers; \
+             the rest are removed only inside their own scopes"
+        );
+        let fields = vec![("reason", Value::from(reason))];
+        let outputs = (self.has_sink(), self.logs(Level::Warn));
+        let ts_us = record::now_us();
+        self.alert(Level::Warn, NAME, None, fields.iter().map(|(k, v)| (*k, v)));
+        self.emit(outputs, false, fields, |pass, fields| {
+            record::event(self, pass, Trace::Laws, Level::Warn, NAME, ts_us, fields)
+        });
     }
 
     pub(crate) fn flush(&self) {

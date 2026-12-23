@@ -1,7 +1,9 @@
 use crate::support::{Collect, YieldOnce, lock, num, poll_once};
 use std::sync::{Arc, Barrier};
 use std::task::Poll;
-use troupekit_trace::{Trace, TraceSet, Tracer, content, current, enabled, trace, trace_span};
+use troupekit_trace::{
+    LogLevel, Trace, TraceSet, Tracer, content, current, enabled, trace, trace_span,
+};
 
 fn tracer(sink: &Arc<Collect>, categories: TraceSet) -> Tracer {
     Tracer::builder()
@@ -318,4 +320,193 @@ fn a_secret_learned_before_takes_no_more_room() {
     });
     let lines = sink.lines().join("\n");
     assert!(!lines.contains("later-key"), "{lines}");
+}
+
+/// A tracer whose secrets are `secrets`, with a sink of its own.
+fn holder<S: AsRef<str>>(secrets: &[S]) -> Tracer {
+    let mut builder = Tracer::builder().sink(Collect::new());
+    for secret in secrets {
+        builder = builder.scrub(secret.as_ref());
+    }
+    builder.build().unwrap()
+}
+
+/// `count` distinct secrets, each long enough to be learned.
+fn keys(prefix: &str, count: usize) -> Vec<String> {
+    (0..count).map(|n| format!("{prefix}-key-{n:04}")).collect()
+}
+
+/// Enters inside the current scope one tracer for each of `secrets`.
+fn enter_each(secrets: &[String]) {
+    for secret in secrets {
+        keeper(secret).enter(|| ());
+    }
+}
+
+/// Writes `text` from the current scope and returns what `sink` got for it.
+fn written(sink: &Collect, name: &'static str, text: &str) -> String {
+    trace!(Trace::Store, name, text = text);
+    sink.named(name)["fields"]["text"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn all_redacted(count: usize) -> String {
+    vec!["[redacted]"; count].join(" ")
+}
+
+fn full_warnings(sink: &Collect) -> usize {
+    let records = sink.records();
+    records
+        .iter()
+        .filter(|r| r["name"] == "trace.secrets_full")
+        .count()
+}
+
+#[test]
+fn tracers_entered_by_many_threads_at_once_take_one_slot_each() {
+    let _guard = lock();
+    let (shared, later) = (keys("shared", 8), keys("later", 56));
+    let keepers: Vec<Tracer> = shared.iter().map(|secret| keeper(secret)).collect();
+    let followers: Vec<Tracer> = later.iter().map(|secret| keeper(secret)).collect();
+    let text = [shared.join(" "), later.join(" ")].join(" ");
+    for round in 0..200 {
+        let sink = Collect::new();
+        tracer(&sink, TraceSet::all()).enter(|| {
+            let (scope, start) = (current().unwrap(), Barrier::new(16));
+            std::thread::scope(|threads| {
+                for n in 0..16 {
+                    let (scope, start, inner) = (&scope, &start, &keepers[n % 8]);
+                    threads.spawn(move || {
+                        start.wait();
+                        scope.enter(|| inner.enter(|| ()));
+                    });
+                }
+            });
+            followers.iter().for_each(|inner| inner.enter(|| ()));
+            let kept = written(&sink, "outer.note", &text);
+            assert_eq!(kept, all_redacted(64), "round {round}");
+        });
+    }
+}
+
+#[test]
+fn a_trace_holds_64_groups_and_warns_once_about_more() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let secrets = keys("group", 66);
+    tracer(&sink, TraceSet::none().with(Trace::Store)).enter(|| {
+        enter_each(&secrets[..64]);
+        let kept = written(&sink, "outer.full", &secrets[..64].join(" "));
+        assert_eq!(kept, all_redacted(64));
+        assert_eq!(full_warnings(&sink), 0);
+        enter_each(&secrets[64..]);
+        let kept = written(&sink, "outer.over", &secrets[64]);
+        assert_eq!(kept, secrets[64]);
+    });
+    assert_eq!(full_warnings(&sink), 1);
+    let warning = sink.named("trace.secrets_full");
+    assert_eq!(warning["level"], "warn");
+    let reason = warning["fields"]["reason"].as_str().unwrap();
+    assert!(reason.contains("64 groups"), "{reason}");
+}
+
+#[test]
+fn threads_that_fill_the_list_at_once_warn_once() {
+    let _guard = lock();
+    let (held, over) = (keys("held", 64), keys("over", 8));
+    let fill: Vec<Tracer> = held.iter().map(|secret| keeper(secret)).collect();
+    let extra: Vec<Tracer> = over.iter().map(|secret| keeper(secret)).collect();
+    for round in 0..100 {
+        let sink = Collect::new();
+        tracer(&sink, TraceSet::all()).enter(|| {
+            fill.iter().for_each(|inner| inner.enter(|| ()));
+            let (scope, start) = (current().unwrap(), Barrier::new(extra.len()));
+            std::thread::scope(|threads| {
+                for inner in &extra {
+                    let (scope, start) = (&scope, &start);
+                    threads.spawn(move || {
+                        start.wait();
+                        scope.enter(|| inner.enter(|| ()));
+                    });
+                }
+            });
+        });
+        assert_eq!(full_warnings(&sink), 1, "round {round}");
+    }
+}
+
+#[test]
+fn a_tracer_with_1024_secrets_is_learned_whole_as_one_group() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let (bulk, more) = (keys("bulk", 1024), keys("more", 63));
+    let inner = holder(&bulk);
+    tracer(&sink, TraceSet::all()).enter(|| {
+        inner.enter(|| ());
+        for (chunk, name) in bulk.chunks(256).zip(["a", "b", "c", "d"]) {
+            assert_eq!(written(&sink, name, &chunk.join(" ")), all_redacted(256));
+        }
+        enter_each(&more);
+        assert_eq!(written(&sink, "e", &more.join(" ")), all_redacted(63));
+    });
+    assert_eq!(full_warnings(&sink), 0);
+}
+
+#[test]
+fn a_secret_that_begins_a_known_one_is_still_learned() {
+    let _guard = lock();
+    let sink = Collect::new();
+    tracer(&sink, TraceSet::all()).enter(|| {
+        keeper("prefix-key-long").enter(|| ());
+        keeper("prefix-key").enter(|| ());
+        let kept = written(&sink, "outer.note", "prefix-key.");
+        assert_eq!(kept, "[redacted].");
+    });
+}
+
+#[test]
+fn an_entry_that_brings_nothing_new_takes_no_slot() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let around = Tracer::builder()
+        .sink(sink.clone())
+        .scrub("outer-scope-key")
+        .build()
+        .unwrap();
+    let more = keys("fresh", 62);
+    around.enter(|| {
+        keeper("first-learned").enter(|| ());
+        keeper("second-learned").enter(|| ());
+        keeper("outer-scope-key").enter(|| ());
+        holder(&["second-learned", "outer-scope-key", "first-learned"]).enter(|| ());
+        enter_each(&more);
+        assert_eq!(
+            written(&sink, "outer.note", &more.join(" ")),
+            all_redacted(62)
+        );
+    });
+    assert_eq!(full_warnings(&sink), 0);
+}
+
+#[test]
+fn a_tracer_brings_what_its_own_trace_learned_to_the_scope_around() {
+    let _guard = lock();
+    let own = Collect::new();
+    let between = tracer(&own, TraceSet::all());
+    between.enter(|| keeper("learned-inside").enter(|| ()));
+    let silent = Tracer::builder().log(LogLevel::Off).build().unwrap();
+    silent.enter(|| {
+        between.enter(|| {
+            let kept = written(&own, "merged.note", "learned-inside");
+            assert_eq!(kept, "[redacted]");
+        });
+    });
+    let sink = Collect::new();
+    tracer(&sink, TraceSet::all()).enter(|| {
+        between.enter(|| ());
+        let kept = written(&sink, "outer.note", "learned-inside");
+        assert_eq!(kept, "[redacted]");
+    });
 }

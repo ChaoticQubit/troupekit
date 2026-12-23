@@ -1,8 +1,9 @@
 use crate::value::{Value, cut_to};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-/// How many secrets a trace can learn from tracers entered inside it.
+/// How many groups of secrets a trace can learn from tracers entered inside it.
 pub(crate) const LEARNED_MAX: usize = 64;
 pub(crate) const FIELD_BYTES_MAX: usize = 16 * 1024;
 pub(crate) const FIELDS_MAX: usize = 32;
@@ -35,46 +36,97 @@ pub(crate) struct Policy<'a> {
     pub(crate) content: bool,
 }
 
-/// The secrets a trace learned from tracers entered inside its outermost one.
-/// A counter claims each slot, so it has one writer, and readers only `get`
-/// it: nothing here waits, also in a forked child.
+/// The secrets one entry brought, in the slot its tag claimed.
+struct Group {
+    /// The keyed hash of the group, 0 while the slot is free.
+    tag: AtomicU64,
+    secrets: OnceLock<Box<[String]>>,
+}
+
+/// The secrets a trace learned from tracers entered inside its outermost one,
+/// a group for each entry that brought new ones.
+///
+/// A compare and exchange of the tag claims a slot, so it has one writer, and
+/// readers only `get` it: nothing here waits, also in a forked child. Entries
+/// that bring the same group at once meet at one slot.
 pub(crate) struct Learned {
-    slots: Box<[OnceLock<String>]>,
-    claimed: AtomicUsize,
+    slots: Box<[Group]>,
+    keys: RandomState,
+    used: AtomicBool,
     full: AtomicBool,
 }
 
 impl Learned {
     pub(crate) fn new() -> Learned {
+        let free = || Group {
+            tag: AtomicU64::new(0),
+            secrets: OnceLock::new(),
+        };
         Learned {
-            slots: (0..LEARNED_MAX).map(|_| OnceLock::new()).collect(),
-            claimed: AtomicUsize::new(0),
+            slots: (0..LEARNED_MAX).map(|_| free()).collect(),
+            keys: RandomState::new(),
+            used: AtomicBool::new(false),
             full: AtomicBool::new(false),
         }
     }
 
-    /// Keeps `secret` unless a slot holds it already. Returns `true` for the
-    /// first secret that finds no slot, and only for that one.
-    pub(crate) fn add(&self, secret: &str) -> bool {
-        assert!(!secret.is_empty(), "an empty secret would match everywhere");
-        if self.full.load(Ordering::Relaxed) || self.iter().any(|known| known == secret) {
+    /// Keeps, as one group, the secrets of `brought` that no slot holds yet.
+    /// Returns `true` for the first group that finds no slot, and only then.
+    pub(crate) fn add(&self, mut brought: Vec<&str>) -> bool {
+        if brought.is_empty() || self.full.load(Ordering::Relaxed) {
             return false;
         }
-        let at = self.claimed.fetch_add(1, Ordering::Relaxed);
-        let Some(slot) = self.slots.get(at) else {
-            return !self.full.swap(true, Ordering::Relaxed);
-        };
-        let set = slot.set(secret.to_owned());
-        assert!(set.is_ok(), "a claimed slot has one writer");
+        brought.sort_unstable();
+        let mut held = vec![false; brought.len()];
+        for known in self.iter() {
+            if let Ok(at) = brought.binary_search(&known) {
+                held[at] = true;
+            }
+        }
+        let mut held = held.into_iter();
+        brought.retain(|_| held.next() == Some(false));
+        !brought.is_empty() && !self.claim(&brought) && !self.full.swap(true, Ordering::Relaxed)
+    }
+
+    /// Fills the first free slot from the one the hash of `group` names, or
+    /// finds the slot another entry claimed for it. `false` when neither is
+    /// there.
+    fn claim(&self, group: &[&str]) -> bool {
+        let tag = self.keys.hash_one(group).max(1);
+        let start = (tag % LEARNED_MAX as u64) as usize;
+        let owned: Box<[String]> = group.iter().map(|&secret| secret.to_owned()).collect();
+        for step in 0..LEARNED_MAX {
+            let slot = &self.slots[(start + step) % LEARNED_MAX];
+            let claimed = slot
+                .tag
+                .compare_exchange(0, tag, Ordering::Relaxed, Ordering::Relaxed);
+            match claimed {
+                Ok(_) => {
+                    self.used.store(true, Ordering::Relaxed);
+                    let set = slot.secrets.set(owned);
+                    assert!(set.is_ok(), "a claimed slot has one writer");
+                    return true;
+                }
+                Err(found) if found == tag => {
+                    let kept = slot.secrets.get();
+                    if kept.is_none_or(|kept| kept[..] == owned[..]) {
+                        return true;
+                    }
+                }
+                Err(_) => {}
+            }
+        }
         false
     }
 
     /// The secrets set so far. A slot claimed and not yet set is passed over.
     pub(crate) fn iter(&self) -> impl Iterator<Item = &str> {
-        let claimed = self.claimed.load(Ordering::Relaxed);
-        self.slots[..claimed.min(self.slots.len())]
+        let used = self.used.load(Ordering::Relaxed);
+        let slots = if used { &self.slots[..] } else { &[] };
+        slots
             .iter()
-            .filter_map(OnceLock::get)
+            .filter_map(|slot| slot.secrets.get())
+            .flatten()
             .map(String::as_str)
     }
 }
@@ -337,6 +389,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_slot_claimed_and_not_filled_hides_nothing_and_delays_nobody() {
+        let learned = Learned::new();
+        let tag = learned.keys.hash_one(["claimed-key"].as_slice()).max(1);
+        learned.slots[0].tag.store(!tag, Ordering::Relaxed);
+        let claimed = (tag % LEARNED_MAX as u64) as usize;
+        learned.slots[claimed].tag.store(tag, Ordering::Relaxed);
+        let later: Vec<String> = (0..32).map(|n| format!("later-key-{n:02}")).collect();
+        for secret in &later {
+            assert!(!learned.add(vec![secret]));
+        }
+        assert!(!learned.add(vec!["claimed-key"]));
+        let mut kept: Vec<&str> = learned.iter().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, later);
+    }
+
+    #[test]
     fn overlapping_secrets_are_redacted_against_the_original_text() {
         let secrets = [
             "abc".to_owned(),
@@ -407,34 +476,41 @@ mod tests {
     }
 
     #[test]
-    fn a_learned_secret_takes_one_slot_and_a_full_list_says_so_once() {
+    fn a_group_takes_one_slot_and_a_full_list_says_so_once() {
         let learned = Learned::new();
-        for n in 0..LEARNED_MAX {
-            assert!(!learned.add(&format!("key-{n}")));
-            assert!(!learned.add("key-0"));
+        let keys: Vec<String> = (0..LEARNED_MAX).map(|n| format!("key-{n:06}")).collect();
+        for key in &keys {
+            assert!(!learned.add(vec![key]));
+            assert!(!learned.add(vec![&keys[0]]));
         }
         assert_eq!(learned.iter().count(), LEARNED_MAX);
-        assert!(learned.add("one too many"));
-        assert!(!learned.add("two too many"));
+        assert!(learned.add(vec!["one-too-many"]));
+        assert!(!learned.add(vec!["two-too-many"]));
         assert!(learned.iter().all(|secret| secret.starts_with("key-")));
     }
 
     #[test]
-    fn a_slot_claimed_and_not_set_hides_no_later_one() {
+    fn a_group_whose_hash_another_group_holds_takes_the_next_slot() {
         let learned = Learned::new();
-        learned.claimed.store(1, Ordering::Relaxed);
-        assert!(!learned.add("after the gap"));
-        assert_eq!(learned.iter().collect::<Vec<_>>(), ["after the gap"]);
+        let tag = learned.keys.hash_one(["second-key"].as_slice()).max(1);
+        let held = &learned.slots[(tag % LEARNED_MAX as u64) as usize];
+        held.tag.store(tag, Ordering::Relaxed);
+        let first: Box<[String]> = Box::new(["first-key".to_owned()]);
+        held.secrets.set(first).expect("an unused slot");
+        assert!(!learned.add(vec!["second-key"]));
+        let mut kept: Vec<&str> = learned.iter().collect();
+        kept.sort_unstable();
+        assert_eq!(kept, ["first-key", "second-key"]);
     }
 
     #[test]
     #[should_panic(expected = "one writer")]
     fn a_slot_with_two_writers_is_a_bug() {
         let learned = Learned::new();
-        learned.slots[0]
-            .set("first".to_owned())
-            .expect("an unused slot");
-        learned.add("second");
+        for slot in &learned.slots {
+            slot.secrets.set(Box::default()).expect("an unused slot");
+        }
+        learned.add(vec!["second-key"]);
     }
 
     #[test]

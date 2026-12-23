@@ -475,8 +475,26 @@ fn enter_with_secrets(outer: &Tracer, prefix: &str, count: usize) {
 
 fn overflowed() {
     let outer = logger("full", LogLevel::Info);
-    enter_with_secrets(&outer, "FIRST", 600);
-    enter_with_secrets(&outer, "SECOND", 600);
+    for group in 0..66 {
+        enter_with_secrets(&outer, &format!("GROUP{group:02}"), 2);
+    }
+}
+
+/// An outer tracer with no log meets one group more than it holds.
+fn overflowed_without_a_log() {
+    let build = |secret: &str, sink: Arc<MemorySink>| {
+        let builder = Tracer::builder().scrub(secret).sink(sink);
+        builder.build().unwrap()
+    };
+    let sink = Arc::new(MemorySink::new(256));
+    build("outer-only", sink.clone()).enter(|| {
+        for group in 0..65 {
+            let inner = build(&format!("group-{group:04}"), Arc::new(MemorySink::new(4)));
+            inner.enter(|| ());
+        }
+    });
+    let lines = sink.lines().join("\n");
+    assert_eq!(lines.matches("trace.secrets_full").count(), 1, "{lines}");
 }
 
 #[test]
@@ -610,6 +628,7 @@ fn child() {
         "learned" => learned(),
         "learned-name" => learned_name(),
         "overflow" => overflowed(),
+        "overflow-sink" => overflowed_without_a_log(),
         "replay" => replays(),
         "in-turn" => shared_sink(false),
         "at-once" => shared_sink(true),
@@ -847,9 +866,22 @@ fn more_learned_secrets_than_fit_warn_once_and_stay_out_of_the_inner_scope() {
         "{stderr}"
     );
     let text = log_text(&dir);
-    assert_eq!(text.matches("\"key\":\"[redacted]\"").count(), 4, "{text}");
-    assert!(!text.contains("FIRST-") && !text.contains("SECOND-"));
-    assert!(!stderr.contains("FIRST-") && !stderr.contains("SECOND-"));
+    let logged = text.matches("\"name\":\"trace.secrets_full\"").count();
+    assert_eq!(logged, 1, "{text}");
+    assert_eq!(
+        text.matches("\"key\":\"[redacted]\"").count(),
+        132,
+        "{text}"
+    );
+    assert!(!text.contains("GROUP") && !stderr.contains("GROUP"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_full_list_warns_a_scope_without_a_log_only_in_its_sink() {
+    let dir = scratch_dir("log-overflow-sink");
+    let stderr = run("overflow-sink", &dir);
+    assert_eq!(stderr, "");
     fs::remove_dir_all(dir).unwrap();
 }
 
