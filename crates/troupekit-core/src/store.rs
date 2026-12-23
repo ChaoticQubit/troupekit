@@ -527,7 +527,15 @@ pub trait JobQueue: Send + Sync {
 
 /// The shortest job lease, in ms, a kit graph, kit agent or host worker
 /// takes: renewed every third of its length, a shorter lease leaves a
-/// renew no time for its round trip. Fixed at 1_000.
+/// renew no time for its round trip. Fixed at 1_000. Each renew is cut after
+/// a third of the lease, so a queue whose renew takes that long or longer
+/// loses the lease at the first `check`, and a step that runs while renews
+/// become that slow can be paid again. A renew that never answers uses up
+/// that third, so an outage of silent renews can make a step be paid
+/// again too: one longer than about a fifth of the lease, or of any length
+/// when a good renew takes about a tenth of the lease or more. A time limit
+/// in the queue does not lift this. Set the lease well over ten times the
+/// slowest renew and five times the longest such outage.
 pub const MIN_LEASE_MS: u64 = 1_000;
 
 /// Checks that `lease_ms` is at least `MIN_LEASE_MS`, comparing without a
@@ -546,20 +554,89 @@ pub fn check_lease_ms(lease_ms: i64) -> Result<(), String> {
 
 /// Keeps a lease alive while its holder steps the run: `start` renews it
 /// once, so a queue that cannot renew is refused before any step, then a
-/// task renews it every third of `lease_ms`. `check` renews it before a
-/// save. Clones share one keeper; dropping the last stops the renewals,
-/// also on a panic.
+/// task renews it every third of `lease_ms`, sooner after a failed renew.
+/// `check` renews it before a save. Every renew asks the queue at least
+/// once, and one that fails or does not answer is tried again while nine
+/// tenths of `lease_ms` have not passed, by the local clock, since the last
+/// good one was asked. The lease is given up for good only when a `check`
+/// fails or the queue answers `Conflict` or `NotFound`; until then the task
+/// keeps asking. Clones share one keeper; dropping the last stops the
+/// renewals, also on a panic.
 #[derive(Clone)]
 pub struct LeaseKeeper {
     kept: std::sync::Arc<Kept>,
 }
 
 struct Kept {
+    term: std::sync::Arc<Term>,
+    beat: tokio::task::AbortHandle,
+}
+
+struct Term {
     queue: std::sync::Arc<dyn JobQueue>,
     lease: Lease,
     lease_ms: i64,
-    lost: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    beat: tokio::task::AbortHandle,
+    until: std::sync::Mutex<tokio::time::Instant>,
+    lost: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    meanwhile: fn(&Term),
+}
+
+impl Term {
+    fn length(lease_ms: i64) -> Duration {
+        Duration::from_millis(u64::try_from(lease_ms).expect("a lease lasts some time"))
+    }
+
+    /// The local time to give up a lease renewed by a call made at `asked`:
+    /// a tenth of its length before the queue can end it.
+    fn end(asked: tokio::time::Instant, lease_ms: i64) -> tokio::time::Instant {
+        let length = Term::length(lease_ms);
+        asked + (length - length / 10)
+    }
+
+    /// Asks the queue at least once and retries until the local end.
+    /// Output: `false` when no ask succeeded in that time, or once the lease
+    /// is given up, then for every later call too. `ends` gives it up when
+    /// the time is over, judged under the lock a success moves it with.
+    async fn renew(&self, ends: bool) -> bool {
+        use std::sync::atomic::Ordering::SeqCst;
+        let length = Term::length(self.lease_ms);
+        let mut tried = false;
+        while !self.lost.load(SeqCst) {
+            #[cfg(test)]
+            (self.meanwhile)(self);
+            let asked = tokio::time::Instant::now();
+            let until = {
+                let until = self.until.lock().expect("no holder panics");
+                if tried && asked >= *until {
+                    if ends {
+                        self.lost.store(true, SeqCst);
+                    }
+                    return false;
+                }
+                *until
+            };
+            let turn = asked + length / 3;
+            let answer_by = if tried { until.min(turn) } else { turn };
+            tried = true;
+            let renew = self.queue.renew(&self.lease, self.lease_ms);
+            match tokio::time::timeout_at(answer_by, renew).await {
+                Ok(Ok(())) => {
+                    let mut until = self.until.lock().expect("no holder panics");
+                    *until = (*until).max(Term::end(asked, self.lease_ms));
+                    return true;
+                }
+                Ok(Err(CoreError::Conflict { .. } | CoreError::NotFound(_))) => {
+                    self.lost.store(true, SeqCst);
+                }
+                Ok(Err(_)) | Err(_) => {
+                    let again = tokio::time::Instant::now() + length / 20;
+                    tokio::time::sleep_until(until.min(again)).await;
+                }
+            }
+        }
+        false
+    }
 }
 
 impl Drop for Kept {
@@ -579,52 +656,52 @@ impl LeaseKeeper {
         lease_ms: i64,
     ) -> Result<LeaseKeeper, CoreError> {
         assert!(lease_ms > 0, "a lease lasts some time");
+        let asked = tokio::time::Instant::now();
         queue.renew(&lease, lease_ms).await?;
-        let lost = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let term = std::sync::Arc::new(Term {
+            queue,
+            lease,
+            lease_ms,
+            until: std::sync::Mutex::new(Term::end(asked, lease_ms)),
+            lost: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            meanwhile: |_| {},
+        });
         let every = Duration::from_millis(u64::try_from(lease_ms / 3).unwrap_or(0).max(1));
         let beat = tokio::spawn({
-            let queue = queue.clone();
-            let lease = lease.clone();
-            let lost = lost.clone();
+            let term = term.clone();
             async move {
+                let mut pause = every;
                 loop {
-                    tokio::time::sleep(every).await;
-                    if queue.renew(&lease, lease_ms).await.is_err() {
-                        lost.store(true, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(pause).await;
+                    let renewed = term.renew(false).await;
+                    if term.lost.load(std::sync::atomic::Ordering::SeqCst) {
                         return;
                     }
+                    pause = if renewed { every } else { every / 6 };
                 }
             }
         })
         .abort_handle();
         Ok(LeaseKeeper {
-            kept: std::sync::Arc::new(Kept {
-                queue,
-                lease,
-                lease_ms,
-                lost,
-                beat,
-            }),
+            kept: std::sync::Arc::new(Kept { term, beat }),
         })
     }
 
-    /// Renews the lease now, before its holder saves a step. Output: `Ok`
-    /// while the lease is held, or `Conflict` once any renew failed, so
-    /// the step is not saved over a run another holder may step.
+    /// Renews the lease now, before its holder saves a step, waiting out a
+    /// failing queue as long as the lease has time: up to nine tenths of
+    /// `lease_ms` while no renew succeeds. Output: `Ok` while the lease is
+    /// held, or `Conflict` once it was given up, so the step is not saved
+    /// over a run another holder may step.
     pub async fn check(&self) -> Result<(), CoreError> {
-        let kept = &self.kept;
-        let lost = || CoreError::Conflict {
+        let term = &self.kept.term;
+        if term.renew(true).await {
+            return Ok(());
+        }
+        Err(CoreError::Conflict {
             expected: 0,
-            actual: kept.lease.token,
-        };
-        if kept.lost.load(std::sync::atomic::Ordering::SeqCst) {
-            return Err(lost());
-        }
-        if kept.queue.renew(&kept.lease, kept.lease_ms).await.is_err() {
-            kept.lost.store(true, std::sync::atomic::Ordering::SeqCst);
-            return Err(lost());
-        }
-        Ok(())
+            actual: term.lease.token,
+        })
     }
 
     /// Stops the renewals, before the holder ends the lease. Output: none.
@@ -634,7 +711,7 @@ impl LeaseKeeper {
 
     /// Returns the kept lease. Read only.
     pub fn lease(&self) -> &Lease {
-        &self.kept.lease
+        &self.kept.term.lease
     }
 }
 
@@ -891,6 +968,123 @@ impl LedgerId {
 mod tests {
     use super::*;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Answers each renew from a script told how many came before it.
+    struct Scripted(AtomicUsize, Script);
+
+    type Script = Box<dyn Fn(usize) -> Result<(), CoreError> + Send + Sync>;
+
+    #[async_trait]
+    impl JobQueue for Scripted {
+        async fn enqueue(&self, _: RunId, _: i64) -> Result<(), CoreError> {
+            unreachable!()
+        }
+        async fn claim_due(&self, _: usize, _: i64) -> Result<Vec<Lease>, CoreError> {
+            unreachable!()
+        }
+        async fn complete(&self, _: &Lease) -> Result<(), CoreError> {
+            unreachable!()
+        }
+        async fn fail(&self, _: &Lease, _: &str) -> Result<(), CoreError> {
+            unreachable!()
+        }
+        async fn reschedule(&self, _: &Lease, _: i64) -> Result<(), CoreError> {
+            unreachable!()
+        }
+        async fn retry(&self, _: &Lease, _: i64) -> Result<(), CoreError> {
+            unreachable!()
+        }
+        async fn claim(
+            &self,
+            _: RunId,
+            _: i64,
+        ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+            unreachable!()
+        }
+        async fn renew(&self, _: &Lease, _: i64) -> Result<(), CoreError> {
+            (self.1)(self.0.fetch_add(1, Ordering::SeqCst))
+        }
+    }
+
+    /// Moves the deadline on, as another caller's successful renew does, at
+    /// the second time this thread's caller is about to judge it.
+    fn another_renews(term: &Term) {
+        std::thread_local!(static TURN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+        if TURN.replace(TURN.get() + 1) == 1 {
+            let end = Term::end(tokio::time::Instant::now(), term.lease_ms);
+            *term.until.lock().unwrap() = end;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renew_of_another_caller_stops_a_check_from_giving_the_lease_up() {
+        let queue = std::sync::Arc::new(Scripted(
+            AtomicUsize::new(0),
+            Box::new(|asked| match asked {
+                0 => Err(CoreError::Store("renew refused".into())),
+                _ => Ok(()),
+            }),
+        ));
+        let lease = Lease {
+            run_id: RunId::new(),
+            token: 1,
+            attempts: 1,
+        };
+        let term = Term {
+            queue: queue.clone(),
+            lease,
+            lease_ms: 3_000,
+            until: Mutex::new(tokio::time::Instant::now()),
+            lost: Default::default(),
+            meanwhile: another_renews,
+        };
+        let keeper = LeaseKeeper {
+            kept: std::sync::Arc::new(Kept {
+                term: std::sync::Arc::new(term),
+                beat: tokio::spawn(async {}).abort_handle(),
+            }),
+        };
+        assert!(
+            keeper.check().await.is_ok(),
+            "the renewed lease was given up"
+        );
+        assert_eq!(queue.0.load(Ordering::SeqCst), 2, "a yes needs the store");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_store_back_in_the_last_tenth_of_a_lease_keeps_it() {
+        let begun = tokio::time::Instant::now();
+        let length = Duration::from_millis(6_000);
+        let back = begun + Duration::from_millis(5_500);
+        let end = Mutex::new(begun + length);
+        let queue = std::sync::Arc::new(Scripted(
+            AtomicUsize::new(0),
+            Box::new(move |asked| {
+                let now = tokio::time::Instant::now();
+                let mut end = end.lock().unwrap();
+                if now >= *end {
+                    return Err(CoreError::Conflict {
+                        expected: 0,
+                        actual: 1,
+                    });
+                }
+                if asked > 0 && now < back {
+                    return Err(CoreError::Store("the store is down".into()));
+                }
+                *end = now + length;
+                Ok(())
+            }),
+        ));
+        let lease = Lease {
+            run_id: RunId::new(),
+            token: 1,
+            attempts: 1,
+        };
+        let keeper = LeaseKeeper::start(queue, lease, 6_000).await.unwrap();
+        tokio::time::sleep_until(begun + Duration::from_millis(6_300)).await;
+        assert!(keeper.check().await.is_ok(), "the lease ended unasked");
+    }
 
     #[derive(Default)]
     struct LatestOnly(Mutex<Option<Checkpoint>>);

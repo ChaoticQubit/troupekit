@@ -1381,7 +1381,9 @@ impl BuiltGraph {
     /// the guard its caller took before loading or starting the run, so no
     /// edit saves a step between that load and these steps, and `keeper`,
     /// its job lease, checked before each save. Output: the report, or the
-    /// run's pause, failure, cancel or lost-lease error.
+    /// run's pause, failure, cancel or lost-lease error. A cancel is not
+    /// read while the keeper's check waits for a queue that does not renew,
+    /// up to nine tenths of the lease (27 s by default).
     pub(crate) async fn finish(
         &self,
         io: &dyn GraphIo,

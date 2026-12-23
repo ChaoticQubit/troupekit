@@ -877,6 +877,10 @@ impl Runner {
     /// passed (checked before each claim). Returns the report or the claim error.
     /// Each step runs on its own task, so dropping this future does not
     /// cancel a step in flight: its spend is still saved and recorded.
+    /// While the queue does not renew, the check before a step or a save
+    /// waits up to nine tenths of the lease (270 s by default), past
+    /// `budget_ms`. The claim, the first renew of each claim and the call
+    /// that ends it have no limit but the queue's own.
     pub async fn tick(&self, opts: TickOptions) -> Result<TickReport, HostError> {
         self.tick_logged(opts, runner_log().as_ref()).await
     }
@@ -923,6 +927,10 @@ impl Runner {
     /// then at most every five minutes; the next good claim is logged too.
     /// Each step runs on its own task, so dropping this future does not
     /// cancel a step in flight: its spend is still saved and recorded.
+    /// A queue that does not renew holds that tick for up to nine tenths of
+    /// the lease (270 s by default) before a step or a save. The claim, the
+    /// first renew of each claim and the call that ends it hold it for as
+    /// long as the queue takes to answer; `shutdown` is not read meanwhile.
     pub async fn work(&self, opts: WorkOptions, mut shutdown: watch::Receiver<bool>) {
         let log = runner_log();
         while !*shutdown.borrow() {
