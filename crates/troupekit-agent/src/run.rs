@@ -777,14 +777,33 @@ pub fn shared_cache_warning(persona: &Persona, limits: &Limits) -> Option<String
         .then(|| format!("{}: {SHARED_CACHE}", persona.source))
 }
 
-/// Refuses settings, from a persona built in code or a restored checkpoint,
-/// that a step of the run would panic on. Output: why, naming the setting.
-fn check_spec(cache: CacheSettings, evals: &[Call]) -> Result<(), String> {
+/// Refuses a cache TTL a step would panic on. Output: why, naming the
+/// setting.
+fn check_ttl(cache: CacheSettings) -> Result<(), String> {
     if cache.ttl_ms.is_some_and(|ttl| i64::try_from(ttl).is_err()) {
         return Err(format!("cache.ttl is above {} ms", i64::MAX));
     }
-    evals.iter().try_for_each(check_judge)
+    Ok(())
 }
+
+/// Refuses only the `judge` arguments a step panics on: a criterion that is
+/// not a string or a minimum score that is not a number. A restored run keeps
+/// every other call an older release ran; [`check_judge`] holds new runs to
+/// what a persona file may declare.
+fn check_judge_readable(call: &Call) -> Result<(), String> {
+    let readable = call.args.first().is_some_and(Value::is_string)
+        && call.args.get(1).is_some_and(Value::is_number);
+    if call.name == "judge" && !readable {
+        return Err("judge needs a criteria string and a min_score number".into());
+    }
+    Ok(())
+}
+
+/// The highest `steps`, `seq` and `replies` a checkpoint loads with. A run
+/// adds one to a counter per step, event or reply, so no real run comes near
+/// it, and a run loaded at it can count about as far again before a counter
+/// passes `i64::MAX`, the highest step a SQL store holds.
+const MAX_COUNTER: u64 = 1 << 62;
 
 /// Returns the retry of a step that could not record a call's cost: the
 /// run waits with its state unchanged, so no paid call is made again.
@@ -820,7 +839,9 @@ impl AgentRun {
         if persona.instructions.trim().is_empty() {
             return Err(setup("instructions are not loaded".into()));
         }
-        check_spec(persona.cache, &persona.evals).map_err(&setup)?;
+        check_ttl(persona.cache)
+            .and_then(|()| persona.evals.iter().try_for_each(check_judge))
+            .map_err(&setup)?;
         if let Some(t) = persona.tools.iter().find(|t| io.tools().get(t).is_none()) {
             return Err(setup(format!("tool `{t}` is not registered")));
         }
@@ -1088,52 +1109,95 @@ impl AgentRun {
     }
 
     /// Restores a run from `cp`. Returns `Checkpoint` when the state does
-    /// not parse, has unknown fields, has another `RUN_FORMAT`, does not
-    /// match the checkpoint's run id and step, or saves an owed op outside
-    /// `check_record_op`'s bounds, naming the run, or settings no run can
-    /// start with.
+    /// not parse, has unknown fields or does not match the checkpoint's run
+    /// id and step, or when the run has another `RUN_FORMAT`, unsafe trace
+    /// settings, an owed op outside `check_record_op`'s bounds, a setting or
+    /// state a step would panic on, a hold handed twice or a counter above
+    /// its bound. A refusal of a run that owes spend also names how many
+    /// entries are owed and their sum, which no ledger has recorded.
     pub fn from_checkpoint(cp: &Checkpoint) -> Result<AgentRun, AgentError> {
         let run: AgentRun = serde_json::from_value(cp.state.clone())
             .map_err(|e| AgentError::Checkpoint(e.to_string()))?;
-        if run.format != RUN_FORMAT {
-            return Err(AgentError::Checkpoint(format!(
-                "run format {} is not {RUN_FORMAT}",
-                run.format
-            )));
-        }
+        run.check_loaded()?;
         if run.run_id != cp.run_id || run.steps != cp.step {
-            return Err(AgentError::Checkpoint(
-                "checkpoint header does not match its state".into(),
-            ));
+            return Err(run.refused("checkpoint header does not match its state".into()));
         }
-        if let Some(saved) = &run.trace {
-            saved.check_loaded().map_err(AgentError::Checkpoint)?;
+        Ok(run)
+    }
+
+    /// Checks a run that was read from saved state, for
+    /// [`AgentRun::from_checkpoint`] and for a graph that holds agent runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns `Checkpoint` for every refusal
+    /// [`AgentRun::from_checkpoint`] lists for the run itself.
+    #[doc(hidden)]
+    pub fn check_loaded(&self) -> Result<(), AgentError> {
+        self.load_fault().map_err(|why| self.refused(why))
+    }
+
+    /// Why this run must not be stepped, if it must not.
+    fn load_fault(&self) -> Result<(), String> {
+        let id = self.run_id;
+        if self.format != RUN_FORMAT {
+            return Err(format!("run format {} is not {RUN_FORMAT}", self.format));
         }
-        for op in run.unrecorded.iter().filter_map(|o| o.op.as_deref()) {
-            check_record_op(op).map_err(|e| {
-                AgentError::Checkpoint(format!("run {}: a saved owed op: {e}", run.run_id))
-            })?;
+        if let Some(saved) = &self.trace {
+            saved.check_loaded()?;
         }
-        check_spec(run.spec.cache, &run.spec.evals)
-            .map_err(|e| AgentError::Checkpoint(format!("run {}: {e}", run.run_id)))?;
-        let mut state = &run.state;
+        for op in self.unrecorded.iter().filter_map(|o| o.op.as_deref()) {
+            check_record_op(op).map_err(|e| format!("run {id}: a saved owed op: {e}"))?;
+        }
+        check_ttl(self.spec.cache)
+            .and_then(|()| self.spec.evals.iter().try_for_each(check_judge_readable))
+            .map_err(|e| format!("run {id}: {e}"))?;
+        let mut state = &self.state;
         while let RunState::Paused { resume, .. } = state {
             state = resume;
         }
-        if matches!(state, RunState::CallTools { calls } if calls.is_empty()) {
-            return Err(AgentError::Checkpoint(format!(
-                "run {}: a tool step without a call",
-                run.run_id
-            )));
+        match state {
+            RunState::CallTools { calls } if calls.is_empty() => {
+                return Err(format!("run {id}: a tool step without a call"));
+            }
+            RunState::Repair { errors } if errors.is_empty() => {
+                return Err(format!("run {id}: a repair without a failed check"));
+            }
+            _ => {}
         }
         let mut handed = std::collections::HashSet::new();
-        if !run.handed.iter().all(|id| handed.insert(id)) {
-            return Err(AgentError::Checkpoint(format!(
-                "run {}: a hold handed twice",
-                run.run_id
-            )));
+        if !self.handed.iter().all(|hold| handed.insert(hold)) {
+            return Err(format!("run {id}: a hold handed twice"));
         }
-        Ok(run)
+        let counters = [
+            ("steps", self.steps),
+            ("seq", self.seq),
+            ("replies", self.replies),
+        ];
+        match counters.iter().find(|(_, count)| *count > MAX_COUNTER) {
+            Some((name, _)) => Err(format!("run {id}: {name} is above {MAX_COUNTER}")),
+            None => Ok(()),
+        }
+    }
+
+    /// The `Checkpoint` error for `why`. A run that owes spend adds the count
+    /// and the sum, and nothing else it saved.
+    fn refused(&self, why: String) -> AgentError {
+        let entries = self.owed().len();
+        AgentError::Checkpoint(match entries {
+            0 => why,
+            _ => format!(
+                "{why}; {entries} owed entries of {} micro-USD are not recorded",
+                self.owed_micros()
+            ),
+        })
+    }
+
+    /// The sum of what the run owes, capped at `u64::MAX`.
+    pub(crate) fn owed_micros(&self) -> u64 {
+        self.owed().iter().fold(0, |sum, (_, usage, _)| {
+            sum.saturating_add(usage.cost_usd_micros)
+        })
     }
 
     /// Snapshots the run for a [`CheckpointStore`]: step 0 before the first

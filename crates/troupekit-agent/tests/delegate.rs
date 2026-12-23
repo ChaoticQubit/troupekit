@@ -455,6 +455,54 @@ async fn member_run_resumes_from_its_checkpoint_after_a_crash() {
     assert_eq!(model.seen().len(), 3);
 }
 
+/// A ledger that answers reads and refuses every record.
+struct RefusesRecords;
+
+#[async_trait::async_trait]
+impl UsageLedger for RefusesRecords {
+    async fn period_total(&self, _key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(0)
+    }
+
+    async fn record(
+        &self,
+        _key: &str,
+        _usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        Err(troupekit_core::error::CoreError::Store("down".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_member_debt_past_the_largest_amount_is_named_capped() {
+    let transient = Err(ProviderError::new(
+        ProviderErrorKind::RateLimited,
+        "slow down",
+    ));
+    let mut s = setup(vec![calls(&[("c1", "echo")]), transient], PRICE);
+    s.io.ledger = Arc::new(RefusesRecords);
+    let store = Arc::new(InMemCheckpoints::default());
+    let settings = DelegateSettings::default().with_store(store.clone());
+    let persona = member("helper", "fake/m", "tools = ['echo']");
+    let io = Arc::new(s.io);
+    let tool = AgentTool::new("helper", "Asks.", persona, io, settings).unwrap();
+    let (_, ctx) = ctx();
+    let first = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    assert!(first.is_error, "the member stopped on the transient error");
+    let mut cp = store.latest(member_run_id(&ctx)).await.unwrap().unwrap();
+    cp.step += 1;
+    cp.state["steps"] = json!(cp.step);
+    let usage = Usage {
+        cost_usd_micros: u64::MAX,
+        ..Usage::default()
+    };
+    cp.state["unrecorded"] = json!([["own:x", usage, null], ["own:x", usage, null]]);
+    store.save(cp).await.unwrap();
+    let second = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+    let named = format!("member debt of {} micro-USD", u64::MAX);
+    assert!(second.content.contains(&named), "{}", second.content);
+}
+
 #[tokio::test]
 async fn a_restored_member_takes_the_current_period_key() {
     use troupekit_agent::budget::{PeriodLimit, UsageLedger};

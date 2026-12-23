@@ -4237,17 +4237,21 @@ async fn a_judge_eval_no_persona_could_declare_is_refused_before_any_model_call(
     let p = persona("evals = [\"judge('Plan is short', 7)\"]");
     let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
     let cp = new.unwrap().checkpoint();
-    for args in [
-        json!([]),
-        json!(["  ", 7]),
-        json!(["Plan is short"]),
-        json!(["Plan is short", 11]),
-        json!(["Plan is short", 7, "Not A Model"]),
-        json!(["Plan is short", 7, "fake/m", 1]),
+    for (args, unreadable) in [
+        (json!([]), true),
+        (json!([7, 7]), true),
+        (json!(["Plan is short"]), true),
+        (json!(["Plan is short", "7"]), true),
+        (json!(["  ", 7]), false),
+        (json!(["Plan is short", 11]), false),
+        (json!(["Plan is short", 7, "Not A Model"]), false),
+        (json!(["Plan is short", 7, "fake/m", 1]), false),
     ] {
         let mut bad = cp.clone();
+        assert!(bad.state["spec"]["evals"][0]["args"].is_array());
         bad.state["spec"]["evals"][0]["args"] = args.clone();
-        assert!(refused_at_load(&bad, &s.io).await, "{args}");
+        let loaded = AgentRun::from_checkpoint(&bad);
+        assert_eq!(loaded.is_err(), unreadable, "{args}");
         let mut built = p.clone();
         built.evals[0].args = serde_json::from_value(args.clone()).unwrap();
         let started = AgentRun::new(&built, ask(), Limits::default(), &s.io).await;
@@ -4319,6 +4323,118 @@ async fn a_restored_hold_handed_twice_is_refused() {
     cp.state["handed"] = json!([5, 5]);
     assert!(refused_at_load(&cp, &s.io).await);
     assert!(s.model.seen().is_empty());
+}
+
+/// Returns `cp` owing `costs` micro-USD under `key`, without holds.
+fn owing(cp: &mut troupekit_core::store::Checkpoint, key: &str, costs: &[u64]) {
+    let owed: Vec<Value> = costs
+        .iter()
+        .map(|&cost_usd_micros| {
+            let usage = Usage {
+                cost_usd_micros,
+                ..Usage::default()
+            };
+            json!([key, usage, null])
+        })
+        .collect();
+    cp.state["unrecorded"] = json!(owed);
+}
+
+fn refusal(cp: &troupekit_core::store::Checkpoint) -> String {
+    match AgentRun::from_checkpoint(cp) {
+        Err(AgentError::Checkpoint(m)) => m,
+        other => panic!("not refused: {:?}", other.map(|r| r.run_id())),
+    }
+}
+
+#[tokio::test]
+async fn an_older_judge_checkpoint_that_owes_loads_and_settles() {
+    let verdict = text(r#"{"score": 9, "reason": "ok"}"#);
+    let mut s = setup(vec![text("plan"), verdict], PRICE);
+    s.io = s.io.with_model("My Judge", s.model.clone(), PRICE);
+    let p = persona("evals = [\"judge('Plan is short', 7)\"]");
+    let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["evals"][0]["args"] = json!(["  ", 7, "My Judge", 1]);
+    owing(&mut cp, "user:ada", &[20]);
+    let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("plan"))
+    );
+    assert!(!run.owes());
+    assert_eq!(s.ledger.usage("user:ada").cost_usd_micros, 20);
+}
+
+#[tokio::test]
+async fn a_refused_run_that_owes_names_how_many_entries_and_their_sum() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["model"] = json!("PLANTED model");
+    cp.state["spec"]["evals"] = json!([{"name": "judge", "args": [7, "PLANTED"]}]);
+    assert!(
+        !refusal(&cp).contains("owed"),
+        "nothing owed, nothing named"
+    );
+    for (costs, named) in [
+        (vec![20, 30], "2 owed entries of 50 micro-USD".to_string()),
+        (
+            vec![u64::MAX, u64::MAX],
+            format!("2 owed entries of {} micro-USD", u64::MAX),
+        ),
+    ] {
+        owing(&mut cp, "user:PLANTED", &costs);
+        let why = refusal(&cp);
+        assert!(why.contains(&named), "{why}");
+        assert!(!why.contains("PLANTED"), "{why}");
+        let mut other_step = cp.clone();
+        other_step.step += 1;
+        assert!(refusal(&other_step).contains(&named));
+    }
+}
+
+#[tokio::test]
+async fn a_restored_repair_without_an_error_is_refused() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let empty = json!({"state": "repair", "errors": []});
+    cp.state["state"] = empty.clone();
+    assert!(refused_at_load(&cp, &s.io).await);
+    let reason = json!({"kind": "budget", "limit": "run"});
+    cp.state["state"] = json!({"state": "paused", "reason": reason, "resume": empty});
+    assert!(refused_at_load(&cp, &s.io).await);
+}
+
+#[tokio::test]
+async fn a_restored_counter_loads_at_its_bound_and_not_one_above() {
+    let bound = 1u64 << 62;
+    for counter in ["steps", "seq", "replies"] {
+        let mut s = setup(vec![text("done")], PRICE);
+        s.io.interactions = Some(Arc::new(troupekit_core::inmem::InMemInteractions::default()));
+        let p = persona("[record]\nenabled = true");
+        let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+        let mut cp = new.unwrap().checkpoint();
+        for (value, loads) in [(bound + 1, false), (bound, true)] {
+            cp.state[counter] = json!(value);
+            if counter == "steps" {
+                cp.step = value;
+            }
+            if loads {
+                let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+                assert_eq!(
+                    step_to_end(&mut run, &s.io).await,
+                    StepOutcome::Done(json!("done")),
+                    "{counter}"
+                );
+                assert_eq!(s.model.seen().len(), 1, "{counter}");
+            } else {
+                let why = refusal(&cp);
+                assert!(why.contains(counter), "{counter}: {why}");
+            }
+        }
+    }
 }
 
 #[tokio::test]
