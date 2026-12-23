@@ -183,7 +183,7 @@ fn logs_counts_bad_lines_and_leaves_a_torn_one() {
     let tmp = tempfile::tempdir().unwrap();
     let records = [
         "not json".to_owned(),
-        "x".repeat(3 << 20),
+        "x".repeat(4 << 20),
         event(1, "info", "good"),
     ];
     let file = write(tmp.path(), NEW, &records);
@@ -419,4 +419,65 @@ fn logs_looks_for_a_second_trace_only_at_the_start_of_a_large_file() {
     let stdout = out_of(&run(&[path_str(&file)]));
     assert!(stdout.contains("info  tools one\n"), "{stdout}");
     assert!(stdout.contains(" [000000a2] tools two\n"), "{stdout}");
+}
+
+#[test]
+fn write_the_largest_record_when_asked() {
+    if std::env::var_os("TROUPEKIT_LOGS_LARGEST").is_none() {
+        return;
+    }
+    let worst = "\u{1}".repeat(20 << 10);
+    let tracer = Tracer::builder().log(LogLevel::Info).build().unwrap();
+    tracer.enter(|| {
+        let mut span = troupekit_trace::trace_span!(Trace::Tools, "tool.call");
+        for n in 0..32 {
+            span.record(&format!("{}{n:02}", "\u{1}".repeat(62)), worst.as_str());
+        }
+        span.fail(worst.as_str());
+    });
+}
+
+#[test]
+fn logs_shows_the_largest_record_the_tracer_writes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let written = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "logs::write_the_largest_record_when_asked"])
+        .env("TROUPEKIT_LOGS_LARGEST", "1")
+        .env("TROUPEKIT_LOG_DIR", tmp.path())
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    assert!(written.status.success(), "{}", text(&written.stdout));
+    let log = std::fs::read_dir(tmp.path()).unwrap().next().unwrap();
+    let body = std::fs::read_to_string(log.unwrap().path()).unwrap();
+    let longest = body.lines().map(str::len).max().unwrap();
+    println!("longest line: {longest} bytes");
+    assert!(longest > 3 << 20, "{longest}");
+    let out = run(&[path_str(tmp.path())]);
+    let stdout = out_of(&out);
+    assert!(
+        !text(&out.stderr).contains("skipped"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert!(
+        stdout.contains(" tools tool.call failed "),
+        "{}",
+        stdout.len()
+    );
+}
+
+#[test]
+fn logs_refuses_a_line_of_more_values_than_a_record_holds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let zeros = vec!["0"; 100_000].join(",");
+    let wide =
+        event(1, "info", "wide").replace("\"span\":0", &format!("\"x\":[{zeros}],\"span\":0"));
+    let quoted = event(1, "info", &",".repeat(1000));
+    let file = write(tmp.path(), NEW, &[wide, quoted]);
+    let out = run(&[path_str(&file)]);
+    let stdout = out_of(&out);
+    assert_eq!(stdout.lines().count(), 1, "{}", stdout.len());
+    assert!(!stdout.contains("wide"));
+    assert_eq!(text(&out.stderr), "troupekit: skipped 1 bad line\n");
 }

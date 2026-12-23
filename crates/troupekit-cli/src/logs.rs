@@ -9,7 +9,17 @@ use troupekit_trace::view::{FieldValue, Node, NodeKind, ViewLimits, read_jsonl};
 
 use crate::args::LogsArgs;
 
-const LINE_BYTES_MAX: usize = 1 << 20;
+/// A name or an error in a record: 16 KiB of characters that each escape to
+/// 6 bytes, the writer's `...[cut N bytes]` mark and the quotes.
+const TEXT_BYTES_MAX: usize = 6 * (16 << 10) + 37;
+/// One field: its 64 byte key, escaped, its value, a colon and a comma.
+const FIELD_BYTES_MAX: usize = 6 * 64 + 2 + TEXT_BYTES_MAX + 2;
+/// The longest line the log writes: its 32 fields, one name or error and
+/// less than 512 bytes of everything else.
+const LINE_BYTES_MAX: usize = 32 * FIELD_BYTES_MAX + TEXT_BYTES_MAX + 512;
+/// More than the values of any record; a line with more is not parsed, since
+/// each value costs memory.
+const VALUES_MAX: usize = 256;
 const CHUNK_BYTES: usize = 64 << 10;
 const TRACE_SCAN_BYTES_MAX: u64 = 16 << 20;
 const OPEN_SPANS_MAX: usize = 4096;
@@ -184,6 +194,25 @@ fn trace_of(line: &str) -> Option<&str> {
     id.bytes().all(|b| b.is_ascii_hexdigit()).then_some(id)
 }
 
+/// Tells whether a line separates more than `VALUES_MAX` values, counting
+/// the commas outside strings.
+fn too_many_values(line: &str) -> bool {
+    let (mut inside, mut escaped, mut commas) = (false, false, 0usize);
+    for byte in line.bytes() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if inside => escaped = true,
+            b'"' => inside = !inside,
+            b',' if !inside => commas += 1,
+            _ => {}
+        }
+        if commas > VALUES_MAX {
+            return true;
+        }
+    }
+    false
+}
+
 fn several_traces(path: &Path) -> Result<bool, String> {
     let file = open(path)?;
     let length = file.metadata().map_or(0, |m| m.len());
@@ -279,6 +308,10 @@ impl Printer {
     fn line(&mut self, line: Option<&[u8]>, out: &mut impl Write) -> io::Result<()> {
         match line.and_then(|line| std::str::from_utf8(line).ok()) {
             Some(text) if text.trim().is_empty() => Ok(()),
+            Some(text) if too_many_values(text) => {
+                self.skipped += 1;
+                Ok(())
+            }
             Some(text) => match self.record(text) {
                 Ok(Some(shown)) => writeln!(out, "{shown}"),
                 Ok(None) => Ok(()),
@@ -311,7 +344,8 @@ impl Printer {
             );
         }
         input.push_str(text);
-        let tree = read_jsonl(input.as_bytes(), ViewLimits::default()).map_err(|_| ())?;
+        let limits = ViewLimits::default().with_line_bytes_max(LINE_BYTES_MAX);
+        let tree = read_jsonl(input.as_bytes(), limits).map_err(|_| ())?;
         let lost = tree.bad_lines() + tree.deep_lines() + tree.oversized_lines();
         if lost + tree.unmatched_ends() > 0 {
             return Err(());
