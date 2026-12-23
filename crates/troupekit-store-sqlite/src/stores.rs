@@ -9,7 +9,7 @@ use troupekit_core::message::Message;
 use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, Hold, MemoryLog, UsageLedger,
 };
-use troupekit_trace::{Trace, trace, trace_span};
+use troupekit_trace::{Level, Trace, content, trace, trace_span};
 
 /// Starts the write transaction every check-then-write uses. `IMMEDIATE`
 /// takes the write lock at once, so two handles never both pass a check.
@@ -173,7 +173,8 @@ impl CheckpointStore for SqliteStore {
             .await;
         if let Err(e) = &result {
             span.fail("checkpoint save failed");
-            span.record("error", troupekit_trace::content(e.to_string()));
+            span.record("reason", e.code());
+            span.record("error", content(e.to_string()));
         }
         result
     }
@@ -206,7 +207,8 @@ impl CheckpointStore for SqliteStore {
             Ok(None) => span.record("found", false),
             Err(e) => {
                 span.fail("checkpoint load failed");
-                span.record("error", troupekit_trace::content(e.to_string()));
+                span.record("reason", e.code());
+                span.record("error", content(e.to_string()));
             }
         }
         result
@@ -1011,11 +1013,12 @@ impl Drop for Answer {
         let end = || {
             if tokio::runtime::Handle::try_current().is_err() {
                 trace!(
+                    level: Level::Error,
                     Trace::Store,
                     "usage.hold.end",
                     hold = id,
                     ok = false,
-                    error = "no tokio runtime"
+                    reason = "no_runtime"
                 );
                 return;
             }
@@ -1039,11 +1042,13 @@ fn end_abandoned(conn: &mut Connection, now_ms: i64, id: u64) -> Result<(), Core
     let ended = end_hold(conn, now_ms, id);
     if let Err(e) = &ended {
         trace!(
+            level: Level::Error,
             Trace::Store,
             "usage.hold.end",
             hold = id,
             ok = false,
-            error = e.to_string()
+            reason = e.code(),
+            error = content(e.to_string())
         );
     }
     ended
@@ -1173,4 +1178,77 @@ fn end_hold(conn: &mut Connection, now_ms: i64, id: u64) -> Result<(), CoreError
         .map_err(db)?;
     assert!(ended <= 1, "a hold id names one hold");
     tx.commit().map_err(db)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use troupekit_trace::{MemorySink, Tracer};
+
+    const PLANTED: &str = "/home/planted/secrets.db sk-planted-0000";
+
+    fn traced() -> (std::sync::Arc<MemorySink>, Tracer) {
+        let sink = std::sync::Arc::new(MemorySink::default());
+        let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+        (sink, tracer)
+    }
+
+    fn hold_end(sink: &MemorySink) -> Value {
+        let found: Vec<Value> = sink
+            .lines()
+            .iter()
+            .map(|line| serde_json::from_str::<Value>(line).unwrap())
+            .filter(|record| record["name"] == "usage.hold.end")
+            .collect();
+        assert_eq!(found.len(), 1, "{found:?}");
+        found[0].clone()
+    }
+
+    #[tokio::test]
+    async fn a_hold_that_cannot_end_says_why_without_its_error_text() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE usage_hold (id INTEGER, expires_at_ms INTEGER); \
+             INSERT INTO usage_hold VALUES (1, 9); \
+             CREATE TRIGGER refuse BEFORE UPDATE ON usage_hold \
+             BEGIN SELECT RAISE(ABORT, '{PLANTED}'); END"
+        ))
+        .unwrap();
+        let (sink, tracer) = traced();
+        let error = tracer
+            .in_scope(async { end_abandoned(&mut conn, 5, 1) })
+            .await
+            .unwrap_err();
+        drop(tracer);
+        assert!(error.to_string().contains(PLANTED), "{error}");
+        let record = hold_end(&sink);
+        assert_eq!(record["level"], "error", "{record}");
+        assert_eq!(record["fields"]["ok"], false, "{record}");
+        assert_eq!(record["fields"]["reason"], "store", "{record}");
+        assert!(!sink.lines().join("\n").contains("planted"), "{record}");
+    }
+
+    #[test]
+    fn a_hold_dropped_outside_a_runtime_says_why() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store = runtime
+            .block_on(SqliteStore::open(dir.path().join("store.db")))
+            .unwrap();
+        let (sink, tracer) = traced();
+        let scope = runtime.block_on(tracer.in_scope(async { troupekit_trace::current() }));
+        let (send, answer) = tokio::sync::oneshot::channel();
+        assert!(send.send(Ok(Hold::Held(1))).is_ok());
+        drop(Answer {
+            answer,
+            store,
+            scope,
+        });
+        drop(tracer);
+        let record = hold_end(&sink);
+        assert_eq!(record["level"], "error", "{record}");
+        assert_eq!(record["fields"]["reason"], "no_runtime", "{record}");
+    }
 }
