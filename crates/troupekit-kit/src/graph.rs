@@ -25,7 +25,6 @@ use troupekit_core::clock::Clock;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
-use troupekit_core::secret::Secret;
 use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper, check_lease_ms};
 use troupekit_graph::{
     ChildStep, Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
@@ -113,7 +112,8 @@ impl Graph {
     /// The agent keeps its own model binding; its tools and evals join the
     /// graph, and its storage, retries and events are the graph's. An agent
     /// with its own limits, laws or ledger fails [`build`](Self::build): set
-    /// them on the graph, so no spend cap or counter is dropped.
+    /// them on the graph, so no spend cap or counter is dropped. So does one
+    /// with tracing or a log setting.
     pub fn agent(mut self, id: impl Into<String>, agent: Agent) -> Self {
         self.nodes.push((id.into(), Node::Agent(Box::new(agent))));
         self
@@ -217,9 +217,9 @@ impl Graph {
     /// - [`KitError::Config`] for a bad graph: no nodes or too many, a
     ///   reserved or duplicate node id, edges that do not form one chain,
     ///   more than 50 retries, an agent node with its own limits, laws,
-    ///   ledger, tracing, memory or knowledge, two different agents under
-    ///   one name, a step whose arguments do not match the nodes that feed
-    ///   it, or an invalid law.
+    ///   ledger, tracing, log setting, memory or knowledge, two different
+    ///   agents under one name, a step whose arguments do not match the
+    ///   nodes that feed it, or an invalid law.
     /// - [`KitError::Workflow`] when the generated workflow is invalid,
     ///   such as a bad graph name or step cap.
     /// - Any error [`Agent::build`](crate::Agent::build) returns for an
@@ -229,12 +229,8 @@ impl Graph {
     pub async fn build(self) -> Result<BuiltGraph, KitError> {
         let owner = format!("graph:{}", self.name);
         check_lease_ms(self.lease_ms).map_err(|m| KitError::config(&owner, m))?;
-        let secrets: Vec<Secret> = self
-            .agents()
-            .iter()
-            .filter_map(|agent| agent.trace_secret())
-            .collect();
-        let traced = self.trace.open(&owner, &self.name, &secrets)?;
+        let keys = crate::trace::model_keys(crate::trace::Brought::Graph(&self));
+        let traced = self.trace.open(&owner, &self.name, &keys)?;
         match traced {
             Some(t) => {
                 let tracer = t.tracer.clone();
@@ -762,8 +758,8 @@ impl Graph {
     }
 
     /// Names the first setting a subgraph would drop: its own storage,
-    /// limits, ledger, laws or tracing, which only the outer graph applies.
-    /// Returns `None` when the child sets none of them.
+    /// limits, ledger, laws, tracing or log setting, which only the outer
+    /// graph applies. Returns `None` when the child sets none of them.
     pub(crate) fn dropped(&self) -> Option<&'static str> {
         if !self.storage.is_memory() {
             Some("storage")
@@ -775,6 +771,8 @@ impl Graph {
             Some("laws")
         } else if self.trace.is_on() {
             Some("tracing")
+        } else if self.trace.sets_log() {
+            Some("logging")
         } else {
             None
         }
@@ -816,20 +814,6 @@ impl Graph {
                 _ => {}
             }
         }
-    }
-
-    /// Returns every agent of this graph and its subgraphs, in node order.
-    /// Read only.
-    fn agents(&self) -> Vec<&Agent> {
-        let mut out = Vec::new();
-        for (_, node) in &self.nodes {
-            match node {
-                Node::Agent(agent) => out.push(agent.as_ref()),
-                Node::Sub(sub) => out.extend(sub.graph.agents()),
-                Node::Step(_) => {}
-            }
-        }
-        out
     }
 
     #[cfg(feature = "local")]

@@ -57,7 +57,7 @@ pub mod view;
 pub use category::{Trace, TraceSet};
 pub use error::TraceError;
 pub use level::Level;
-pub use log::LogLevel;
+pub use log::{LogLevel, set_log_dir};
 #[doc(hidden)]
 pub use origin::split_origin;
 pub use redact::url_for_trace;

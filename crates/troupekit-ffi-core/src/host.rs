@@ -230,6 +230,11 @@ pub trait HostTool: Send + Sync {
     /// Runs the tool on `args_json`, arguments that match the schema, and
     /// returns the result text, at most 1 MiB.
     ///
+    /// The tool gets only the arguments, not the call's spend cap. It
+    /// reports no usage and takes no budget hold, so what it spends is
+    /// outside troupekit's budgets; a host tool that costs money meters it
+    /// on the host side.
+    ///
     /// Runs on a blocking worker thread; after 300 s the run goes on with
     /// a timeout error result. While 16 earlier calls still run past that
     /// timeout, the next call is refused with an error result, unrun.

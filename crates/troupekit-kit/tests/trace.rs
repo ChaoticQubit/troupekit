@@ -381,3 +381,31 @@ async fn graph_refuses_a_persona_that_turns_on_its_own_tracing() {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn an_agent_with_members_writes_one_trace_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let shapes = [
+        ("tool", echo("lead").agent_tool(echo("helper"))),
+        ("delegate", echo("lead").delegates([echo("helper")])),
+        ("team", echo("lead").manages([echo("helper")])),
+        (
+            "both",
+            echo("lead")
+                .agent_tool(echo("helper"))
+                .manages([echo("worker")]),
+        ),
+    ];
+    for (shape, agent) in shapes {
+        let path = dir.path().join(format!("{shape}.jsonl"));
+        let built = agent.tracing(true).trace_file(&path).build().await;
+        let built = built.unwrap_or_else(|e| panic!("{shape}: {e}"));
+        assert_eq!(built.trace_path(), Some(path.as_path()), "{shape}");
+        drop(built);
+        let headers = records(&file_lines(&path))
+            .iter()
+            .filter(|r| r["t"] == "header")
+            .count();
+        assert_eq!(headers, 1, "{shape}");
+    }
+}

@@ -406,6 +406,97 @@ fn shared_sink(at_once: bool) {
     write_lines(&sink);
 }
 
+/// The outer tracer of this thread learns `SECRET-B` from the tracer entered
+/// inside its open span, and writes it again after that scope ended.
+fn learned() {
+    let sink = Arc::new(MemorySink::default());
+    let outer = Tracer::builder()
+        .sink(sink.clone())
+        .log(LogLevel::Info)
+        .build()
+        .unwrap();
+    let inner = Tracer::builder()
+        .scrub("SECRET-B")
+        .log(LogLevel::Info)
+        .build()
+        .unwrap();
+    outer.enter(|| {
+        let mut span = trace_span!(Trace::Tools, "tool.call");
+        let failed: Result<(), &str> =
+            span.enter(|| inner.enter(|| Err("refused SECRET-B by the peer")));
+        span.record("note", "used SECRET-B");
+        span.record("SECRET-B", 1u64);
+        span.fail(failed.unwrap_err());
+        drop(span);
+        trace!(level: Level::Warn, Trace::Tools, "drop.SECRET-B", reason = "kept SECRET-B");
+    });
+    let lines = sink.lines().join("\n");
+    assert!(!lines.contains("SECRET-B"), "{lines}");
+    for kept in [
+        "\"err\":\"refused [redacted] by the peer\"",
+        "\"note\":\"used [redacted]\"",
+        "\"[redacted]\":1",
+        "\"name\":\"drop.[redacted]\"",
+        "\"reason\":\"kept [redacted]\"",
+    ] {
+        assert!(lines.contains(kept), "no {kept} in {lines}");
+    }
+}
+
+/// The log's header is written after the trace learned the secret its name
+/// holds.
+fn learned_name() {
+    let outer = logger("run SECRET-C", LogLevel::Info);
+    let inner = Tracer::builder()
+        .scrub("SECRET-C")
+        .log(LogLevel::Info)
+        .build()
+        .unwrap();
+    outer.enter(|| {
+        inner.enter(|| ());
+        trace!(Trace::Tools, "tool.result");
+    });
+}
+
+/// Enters inside `outer` a tracer with `count` secrets named after `prefix`.
+fn enter_with_secrets(outer: &Tracer, prefix: &str, count: usize) {
+    let mut builder = Tracer::builder().log(LogLevel::Info);
+    for n in 0..count {
+        builder = builder.scrub(&format!("{prefix}-{n:04}"));
+    }
+    let inner = builder.build().unwrap();
+    let last = format!("{prefix}-{:04}", count - 1);
+    outer.enter(|| {
+        for _ in 0..2 {
+            inner.enter(|| trace!(Trace::Tools, "tool.inner", key = last.as_str()));
+        }
+    });
+}
+
+fn overflowed() {
+    let outer = logger("full", LogLevel::Info);
+    for group in 0..66 {
+        enter_with_secrets(&outer, &format!("GROUP{group:02}"), 2);
+    }
+}
+
+/// An outer tracer with no log meets one group more than it holds.
+fn overflowed_without_a_log() {
+    let build = |secret: &str, sink: Arc<MemorySink>| {
+        let builder = Tracer::builder().scrub(secret).sink(sink);
+        builder.build().unwrap()
+    };
+    let sink = Arc::new(MemorySink::new(256));
+    build("outer-only", sink.clone()).enter(|| {
+        for group in 0..65 {
+            let inner = build(&format!("group-{group:04}"), Arc::new(MemorySink::new(4)));
+            inner.enter(|| ());
+        }
+    });
+    let lines = sink.lines().join("\n");
+    assert_eq!(lines.matches("trace.secrets_full").count(), 1, "{lines}");
+}
+
 #[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
@@ -534,6 +625,10 @@ fn child() {
         "lost" => lost_to_the_log(),
         "race" => race(),
         "slow" => slow_sink(),
+        "learned" => learned(),
+        "learned-name" => learned_name(),
+        "overflow" => overflowed(),
+        "overflow-sink" => overflowed_without_a_log(),
         "replay" => replays(),
         "in-turn" => shared_sink(false),
         "at-once" => shared_sink(true),
@@ -733,6 +828,60 @@ fn a_planted_secret_reaches_neither_the_log_nor_stderr() {
     assert!(text.contains("[redacted]") && stderr.contains("[redacted]"));
     assert!(!text.contains(SECRET), "{text}");
     assert!(!stderr.contains(SECRET), "{stderr}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_secret_of_an_inner_tracer_stays_out_of_the_outer_records() {
+    let dir = scratch_dir("log-learned");
+    let stderr = run("learned", &dir);
+    let text = log_text(&dir);
+    assert!(!text.contains("SECRET-B"), "{text}");
+    assert!(!stderr.contains("SECRET-B"), "{stderr}");
+    assert!(text.contains("\"err\":\"refused [redacted] by the peer\""));
+    assert!(text.contains("\"reason\":\"kept [redacted]\""));
+    assert!(stderr.contains("error tool.call: refused [redacted] by the peer"));
+    assert!(stderr.contains("warn drop.[redacted]: kept [redacted]"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_log_header_written_late_removes_a_learned_secret_from_the_name() {
+    let dir = scratch_dir("log-learned-name");
+    run("learned-name", &dir);
+    let text = log_text(&dir);
+    assert!(text.contains("\"name\":\"run [redacted]\""), "{text}");
+    assert!(!text.contains("SECRET-C"), "{text}");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn more_learned_secrets_than_fit_warn_once_and_stay_out_of_the_inner_scope() {
+    let dir = scratch_dir("log-overflow");
+    let stderr = run("overflow", &dir);
+    let warnings: Vec<&str> = stderr.lines().collect();
+    assert_eq!(warnings.len(), 1, "{stderr}");
+    assert!(
+        warnings[0].contains("warn trace.secrets_full: "),
+        "{stderr}"
+    );
+    let text = log_text(&dir);
+    let logged = text.matches("\"name\":\"trace.secrets_full\"").count();
+    assert_eq!(logged, 1, "{text}");
+    assert_eq!(
+        text.matches("\"key\":\"[redacted]\"").count(),
+        132,
+        "{text}"
+    );
+    assert!(!text.contains("GROUP") && !stderr.contains("GROUP"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_full_list_warns_a_scope_without_a_log_only_in_its_sink() {
+    let dir = scratch_dir("log-overflow-sink");
+    let stderr = run("overflow-sink", &dir);
+    assert_eq!(stderr, "");
     fs::remove_dir_all(dir).unwrap();
 }
 

@@ -208,8 +208,9 @@ fn push_fields(
     pass: Pass,
     fields: impl Iterator<Item = (String, Value)>,
 ) {
+    let secrets = inner.secrets();
     let policy = Policy {
-        secrets: &inner.scrub,
+        secrets: &secrets,
         content: pass.content,
     };
     let mut written = 0usize;
@@ -255,7 +256,7 @@ fn push_clean(out: &mut String, clean: Clean) {
 }
 
 fn scrub(inner: &Inner, pass: Pass, text: &str) -> String {
-    let (clean, was_cut) = redact::scrub_cut(text, &inner.scrub);
+    let (clean, was_cut) = redact::scrub_cut(text, &inner.secrets());
     pass.count(0, u64::from(was_cut));
     clean
 }

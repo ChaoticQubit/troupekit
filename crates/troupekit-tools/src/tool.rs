@@ -71,6 +71,12 @@ impl ToolContext {
 
     /// Sets the most the call may spend for its caller, in millionths of
     /// a US dollar; `None` lifts the cap.
+    ///
+    /// A tool that reports cost must stay within this cap. `Some(0)` means
+    /// the call may spend nothing, so a paid tool refuses or returns an
+    /// error instead of spending. The run adds whatever usage the tool
+    /// reports and does not clamp it to the cap, so a tool that ignores
+    /// the cap overspends it.
     /// Returns the context.
     pub fn with_max_usd_micros(mut self, max: Option<u64>) -> ToolContext {
         self.max_usd_micros = max;
@@ -247,7 +253,10 @@ impl ToolOutput {
     }
 
     /// Sets the spend made inside the call.
-    /// The calling run adds it to its own usage.
+    /// The calling run adds it to its own usage as reported, without
+    /// clamping it to [`ToolContext::max_usd_micros`], so a tool reports no
+    /// more than that cap. In-tree, the embedder `Meter` in the
+    /// `troupekit-context` crate refuses a call that would pass its cap.
     /// Returns the output.
     pub fn with_usage(mut self, usage: Usage) -> Self {
         self.usage = usage;
@@ -340,6 +349,10 @@ pub trait Tool: Send + Sync {
 
     /// Runs the tool with JSON `args` and the per-call `ctx` and returns
     /// the model-facing output.
+    ///
+    /// A tool that reports cost with [`ToolOutput::with_usage`] must not
+    /// report more than `ctx.max_usd_micros`; when that is `Some(0)` it
+    /// spends nothing and returns an error instead.
     ///
     /// # Errors
     ///
