@@ -58,7 +58,7 @@ mod stream;
 mod stream_tests;
 mod team;
 
-pub use agent::{AgentBuilder, AgentHandle};
+pub use agent::{AgentBuilder, AgentHandle, LogLevel};
 pub use cancel::{CancelToken, until_cancelled};
 pub use error::{ErrorCode, FfiError};
 pub use graph::{GraphBuilder, GraphHandle};

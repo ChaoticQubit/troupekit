@@ -1,11 +1,14 @@
 use serde_json::Value;
+use std::process::Command;
 use std::sync::{Arc, Mutex};
 use troupekit_ffi_core::{
     AgentBuilder, ErrorCode, GraphBuilder, HostError, HostModel, HostModelCaps, HostReply,
-    HostRequest, TokenSink, TraceListener,
+    HostRequest, LogLevel, TokenSink, TraceListener,
 };
 
 const KEY: &str = "sk-trace-test-7f3a9c1e5b2d4f60";
+const CASE: &str = "TROUPEKIT_TEST_FFI_LOG_CASE";
+const PROMPT: &str = "planted prompt about the merger";
 
 struct Says(String);
 
@@ -187,4 +190,170 @@ async fn graph_unknown_trace_category_refused() {
         .expect_err("refused");
     assert_eq!(err.code, ErrorCode::InvalidArgument);
     assert!(err.message.contains("`bogus`"), "{}", err.message);
+}
+
+struct Fails;
+
+impl HostModel for Fails {
+    fn id(&self) -> String {
+        "host/fails".into()
+    }
+
+    fn capabilities(&self) -> HostModelCaps {
+        HostModelCaps::default()
+    }
+
+    fn generate(
+        &self,
+        _request: HostRequest,
+        _sink: Arc<TokenSink>,
+    ) -> Result<HostReply, HostError> {
+        Err(HostError::new("boom"))
+    }
+}
+
+fn logged_agent(model: Arc<dyn HostModel>, ops: &str) -> Arc<AgentBuilder> {
+    let mut agent = AgentBuilder::new("logged".into())
+        .instructions("Reply.".into())
+        .retries(0)
+        .host_model(model);
+    for op in ops.split(',') {
+        agent = match op {
+            "" => agent,
+            "on" => agent.logging(true),
+            "off" => agent.logging(false),
+            level => agent.log_level(level_of(level)),
+        };
+    }
+    agent
+}
+
+fn logged_graph(model: Arc<dyn HostModel>, ops: &str) -> Arc<GraphBuilder> {
+    let mut graph = GraphBuilder::new("pair".into()).agent("a".into(), logged_agent(model, ""));
+    for op in ops.split(',') {
+        graph = match op {
+            "" => graph,
+            "on" => graph.logging(true),
+            "off" => graph.logging(false),
+            level => graph.log_level(level_of(level)),
+        };
+    }
+    graph
+}
+
+fn level_of(name: &str) -> LogLevel {
+    match name {
+        "error" => LogLevel::Error,
+        "warn" => LogLevel::Warn,
+        "info" => LogLevel::Info,
+        "debug" => LogLevel::Debug,
+        "level-off" => LogLevel::Off,
+        other => panic!("unknown level {other}"),
+    }
+}
+
+async fn run_case(case: &str) {
+    let (kind, ops) = case.split_once(':').expect("kind:ops");
+    let (model, fails): (Arc<dyn HostModel>, bool) = match kind {
+        "agent" | "graph" => (Arc::new(Says(format!("re: {PROMPT}"))), false),
+        _ => (Arc::new(Fails), true),
+    };
+    let failed = if kind.starts_with("agent") {
+        let agent = logged_agent(model, ops).build().await.expect("builds");
+        agent.run(PROMPT.into()).await.is_err()
+    } else {
+        let graph = logged_graph(model, ops).build().await.expect("builds");
+        graph.run(PROMPT.into()).await.is_err()
+    };
+    assert_eq!(failed, fails);
+}
+
+#[test]
+fn log_child() {
+    let Ok(case) = std::env::var(CASE) else {
+        return;
+    };
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(run_case(&case));
+    std::fs::write("ran", "").unwrap();
+}
+
+fn child_log(case: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "trace::log_child", "--test-threads=1"])
+        .current_dir(dir.path())
+        .env(CASE, case)
+        .env("TROUPEKIT_LOG_DIR", dir.path().join("log"))
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{case}: {stderr}");
+    assert!(
+        dir.path().join("ran").exists(),
+        "{case}: the child did not run"
+    );
+    let Ok(entries) = std::fs::read_dir(dir.path().join("log")) else {
+        return String::new();
+    };
+    entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect()
+}
+
+#[test]
+fn logging_and_log_level_decide_what_is_written() {
+    for kind in ["agent", "graph"] {
+        for (ops, written) in [
+            ("", false),
+            ("on", true),
+            ("off", false),
+            ("info", true),
+            ("debug", true),
+            ("warn", false),
+            ("error", false),
+            ("level-off", false),
+            ("on,off", false),
+            ("off,on", true),
+            ("on,level-off", false),
+        ] {
+            let log = child_log(&format!("{kind}:{ops}"));
+            assert_eq!(
+                log.contains(&format!("{kind}.run\"")),
+                written,
+                "{kind} [{ops}]: {log}"
+            );
+            assert!(!log.contains(PROMPT), "{kind} [{ops}]: {log}");
+        }
+    }
+}
+
+#[test]
+fn a_failed_run_is_logged_at_error() {
+    for kind in ["agent-fails", "graph-fails"] {
+        let log = child_log(&format!("{kind}:error"));
+        let records: Vec<Value> = log
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON record per line"))
+            .collect();
+        assert!(
+            records
+                .iter()
+                .any(|r| r["t"] == "end" && r["level"] == "error"),
+            "{kind}: {log}"
+        );
+        assert!(
+            records
+                .iter()
+                .all(|r| r["level"] != "info" || r["t"] == "start"),
+            "{kind}: {log}"
+        );
+        assert!(!log.contains(PROMPT), "{kind}: {log}");
+    }
 }

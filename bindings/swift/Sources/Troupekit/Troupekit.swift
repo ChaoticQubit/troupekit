@@ -772,6 +772,39 @@ public protocol AgentBuilderProtocol: AnyObject, Sendable {
     
     func leaseMs(leaseMs: UInt64)  -> AgentBuilder
     
+    /**
+     * Turns the process-wide log on at `level`, or off with `Off`. The last
+     * call of this or `logging` wins.
+     *
+     * The log holds one JSON line per record of every trace category at or
+     * above `level`, whatever `trace` lists: runs, model calls, tool calls
+     * and failures. Prompts, replies and tool text are withheld, also with
+     * `trace_content` on, and keys are removed. Warnings and errors also go
+     * to stderr.
+     *
+     * It is one log per process, in `./logs` or the folder named by
+     * `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+     * code says; otherwise the code wins over the variable. Without a call,
+     * a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
+     * the default for now. A log that cannot be written never fails `build`
+     * or a run.
+     *
+     * On a phone the working folder cannot be written, so set
+     * `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+     * built.
+     */
+    func logLevel(level: LogLevel)  -> AgentBuilder
+    
+    /**
+     * Turns the process-wide log on at the `Info` level, or off. The same
+     * as `log_level`; the last call of either wins. The log is off by
+     * default for now. `log_level` says what it holds and where it goes.
+     *
+     * A graph does not read this setting of a node's agent; set it on the
+     * graph.
+     */
+    func logging(on: Bool)  -> AgentBuilder
+    
     func manages(members: [AgentBuilder])  -> AgentBuilder
     
     /**
@@ -1232,6 +1265,55 @@ open func leaseMs(leaseMs: UInt64) -> AgentBuilder  {
     uniffi_troupekit_ffi_fn_method_agentbuilder_lease_ms(
             self.uniffiCloneHandle(),
         FfiConverterUInt64.lower(leaseMs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Turns the process-wide log on at `level`, or off with `Off`. The last
+     * call of this or `logging` wins.
+     *
+     * The log holds one JSON line per record of every trace category at or
+     * above `level`, whatever `trace` lists: runs, model calls, tool calls
+     * and failures. Prompts, replies and tool text are withheld, also with
+     * `trace_content` on, and keys are removed. Warnings and errors also go
+     * to stderr.
+     *
+     * It is one log per process, in `./logs` or the folder named by
+     * `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+     * code says; otherwise the code wins over the variable. Without a call,
+     * a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
+     * the default for now. A log that cannot be written never fails `build`
+     * or a run.
+     *
+     * On a phone the working folder cannot be written, so set
+     * `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+     * built.
+     */
+open func logLevel(level: LogLevel) -> AgentBuilder  {
+    return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_agentbuilder_log_level(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeLogLevel_lower(level),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Turns the process-wide log on at the `Info` level, or off. The same
+     * as `log_level`; the last call of either wins. The log is off by
+     * default for now. `log_level` says what it holds and where it goes.
+     *
+     * A graph does not read this setting of a node's agent; set it on the
+     * graph.
+     */
+open func logging(on: Bool) -> AgentBuilder  {
+    return try!  FfiConverterTypeAgentBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_agentbuilder_logging(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(on),uniffiCallStatus
     )
 })
 }
@@ -2316,6 +2398,36 @@ public protocol GraphBuilderProtocol: AnyObject, Sendable {
     func leaseMs(leaseMs: UInt64)  -> GraphBuilder
     
     /**
+     * Turns the process-wide log on at `level`, or off with `Off`. The last
+     * call of this or `logging` wins.
+     *
+     * The log holds one JSON line per record of every trace category at or
+     * above `level`, whatever `trace` lists: runs, model calls, tool calls
+     * and failures. Prompts, replies and tool text are withheld, also with
+     * `trace_content` on, and keys are removed. Warnings and errors also go
+     * to stderr.
+     *
+     * It is one log per process, in `./logs` or the folder named by
+     * `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+     * code says; otherwise the code wins over the variable. Without a call,
+     * a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
+     * the default for now. A log that cannot be written never fails `build`
+     * or a run.
+     *
+     * On a phone the working folder cannot be written, so set
+     * `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+     * built.
+     */
+    func logLevel(level: LogLevel)  -> GraphBuilder
+    
+    /**
+     * Turns the process-wide log on at the `Info` level, or off. The same
+     * as `log_level`; the last call of either wins. The log is off by
+     * default for now. `log_level` says what it holds and where it goes.
+     */
+    func logging(on: Bool)  -> GraphBuilder
+    
+    /**
      * Caps the steps of one graph run.
      * Zero is refused at build.
      */
@@ -2588,6 +2700,52 @@ open func leaseMs(leaseMs: UInt64) -> GraphBuilder  {
     uniffi_troupekit_ffi_fn_method_graphbuilder_lease_ms(
             self.uniffiCloneHandle(),
         FfiConverterUInt64.lower(leaseMs),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Turns the process-wide log on at `level`, or off with `Off`. The last
+     * call of this or `logging` wins.
+     *
+     * The log holds one JSON line per record of every trace category at or
+     * above `level`, whatever `trace` lists: runs, model calls, tool calls
+     * and failures. Prompts, replies and tool text are withheld, also with
+     * `trace_content` on, and keys are removed. Warnings and errors also go
+     * to stderr.
+     *
+     * It is one log per process, in `./logs` or the folder named by
+     * `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
+     * code says; otherwise the code wins over the variable. Without a call,
+     * a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
+     * the default for now. A log that cannot be written never fails `build`
+     * or a run.
+     *
+     * On a phone the working folder cannot be written, so set
+     * `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+     * built.
+     */
+open func logLevel(level: LogLevel) -> GraphBuilder  {
+    return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_graphbuilder_log_level(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeLogLevel_lower(level),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Turns the process-wide log on at the `Info` level, or off. The same
+     * as `log_level`; the last call of either wins. The log is off by
+     * default for now. `log_level` says what it holds and where it goes.
+     */
+open func logging(on: Bool) -> GraphBuilder  {
+    return try!  FfiConverterTypeGraphBuilder_lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_troupekit_ffi_fn_method_graphbuilder_logging(
+            self.uniffiCloneHandle(),
+        FfiConverterBool.lower(on),uniffiCallStatus
     )
 })
 }
@@ -6844,6 +7002,99 @@ public func FfiConverterTypeHostError_lift(_ buf: RustBuffer) throws -> HostErro
 
 
 /**
+ * How much the process-wide log keeps, mirrored from `LogLevel`. Each
+ * level keeps what the levels before it keep: `Off` nothing, `Error`
+ * failures, `Warn` also warnings, `Info` everything but debugging
+ * detail, `Debug` everything.
+ */
+
+public enum LogLevel: Equatable, Hashable {
+    
+    case off
+    case error
+    case warn
+    case info
+    case debug
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension LogLevel: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLogLevel: FfiConverterRustBuffer {
+    typealias SwiftType = LogLevel
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LogLevel {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .off
+        
+        case 2: return .error
+        
+        case 3: return .warn
+        
+        case 4: return .info
+        
+        case 5: return .debug
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LogLevel, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .off:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .error:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .warn:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .info:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .debug:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLogLevel_lift(_ buf: RustBuffer) throws -> LogLevel {
+    return try FfiConverterTypeLogLevel.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+@Sendable public func FfiConverterTypeLogLevel_lower(_ value: LogLevel) -> RustBuffer {
+    return FfiConverterTypeLogLevel.lower(value)
+}
+
+
+
+/**
  * Why a run paused, mirrored from `FfiPause`.
  * `node` names the graph node; `limit` names the budget that ran out.
  * Output only.
@@ -7882,6 +8133,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_lease_ms() != 35149) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_log_level() != 19828) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_agentbuilder_logging() != 2839) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_troupekit_ffi_checksum_method_agentbuilder_manages() != 2687) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -7994,6 +8251,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_lease_ms() != 45429) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_log_level() != 42531) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_troupekit_ffi_checksum_method_graphbuilder_logging() != 60213) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_troupekit_ffi_checksum_method_graphbuilder_max_steps() != 4042) {
