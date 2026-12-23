@@ -4549,7 +4549,7 @@ async fn a_refused_trace_setting_is_not_quoted() {
 }
 
 #[tokio::test]
-async fn an_owed_entry_with_an_empty_or_too_long_op_does_not_parse() {
+async fn a_bad_owed_op_is_refused_with_its_debt_named_and_owed_under_another() {
     let mut s = setup(vec![text("done")], PRICE);
     let ledger = Arc::new(OpLedger::default());
     ledger.down.store(true, Ordering::SeqCst);
@@ -4558,12 +4558,25 @@ async fn an_owed_entry_with_an_empty_or_too_long_op_does_not_parse() {
         .await
         .unwrap();
     assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
-    let saved = run.checkpoint().state;
-    assert!(serde_json::from_value::<AgentRun>(saved.clone()).is_ok());
+    let saved = run.checkpoint();
+    let owes = run.owed_entries()[0].usage.cost_usd_micros;
+    let named = format!("; this checkpoint lists 1 owed entries of {owes} micro-USD");
     for op in [String::new(), "o".repeat(513)] {
         let mut bad = saved.clone();
-        bad["unrecorded"][0][4] = json!(op);
-        let got = serde_json::from_value::<AgentRun>(bad);
-        assert!(got.is_err(), "an op of {} chars parsed", op.len());
+        bad.state["unrecorded"][0][4] = json!(op);
+        let why = refusal(&bad);
+        assert!(
+            why.contains("a saved owed op") && why.contains(&named),
+            "{why}"
+        );
+        let read = serde_json::from_value::<AgentRun>(bad.state).unwrap();
+        let entries = read.owed_entries();
+        assert_eq!(entries[0].usage.cost_usd_micros, owes);
+        assert!(
+            entries[0]
+                .op
+                .as_deref()
+                .is_some_and(|o| !o.is_empty() && o != op)
+        );
     }
 }

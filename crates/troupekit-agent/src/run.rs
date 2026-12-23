@@ -214,7 +214,7 @@ const HANDED_MAX_AGE_MS: i64 = 29 * 24 * 3_600_000;
 /// names the op of a hold-less entry saved without one. Saved as an array
 /// without `slot`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(try_from = "OwedSaved", into = "OwedSaved")]
+#[serde(from = "OwedSaved", into = "OwedSaved")]
 struct Owed {
     key: String,
     usage: Usage,
@@ -355,26 +355,21 @@ enum OwedSaved {
     Untimed(String, Usage, Option<u64>),
 }
 
-impl TryFrom<OwedSaved> for Owed {
-    type Error = String;
-
-    fn try_from(saved: OwedSaved) -> Result<Owed, String> {
+impl From<OwedSaved> for Owed {
+    fn from(saved: OwedSaved) -> Owed {
         let (key, usage, hold, at_ms, op) = match saved {
             OwedSaved::Op(key, usage, hold, at, op) => (key, usage, hold, Some(at), Some(op)),
             OwedSaved::At(key, usage, hold, at) => (key, usage, hold, Some(at), None),
             OwedSaved::Untimed(key, usage, hold) => (key, usage, hold, None, None),
         };
-        if let Some(op) = &op {
-            check_record_op(op).map_err(|e| format!("a saved owed op: {e}"))?;
-        }
-        Ok(Owed {
+        Owed {
             key,
             usage,
             hold,
             at_ms,
             op,
             slot: None,
-        })
+        }
     }
 }
 
@@ -1155,6 +1150,9 @@ impl AgentRun {
         if let Some(saved) = &self.trace {
             saved.check_loaded()?;
         }
+        for op in self.unrecorded.iter().filter_map(|o| o.op.as_deref()) {
+            check_record_op(op).map_err(|e| format!("run {id}: a saved owed op: {e}"))?;
+        }
         check_ttl(self.spec.cache)
             .and_then(|()| self.spec.evals.iter().try_for_each(check_judge_readable))
             .map_err(|e| format!("run {id}: {e}"))?;
@@ -1395,9 +1393,10 @@ impl AgentRun {
             .enumerate()
             .map(|(i, o)| {
                 let e = OwedEntry::new(o.key.clone(), o.usage, o.hold, o.at_ms);
+                let op = o.op.clone().filter(|op| check_record_op(op).is_ok());
                 match o.hold {
                     None => e
-                        .with_op(o.op.clone().unwrap_or_else(|| {
+                        .with_op(op.unwrap_or_else(|| {
                             op_at(self.run_id, self.steps, self.taken_at(self.steps) + i)
                         }))
                         .expect("an op built from a run id and step fits 512 characters"),

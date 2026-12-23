@@ -1,6 +1,7 @@
 use serde_json::{Map, Value, json};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use troupekit_agent::{Limits, PeriodLimit};
+use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::{BranchWrite, CheckpointStore};
 use troupekit_graph::{Flow, GraphError, GraphIo, GraphOutcome, GraphRun};
@@ -254,6 +255,29 @@ async fn a_bad_row_of_a_skipped_run_does_not_stop_the_drop() {
     save_dropped(&run, &store).await;
     assert_eq!(rows(&store, &skipped).await, 0);
     finish(&mut run, &io, &store).await;
+}
+
+#[tokio::test]
+async fn a_dropped_result_with_a_bad_owed_op_keeps_its_debt() {
+    let usage = Usage {
+        cost_usd_micros: 1024,
+        ..Usage::default()
+    };
+    for op in [String::new(), "o".repeat(513)] {
+        let (io, _model, _gates) = setup(levels(&[false, false]));
+        let store = Store::default();
+        let id = cut(&io, &store, (1, 2), (2, false)).await;
+        let step = newest(&store, below(id, 2)[1]).await.unwrap();
+        rewrite(&store, (below(id, 2)[1], step), |_, node, write| {
+            let agent = find(write, "spec").unwrap();
+            agent["unrecorded"] = json!([["user:PLANTED", usage, null, 5, op]]);
+            Some(node.to_string())
+        })
+        .await;
+        let (run, names) = GraphRun::restore_dropping_kept(&store, id).await.unwrap();
+        assert_eq!(names, ["a/a/k"]);
+        assert_eq!(run.debts().iter().map(|d| d.1).sum::<u64>(), 1024);
+    }
 }
 
 /// The saved child run of the only subflow branch of `run`.
