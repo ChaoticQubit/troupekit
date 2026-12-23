@@ -799,6 +799,31 @@ mod untracked {
         GraphRun::start(flow, Map::new(), Limits::default(), io).await
     }
 
+    /// Loops until `max_steps = 5`, with 5 also held by an untracked key.
+    const SPIN: &str = "name = 'u'\nstart = 'k'\nmax_steps = 5\nuntracked = ['n']\n[state]\nn = 'int?'\nagain = 'bool'\n[[nodes]]\nid = 'k'\nkind = 'tool'\ntool = 'k'\nwrites = 'n'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 'a'\nwrites = 'again'\n[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'flag(again)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'k'\nto = 'a'\n[[edges]]\nfrom = 'a'\nto = 'r'\n[[edges]]\nfrom = 'r'\nto = 'a'\nwhen = 'true'\n[[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'false'\n";
+
+    #[tokio::test]
+    async fn a_reloaded_run_past_max_steps_keeps_that_reason() {
+        let mut tools = ToolRegistry::new();
+        let gates = GatedTool::new();
+        for (name, out) in [("k", "5"), ("a", "true")] {
+            gates.open(name);
+            tools
+                .register(gates.tool(name, move |_| ToolOutput::text(out)))
+                .unwrap();
+        }
+        let io = SimpleGraphIo::new(Arc::new(SimpleIo::new(tools)), PersonaLoader::new(vec![]));
+        let mut run = start(SPIN, &io).await.unwrap();
+        let mut outcome = run.step(&io).await;
+        while outcome == GraphOutcome::Continue {
+            outcome = run.step(&io).await;
+        }
+        assert_eq!(outcome, GraphOutcome::Failed("max_steps 5 reached".into()));
+        assert_eq!(run.failure_code(), "max_steps");
+        let reloaded = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+        assert_eq!(reloaded.failure_code(), "max_steps");
+    }
+
     #[tokio::test]
     async fn untracked_key_never_written_to_checkpoint() {
         let gates = GatedTool::new();
