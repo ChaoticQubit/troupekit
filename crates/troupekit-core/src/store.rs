@@ -541,11 +541,12 @@ pub fn check_lease_ms(lease_ms: i64) -> Result<(), String> {
 /// Keeps a lease alive while its holder steps the run: `start` renews it
 /// once, so a queue that cannot renew is refused before any step, then a
 /// task renews it every third of `lease_ms`. `check` renews it before a
-/// save. A renew that fails or does not answer is tried again while nine
-/// tenths of `lease_ms` have not passed, by the local clock, since the last
-/// good one was asked. The lease is given up then, or at once when the
-/// queue answers `Conflict` or `NotFound`. Clones share one keeper;
-/// dropping the last stops the renewals, also on a panic.
+/// save. Every renew asks the queue at least once, and one that fails or
+/// does not answer is tried again while nine tenths of `lease_ms` have not
+/// passed, by the local clock, since the last good one was asked. The lease
+/// is given up for good only when a `check` fails or the queue answers
+/// `Conflict` or `NotFound`; until then the task keeps asking. Clones share
+/// one keeper; dropping the last stops the renewals, also on a panic.
 #[derive(Clone)]
 pub struct LeaseKeeper {
     kept: std::sync::Arc<Kept>,
@@ -576,18 +577,22 @@ impl Term {
         asked + (length - length / 10)
     }
 
-    /// Renews the lease, retrying until its local end. Output: `false`
-    /// once it is given up, for every later call too.
+    /// Asks the queue at least once and retries until the local end.
+    /// Output: `false` when no ask succeeded in that time, or once the lease
+    /// is given up, then for every later call too.
     async fn renew(&self) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
         let length = Term::length(self.lease_ms);
+        let mut tried = false;
         while !self.lost.load(SeqCst) {
             let until = *self.until.lock().expect("no holder panics");
             let asked = tokio::time::Instant::now();
-            if asked >= until {
-                break;
+            if tried && asked >= until {
+                return false;
             }
-            let answer_by = until.min(asked + length / 3);
+            let turn = asked + length / 3;
+            let answer_by = if tried { until.min(turn) } else { turn };
+            tried = true;
             let renew = self.queue.renew(&self.lease, self.lease_ms);
             match tokio::time::timeout_at(answer_by, renew).await {
                 Ok(Ok(())) => {
@@ -595,14 +600,15 @@ impl Term {
                     *until = (*until).max(Term::end(asked, self.lease_ms));
                     return true;
                 }
-                Ok(Err(CoreError::Conflict { .. } | CoreError::NotFound(_))) => break,
+                Ok(Err(CoreError::Conflict { .. } | CoreError::NotFound(_))) => {
+                    self.lost.store(true, SeqCst);
+                }
                 Ok(Err(_)) | Err(_) => {
                     let again = tokio::time::Instant::now() + length / 20;
                     tokio::time::sleep_until(until.min(again)).await;
                 }
             }
         }
-        self.lost.store(true, SeqCst);
         false
     }
 }
@@ -639,7 +645,7 @@ impl LeaseKeeper {
             async move {
                 loop {
                     tokio::time::sleep(every).await;
-                    if !term.renew().await {
+                    if !term.renew().await && term.lost.load(std::sync::atomic::Ordering::SeqCst) {
                         return;
                     }
                 }
@@ -660,6 +666,7 @@ impl LeaseKeeper {
         if term.renew().await {
             return Ok(());
         }
+        term.lost.store(true, std::sync::atomic::Ordering::SeqCst);
         Err(CoreError::Conflict {
             expected: 0,
             actual: term.lease.token,

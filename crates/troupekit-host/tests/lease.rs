@@ -83,18 +83,25 @@ fn tick(runner: Runner) -> tokio::task::JoinHandle<TickReport> {
     tokio::spawn(async move { runner.tick(TickOptions::default()).await.unwrap() })
 }
 
-/// Delegates to an in-memory queue; renew fails while `refuse` is set and
-/// does not answer while `hang` is set. `asked` counts the renews.
+/// Delegates to an in-memory queue; renew fails while `refuse` is set, does
+/// not answer while `hang` is set and takes `slow_ms` to answer. `asked`
+/// counts the renews.
 struct Flaky {
     inner: Arc<InMemQueue>,
     refuse: AtomicBool,
     hang: AtomicBool,
+    slow_ms: u64,
     asked: AtomicUsize,
 }
 
 impl Flaky {
     fn over(inner: Arc<InMemQueue>) -> Arc<Flaky> {
+        Flaky::slow(inner, 0)
+    }
+
+    fn slow(inner: Arc<InMemQueue>, slow_ms: u64) -> Arc<Flaky> {
         Arc::new(Flaky {
+            slow_ms,
             inner,
             refuse: AtomicBool::new(false),
             hang: AtomicBool::new(false),
@@ -135,6 +142,7 @@ impl JobQueue for Flaky {
     }
     async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(self.slow_ms)).await;
         while self.hang.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -283,6 +291,54 @@ async fn an_outage_shorter_than_the_lease_keeps_it_and_pays_once() {
         assert_eq!(ledger.period_total("user-1").await.unwrap(), COST);
         assert_eq!(s.queue.job(id), Some(JobState::Done), "{hang}");
     }
+}
+
+/// Ticks a runner over `flaky` until the job is done, at most 5 claims,
+/// running `during` while each step is held. Output: the paid tool calls and
+/// the job's state.
+async fn paid_until_done<F: Future<Output = ()> + Send + 'static>(
+    lease_ms: i64,
+    slow_ms: u64,
+    during: impl Fn() -> F + Send + 'static,
+) -> (usize, Option<JobState>) {
+    let gate = Arc::new(Gate::default());
+    let (s, _ledger, id) = gated(gate.clone()).await;
+    let flaky = Flaky::slow(s.queue.clone(), slow_ms);
+    let runner = Runner::new(flaky, s.checkpoints.clone(), s.io.clone()).with_lease_ms(lease_ms);
+    let held = gate.clone();
+    let opener = tokio::spawn(async move {
+        loop {
+            held.entered.notified().await;
+            during().await;
+            held.open.notify_one();
+        }
+    });
+    for _ in 0..5 {
+        runner.tick(TickOptions::default()).await.unwrap();
+        if s.queue.job(id) == Some(JobState::Done) {
+            break;
+        }
+        s.clock.advance(lease_ms + 1);
+    }
+    opener.abort();
+    (gate.calls.load(Ordering::SeqCst), s.queue.job(id))
+}
+
+/// A step that blocks a current-thread runtime past nine tenths of the
+/// lease, so no renew runs meanwhile, is paid once.
+#[tokio::test]
+async fn a_step_that_blocks_the_runtime_past_the_local_end_is_paid_once() {
+    let block = || async { std::thread::sleep(Duration::from_millis(1_100)) };
+    let paid = paid_until_done(LEASE_MS, 0, block).await;
+    assert_eq!(paid, (1, Some(JobState::Done)));
+}
+
+/// A store whose renew takes 30% of the lease keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_renew_that_takes_three_tenths_of_the_lease_keeps_it() {
+    let step = || tokio::time::sleep(Duration::from_millis(3_600));
+    let paid = paid_until_done(OUTAGE_LEASE_MS, 900, step).await;
+    assert_eq!(paid, (1, Some(JobState::Done)));
 }
 
 /// Starts a keeper on a fresh claimed job over `flaky`. Output: the keeper.
