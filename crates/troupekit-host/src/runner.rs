@@ -796,7 +796,8 @@ impl Runner {
     /// cancel a step in flight: its spend is still saved and recorded.
     /// While the queue does not renew, the check before a step or a save
     /// waits up to nine tenths of the lease (270 s by default), past
-    /// `budget_ms`. The first renew of a job has no limit but the queue's own.
+    /// `budget_ms`. The claim, the first renew of each claim and the call
+    /// that ends it have no limit but the queue's own.
     pub async fn tick(&self, opts: TickOptions) -> Result<TickReport, HostError> {
         self.check_lease()?;
         let start = self.now();
@@ -828,8 +829,9 @@ impl Runner {
     /// Each step runs on its own task, so dropping this future does not
     /// cancel a step in flight: its spend is still saved and recorded.
     /// A queue that does not renew holds that tick for up to nine tenths of
-    /// the lease (270 s by default) before a step or a save, and the first
-    /// renew of a job for as long as the queue takes to answer.
+    /// the lease (270 s by default) before a step or a save. The claim, the
+    /// first renew of each claim and the call that ends it hold it for as
+    /// long as the queue takes to answer; `shutdown` is not read meanwhile.
     pub async fn work(&self, opts: WorkOptions, mut shutdown: watch::Receiver<bool>) {
         while !*shutdown.borrow() {
             let idle = self
