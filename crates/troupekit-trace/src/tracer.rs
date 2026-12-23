@@ -278,17 +278,19 @@ impl TracerBuilder {
     /// `set_log_dir` then returns an error.
     ///
     /// One thread per process writes the file. A warning or an error is in it
-    /// when the call returns, unless the disk is slow or another thread waits
-    /// for its own line: callers together wait at most 50 ms in any second.
-    /// Info and debug records do not wait, so a process that is killed, aborts
-    /// or exits without returning from `main` can lose the last of them. A
+    /// when the call returns, unless waits already took 50 ms of that second
+    /// (warnings and errors each have their own 50 ms), another thread waits
+    /// for its own line, or the disk is slow. Then it is written a moment
+    /// later, and a process that is killed, aborts or exits without returning
+    /// from `main` can lose it. Info and debug records do not wait unless
+    /// 8 MiB are waiting, so such a process can lose the last of them too. A
     /// program that ends normally loses none if its tracers are dropped first
-    /// and the disk does not stall: the drop of a tracer that leaves no other
-    /// trace of the log open waits until all is written, for at most 1 s.
-    /// After such a wait runs out, no drop waits for 10 s. A record that finds
-    /// 8 MiB waiting is dropped and counted in the trace's footer. When no
-    /// thread can be started, each caller writes its own record and waits as
-    /// long as the disk takes.
+    /// and the disk does not stall: the drop of a tracer waits until its
+    /// footer and all before it are written, for at most 1 s. After such a
+    /// wait runs out, no drop waits for 10 s. A record that finds 8 MiB
+    /// waiting and gets no room is dropped, and counted in the footer of a
+    /// trace that has its header in the log. When no thread can be started,
+    /// each caller writes its own record and waits as long as the disk takes.
     ///
     /// A file holds at most 16 MiB. The oldest of the log's own
     /// files are deleted to keep them near 128 MiB and near 200 files; a
@@ -315,7 +317,9 @@ impl TracerBuilder {
     ///
     /// A forked process that gets the id of a dead ancestor shares that
     /// ancestor's stderr writer, whose thread it does not have: its lines may
-    /// not reach stderr, and it may hang.
+    /// not reach stderr, and it may hang. When no process between the two
+    /// logged, it shares the ancestor's log writer too, and its lines may not
+    /// reach the log file either.
     ///
     /// On Unix `./logs` is refused, and the log reported as unavailable, when
     /// it is a symlink, belongs to a user other than this one or root, or is

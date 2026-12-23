@@ -105,9 +105,10 @@ impl Queue {
     }
 
     /// Queues `line`, after `header()` as one unit with it when `headed` does
-    /// not hold `generation`, which it holds once the header is queued. `out`
-    /// writes whole lines and returns the message to show when the log stops.
-    /// Returns `false` when the queue had no room and the line is dropped.
+    /// not hold `generation`. `out` writes whole lines and returns the message
+    /// to show when the log stops. A warning or an error waits for the write
+    /// within the budget of its level. Returns `false` when the queue had no
+    /// room and the line is dropped.
     pub(super) fn record<Out>(
         &'static self,
         (generation, headed): (u32, &AtomicU32),
