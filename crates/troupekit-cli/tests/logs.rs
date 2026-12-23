@@ -646,3 +646,38 @@ fn logs_follow_reads_every_successor_of_one_listing_before_the_next() {
     assert!(rest[many.len() - 1].ends_with("tools two"));
     assert!(rest[many.len()].ends_with("tools three"));
 }
+
+#[test]
+fn logs_writes_out_blank_and_tag_characters_and_keeps_emoji() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ranges = [
+        ('\u{ad}', '\u{ad}'),
+        ('\u{34f}', '\u{34f}'),
+        ('\u{115f}', '\u{1160}'),
+        ('\u{17b4}', '\u{17b5}'),
+        ('\u{180b}', '\u{180f}'),
+        ('\u{206a}', '\u{206f}'),
+        ('\u{2800}', '\u{2800}'),
+        ('\u{3164}', '\u{3164}'),
+        ('\u{ffa0}', '\u{ffa0}'),
+        ('\u{fff9}', '\u{fffb}'),
+        ('\u{1d173}', '\u{1d17a}'),
+        ('\u{e0000}', '\u{e0001}'),
+        ('\u{e0041}', '\u{e0100}'),
+        ('\u{e0fff}', '\u{e0fff}'),
+    ];
+    let hidden: Vec<char> = ranges.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let records: Vec<String> = hidden
+        .iter()
+        .map(|ch| event(1, "info", &format!("a{ch}b")))
+        .chain([event(1, "info", "\u{2764}\u{fe0f}")])
+        .collect();
+    let file = write(tmp.path(), NEW, &records);
+    let stdout = out_of(&run(&[path_str(&file)]));
+    for ch in hidden {
+        let shown = format!("tools a{}b\n", ch.escape_default());
+        assert!(!stdout.contains(ch), "{ch:?}");
+        assert!(stdout.contains(&shown), "{ch:?}");
+    }
+    assert!(stdout.ends_with("tools \u{2764}\u{fe0f}\n"), "{stdout:?}");
+}
