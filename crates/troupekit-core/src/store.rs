@@ -749,6 +749,16 @@ pub trait UsageLedger: Send + Sync {
         None
     }
 
+    /// Returns whether [`hold`](UsageLedger::hold) keeps holds in the
+    /// ledger's own store.
+    ///
+    /// A scoping wrapper over such a ledger can take its own
+    /// [`instance_id`](UsageLedger::instance_id), since the store counts
+    /// the holds of every wrapper together. Defaults to `false`.
+    fn keeps_holds(&self) -> bool {
+        false
+    }
+
     /// Returns how long one capped admission may wait on this ledger.
     ///
     /// The wait covers its turn behind other admissions on the ledger plus

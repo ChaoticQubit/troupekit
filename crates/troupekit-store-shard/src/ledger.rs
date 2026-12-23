@@ -182,6 +182,10 @@ impl UsageLedger for TenantLedger {
         self.inner.instance_id()
     }
 
+    fn keeps_holds(&self) -> bool {
+        self.inner.keeps_holds()
+    }
+
     fn admission_timeout(&self) -> Duration {
         self.inner.admission_timeout()
     }

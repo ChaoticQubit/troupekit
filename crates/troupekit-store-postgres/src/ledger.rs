@@ -430,6 +430,10 @@ impl UsageLedger for PgStore {
         Some(self.inner.ledger_id)
     }
 
+    fn keeps_holds(&self) -> bool {
+        true
+    }
+
     /// True: `record_held` counts a key once per hold id, and an ended
     /// hold's row stays `HOLD_RETENTION_MS`, 30 days, before a sweep.
     fn records_held_once(&self) -> bool {
