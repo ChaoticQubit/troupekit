@@ -1388,3 +1388,66 @@ async fn settle_hold_on_an_expired_hold_never_deadlocks_with_the_sweep() {
     drop(client);
     task.await.unwrap().unwrap();
 }
+
+fn assert_overflow(err: CoreError) {
+    assert!(
+        matches!(&err, CoreError::Store(m)
+            if m == "lease of 9223372036854775807 ms overflows the clock"),
+        "{err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claim_due_refuses_a_lease_past_the_clock() {
+    let Some(url) = url("claim_due_refuses_a_lease_past_the_clock") else {
+        return;
+    };
+    let clock = Arc::new(FixedClock::new(1_000));
+    let store = hosts(&url, 1, Some(clock.clone())).await.remove(0);
+    let run = RunId::new();
+    store.enqueue(run, 0).await.unwrap();
+    let held = store.claim_due(1, 500).await.unwrap().remove(0);
+    clock.advance(500);
+    let before = store.job(run).await.unwrap();
+    assert_overflow(store.claim_due(1, i64::MAX).await.unwrap_err());
+    assert_eq!(store.job(run).await.unwrap(), before);
+    let next = store.claim_due(1, 500).await.unwrap().remove(0);
+    assert_eq!(next.token, held.token + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claim_refuses_a_lease_past_the_clock() {
+    let Some(url) = url("claim_refuses_a_lease_past_the_clock") else {
+        return;
+    };
+    let clock = Arc::new(FixedClock::new(1_000));
+    let store = hosts(&url, 1, Some(clock.clone())).await.remove(0);
+    let (run, unknown) = (RunId::new(), RunId::new());
+    let (held, _) = store.claim(run, 500).await.unwrap().unwrap();
+    clock.advance(500);
+    let before = store.job(run).await.unwrap();
+    assert_overflow(store.claim(run, i64::MAX).await.unwrap_err());
+    assert_overflow(store.claim(unknown, i64::MAX).await.unwrap_err());
+    assert_eq!(store.job(run).await.unwrap(), before);
+    assert_eq!(store.job(unknown).await.unwrap(), None);
+    let (next, _) = store.claim(run, 500).await.unwrap().unwrap();
+    assert_eq!(next.token, held.token + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renew_refuses_a_lease_past_the_clock() {
+    let Some(url) = url("renew_refuses_a_lease_past_the_clock") else {
+        return;
+    };
+    let clock = Arc::new(FixedClock::new(1_000));
+    let store = hosts(&url, 1, Some(clock.clone())).await.remove(0);
+    let run = RunId::new();
+    store.enqueue(run, 0).await.unwrap();
+    let held = store.claim_due(1, 500).await.unwrap().remove(0);
+    let before = store.job(run).await.unwrap();
+    assert_overflow(store.renew(&held, i64::MAX).await.unwrap_err());
+    assert_eq!(store.job(run).await.unwrap(), before);
+    clock.advance(500);
+    let next = store.claim_due(1, 500).await.unwrap().remove(0);
+    assert_eq!(next.token, held.token + 1);
+}
