@@ -517,18 +517,18 @@ fn logs_ignores_a_name_with_an_impossible_date() {
     let tmp = tempfile::tempdir().unwrap();
     write(
         tmp.path(),
-        "troupekit-20280229T235959.000000Z-7-0.jsonl",
+        "troupekit-20240229T235959.000000Z-7-0.jsonl",
         &[event(1, "info", "leap")],
     );
     for stamp in [
         "99999999T999999.999999Z",
-        "20290229T000000.000000Z",
-        "20281301T000000.000000Z",
-        "20280431T000000.000000Z",
-        "20280300T000000.000000Z",
-        "20280301T240000.000000Z",
-        "20280301T006000.000000Z",
-        "20280301T000060.000000Z",
+        "20250229T000000.000000Z",
+        "20241301T000000.000000Z",
+        "20240431T000000.000000Z",
+        "20240300T000000.000000Z",
+        "20240301T240000.000000Z",
+        "20240301T006000.000000Z",
+        "20240301T000060.000000Z",
     ] {
         let name = format!("troupekit-{stamp}-7-1.jsonl");
         write(tmp.path(), &name, &[event(1, "info", "planted")]);
@@ -680,4 +680,32 @@ fn logs_writes_out_blank_and_tag_characters_and_keeps_emoji() {
         assert!(stdout.contains(&shown), "{ch:?}");
     }
     assert!(stdout.ends_with("tools \u{2764}\u{fe0f}\n"), "{stdout:?}");
+}
+
+#[test]
+fn logs_skips_a_stamp_far_ahead_of_the_clock() {
+    let tmp = tempfile::tempdir().unwrap();
+    write(tmp.path(), NEW, &[event(1, "info", "real")]);
+    let ahead = "troupekit-99991231T235959.000000Z-7-9.jsonl";
+    let planted = write(tmp.path(), ahead, &[event(1, "info", "planted")]);
+    let stdout = out_of(&run(&[path_str(tmp.path())]));
+    assert!(
+        stdout.contains("tools real") && !stdout.contains("planted"),
+        "{stdout}"
+    );
+    assert!(out_of(&run(&[path_str(&planted)])).contains("planted"));
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_skips_a_file_with_a_second_hard_link_when_searching() {
+    let tmp = tempfile::tempdir().unwrap();
+    let old = write(tmp.path(), &part(1), &[event(1, "info", "linked")]);
+    write(tmp.path(), &part(2), &[event(1, "info", "real")]);
+    std::fs::hard_link(&old, tmp.path().join(part(3))).unwrap();
+    let stdout = out_of(&run(&[path_str(tmp.path())]));
+    assert!(
+        stdout.contains("tools real") && !stdout.contains("linked"),
+        "{stdout}"
+    );
 }

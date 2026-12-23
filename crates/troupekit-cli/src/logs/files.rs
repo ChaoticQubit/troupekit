@@ -2,10 +2,13 @@ use std::collections::VecDeque;
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::shown_path;
+use super::text::time;
 
 const LIST_TRIES_MAX: usize = 16;
+const DAY_US: u64 = 86_400 * 1_000_000;
 
 /// The order of two log files: time stamp, process id, part number.
 pub(super) type Key = (String, u64, u64);
@@ -98,13 +101,16 @@ fn open_newest(
 }
 
 /// The regular files of `dir` that are named like a log and pass `keep`.
-/// Links are skipped.
+/// Skips symbolic links, names stamped more than a day ahead of the clock and,
+/// on Unix, files with more than one hard link.
 pub(super) fn log_files(dir: &Path, keep: impl Fn(&Key) -> bool) -> io::Result<Vec<Found>> {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let latest = latest_stamp(now.map_or(0, |since| since.as_micros() as u64));
     let mut files = Vec::new();
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let key = entry.file_name().to_str().and_then(key_of);
-        let Some(key) = key.filter(&keep) else {
+        let Some(key) = key.filter(|key| keep(key) && key.0[..latest.len()] <= *latest) else {
             continue;
         };
         let metadata = match entry.metadata() {
@@ -112,7 +118,7 @@ pub(super) fn log_files(dir: &Path, keep: impl Fn(&Key) -> bool) -> io::Result<V
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => return Err(e),
         };
-        if metadata.is_file() {
+        if metadata.is_file() && single_link(&metadata) {
             files.push(Found {
                 key,
                 path: entry.path(),
@@ -121,6 +127,24 @@ pub(super) fn log_files(dir: &Path, keep: impl Fn(&Key) -> bool) -> io::Result<V
         }
     }
     Ok(files)
+}
+
+/// The latest date and time, as `YYYYMMDDTHHMMSS`, that a name may be
+/// stamped with when the clock reads `now_us`.
+fn latest_stamp(now_us: u64) -> String {
+    let dated = time(now_us.saturating_add(DAY_US));
+    let kept = dated.chars().filter(|c| !matches!(c, '-' | ':'));
+    kept.take("00000000T000000".len()).collect()
+}
+
+#[cfg(unix)]
+fn single_link(metadata: &Metadata) -> bool {
+    std::os::unix::fs::MetadataExt::nlink(metadata) == 1
+}
+
+#[cfg(not(unix))]
+fn single_link(_: &Metadata) -> bool {
+    true
 }
 
 #[cfg(unix)]
@@ -284,6 +308,12 @@ mod tests {
         };
         let opened = open_newest(list, tmp.path(), 501).unwrap();
         assert_eq!(opened.map(|(found, _)| found.path), Some(kept));
+    }
+
+    #[test]
+    fn a_stamp_may_be_at_most_a_day_ahead() {
+        let new_year_us = 1_767_225_600_000_000;
+        assert_eq!(latest_stamp(new_year_us), "20260102T000000");
     }
 
     #[cfg(unix)]

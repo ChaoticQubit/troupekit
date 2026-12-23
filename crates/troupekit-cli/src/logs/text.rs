@@ -253,7 +253,7 @@ fn head(ts_us: u64, level: Level, tag: &str) -> String {
 }
 
 /// `YYYY-MM-DDTHH:MM:SS.mmmZ` in UTC, by the days-to-civil-date method.
-fn time(ts_us: u64) -> String {
+pub(super) fn time(ts_us: u64) -> String {
     let seconds = ts_us / 1_000_000;
     let days = seconds / 86_400 + 719_468;
     let era = days / 146_097;
