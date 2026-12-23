@@ -632,3 +632,26 @@ fn a_replayed_start_counts_its_lost_fields_once() {
     }
     fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[test]
+fn a_file_whose_header_fails_is_removed() {
+    let dir = scratch_dir("log-full");
+    let child = command("alarms", &dir);
+    let mut limited = Command::new("sh");
+    limited
+        .args(["-c", "trap '' XFSZ; ulimit -f 0; exec \"$0\" \"$@\""])
+        .arg(child.get_program())
+        .args(child.get_args())
+        .env(CASE, "alarms")
+        .env("TROUPEKIT_LOG_DIR", &dir)
+        .env_remove("TROUPEKIT_LOG");
+    let stderr = stderr_of(limited.output().unwrap());
+    assert_eq!(
+        stderr.matches("log file unavailable").count(),
+        1,
+        "{stderr}"
+    );
+    assert_eq!(log_files(&dir), Vec::<PathBuf>::new());
+    fs::remove_dir_all(dir).unwrap();
+}

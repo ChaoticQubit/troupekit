@@ -222,13 +222,14 @@ impl LogFiles {
         make_dir(&self.dir)?;
         prune(&self.dir, self.dir_max - self.file_max, FILES_MAX - 1);
         let mut tries = 0;
-        let mut file = loop {
+        let (path, mut file) = loop {
             let name = file_name(SystemTime::now(), std::process::id(), self.part);
             self.part = self.part.wrapping_add(1);
             tries += 1;
-            match create_locked(&self.dir.join(name)) {
+            let path = self.dir.join(name);
+            match create_locked(&path) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists && tries < NAME_TRIES_MAX => {}
-                result => break result?,
+                result => break (path, result?),
             }
         };
         let started_us = since_epoch(SystemTime::now()).as_micros();
@@ -237,7 +238,11 @@ impl LogFiles {
              \"troupekit\":\"{}\"}}\n",
             env!("CARGO_PKG_VERSION")
         );
-        file.write_all(header.as_bytes())?;
+        if let Err(error) = file.write_all(header.as_bytes()) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
         Ok((file, header.len() as u64))
     }
 }
