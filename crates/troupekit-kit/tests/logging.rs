@@ -6,7 +6,9 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 use troupekit::prelude::{LogLevel, Trace};
-use troupekit::{Agent, BuiltAgent, Graph, KitError, Storage, TeamMode, Tool, ToolContext, tool};
+use troupekit::{
+    Agent, BuiltAgent, BuiltGraph, Graph, KitError, Storage, TeamMode, Tool, ToolContext, tool,
+};
 use troupekit_core::error::ProviderErrorKind;
 use troupekit_core::message::{ContentPart, Message, Role};
 use troupekit_graph::testing::{FnModel, text_reply};
@@ -995,7 +997,42 @@ fn leader_of(how: &str, built: BuiltAgent) -> Agent {
     watched(lead)
 }
 
+fn asking_graph(built: BuiltGraph, streamed: bool) -> impl Tool + 'static {
+    let built = Arc::new(built);
+    tool("ask", "Asks the finished graph", move |args: InnerArgs| {
+        let built = built.clone();
+        async move {
+            if !streamed {
+                return built.run(args.input).await.unwrap().to_string();
+            }
+            let stream = built.stream(args.input).await.unwrap();
+            stream.finish().await.unwrap().output().to_string()
+        }
+    })
+}
+
+async fn told_graph(streamed: bool) {
+    let inner = Graph::new("inner").agent("b", keyed("finished", 1));
+    let finished = Graph::new("finished")
+        .agent("a", keyed("finished", 0))
+        .subgraph("s", inner);
+    let built = Box::pin(finished.build()).await.unwrap();
+    let keys = [planted_key("finished", 0), planted_key("finished", 1)].join(" ");
+    let turns = vec![
+        ("ask", json!({"input": "go"})),
+        ("add", json!({"a": 1, "b": 2})),
+    ];
+    let lead = echo("lead")
+        .model_client(in_turn(turns))
+        .tool(leak(keys))
+        .tool(asking_graph(built, streamed));
+    Box::pin(watched(lead).run("hi")).await.unwrap();
+}
+
 async fn told(how: &str) {
+    if how.starts_with("graph-") {
+        return told_graph(how == "graph-stream").await;
+    }
     let built = Box::pin(finished_agent(how == "traced-tool")).await;
     Box::pin(leader_of(how, built).run("hi")).await.unwrap();
 }
@@ -1004,6 +1041,27 @@ async fn told(how: &str) {
 fn a_finished_agent_tells_the_scope_around_it_its_keys() {
     let mut leaks = Vec::new();
     for how in ["tool", "traced-tool", "closure", "batch"] {
+        let ran = child_log(&format!("told:{how}"), None);
+        let outputs = [("log", ran.log()), ("trace file", ran.file("trace.jsonl"))];
+        for (output, text) in outputs {
+            assert!(
+                text.contains("\"probe\""),
+                "{how}: no probe in the {output}"
+            );
+            for n in 0..2 {
+                if text.contains(&planted_key("finished", n)) {
+                    leaks.push(format!("{how}: key {n} in the {output}"));
+                }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
+}
+
+#[test]
+fn a_finished_graph_tells_the_scope_around_it_its_keys() {
+    let mut leaks = Vec::new();
+    for how in ["graph-run", "graph-stream"] {
         let ran = child_log(&format!("told:{how}"), None);
         let outputs = [("log", ran.log()), ("trace file", ran.file("trace.jsonl"))];
         for (output, text) in outputs {

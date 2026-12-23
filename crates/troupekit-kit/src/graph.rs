@@ -231,7 +231,10 @@ impl Graph {
         check_lease_ms(self.lease_ms).map_err(|m| KitError::config(&owner, m))?;
         let keys = crate::trace::model_keys(crate::trace::Brought::Graph(&self));
         let traced = self.trace.open(&owner, &self.name, &keys)?;
-        let bare = self.trace.bare(&owner, &[])?;
+        let bare = self
+            .trace
+            .bare(&owner, &keys)
+            .or_else(|_| self.trace.bare(&owner, &[]))?;
         let built = match traced {
             Some(t) => {
                 let tracer = t.tracer.clone();
