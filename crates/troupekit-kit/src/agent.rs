@@ -538,13 +538,15 @@ impl Agent {
         floor.map_err(|m| KitError::config(&self.name, m))?;
         let keys = crate::trace::model_keys(crate::trace::Brought::Agent(&self));
         let traced = self.trace.open(&self.name, &self.name, &keys)?;
-        match traced {
+        let bare = self.trace.bare(&self.name, &keys)?;
+        let built = match traced {
             Some(t) => {
                 let tracer = t.tracer.clone();
                 tracer.in_scope(self.build_in(Some(t))).await
             }
             None => self.build_in(None).await,
-        }
+        };
+        Ok(built?.with_bare(bare))
     }
 
     pub(crate) fn trace_secret(&self) -> Option<Secret> {

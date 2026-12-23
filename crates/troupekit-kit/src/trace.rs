@@ -9,7 +9,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::secret::Secret;
 use troupekit_trace::{
     JsonlSink, Level, LogLevel, Span, Trace, TraceError, TraceSet, TraceSink, Tracer,
-    default_trace_path, trace, trace_span,
+    TracerBuilder, default_trace_path, trace, trace_span,
 };
 
 const DEFAULT_LOG_LEVEL: LogLevel = LogLevel::Off;
@@ -27,6 +27,50 @@ pub(crate) struct TraceConfig {
 pub(crate) struct Traced {
     pub tracer: Tracer,
     pub path: Option<PathBuf>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Tracing {
+    pub traced: Option<Traced>,
+    pub bare: Option<Tracer>,
+    pub quiet: Option<Arc<Quiet>>,
+}
+
+/// What a quiet tracer is built from, so each run can have its own.
+pub(crate) struct Quiet {
+    owner: String,
+    keys: Vec<Secret>,
+}
+
+impl Tracing {
+    pub(crate) fn scope(&self) -> Option<Tracer> {
+        match &self.traced {
+            Some(traced) => Some(traced.tracer.clone()),
+            None => self.bare_scope(),
+        }
+    }
+
+    /// Returns the scope of a run without a trace of its own. Inside a scope
+    /// it is the stored tracer. Without one, only a quiet run has a scope: a
+    /// new tracer, so that the keys it learns end with the run. If that
+    /// tracer cannot be built, the stored one still keeps the log off.
+    pub(crate) fn bare_scope(&self) -> Option<Tracer> {
+        if troupekit_trace::current().is_some() {
+            return self.bare.clone();
+        }
+        let quiet = self.quiet.as_deref()?;
+        let fresh = silent(&quiet.owner, &quiet.keys).inspect_err(warn_log_unavailable);
+        fresh.ok().or_else(|| self.bare.clone())
+    }
+
+    /// Returns the scope of a build without a trace of its own: a quiet one
+    /// when no scope is around, so the build writes nothing to the log.
+    pub(crate) fn build_scope(&self) -> Option<Tracer> {
+        match troupekit_trace::current() {
+            Some(_) => None,
+            None => self.bare_scope(),
+        }
+    }
 }
 
 pub(crate) enum Brought<'a> {
@@ -84,6 +128,61 @@ impl TraceConfig {
         }
     }
 
+    pub(crate) fn bare(&self, owner: &str, keys: &[Secret]) -> Result<Tracing, KitError> {
+        let quiet = self.log == Some(LogLevel::Off);
+        if !quiet && keys.is_empty() {
+            return Ok(Tracing::default());
+        }
+        let tracer =
+            silent(owner, keys).map_err(|e| KitError::config(owner, format!("tracer: {e}")))?;
+        let quiet = quiet.then(|| {
+            Arc::new(Quiet {
+                owner: owner.to_owned(),
+                keys: keys.to_vec(),
+            })
+        });
+        Ok(Tracing {
+            traced: None,
+            bare: Some(tracer),
+            quiet,
+        })
+    }
+
+    /// Returns the traces of a graph. With more keys than can be scrubbed
+    /// and tracing off, the graph is quiet and one warning says so; with
+    /// tracing on, this fails.
+    pub(crate) fn of_graph(
+        &self,
+        owner: &str,
+        name: &str,
+        keys: &[Secret],
+    ) -> Result<(Option<Traced>, Tracing), KitError> {
+        match silent(name, keys) {
+            Err(error @ TraceError::TooManySecrets(_)) if !self.is_on() => {
+                self.warn_unscrubbed(&error);
+                let off = TraceConfig {
+                    log: Some(LogLevel::Off),
+                    ..TraceConfig::default()
+                };
+                Ok((None, off.bare(owner, &[])?))
+            }
+            _ => Ok((self.open(owner, name, keys)?, self.bare(owner, keys)?)),
+        }
+    }
+
+    fn warn_unscrubbed(&self, error: &TraceError) {
+        if troupekit_trace::current().is_some() {
+            trace!(
+                level: Level::Warn,
+                Trace::Agents,
+                "log.unavailable",
+                reason = error.to_string()
+            );
+        } else if self.log_level(LogLevel::from_env(), LogLevel::Warn) != LogLevel::Off {
+            warn_log_unavailable(error);
+        }
+    }
+
     pub(crate) fn open(
         &self,
         owner: &str,
@@ -96,11 +195,7 @@ impl TraceConfig {
         if categories.is_none() && log.is_none() {
             return Ok(None);
         }
-        let mut builder = Tracer::builder().name(name);
-        let distinct: BTreeSet<&str> = secrets.iter().map(Secret::expose).collect();
-        for secret in distinct {
-            builder = builder.scrub(secret);
-        }
+        let mut builder = scrubbing(name, secrets);
         if let Some(level) = log {
             builder = builder.log(level);
         }
@@ -135,6 +230,19 @@ impl TraceConfig {
     }
 }
 
+fn scrubbing(name: &str, secrets: &[Secret]) -> TracerBuilder {
+    let mut builder = Tracer::builder().name(name);
+    let distinct: BTreeSet<&str> = secrets.iter().map(Secret::expose).collect();
+    for secret in distinct {
+        builder = builder.scrub(secret);
+    }
+    builder
+}
+
+fn silent(name: &str, keys: &[Secret]) -> Result<Tracer, TraceError> {
+    scrubbing(name, keys).log(LogLevel::Off).build()
+}
+
 fn warn_log_unavailable(error: &TraceError) {
     let plain = Tracer::builder().name("troupekit").log(LogLevel::Warn);
     if let Ok(tracer) = plain.build() {
@@ -166,12 +274,12 @@ pub(crate) fn open_root(
     }
 }
 
-/// Runs `fut` with `traced` as the current trace scope, or as it is when
-/// tracing is off, so spans of a category the root span lacks still reach
-/// the sink. Input: the trace and the future. Output: its output.
-pub(crate) async fn in_trace<F: Future>(traced: Option<Traced>, fut: F) -> F::Output {
-    match traced {
-        Some(traced) => traced.tracer.in_scope(fut).await,
+/// Runs `fut` with `scope` as the current trace scope, or as it is without
+/// one, so spans of a category the root span lacks still reach the sink.
+/// Input: the scope and the future. Output: its output.
+pub(crate) async fn in_trace<F: Future>(scope: Option<Tracer>, fut: F) -> F::Output {
+    match scope {
+        Some(tracer) => tracer.in_scope(fut).await,
         None => fut.await,
     }
 }
@@ -190,11 +298,11 @@ pub(crate) async fn close_root<T>(
     result
 }
 
-/// Runs `work` as one root span `span_name` in `traced`, or untraced when
-/// tracing is off. `run_id` is known for a resume; otherwise it is read
+/// Runs `work` as one root span `span_name` in `tracing`, or without a span
+/// when tracing is off. `run_id` is known for a resume; otherwise it is read
 /// from the result. Returns the result of `work` unchanged.
 pub(crate) async fn root_span<T>(
-    traced: Option<&Traced>,
+    tracing: &Tracing,
     cat: Trace,
     span_name: &'static str,
     owner: &str,
@@ -202,8 +310,11 @@ pub(crate) async fn root_span<T>(
     work: impl Future<Output = Result<T, KitError>>,
     id_of: impl Fn(&T) -> RunId,
 ) -> Result<T, KitError> {
-    let Some(traced) = traced else {
-        return work.await;
+    let Some(traced) = &tracing.traced else {
+        return match tracing.bare_scope() {
+            Some(tracer) => tracer.in_scope(work).await,
+            None => work.await,
+        };
     };
     let scoped = async {
         let mut span = trace_span!(cat, span_name, name = owner);
@@ -277,6 +388,8 @@ impl Agent {
     /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
     /// code says; otherwise the code wins over the variable. Without a call,
     /// a level in the variable turns it on, and without either it is off.
+    /// Off in the code also holds while a run steps: it starts no log of its
+    /// own. Inside a trace scope that is already there, that scope decides.
     /// Turning [`tracing`](Self::tracing) off, or an empty
     /// [`trace`](Self::trace) list, leaves the log as it is.
     ///
@@ -321,9 +434,14 @@ impl Agent {
     ///
     /// Either way, and in the log too, the model API keys are scrubbed: the
     /// agent's own and those of every member and of every member's members.
-    /// The key of a finished [`BuiltAgent`](crate::BuiltAgent) passed as a
-    /// tool is not removed. A key held inside a tool closure, an embedder, a
-    /// store or a model client is not known here.
+    ///
+    /// A finished [`BuiltAgent`](crate::BuiltAgent) that runs inside another
+    /// trace, as a tool, in a tool closure or in a host, first tells that
+    /// trace its keys and those of its members. They are removed from what
+    /// that trace writes from then on, not from earlier records. The trace
+    /// keeps no key under 8 bytes, and keys for at most 64 such groups; past
+    /// that it warns once. A key that a tool closure, an embedder, a store or
+    /// a model client holds itself is not known here.
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self
@@ -394,6 +512,8 @@ impl Graph {
     /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
     /// code says; otherwise the code wins over the variable. Without a call,
     /// a level in the variable turns it on, and without either it is off.
+    /// Off in the code also holds while a run steps: it starts no log of its
+    /// own. Inside a trace scope that is already there, that scope decides.
     /// Turning [`tracing`](Self::tracing) off, or an empty
     /// [`trace`](Self::trace) list, leaves the log as it is.
     ///
@@ -431,10 +551,21 @@ impl Graph {
     /// spans. Default off: spans then hold only byte counts.
     ///
     /// Either way, and in the log too, the model API keys are scrubbed: those
-    /// of every agent node, in subgraphs too. The key of a finished
-    /// [`BuiltAgent`](crate::BuiltAgent) passed as a tool is not removed. A
-    /// key held inside a tool closure, an embedder, a store or a model client
-    /// is not known here.
+    /// of every agent node, in subgraphs too.
+    ///
+    /// A finished [`BuiltAgent`](crate::BuiltAgent) that a tool or a step
+    /// runs first tells the graph's trace its keys and those of its members.
+    /// They are removed from what the trace writes from then on, not from
+    /// earlier records; the limits of
+    /// [`Agent::trace_content`](crate::Agent::trace_content) apply. A key
+    /// that a tool closure, an embedder, a store or a model client holds
+    /// itself is not known here.
+    ///
+    /// A trace can remove at most 1024 different keys. With more, `build`
+    /// fails when tracing is on. Otherwise the runs keep the process log off
+    /// and `build` warns once with `log.unavailable`, unless the log is
+    /// turned off. A trace scope that is already there still decides what is
+    /// written, and it is told none of the graph's keys.
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self

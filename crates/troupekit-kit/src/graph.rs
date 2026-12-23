@@ -230,14 +230,11 @@ impl Graph {
         let owner = format!("graph:{}", self.name);
         check_lease_ms(self.lease_ms).map_err(|m| KitError::config(&owner, m))?;
         let keys = crate::trace::model_keys(crate::trace::Brought::Graph(&self));
-        let traced = self.trace.open(&owner, &self.name, &keys)?;
-        match traced {
-            Some(t) => {
-                let tracer = t.tracer.clone();
-                tracer.in_scope(self.build_in(owner, Some(t))).await
-            }
-            None => self.build_in(owner, None).await,
-        }
+        let (traced, bare) = self.trace.of_graph(&owner, &self.name, &keys)?;
+        let scope = traced.as_ref().map(|t| t.tracer.clone());
+        let scope = scope.or_else(|| bare.build_scope());
+        let built = crate::trace::in_trace(scope, self.build_in(owner, traced)).await;
+        Ok(built?.with_bare(bare))
     }
 
     async fn build_in(
@@ -359,7 +356,10 @@ impl Graph {
                 lasts,
                 laws,
                 tasks: pattern.is_some_and(|p| p.tasks),
-                trace: traced,
+                trace: crate::trace::Tracing {
+                    traced,
+                    ..Default::default()
+                },
                 busy: std::sync::Mutex::new(std::collections::BTreeSet::new()),
                 queue,
                 lease_ms: self.lease_ms,
@@ -1014,7 +1014,7 @@ struct Inner {
     lasts: Vec<String>,
     laws: Laws,
     tasks: bool,
-    trace: Option<crate::trace::Traced>,
+    trace: crate::trace::Tracing,
     busy: std::sync::Mutex<std::collections::BTreeSet<RunId>>,
     queue: Option<Arc<dyn JobQueue>>,
     lease_ms: i64,
@@ -1070,11 +1070,19 @@ impl BuiltGraph {
         )
     }
 
-    /// Returns the trace file this graph writes, one root span per run.
+    /// Returns the trace file this graph writes, one root span for each call
+    /// that runs, starts or continues a run.
     /// `None` when tracing is off or goes to a custom sink.
     /// The file is created at `build`.
     pub fn trace_path(&self) -> Option<&Path> {
-        crate::trace::path_of(&self.inner.trace)
+        crate::trace::path_of(&self.inner.trace.traced)
+    }
+
+    fn with_bare(mut self, bare: crate::trace::Tracing) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("a fresh BuiltGraph is not shared");
+        let traced = inner.trace.traced.take();
+        inner.trace = crate::trace::Tracing { traced, ..bare };
+        self
     }
 
     async fn traced<T>(
@@ -1084,9 +1092,8 @@ impl BuiltGraph {
         id_of: impl Fn(&T) -> RunId,
     ) -> Result<T, KitError> {
         let owner = self.inner.workflow.name.as_str();
-        let traced = self.inner.trace.as_ref();
         root_span(
-            traced,
+            &self.inner.trace,
             Trace::Graphs,
             "graph.run",
             owner,

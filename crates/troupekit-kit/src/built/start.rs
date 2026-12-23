@@ -40,8 +40,14 @@ impl BuiltAgent {
     ///   empty conversation.
     /// - [`KitError::Store`] when the first checkpoint cannot be saved.
     pub async fn start(&self, input: impl Into<Input>) -> Result<RunId, KitError> {
+        let input = input.into();
+        self.traced(None, self.start_untraced(input), |run_id| *run_id)
+            .await
+    }
+
+    async fn start_untraced(&self, input: Input) -> Result<RunId, KitError> {
         let store = self.durable("start")?;
-        let messages = self.messages(input.into()).await?;
+        let messages = self.messages(input).await?;
         let inner = &self.inner;
         let run = AgentRun::new(
             &inner.persona,
@@ -69,6 +75,15 @@ impl BuiltAgent {
     /// checkpoints, a missing checkpoint or another agent's run, and
     /// `Failed`, `Paused` or `Retries` when the run ends without an answer.
     pub async fn resume_for(&self, run_id: RunId, budget: Duration) -> Result<Progress, KitError> {
+        let work = self.resume_for_untraced(run_id, budget);
+        self.traced(Some(run_id), work, |_| run_id).await
+    }
+
+    async fn resume_for_untraced(
+        &self,
+        run_id: RunId,
+        budget: Duration,
+    ) -> Result<Progress, KitError> {
         let store = self.durable("resume_for")?;
         let Some(claim) = Claim::try_take(run_id) else {
             return Ok(Progress::Pending { run_id });
