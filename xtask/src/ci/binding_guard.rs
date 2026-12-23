@@ -1002,13 +1002,15 @@ fn action(step: &str) -> Option<&str> {
 }
 
 /// Whether the word `secrets`, in any case, stands outside a step title, a
-/// `- name:` line. `-` is part of a word, so `scan-secrets` does not count.
+/// `- name:` line at the depth of a step, or `secrets.` stands anywhere. `-`
+/// is part of a word, so `scan-secrets` does not count.
 fn reads_secrets(text: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '-';
     text.lines()
-        .filter(|line| !line.trim_start().starts_with("- name:"))
+        .filter(|line| !line.starts_with("      - name:"))
         .flat_map(|line| line.split(|c| !word(c)))
         .any(|w| w.eq_ignore_ascii_case("secrets"))
+        || text.to_ascii_lowercase().contains("secrets.")
 }
 
 /// Whether the line's value is a YAML anchor or alias, which copies a key to
@@ -2059,6 +2061,10 @@ fn every_way_to_read_a_secret_counts_as_a_key() {
         reads_secrets(named),
         "a variable called name can hold a key"
     );
+    let script = "          - name: ${{ secrets.ANTHROPIC_API_KEY }}\n";
+    assert!(reads_secrets(script), "a script line is not a step title");
+    let tab = r#"          K: "\t${{\tsecrets.ANTHROPIC_API_KEY }}""#;
+    assert!(reads_secrets(tab), "an escaped tab does not hide the word");
 }
 
 #[test]
