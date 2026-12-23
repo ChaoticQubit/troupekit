@@ -8,6 +8,8 @@
 
 use super::process_id;
 use crate::sink::locked;
+use crate::value::cut_to;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, IsTerminal, Write};
@@ -19,6 +21,9 @@ use std::time::Duration;
 const WAIT: Duration = Duration::from_millis(50);
 /// The most lines that wait for the writer. One more is dropped and counted.
 const QUEUED_MAX: usize = 256;
+/// The most bytes of a record's line with its newline. A pipe takes that many
+/// in one piece on every Unix.
+const LINE_BYTES_MAX: usize = 512;
 /// The chain of writers, one for each process.
 static FIRST: OnceLock<Box<Writer>> = OnceLock::new();
 
@@ -53,15 +58,24 @@ struct State {
     stuck: bool,
 }
 
-/// Writes `line` and a newline to stderr. Returns when that is done, or after
-/// a short wait at most.
+/// Writes `line` and a newline to stderr, cut to [`LINE_BYTES_MAX`] bytes. A
+/// cut line ends in `...`. Returns when that is done, or after a short wait at
+/// most.
 pub(super) fn say(line: &str) {
     assert!(!line.contains('\n'), "a line stays one line");
-    writer(&FIRST, process_id()).hand_over(line, QUEUED_MAX);
+    writer(&FIRST, process_id()).hand_over(&cut(line), QUEUED_MAX);
 }
 
-/// Like [`say`], for a notice that stands in no file, so the queue's limit does
-/// not drop it. The caller says each such notice once in a process, or once
+fn cut(line: &str) -> Cow<'_, str> {
+    if line.len() < LINE_BYTES_MAX {
+        return Cow::Borrowed(line);
+    }
+    let kept = cut_to(line, LINE_BYTES_MAX - "...\n".len());
+    Cow::Owned(format!("{kept}..."))
+}
+
+/// Like [`say`], for a notice that stands in no file: it is not cut, and the
+/// queue's limit does not drop it. The caller says each such notice once in a process, or once
 /// for each process's log, which bounds how many can wait.
 pub(super) fn say_once(line: &str) {
     assert!(!line.contains('\n'), "a line stays one line");

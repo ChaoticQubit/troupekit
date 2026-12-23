@@ -726,6 +726,17 @@ fn read_until(
     true
 }
 
+/// Causes the warning about a long wrong `TROUPEKIT_LOG`, then warns with a
+/// long reason.
+fn long_lines() {
+    assert_eq!(LogLevel::from_env(), None);
+    let tracer = logger("long", LogLevel::Warn);
+    let reason = "é".repeat(600);
+    tracer.enter(|| {
+        trace!(level: Level::Warn, Trace::Tools, "tool.retry", reason = reason.as_str());
+    });
+}
+
 /// Waits for `child`, and kills it when it has not ended within `limit`.
 fn finish(mut child: Child, limit: Duration) -> Output {
     let started = Instant::now();
@@ -928,6 +939,28 @@ fn a_stderr_that_does_not_block_has_every_refused_line_counted() {
 }
 
 #[test]
+fn a_long_line_of_a_record_is_cut_and_a_notice_is_not() {
+    let dir = scratch_dir("log-stderr-long");
+    let word = "x".repeat(600);
+    let mut command = command("long-lines", &dir);
+    let stderr = stderr_of(command.env("TROUPEKIT_LOG", &word).output().unwrap());
+    let notice = stderr
+        .lines()
+        .find(|l| l.contains("TROUPEKIT_LOG"))
+        .unwrap();
+    assert!(notice.contains(&word) && notice.ends_with("using the default"));
+    let line = stderr
+        .lines()
+        .find(|l| l.contains(" warn tool.retry: "))
+        .unwrap();
+    let bytes = line.len() + 1;
+    assert!((511..=512).contains(&bytes), "{bytes} bytes");
+    assert!(line.ends_with("é..."), "{line}");
+    assert!(log_text(&dir).contains(&"é".repeat(600)));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
         return;
@@ -939,6 +972,7 @@ fn child() {
         "late-notice" => late_notice(),
         #[cfg(unix)]
         "read-late" => read_late(),
+        "long-lines" => long_lines(),
         "one" => {
             let tracer = logger("demo", LogLevel::Info);
             tracer.enter(|| {
