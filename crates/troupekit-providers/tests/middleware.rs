@@ -1,3 +1,4 @@
+use crate::common::{PLANTED_PROMPT, assert_failures, child_tracer, traced_and_logged};
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -705,4 +706,28 @@ async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vend
     );
     let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
     assert_eq!(failed.usage.cost_usd_micros, 0, "never reached the vendor");
+}
+
+#[tokio::test]
+async fn a_retry_is_a_warning_with_the_reason_of_the_failed_try() {
+    let test = "middleware::a_retry_is_a_warning_with_the_reason_of_the_failed_try";
+    if let Some(seen) = traced_and_logged(test) {
+        let want = [("warn", "server"), ("warn", "rate_limited")];
+        assert_failures(&seen, "model.retry", &want);
+        return;
+    }
+    let failed = |kind| Step::Fail(ProviderError::new(kind, PLANTED_PROMPT));
+    let (inner, _) = fake(
+        "m",
+        vec![
+            failed(ProviderErrorKind::Server),
+            failed(ProviderErrorKind::RateLimited),
+            Step::Reply,
+        ],
+    );
+    let model = RetryModel::new(inner, RetryPolicy::default())
+        .unwrap()
+        .with_sleep(Arc::new(Recorder::default()));
+    let req = CompletionRequest::user(PLANTED_PROMPT, 10);
+    child_tracer().in_scope(model.complete(&req)).await.unwrap();
 }

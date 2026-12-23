@@ -487,6 +487,7 @@ impl HttpStats {
         span.record("reply_bytes", self.reply_bytes);
         if let Some(e) = error {
             span.fail("http call failed");
+            span.record("reason", e.kind.code());
             span.record("kind", format!("{:?}", e.kind));
         }
     }

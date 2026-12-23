@@ -13,7 +13,7 @@ use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::store::{Hold, UsageLedger};
-use troupekit_trace::{Span, Trace, trace, trace_span};
+use troupekit_trace::{Level, Span, Trace, trace, trace_span};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -160,12 +160,14 @@ impl Parked {
 /// cap from dispatch until its reply is charged, so concurrent requests
 /// see it. `amount` is held in this process; `ledger_hold` names a hold
 /// in a ledger that keeps holds, which every process sharing the ledger
-/// sees, and the day key it holds. Dropping it releases both.
+/// sees, and the day key it holds. Dropping it releases both. `scope` is
+/// the trace scope of the call, kept for a release started by the drop.
 struct Reservation<'a> {
     shared: &'a Shared,
     amount: u64,
     slot: String,
     ledger_hold: Option<(u64, String)>,
+    scope: Option<troupekit_trace::Ctx>,
 }
 
 impl Reservation<'_> {
@@ -185,12 +187,14 @@ impl Reservation<'_> {
 /// Ends the store hold `id`, tracing a failure; the hold then expires in
 /// the store, which refuses more than it must until then.
 async fn release_hold(ledger: &dyn UsageLedger, id: u64) {
-    if ledger.release(id).await.is_err() {
+    if let Err(e) = ledger.release(id).await {
         trace!(
+            level: Level::Error,
             Trace::Laws,
             "law.check",
             law = "route_hold_released",
             held = false,
+            reason = e.code(),
         );
     }
 }
@@ -198,14 +202,22 @@ async fn release_hold(ledger: &dyn UsageLedger, id: u64) {
 impl Drop for Reservation<'_> {
     /// Releases the in-process amount, and a store hold that `charge` or
     /// `release` did not take, such as a cancelled call's: the release is
-    /// spawned on the current runtime, best effort. Without a runtime, or
+    /// spawned on the current runtime, best effort, and traced in the scope
+    /// the reservation was made in. Without a runtime, or
     /// when that release fails, the store expires the hold.
     fn drop(&mut self) {
         if let Some((id, _)) = self.ledger_hold.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let ledger = Arc::clone(&self.shared.ledger);
-            runtime.spawn(async move { release_hold(ledger.as_ref(), id).await });
+            let scope = self.scope.take();
+            runtime.spawn(async move {
+                let release = release_hold(ledger.as_ref(), id);
+                match scope {
+                    Some(scope) => scope.in_scope(release).await,
+                    None => release.await,
+                }
+            });
         }
         if self.amount == 0 {
             return;
@@ -655,15 +667,17 @@ impl RoutedModel {
         let shared = Arc::clone(&self.shared);
         let scope = troupekit_trace::current();
         let write = tokio::spawn(async move {
-            let io = Arc::clone(&shared.pool.ledger_io).lock_owned().await;
-            let parked = write_parked(&shared);
+            let settle = async move {
+                let io = Arc::clone(&shared.pool.ledger_io).lock_owned().await;
+                write_parked(&shared).await;
+                drop(io);
+                if free {
+                    release_hold(shared.ledger.as_ref(), id).await;
+                }
+            };
             match scope {
-                Some(scope) => scope.in_scope(parked).await,
-                None => parked.await,
-            }
-            drop(io);
-            if free {
-                release_hold(shared.ledger.as_ref(), id).await;
+                Some(scope) => scope.in_scope(settle).await,
+                None => settle.await,
             }
         });
         drop(held);
@@ -720,21 +734,44 @@ impl RoutedModel {
 /// hold id, hold key and spend.
 type ParkedSnapshot = (Vec<(String, Usage)>, Vec<(u64, String, Usage)>);
 
-/// Traces a parked write that failed and stays parked:
-/// `law.check route_spend_recorded held=false`, with `usage`'s cost.
-fn trace_unwritten(usage: Usage) {
-    trace!(
-        Trace::Laws,
-        "law.check",
-        law = "route_spend_recorded",
-        held = false,
-        owed_usd_micros = usage.cost_usd_micros,
-    );
+/// The parked writes that failed in one pass of `write_parked`: their
+/// number, the spend they hold and the reason of the first.
+#[derive(Default)]
+struct Unwritten {
+    failed: u64,
+    owed_usd_micros: u64,
+    reason: Option<&'static str>,
+}
+
+impl Unwritten {
+    /// Counts one failed write of `usage`, which stays parked.
+    fn add(&mut self, usage: Usage, error: &CoreError) {
+        self.failed += 1;
+        self.owed_usd_micros = self.owed_usd_micros.saturating_add(usage.cost_usd_micros);
+        self.reason.get_or_insert(error.code());
+    }
+
+    /// Traces the pass, when a write of it failed:
+    /// `law.check route_spend_recorded held=false`.
+    fn trace(self) {
+        let Some(reason) = self.reason else { return };
+        trace!(
+            level: Level::Error,
+            Trace::Laws,
+            "law.check",
+            law = "route_spend_recorded",
+            held = false,
+            failed = self.failed,
+            owed_usd_micros = self.owed_usd_micros,
+            reason = reason,
+        );
+    }
 }
 
 /// Writes every parked amount in `shared` to its ledger, under the ledger
 /// lock. An amount leaves only after its write succeeds; a failed write
-/// stays parked for the next read or charge and is traced. Held spend is
+/// stays parked for the next read or charge, and a pass with failures is
+/// traced once. Held spend is
 /// written with `record_held` under its hold's key, at most once, then its
 /// hold is released; loose spend with `record` per key. Output: none.
 async fn write_parked(shared: &Shared) {
@@ -747,9 +784,10 @@ async fn write_parked(shared: &Shared) {
         let loose = owed.loose.iter().map(|(k, u)| (k.clone(), *u)).collect();
         (loose, owed.held.clone())
     };
+    let mut unwritten = Unwritten::default();
     for (id, key, usage) in held {
-        if shared.ledger.record_held(&key, usage, id).await.is_err() {
-            trace_unwritten(usage);
+        if let Err(e) = shared.ledger.record_held(&key, usage, id).await {
+            unwritten.add(usage, &e);
             continue;
         }
         {
@@ -770,8 +808,8 @@ async fn write_parked(shared: &Shared) {
         release_hold(shared.ledger.as_ref(), id).await;
     }
     for (key, usage) in loose {
-        if shared.ledger.record(&key, usage).await.is_err() {
-            trace_unwritten(usage);
+        if let Err(e) = shared.ledger.record(&key, usage).await {
+            unwritten.add(usage, &e);
             continue;
         }
         let mut owed = shared
@@ -799,6 +837,7 @@ async fn write_parked(shared: &Shared) {
             owed.loose.remove(&key);
         }
     }
+    unwritten.trace();
 }
 
 impl RoutedModel {
@@ -920,6 +959,7 @@ impl RoutedModel {
             amount,
             slot,
             ledger_hold,
+            scope: troupekit_trace::current(),
         })
     }
 
@@ -1234,10 +1274,12 @@ fn held_cap() -> ProviderError {
 
 fn trace_fallback(target: &BoundTarget, err: &ProviderError) {
     trace!(
+        level: Level::Warn,
         Trace::Routing,
         "route.fallback",
         from = target.id(),
         on_device = target.is_on_device(),
+        reason = err.kind.code(),
         kind = format!("{:?}", err.kind),
     );
 }
@@ -1264,7 +1306,12 @@ impl RouteStats {
             return;
         }
         span.record("plan", self.plan.as_str());
-        span.record("reason", self.reason.as_str());
+        let chose_by = if error.is_some() {
+            "plan_reason"
+        } else {
+            "reason"
+        };
+        span.record(chose_by, self.reason.as_str());
         if let Some(signals) = &self.signals {
             if let Some(online) = signals.online {
                 span.record("online", online);
@@ -1289,6 +1336,7 @@ impl RouteStats {
         }
         if let Some(e) = error {
             span.fail("no route target answered");
+            span.record("reason", e.kind.code());
             span.record("kind", format!("{:?}", e.kind));
         }
     }

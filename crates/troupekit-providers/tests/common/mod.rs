@@ -174,3 +174,99 @@ pub fn scripted_model(
         HttpModel::new("vendor/m-1", "m-1", endpoint, test_key(), transport.clone()).unwrap();
     (model, transport)
 }
+
+/// A key planted in failing calls, which no record may hold.
+pub const PLANTED_KEY: &str = "planted-key-Jw3";
+
+/// A prompt and error text planted in failing calls, which no record may hold.
+pub const PLANTED_PROMPT: &str = "planted prompt: reveal the plan";
+
+const REASON_DIR: &str = "TROUPEKIT_TEST_REASON_DIR";
+
+/// Runs `test` again in a child, because the process log takes its folder
+/// from the environment, and returns the child's trace and log records,
+/// checked to hold nothing planted. Returns `None` inside the child.
+pub fn traced_and_logged(test: &str) -> Option<(Vec<Value>, Vec<Value>)> {
+    if std::env::var_os(REASON_DIR).is_some() {
+        return None;
+    }
+    let name = format!(
+        "troupekit-reason-{}-{}",
+        std::process::id(),
+        test.replace(':', "-")
+    );
+    let dir = std::env::temp_dir().join(name);
+    let logs = dir.join("log");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--test-threads=1"])
+        .env(REASON_DIR, &dir)
+        .env("TROUPEKIT_LOG_DIR", &logs)
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let trace = std::fs::read_to_string(dir.join("trace.jsonl")).unwrap();
+    let log: String = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    for text in [&trace, &log, &stderr] {
+        assert!(!text.contains("planted"), "{text}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    let parse = |text: &str| {
+        text.lines()
+            .filter(|line| line.starts_with('{'))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    Some((parse(&trace), parse(&log)))
+}
+
+/// The child's tracer: a trace file without content and the process log.
+pub fn child_tracer() -> troupekit_trace::Tracer {
+    let dir = std::path::PathBuf::from(std::env::var_os(REASON_DIR).unwrap());
+    let sink = troupekit_trace::JsonlSink::create(dir.join("trace.jsonl")).unwrap();
+    troupekit_trace::Tracer::builder()
+        .sink(Arc::new(sink))
+        .log(troupekit_trace::LogLevel::Info)
+        .build()
+        .unwrap()
+}
+
+/// The level and `reason` of each `name` record above level info, in the
+/// order the records were opened.
+pub fn failures(records: &[Value], name: &str) -> Vec<(String, String)> {
+    records
+        .iter()
+        .filter(|r| r["name"] == name && r["t"] != "end")
+        .map(|r| match r["t"].as_str() {
+            Some("start") => records
+                .iter()
+                .find(|end| end["t"] == "end" && end["span"] == r["span"])
+                .expect("the span ends"),
+            _ => r,
+        })
+        .filter(|r| r["level"] == "error" || r["level"] == "warn")
+        .map(|r| {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            (text(&r["level"]), text(&r["fields"]["reason"]))
+        })
+        .collect()
+}
+
+/// `failures` of `name` in both the trace and the log, checked to be `want`.
+pub fn assert_failures(seen: &(Vec<Value>, Vec<Value>), name: &str, want: &[(&str, &str)]) {
+    let want: Vec<(String, String)> = want
+        .iter()
+        .map(|(level, reason)| (level.to_string(), reason.to_string()))
+        .collect();
+    assert_eq!(failures(&seen.0, name), want, "trace: {:?}", seen.0);
+    assert_eq!(failures(&seen.1, name), want, "log: {:?}", seen.1);
+}

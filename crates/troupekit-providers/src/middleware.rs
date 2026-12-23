@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit_core::error::ProviderError;
 use troupekit_core::event::Usage;
-use troupekit_trace::{Trace, trace};
+use troupekit_trace::{Level, Trace, trace};
 
 /// Waits between retries.
 ///
@@ -161,11 +161,13 @@ impl RetryModel {
 
     fn trace_retry(&self, failures: u32, wait_ms: u64, err: &ProviderError) {
         trace!(
+            level: Level::Warn,
             Trace::Models,
             "model.retry",
             model = self.inner.id(),
             failures = failures,
             wait_ms = wait_ms,
+            reason = err.kind.code(),
             kind = format!("{:?}", err.kind),
         );
     }

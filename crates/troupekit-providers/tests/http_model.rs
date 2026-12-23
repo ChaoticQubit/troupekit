@@ -8,7 +8,9 @@ use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, MediaSource};
 use troupekit_providers::model::{Endpoint, HttpModel, MAX_REPLY_BYTES, Model, valid_model_id};
 use troupekit_providers::request::{CacheMode, CompletionRequest, Delta};
-use troupekit_providers::transport::{HttpError, HttpErrorKind, Scripted, ScriptedTransport};
+use troupekit_providers::transport::{
+    HttpError, HttpErrorKind, Scripted, ScriptedTransport, Transport,
+};
 use troupekit_providers::wire::{AuthStyle, Protocol, Quirks, anthropic};
 
 fn endpoint(protocol: Protocol, auth: AuthStyle) -> Endpoint {
@@ -1827,4 +1829,66 @@ fn an_encode_error_wins_over_a_missing_key() {
     req.messages.clear();
     let unencodable = keyed.request("m", None, &req, false).unwrap_err();
     assert_eq!(unencodable.kind, ProviderErrorKind::BadRequest);
+}
+
+fn planted_model(base_url: String, transport: Arc<dyn Transport>) -> HttpModel {
+    let endpoint = Endpoint {
+        protocol: Protocol::OpenAi,
+        base_url,
+        auth: AuthStyle::Bearer,
+        quirks: Quirks::default(),
+    };
+    let key = troupekit_core::secret::Secret::new(PLANTED_KEY.into()).unwrap();
+    HttpModel::new("vendor/m-1", "m-1", endpoint, Some(key), transport).unwrap()
+}
+
+/// A 127.0.0.1 server that starts one stream and then goes silent.
+#[cfg(feature = "reqwest")]
+fn stalling_server() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let _ = socket.read(&mut [0u8; 8192]).unwrap();
+        let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                    content-length: 1000\r\n\r\n: planted prompt\n\n";
+        socket.write_all(head.as_bytes()).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    });
+    url
+}
+
+#[cfg(feature = "reqwest")]
+#[tokio::test]
+async fn a_failed_model_call_says_why_without_its_text() {
+    use std::time::Duration;
+    use troupekit_providers::reqwest_transport::ReqwestTransport;
+    let test = "http_model::a_failed_model_call_says_why_without_its_text";
+    if let Some(seen) = traced_and_logged(test) {
+        let want = ["server", "decode", "network", "stalled"].map(|why| ("error", why));
+        assert_failures(&seen, "model.http", &want);
+        return;
+    }
+    let tracer = child_tracer();
+    let req = CompletionRequest::user(PLANTED_PROMPT, 10);
+    let replies = [(500, PLANTED_PROMPT), (200, "not json, planted prompt")];
+    for (status, body) in replies {
+        let transport = ScriptedTransport::new(vec![Scripted::body(status, body)]);
+        let model = planted_model("https://gw.test/v1".into(), Arc::new(transport));
+        tracer.in_scope(model.complete(&req)).await.unwrap_err();
+    }
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let transport = Arc::new(ReqwestTransport::new().unwrap());
+    let model = planted_model(format!("http://{closed}/{PLANTED_KEY}/v1"), transport);
+    tracer.in_scope(model.complete(&req)).await.unwrap_err();
+    let transport =
+        ReqwestTransport::with_timeouts(Duration::from_secs(5), Duration::from_millis(200));
+    let model = planted_model(stalling_server(), Arc::new(transport.unwrap()));
+    let mut ignore = |_: &Delta| {};
+    let stream = model.stream(&req, &mut ignore);
+    tracer.in_scope(stream).await.unwrap_err();
 }

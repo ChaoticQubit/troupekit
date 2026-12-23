@@ -769,6 +769,13 @@ pub trait UsageLedger: Send + Sync {
     /// `record_held` keeps what the hold already recorded, so a later
     /// `record_held` for a key the hold recorded still does nothing. An
     /// unknown or expired id is a no-op. Default: a no-op.
+    ///
+    /// It must end in bounded time, by success or error: the trace of the
+    /// call that took the hold stays open until it does. Set a limit on
+    /// whatever it waits for. By default the SQLite store waits at most 5 s
+    /// for a locked database. The Postgres store waits at most 10 s for a
+    /// free pooled connection and 10 s to open one, and lets the server run
+    /// each statement for at most 30 s.
     async fn release(&self, id: u64) -> Result<(), CoreError> {
         let _ = id;
         Ok(())
