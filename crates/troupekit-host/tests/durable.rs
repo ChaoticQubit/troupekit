@@ -65,9 +65,7 @@ const ONE: TickOptions = TickOptions {
     budget_ms: 250_000,
 };
 
-/// How long a step that must finish may take before a test calls it hung.
-/// A full run with the log at debug level makes a 0.2 s tick take over 5 s.
-const WAIT: Duration = Duration::from_secs(60);
+const WAIT: Duration = Duration::from_secs(5);
 
 type Keys = Arc<Mutex<Vec<String>>>;
 
