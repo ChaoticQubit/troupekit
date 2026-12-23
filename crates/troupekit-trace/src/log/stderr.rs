@@ -15,10 +15,14 @@ use std::fs::File;
 use std::io::{self, IsTerminal, Write};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// How long a caller waits for its line to be written.
+/// The most that callers, all together, wait for stderr in any second.
 const WAIT: Duration = Duration::from_millis(50);
+/// How long a wait counts against [`WAIT`] after it ended.
+const SECOND: Duration = Duration::from_secs(1);
+/// Waits that end this close together are counted as one.
+const SLOT: Duration = Duration::from_millis(100);
 /// The most lines that wait for the writer. One more is dropped and counted.
 const QUEUED_MAX: usize = 256;
 /// The most bytes of a record's line with its newline. A pipe takes that many
@@ -54,13 +58,53 @@ struct State {
     held: bool,
     /// Whether the thread was started.
     running: bool,
-    /// A caller's wait ran out and lines have waited ever since.
-    stuck: bool,
+    waits: Waits,
+}
+
+/// What callers have waited lately.
+#[derive(Default)]
+struct Waits {
+    /// The waits of the last second summed by [`SLOT`], each with the time the
+    /// first of them ended.
+    slots: VecDeque<(Instant, Duration)>,
+    /// Whether a caller waits now. It may take all that is left, so no other
+    /// one waits meanwhile.
+    waiting: bool,
+}
+
+impl Waits {
+    /// How long one caller may wait from `now`, if at all. It hands the wait
+    /// back with [`Self::give_back`].
+    fn take(&mut self, now: Instant) -> Option<Duration> {
+        while let Some(&(first, _)) = self.slots.front()
+            && now.duration_since(first) >= SECOND + SLOT
+        {
+            self.slots.pop_front();
+        }
+        let spent = self.slots.iter().map(|&(_, waited)| waited).sum();
+        let left = WAIT.saturating_sub(spent);
+        if self.waiting || left.is_zero() {
+            return None;
+        }
+        self.waiting = true;
+        Some(left)
+    }
+
+    /// Counts the `waited` of a wait that ended at `now`.
+    fn give_back(&mut self, now: Instant, waited: Duration) {
+        assert!(self.waiting, "only a taken wait is given back");
+        self.waiting = false;
+        match self.slots.back_mut() {
+            Some((first, sum)) if now.duration_since(*first) < SLOT => *sum += waited,
+            _ => self.slots.push_back((now, waited)),
+        }
+    }
 }
 
 /// Writes `line` and a newline to stderr, cut to [`LINE_BYTES_MAX`] bytes. A
-/// cut line ends in `...`. Returns when that is done, or after a short wait at
-/// most.
+/// cut line ends in `...`. Returns when that is done or sooner: callers
+/// together wait at most 50 ms in any second. A line not yet written by then is
+/// written later, and is lost when the process ends first.
 pub(super) fn say(line: &str) {
     assert!(!line.contains('\n'), "a line stays one line");
     writer(&FIRST, process_id()).hand_over(&cut(line), QUEUED_MAX);
@@ -107,7 +151,7 @@ fn writer(first: &'static OnceLock<Box<Writer>>, process: u32) -> &'static Write
 }
 
 impl Writer {
-    /// Queues `line` and waits for it, unless the writer is stuck. The line is
+    /// Queues `line` and waits for it as long as [`Waits`] allows. The line is
     /// dropped when `queued_max` lines wait or no thread can be started.
     fn hand_over(&'static self, line: &str, queued_max: usize) {
         let mut state = locked(&self.state);
@@ -123,16 +167,15 @@ impl Writer {
         state.taken += 1;
         let number = state.taken;
         self.queued.notify_one();
-        if state.stuck {
+        let started = Instant::now();
+        let Some(left) = state.waits.take(started) else {
             return;
-        }
-        let (mut state, wait) = self
+        };
+        let (mut state, _) = self
             .written
-            .wait_timeout_while(state, WAIT, |state| state.done < number)
+            .wait_timeout_while(state, left, |state| state.done < number)
             .unwrap_or_else(PoisonError::into_inner);
-        if wait.timed_out() && state.done < number {
-            state.stuck = true;
-        }
+        state.waits.give_back(Instant::now(), started.elapsed());
     }
 
     /// Writes each queued line to `out`. Once none waits, it says how many
@@ -162,7 +205,6 @@ impl Writer {
             if !written {
                 state.dropped += if queued { 1 } else { counted };
             }
-            state.stuck &= !state.lines.is_empty();
             assert!(state.done <= state.taken, "only queued lines are done");
             self.written.notify_all();
         }
@@ -277,7 +319,7 @@ mod tests {
     }
 
     /// A writer of its own, whose thread writes to `out`.
-    fn writing_to(out: Scripted) -> &'static Writer {
+    fn writing_to(out: impl Write + Send + 'static) -> &'static Writer {
         let chain: &'static OnceLock<Box<Writer>> = Box::leak(Box::default());
         let own = writer(chain, 1);
         locked(&own.state).running = true;
@@ -354,6 +396,79 @@ mod tests {
         assert!(torn);
         assert!(put(&mut out, &mut torn, "next"));
         assert_eq!(*locked(&out.kept), b"first\nnext\n");
+    }
+
+    /// Takes `takes` for each line and counts those it got.
+    #[derive(Clone)]
+    struct Slow {
+        takes: Duration,
+        lines: Arc<AtomicUsize>,
+    }
+
+    impl Write for Slow {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            thread::sleep(self.takes);
+            self.lines.fetch_add(1, Ordering::SeqCst);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Hands 50 lines over, one after another, to a writer that takes `takes`
+    /// for each, and checks that the waits together stay far below one for
+    /// each line and that every line arrives.
+    fn one_after_another(takes: Duration) {
+        let out = Slow {
+            takes,
+            lines: Arc::default(),
+        };
+        let own = writing_to(out.clone());
+        let (mut sum, mut longest) = (Duration::ZERO, Duration::ZERO);
+        for _ in 0..50 {
+            let started = Instant::now();
+            own.hand_over("line", QUEUED_MAX);
+            let waited = started.elapsed();
+            sum += waited;
+            longest = longest.max(waited);
+        }
+        let bound = Duration::from_millis(500);
+        assert!(sum < bound, "sum {sum:?}, longest {longest:?}");
+        wait_until(|| out.lines.load(Ordering::SeqCst) == 50);
+    }
+
+    #[test]
+    fn callers_behind_40_ms_a_line_do_not_add_up_their_waits() {
+        one_after_another(Duration::from_millis(40));
+    }
+
+    #[test]
+    fn callers_behind_25_ms_a_line_do_not_add_up_their_waits() {
+        one_after_another(Duration::from_millis(25));
+    }
+
+    #[test]
+    fn waits_count_for_a_second_after_they_end() {
+        let mut waits = Waits::default();
+        let start = Instant::now();
+        let at = |millis| start + Duration::from_millis(millis);
+        assert_eq!(waits.take(at(0)), Some(WAIT));
+        assert_eq!(waits.take(at(0)), None, "another caller waits");
+        waits.give_back(at(30), Duration::from_millis(30));
+        assert_eq!(waits.take(at(900)), Some(Duration::from_millis(20)));
+        waits.give_back(at(990), Duration::from_millis(20));
+        assert_eq!(waits.take(at(1029)), None);
+        assert_eq!(waits.take(at(1130)), Some(Duration::from_millis(30)));
+        waits.give_back(at(1130), Duration::from_millis(70));
+        assert_eq!(waits.take(at(2000)), None);
+    }
+
+    #[test]
+    #[should_panic(expected = "only a taken wait is given back")]
+    fn a_wait_nobody_took_is_refused() {
+        Waits::default().give_back(Instant::now(), WAIT);
     }
 
     #[test]
