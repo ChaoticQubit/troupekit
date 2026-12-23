@@ -3,7 +3,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::store::UsageLedger;
 use troupekit_tools::OwedEntry;
-use troupekit_trace::{Trace, content, trace};
+use troupekit_trace::{Level, Trace, content, trace};
 
 /// An owed entry of a lost run that `settle_lost` could not record, and
 /// why: the ledger's error.
@@ -56,6 +56,22 @@ pub async fn record_owed(
     (method, recorded)
 }
 
+/// Traces, at level error, the entry of run `run_id` the ledger refused,
+/// with the refusal's code `reason`. The key, op and error text are content.
+fn trace_unsettled(run_id: RunId, u: &Unsettled, reason: &'static str) {
+    trace!(
+        level: Level::Error,
+        Trace::Budget,
+        "budget.unsettled",
+        run = run_id.to_string(),
+        key = content(u.entry.key.as_str()),
+        usd_micros = u.entry.usage.cost_usd_micros,
+        op = content(u.entry.op.as_deref().unwrap_or("")),
+        reason = reason,
+        error = content(u.reason.clone())
+    );
+}
+
 /// Records each entry `run_id` owed when another holder took the run
 /// before its step was saved: by its hold on a ledger that records holds
 /// once, else by its op with `record_once`, else by its hold, else, for
@@ -87,10 +103,14 @@ pub async fn settle_lost(
                     usage.cost_usd_micros
                 ));
             }
-            Err(e) => unsettled.push(Unsettled {
-                entry,
-                reason: e.to_string(),
-            }),
+            Err(e) => {
+                let refused = Unsettled {
+                    entry,
+                    reason: e.to_string(),
+                };
+                trace_unsettled(run_id, &refused, e.code());
+                unsettled.push(refused);
+            }
         }
     }
     if !settled.is_empty() {
@@ -101,17 +121,6 @@ pub async fn settle_lost(
             count = settled.len(),
             usd_micros = settled_usd_micros,
             entries = content(settled.join("; "))
-        );
-    }
-    for u in &unsettled {
-        trace!(
-            Trace::Budget,
-            "budget.unsettled",
-            run = run_id.to_string(),
-            key = content(u.entry.key.as_str()),
-            usd_micros = u.entry.usage.cost_usd_micros,
-            op = content(u.entry.op.as_deref().unwrap_or("")),
-            error = content(u.reason.clone())
         );
     }
     unsettled
