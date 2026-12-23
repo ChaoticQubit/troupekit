@@ -365,6 +365,9 @@ impl Agent {
     /// Turns the process-wide log on at [`LogLevel::Info`], or off.
     /// The same as [`log_level`](Self::log_level); the last call wins.
     ///
+    /// [Tool members](Self::agent_tool) and [delegates](Self::delegates)
+    /// follow their leader, also a leader without this call.
+    ///
     /// [`Graph::build`](crate::Graph::build) refuses a node agent with this
     /// set, on or off: set it on the graph. A team refuses it on a member.
     ///
@@ -573,7 +576,7 @@ impl Graph {
     ///
     /// A finished agent with its own log or trace file, run by a tool or a
     /// step, writes them under its own settings: those of the graph do not
-    /// cover it, and past the limit the graph's keys are not removed there.
+    /// cover it.
     /// A run with its log off and no trace of its own also has nowhere to show
     /// the warning of the 64-group limit of
     /// [`Agent::trace_content`](crate::Agent::trace_content).
