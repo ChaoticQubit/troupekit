@@ -64,7 +64,7 @@ fn several_traces(file: &mut File) -> io::Result<bool> {
     let length = file.metadata()?.len().min(TRACE_SCAN_BYTES_MAX);
     let mut first: Option<String> = None;
     let mut several = false;
-    Lines::default().read((&*file).take(length), |line| {
+    Lines::default().read((&*file).take(length), &mut io::sink(), |line, _| {
         let id = line
             .and_then(|line| std::str::from_utf8(line).ok())
             .and_then(trace_of)
@@ -80,8 +80,7 @@ fn several_traces(file: &mut File) -> io::Result<bool> {
 
 fn print_once(file: File, printer: &mut Printer, out: &mut impl Write) -> io::Result<()> {
     let length = file.metadata()?.len();
-    Lines::default().read(file.take(length), |line| printer.line(line, out))?;
-    out.flush()?;
+    Lines::default().read(file.take(length), out, |line, out| printer.line(line, out))?;
     printer.report_skipped();
     Ok(())
 }
@@ -106,8 +105,7 @@ fn follow(
             _ => Ok(()),
         };
         lines
-            .read(&mut file, |line| printer.line(line, out))
-            .and_then(|()| out.flush())
+            .read(&mut file, out, |line, out| printer.line(line, out))
             .map_err(cannot("show", &path))?;
         printer.report_skipped();
         listed.map_err(cannot("list", dir))?;
@@ -141,4 +139,39 @@ fn open_next(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Flushes {
+        written: usize,
+        at: Vec<usize>,
+    }
+
+    impl Write for Flushes {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.written += bytes.len();
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.at.push(self.written);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn output_is_flushed_before_a_large_file_is_read_to_its_end() {
+        let event = r#"{"v":1,"t":"event","trace":"00000000000000a1","span":0,"parent":0,"cat":"tools","name":"one","level":"info","ts_us":0}"#;
+        let mut file = tempfile::tempfile().unwrap();
+        file.write_all(format!("{event}\n").repeat(2000).as_bytes())
+            .unwrap();
+        file.rewind().unwrap();
+        let mut out = Flushes::default();
+        print_once(file, &mut Printer::new(troupekit_trace::Level::Info, false), &mut out).unwrap();
+        assert!(out.at[0] < out.written / 2, "{:?}", out.at);
+    }
 }

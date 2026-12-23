@@ -34,11 +34,12 @@ pub(super) struct Lines {
 
 impl Lines {
     /// Reads `source` to its end and calls `line` for every finished line,
-    /// with `None` for one over the limit.
-    pub(super) fn read(
+    /// with `None` for one over the limit. `out` is flushed after each chunk.
+    pub(super) fn read<W: Write>(
         &mut self,
         mut source: impl Read,
-        mut line: impl FnMut(Option<&[u8]>) -> io::Result<()>,
+        out: &mut W,
+        mut line: impl FnMut(Option<&[u8]>, &mut W) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut chunk = vec![0; CHUNK_BYTES];
         loop {
@@ -58,12 +59,13 @@ impl Lines {
                     self.pending.extend_from_slice(body);
                 }
                 if done {
-                    line((!self.too_long).then_some(self.pending.as_slice()))?;
+                    line((!self.too_long).then_some(self.pending.as_slice()), out)?;
                     self.pending.clear();
                     self.too_long = false;
                 }
                 assert!(self.pending.len() <= LINE_BYTES_MAX);
             }
+            out.flush()?;
         }
     }
 }
