@@ -510,3 +510,26 @@ fn a_tracer_brings_what_its_own_trace_learned_to_the_scope_around() {
         assert_eq!(kept, "[redacted]");
     });
 }
+
+#[test]
+fn a_secret_under_8_bytes_is_removed_only_where_its_own_tracer_is() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let inner = holder(&["q", "seven-7", "eight-88"]);
+    let more = keys("fresh", 63);
+    tracer(&sink, TraceSet::all()).enter(|| {
+        inner.enter(|| {
+            let kept = written(&sink, "inner.note", "q seven-7 eight-88");
+            assert_eq!(kept, all_redacted(3));
+        });
+        let kept = written(&sink, "outer.note", "q seven-7 eight-88");
+        assert_eq!(kept, "q seven-7 [redacted]");
+        (0..64).for_each(|n| keeper(&format!("k{n:02}")).enter(|| ()));
+        enter_each(&more);
+        assert_eq!(
+            written(&sink, "later.note", &more.join(" ")),
+            all_redacted(63)
+        );
+    });
+    assert_eq!(full_warnings(&sink), 0);
+}

@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// How many groups of secrets a trace can learn from tracers entered inside it.
 pub(crate) const LEARNED_MAX: usize = 64;
+/// A shorter secret is not learned: it could blank common text in every record.
+const LEARNED_BYTES_MIN: usize = 8;
 pub(crate) const FIELD_BYTES_MAX: usize = 16 * 1024;
 pub(crate) const FIELDS_MAX: usize = 32;
 pub(crate) const NAME_BYTES_MAX: usize = 64;
@@ -70,9 +72,10 @@ impl Learned {
         }
     }
 
-    /// Keeps, as one group, the secrets of `brought` that no slot holds yet.
-    /// Returns `true` for the first group that finds no slot, and only then.
+    /// Keeps, as one group, the secrets of `brought` of at least 8 bytes that
+    /// no slot holds yet. Returns `true` for the first group that finds no slot, and only then.
     pub(crate) fn add(&self, mut brought: Vec<&str>) -> bool {
+        brought.retain(|secret| secret.len() >= LEARNED_BYTES_MIN);
         if brought.is_empty() || self.full.load(Ordering::Relaxed) {
             return false;
         }
