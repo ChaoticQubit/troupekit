@@ -3643,6 +3643,60 @@ fn a_failed_release_of_a_cancelled_call_s_store_hold_is_traced() {
 }
 
 #[test]
+fn a_dropped_call_records_its_failed_release_in_its_own_trace() {
+    let ledger = Arc::new(StuckRelease::default());
+    let cloud = Arc::new(HeldCloud {
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let model = cloud_only(cloud.clone(), ledger.clone());
+    let own = Arc::new(troupekit_trace::MemorySink::default());
+    let other = Arc::new(troupekit_trace::MemorySink::default());
+    let (own_tracer, other_tracer) = (tracer_into(&own), tracer_into(&other));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let request = req();
+        let mut call = model.complete(&request);
+        own_tracer
+            .in_scope(async {
+                tokio::select! {
+                    done = &mut call => panic!("the call ended with the gate shut: {done:?}"),
+                    () = cloud.entered.notified() => {}
+                }
+            })
+            .await;
+        other_tracer.in_scope(async move { drop(call) }).await;
+        for _ in 0..100 {
+            if ledger.releases.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    drop(own_tracer);
+    drop(other_tracer);
+    assert_eq!(ledger.releases.load(Ordering::SeqCst), 1);
+    let releases = |sink: &troupekit_trace::MemorySink| {
+        let records = traced_records(sink).into_iter();
+        records
+            .filter(|r| r["fields"]["law"] == "route_hold_released")
+            .count()
+    };
+    assert_eq!(releases(&other), 0, "nothing in the dropper's trace");
+    assert_eq!(
+        releases(&own),
+        1,
+        "the failed release is in the call's trace"
+    );
+    let last = traced_records(&own).pop().unwrap();
+    assert_eq!(last["t"], "footer", "the release left the trace closed");
+}
+
+#[test]
 fn a_remote_price_billing_cannot_bound_is_refused_at_build() {
     let (local, _) = scripted("local", vec![]);
     let (cloud, _) = scripted("cloud", vec![]);

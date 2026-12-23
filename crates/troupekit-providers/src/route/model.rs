@@ -160,12 +160,14 @@ impl Parked {
 /// cap from dispatch until its reply is charged, so concurrent requests
 /// see it. `amount` is held in this process; `ledger_hold` names a hold
 /// in a ledger that keeps holds, which every process sharing the ledger
-/// sees, and the day key it holds. Dropping it releases both.
+/// sees, and the day key it holds. Dropping it releases both. `scope` is
+/// the trace scope of the call, kept for a release started by the drop.
 struct Reservation<'a> {
     shared: &'a Shared,
     amount: u64,
     slot: String,
     ledger_hold: Option<(u64, String)>,
+    scope: Option<troupekit_trace::Ctx>,
 }
 
 impl Reservation<'_> {
@@ -200,14 +202,15 @@ async fn release_hold(ledger: &dyn UsageLedger, id: u64) {
 impl Drop for Reservation<'_> {
     /// Releases the in-process amount, and a store hold that `charge` or
     /// `release` did not take, such as a cancelled call's: the release is
-    /// spawned on the current runtime, best effort. Without a runtime, or
+    /// spawned on the current runtime, best effort, and traced in the scope
+    /// the reservation was made in. Without a runtime, or
     /// when that release fails, the store expires the hold.
     fn drop(&mut self) {
         if let Some((id, _)) = self.ledger_hold.take()
             && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
             let ledger = Arc::clone(&self.shared.ledger);
-            let scope = troupekit_trace::current();
+            let scope = self.scope.take();
             runtime.spawn(async move {
                 let release = release_hold(ledger.as_ref(), id);
                 match scope {
@@ -956,6 +959,7 @@ impl RoutedModel {
             amount,
             slot,
             ledger_hold,
+            scope: troupekit_trace::current(),
         })
     }
 
