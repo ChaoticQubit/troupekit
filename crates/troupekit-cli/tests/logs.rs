@@ -613,13 +613,15 @@ fn logs_follow_lists_again_when_a_successor_disappears() {
     let many: Vec<String> = (0..20_000).map(|_| event(1, "info", "many")).collect();
     write(tmp.path(), &part(1), &many);
     let gone = write(tmp.path(), &part(2), &[event(1, "info", "gone")]);
-    write(tmp.path(), &part(3), &[event(1, "info", "kept")]);
+    write(tmp.path(), &part(4), &[event(1, "info", "kept")]);
     let follower = Follower::new(&tmp.path().join(part(1)));
     assert!(follower.next().ends_with("tools many"));
     std::fs::remove_file(gone).unwrap();
+    write(tmp.path(), &part(3), &[event(1, "info", "late")]);
     for _ in 1..many.len() {
         assert!(follower.next().ends_with("tools many"));
     }
+    assert!(follower.next().ends_with("tools late"));
     assert!(follower.next().ends_with("tools kept"));
 }
 
