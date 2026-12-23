@@ -156,6 +156,75 @@ fn field_count_and_name_length_are_capped() {
 }
 
 #[test]
+fn common_secret_field_names_are_redacted() {
+    let _guard = lock();
+    let sink = Collect::new();
+    let tracer = tracer(&sink, true);
+    let denied = [
+        "passwd",
+        "ssh_passphrase",
+        "Credentials",
+        "private-key",
+        "privateKey",
+        "aws_access_key_id",
+        "accessKey",
+        "bearer",
+        "id_jwt",
+        "x_signature",
+        "session_key",
+        "sessionKey",
+    ];
+    let kept = ["session", "session_id", "key", "private", "passed", "owner"];
+    tracer.enter(|| {
+        let mut span = trace_span!(Trace::Models, "model.call");
+        for name in denied.iter().chain(&kept) {
+            span.record(name, "planted");
+        }
+    });
+    drop(tracer);
+    let end = sink.of("end").remove(0);
+    for name in denied {
+        assert_eq!(end["fields"][name], "[redacted]", "{name}");
+    }
+    for name in kept {
+        assert_eq!(end["fields"][name], "planted", "{name}");
+    }
+}
+
+#[test]
+fn url_for_trace_withholds_every_form_of_userinfo() {
+    let cases = [
+        ("https://user:/secret@host/x", "https://[redacted]"),
+        ("https://user:\\secret@host/x", "https://[redacted]"),
+        ("https:\\user:/secret@host.example/x", "https://[redacted]"),
+        ("https://user:/secret%40host/x", "https://[redacted]"),
+        ("https://user@host", "https://host"),
+        ("https://user%40host.example/x", "https://[redacted]"),
+        ("https://user:pw%40host.example/x", "https://[redacted]"),
+        ("https://to/ken@host.example/x", "https://[redacted]"),
+        ("https://u@pa/ss@host.example/x", "https://[redacted]"),
+        ("https://token?x@host.example", "https://[redacted]"),
+        ("https://token#x%40host.example", "https://[redacted]"),
+        ("alice:/pw@host.example/x", "[redacted]"),
+        ("https://user:/pa?ss@host.example", "https://[redacted]"),
+        ("https://user:12/pa#ss@host.example", "https://[redacted]"),
+        ("https://user/pa?ss@host.example", "https://[redacted]"),
+        ("a@b@c@host.example/x", "host.example/x"),
+        (
+            "https://unpkg.example/react@18/x",
+            "https://unpkg.example/react@18/x",
+        ),
+        ("http://localhost/@scope?e=a@b", "http://localhost/@scope"),
+        ("https://example.com?e=a@b", "https://example.com"),
+        ("/users/@me", "/users/@me"),
+        ("https://[fe80::1%25eth0]/x", "https://[fe80::1%25eth0]/x"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(url_for_trace(input), expected, "{input}");
+    }
+}
+
+#[test]
 fn url_for_trace_drops_query_and_userinfo() {
     let cases = [
         (
@@ -199,7 +268,7 @@ fn url_for_trace_drops_query_and_userinfo() {
             "https://example.com/v1",
         ),
         ("\nhttps://user:pw@host/", "https://host/"),
-        ("user@a:/b@c/d", "a://c/d"),
+        ("user@a:/b@c/d", "[redacted]"),
         ("", ""),
         ("https://user:pa?ss@host/x", "https://[redacted]"),
         ("https://user:pa#ss@host/x", "https://[redacted]"),
