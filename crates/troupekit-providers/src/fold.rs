@@ -32,7 +32,7 @@ pub struct Fold {
     parts: Vec<ContentPart>,
     calls: BTreeMap<u32, (usize, String)>,
     hosted: BTreeMap<u32, (usize, String)>,
-    reasoning: BTreeMap<u32, usize>,
+    reasoning: BTreeMap<u32, (usize, bool)>,
     usage: Usage,
     counted: (bool, bool),
     reported: bool,
@@ -95,20 +95,22 @@ impl Fold {
                 if self.reasoning.contains_key(index) {
                     return Err(decode_error(format!("reasoning {index} started twice")));
                 }
-                self.reasoning.insert(*index, self.parts.len());
+                self.reasoning.insert(*index, (self.parts.len(), false));
                 self.parts.push(ContentPart::Reasoning {
                     text: reasoning_text(block),
                     block: block.clone(),
                 });
             }
             Delta::ReasoningDelta { index, text } => {
-                let (part, block) = self.reasoning_part(*index)?;
+                let (part, block, streamed) = self.reasoning_part(*index)?;
+                if !*streamed {
+                    block[REASONING_TEXT_KEY] = Value::String(String::new());
+                    *streamed = true;
+                }
                 part.push_str(text);
-                let joined = Value::String(part.clone());
-                block[REASONING_TEXT_KEY] = joined;
             }
             Delta::ReasoningSignature { index, signature } => {
-                let (_, block) = self.reasoning_part(*index)?;
+                let (_, block, _) = self.reasoning_part(*index)?;
                 block["signature"] = Value::String(signature.clone());
             }
             Delta::ToolCallArgs { index, json } => match self
@@ -159,15 +161,19 @@ impl Fold {
         Ok(())
     }
 
-    /// The text and block of the reasoning part started at `index`.
-    /// Returns `Decode` when no reasoning block started there.
-    fn reasoning_part(&mut self, index: u32) -> Result<(&mut String, &mut Value), ProviderError> {
-        let pos = *self
+    /// The text, block and streamed flag of the reasoning part at `index`.
+    /// The flag says that [`finish`](Fold::finish) must write the text into
+    /// the block. Returns `Decode` when no reasoning block started there.
+    fn reasoning_part(
+        &mut self,
+        index: u32,
+    ) -> Result<(&mut String, &mut Value, &mut bool), ProviderError> {
+        let (pos, streamed) = self
             .reasoning
-            .get(&index)
+            .get_mut(&index)
             .ok_or_else(|| decode_error(format!("reasoning for unknown block {index}")))?;
-        match &mut self.parts[pos] {
-            ContentPart::Reasoning { text, block } => Ok((text, block)),
+        match &mut self.parts[*pos] {
+            ContentPart::Reasoning { text, block } => Ok((text, block, streamed)),
             _ => unreachable!("a reasoning slot always points at its reasoning part"),
         }
     }
@@ -216,7 +222,7 @@ impl Fold {
             mut parts,
             calls,
             hosted,
-            reasoning: _,
+            reasoning,
             usage,
             counted: _,
             reported: _,
@@ -228,6 +234,7 @@ impl Fold {
                 "reply ended before a stop reason",
             ));
         };
+        write_reasoning_text(&mut parts, &reasoning);
         for (pos, raw) in hosted.values().filter(|(_, raw)| !raw.trim().is_empty()) {
             let parsed: Value = serde_json::from_str(raw)
                 .map_err(|e| decode_error(format!("hosted tool input is not JSON: {e}")))?;
@@ -266,6 +273,20 @@ impl Fold {
             },
             stop,
         })
+    }
+}
+
+/// Copies the text of each streamed reasoning part into its block, once
+/// per reply: a copy on every delta would take quadratic time.
+/// Input: the parts and each reasoning slot with its streamed flag.
+fn write_reasoning_text(parts: &mut [ContentPart], slots: &BTreeMap<u32, (usize, bool)>) {
+    for (pos, _) in slots.values().filter(|(_, streamed)| *streamed) {
+        match &mut parts[*pos] {
+            ContentPart::Reasoning { text, block } => {
+                block[REASONING_TEXT_KEY] = Value::String(text.clone());
+            }
+            _ => unreachable!("a reasoning slot always points at its reasoning part"),
+        }
     }
 }
 

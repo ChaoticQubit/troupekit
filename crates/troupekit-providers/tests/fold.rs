@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::time::{Duration, Instant};
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Role};
@@ -203,5 +204,34 @@ fn a_cut_off_reasoning_reply_fails_the_same_way() {
     assert_eq!(
         f.finish().unwrap_err().to_string(),
         "Network: reply ended before a stop reason"
+    );
+}
+
+/// The fastest of five folds of `n` thinking deltas of 110 bytes.
+fn thinking_time(n: usize) -> Duration {
+    let mut deltas = vec![thinking(0, json!({"type": "thinking"}))];
+    deltas.resize(n + 1, thought(0, &"x".repeat(110)));
+    deltas.push(stop(StopReason::EndTurn));
+    (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            let reply = fold(&deltas).unwrap();
+            let taken = start.elapsed();
+            assert!(matches!(
+                &reply.message.parts[0],
+                ContentPart::Reasoning { text, .. } if text.len() == n * 110
+            ));
+            taken
+        })
+        .min()
+        .unwrap()
+}
+
+#[test]
+fn folding_thinking_takes_linear_time() {
+    let (small, large) = (thinking_time(4_000), thinking_time(16_000));
+    assert!(
+        large < small * 10,
+        "4x the deltas took {large:?} against {small:?}"
     );
 }
