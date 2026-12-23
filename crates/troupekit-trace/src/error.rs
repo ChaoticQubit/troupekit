@@ -3,7 +3,8 @@ use std::fmt;
 
 const SHOWN_BYTES_MAX: usize = 64;
 
-/// Errors from parsing trace settings or building a tracer.
+/// Errors from parsing trace settings, building a tracer or naming the log
+/// folder.
 ///
 /// Each variant names what was wrong. Later releases may add variants.
 #[derive(Clone, Debug, PartialEq, Eq)]

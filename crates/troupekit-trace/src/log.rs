@@ -193,9 +193,9 @@ fn unclaimed_folder(named: Option<OsString>, target_os: &str) -> Folder {
 }
 
 /// Whether the log has no folder, or would choose none now. Chooses nothing.
-fn folderless(first: &OnceLock<Box<Slot>>, named: bool, target_os: &str) -> bool {
+fn folderless(first: &OnceLock<Box<Slot>>, named: impl FnOnce() -> bool, target_os: &str) -> bool {
     first.get().map_or_else(
-        || !named && default_dir(target_os).is_none(),
+        || !named() && default_dir(target_os).is_none(),
         |slot| slot.folder.dir.is_none(),
     )
 }
@@ -296,8 +296,23 @@ fn close_inherited(files: &Mutex<LogFiles>) {
 /// Writes a warning or an error to stderr as one line, unless the log has no
 /// folder.
 pub(crate) fn alert(level: Level, name: &str, reason: Option<&str>) {
-    if folderless(&FIRST, env_dir().is_some(), std::env::consts::OS) {
-        return;
+    let named = || env_dir().is_some();
+    if let Some(line) = alert_line(&FIRST, named, std::env::consts::OS, level, name, reason) {
+        say(&line);
+    }
+}
+
+/// The line [`alert`] writes, or `None` when the log has no folder.
+fn alert_line(
+    first: &OnceLock<Box<Slot>>,
+    named: impl FnOnce() -> bool,
+    target_os: &str,
+    level: Level,
+    name: &str,
+    reason: Option<&str>,
+) -> Option<String> {
+    if folderless(first, named, target_os) {
+        return None;
     }
     let mut line = format!(
         "{} {} {}",
@@ -313,7 +328,7 @@ pub(crate) fn alert(level: Level, name: &str, reason: Option<&str>) {
             line.push_str("...");
         }
     }
-    say(&line);
+    Some(line)
 }
 
 fn say(line: &str) {
@@ -867,18 +882,39 @@ mod tests {
     fn a_phone_without_a_named_folder_writes_and_prints_nothing() {
         for os in ["ios", "android"] {
             let first = OnceLock::new();
-            assert!(folderless(&first, false, os));
-            assert!(!folderless(&first, true, os));
+            assert!(folderless(&first, || false, os));
+            assert!(!folderless(&first, || true, os));
             assert!(first.get().is_none(), "asking chooses nothing");
             let chosen = slot(&first, 7, || unclaimed_folder(None, os));
             assert_eq!(chosen.folder.dir, None);
             assert_eq!(locked(&chosen.files).write("{}"), None);
             assert!(locked(&chosen.files).current.is_none());
-            assert!(folderless(&first, true, os));
+            assert!(folderless(&first, || true, os));
             let late = claim(&first, 7, std::env::temp_dir().join("late"));
             assert_eq!(late, Err(TraceError::LogDirInUse));
         }
-        assert!(!folderless(&OnceLock::new(), false, "macos"));
+        assert!(!folderless(&OnceLock::new(), || false, "macos"));
+    }
+
+    #[test]
+    fn a_warning_is_shown_only_where_the_log_has_a_folder() {
+        let shown = |named: bool, os| {
+            let first = OnceLock::new();
+            alert_line(
+                &first,
+                || named,
+                os,
+                Level::Warn,
+                "tool.retry",
+                Some("busy"),
+            )
+        };
+        assert_eq!(shown(false, "ios"), None);
+        assert_eq!(shown(false, "android"), None);
+        for (named, os) in [(false, "macos"), (true, "ios")] {
+            let line = shown(named, os).unwrap();
+            assert!(line.ends_with(" warn tool.retry: busy"), "{line}");
+        }
     }
 
     #[test]
