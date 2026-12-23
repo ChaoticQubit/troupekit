@@ -9,6 +9,7 @@ use troupekit_agent::{
 };
 use troupekit_core::clock::FixedClock;
 use troupekit_core::error::CoreError;
+use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
@@ -17,7 +18,8 @@ use troupekit_core::store::{CheckpointStore, Hold, JobQueue, JobState};
 use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{GraphIo, GraphRun, GraphStatus, SimpleGraphIo, Workflow};
 use troupekit_host::{InMemQueue, Runner, TickOptions, TickReport};
-use troupekit_providers::Price;
+use troupekit_providers::route::{RoutePolicy, RoutedModel};
+use troupekit_providers::{CompletionRequest, Model, Price};
 use troupekit_store_conformance::{Cap, Cases, Opened, START_MS, StoreFactory, Stores, run};
 use troupekit_store_shard::{Directory, Router, Shard, Sharded, TenantLedger};
 use troupekit_store_sqlite::SqliteStore;
@@ -1102,4 +1104,76 @@ async fn a_tenant_ledger_forwards_the_ledger_id_of_its_store() {
     assert!(id.is_some(), "the store has a ledger id");
     let tenant = TenantLedger::for_tenant(store, "acme").unwrap();
     assert_eq!(tenant.instance_id(), id);
+}
+
+const CAPPED: &str =
+    "name = 'office'\n[[target]]\nid = 'cloud'\n[budget]\ncloud_usd_per_day = 1.0\n";
+const PAIR: &str = "name = 'office'\n[[target]]\nid = 'cloud'\n[[target]]\nid = 'local'\n[budget]\ncloud_usd_per_day = 1.0\n";
+
+fn counted(id: &str) -> Arc<FnModel> {
+    Arc::new(FnModel::new(id, |_| text_reply("ok", 10)))
+}
+
+async fn refused_route(ledger: Arc<dyn UsageLedger>) -> (ProviderError, usize) {
+    let cloud = counted("cloud");
+    let route = RoutedModel::builder(RoutePolicy::parse("route.toml", CAPPED).unwrap())
+        .remote("cloud", cloud.clone(), PRICE)
+        .ledger(ledger)
+        .build()
+        .unwrap();
+    let error = route.complete(&CompletionRequest::user("hi", 16)).await;
+    (error.unwrap_err(), cloud.calls())
+}
+
+#[tokio::test]
+async fn a_route_over_a_tenant_ledger_names_the_refused_key_and_sends_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("route.db"))
+        .await
+        .unwrap();
+    let tenant = TenantLedger::for_tenant(Arc::new(store), "acme").unwrap();
+    let (error, calls) = refused_route(Arc::new(tenant)).await;
+    assert_eq!(calls, 0);
+    assert_eq!(error.kind, ProviderErrorKind::BadRequest, "{error}");
+    assert!(error.to_string().contains("ledger refuses"), "{error}");
+}
+
+#[tokio::test]
+async fn a_route_over_a_ledger_that_fails_to_read_answers_as_before() {
+    struct Down;
+
+    #[async_trait]
+    impl UsageLedger for Down {
+        async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
+            Err(CoreError::Store("down".into()))
+        }
+
+        async fn record(&self, _key: &str, _usage: Usage) -> Result<(), CoreError> {
+            Ok(())
+        }
+    }
+
+    let (error, calls) = refused_route(Arc::new(Down)).await;
+    assert_eq!(calls, 0);
+    assert_eq!(error.kind, ProviderErrorKind::Network, "{error}");
+    assert!(!error.to_string().contains("ledger refuses"), "{error}");
+}
+
+#[tokio::test]
+async fn a_route_over_a_tenant_ledger_still_answers_on_the_device() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path().join("local.db"))
+        .await
+        .unwrap();
+    let tenant = TenantLedger::for_tenant(Arc::new(store), "acme").unwrap();
+    let (cloud, local) = (counted("cloud"), counted("local"));
+    let route = RoutedModel::builder(RoutePolicy::parse("route.toml", PAIR).unwrap())
+        .remote("cloud", cloud.clone(), PRICE)
+        .on_device("local", local.clone(), Price::FREE)
+        .ledger(Arc::new(tenant))
+        .build()
+        .unwrap();
+    let reply = route.complete(&CompletionRequest::user("hi", 16)).await;
+    assert!(reply.is_ok(), "{reply:?}");
+    assert_eq!((cloud.calls(), local.calls()), (0, 1));
 }

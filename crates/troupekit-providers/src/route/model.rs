@@ -361,7 +361,11 @@ impl RoutedModelBuilder {
     /// Keeps remote spend in `ledger`, one key per policy and UTC day.
     ///
     /// Default: in memory, lost on restart. A failed read counts as the cap
-    /// reached; a failed write is kept in memory, counted and retried. Calls
+    /// reached; a failed write is kept in memory, counted and retried. The
+    /// keys start with `route/`, which a tenant ledger that admits only
+    /// `<tenant>:` keys refuses: under a daily cap no remote call is then
+    /// sent, and without a cap calls are sent and their spend is never
+    /// written. Calls
     /// in flight and unwritten spend are shared by every model in this
     /// process built on the same ledger; across processes only a ledger that
     /// keeps holds sees them, so the cap is soft there.
@@ -633,8 +637,8 @@ impl RoutedModel {
     /// Reads today's remote spend: the ledger total plus spend parked for
     /// today. Both are read under the ledger lock every write holds, so an
     /// amount is counted parked or written, once. Returns the total, or
-    /// `None` when the ledger read failed.
-    async fn spent_today(&self) -> Option<u64> {
+    /// the error of the ledger read.
+    async fn spent_today(&self) -> Result<u64, CoreError> {
         let (spent, key, _io) = self.ledger_today().await;
         spent.map(|s| s.saturating_add(self.unrecorded(&key).cost_usd_micros))
     }
@@ -643,9 +647,15 @@ impl RoutedModel {
     /// and keeps the ledger lock so no write moves parked spend into the
     /// ledger before the caller reads it. When the UTC day changes during
     /// the read the new day is read, so yesterday's spend never routes
-    /// today. Returns the total, `None` for a failed read, the day key
-    /// and the lock.
-    async fn ledger_today(&self) -> (Option<u64>, String, tokio::sync::OwnedMutexGuard<()>) {
+    /// today. Returns the total or the read's error, the day key and the
+    /// lock.
+    async fn ledger_today(
+        &self,
+    ) -> (
+        Result<u64, CoreError>,
+        String,
+        tokio::sync::OwnedMutexGuard<()>,
+    ) {
         let parked = !self
             .shared
             .pool
@@ -659,12 +669,12 @@ impl RoutedModel {
         let io = Arc::clone(&self.shared.pool.ledger_io).lock_owned().await;
         let ledger = &self.shared.ledger;
         let key = self.day_key();
-        let spent = ledger.period_total(&key).await.ok();
+        let spent = ledger.period_total(&key).await;
         let now = self.day_key();
         if now == key {
             return (spent, key, io);
         }
-        let spent = ledger.period_total(&now).await.ok();
+        let spent = ledger.period_total(&now).await;
         (spent, now, io)
     }
 
@@ -951,8 +961,10 @@ impl RoutedModel {
             let (spent, key, _io) = self.ledger_today().await;
             let extra = b.model.extra_calls(req);
             let worst = worst_usage(req, extra);
-            let Some(written) = spent else {
-                return Err(unread_cap());
+            let written = match spent {
+                Ok(written) => written,
+                Err(CoreError::InvalidMessage(_)) => return Err(refused_key()),
+                Err(_) => return Err(unread_cap()),
             };
             let parked = self.unrecorded(&key).cost_usd_micros;
             let spent = written.saturating_add(parked);
@@ -1056,7 +1068,8 @@ impl RoutedModel {
             _ => None,
         };
         stats.spent_read = spent.is_some();
-        let unread = spent == Some(None);
+        let unread = matches!(spent, Some(Err(_)));
+        let refused = matches!(spent, Some(Err(CoreError::InvalidMessage(_))));
         let mut signals = Signals::default()
             .with_online(self.online())
             .with_cloud_spent_today_usd_micros(spent.map_or(0, |s| s.unwrap_or(u64::MAX)))
@@ -1080,6 +1093,9 @@ impl RoutedModel {
         plan.assert_lawful(&self.tags);
         stats.planned(&plan, signals);
         if plan.is_empty() {
+            if refused && plan.over_budget() {
+                return Err(refused_key());
+            }
             let message = format!("no route: {}", plan.reason());
             let kind = if plan.over_budget() && !unread {
                 ProviderErrorKind::BadRequest
@@ -1327,6 +1343,16 @@ fn unread_cap() -> ProviderError {
     ProviderError::new(
         ProviderErrorKind::Network,
         "no route: budget, today's remote spend could not be read",
+    )
+}
+
+/// The refusal when the ledger refuses the route's key, so the call's
+/// spend could not be recorded. `BadRequest`, since no retry makes the key
+/// valid.
+fn refused_key() -> ProviderError {
+    ProviderError::new(
+        ProviderErrorKind::BadRequest,
+        "no route: budget, the ledger refuses the route's key, so its spend cannot be recorded",
     )
 }
 

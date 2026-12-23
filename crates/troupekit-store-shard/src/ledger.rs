@@ -68,7 +68,8 @@ impl TenantLedger {
 
     /// Wraps `inner` for tenant `tenant`: a key passes when it starts with
     /// `"<tenant>:"`. Tenant ids never hold a colon, so no tenant's prefix
-    /// covers another's.
+    /// covers another's. A route's spend keys start with `route/`, so a
+    /// route cannot record its spend in this ledger.
     ///
     /// # Errors
     ///
