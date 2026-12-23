@@ -228,7 +228,7 @@ async fn the_log_withholds_the_budget_keys_of_a_settle() {
     };
     let sink = std::sync::Arc::new(troupekit_trace::MemorySink::default());
     let tracer = troupekit_trace::Tracer::builder()
-        .log(troupekit_trace::LogLevel::Info)
+        .log(troupekit_trace::LogLevel::Debug)
         .sink(sink.clone())
         .content(true)
         .build()
