@@ -46,11 +46,9 @@ struct Group {
 }
 
 /// The secrets a trace learned from tracers entered inside its outermost one,
-/// a group for each entry that brought new ones.
-///
-/// A compare and exchange of the tag claims a slot, so it has one writer, and
-/// readers only `get` it: nothing here waits, also in a forked child. Entries
-/// that bring the same group at once meet at one slot.
+/// a group for each entry. A compare and exchange of the tag claims a slot, so
+/// it has one writer, and readers only `get` it: nothing here waits, also in a
+/// forked child. Entries that bring the same group at once meet at one slot.
 pub(crate) struct Learned {
     slots: Box<[Group]>,
     keys: RandomState,

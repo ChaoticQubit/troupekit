@@ -4,6 +4,11 @@ use std::task::Poll;
 use troupekit_trace::{
     LogLevel, Trace, TraceSet, Tracer, content, current, enabled, trace, trace_span,
 };
+#[cfg(unix)]
+use {
+    crate::switch::{Null, first_stuck_child},
+    std::sync::atomic::{AtomicBool, Ordering},
+};
 
 fn tracer(sink: &Arc<Collect>, categories: TraceSet) -> Tracer {
     Tracer::builder()
@@ -415,10 +420,10 @@ fn a_trace_holds_64_groups_and_warns_once_about_more() {
 #[test]
 fn threads_that_fill_the_list_at_once_warn_once() {
     let _guard = lock();
-    let (held, over) = (keys("held", 64), keys("over", 8));
+    let (held, over) = (keys("held", 64), keys("over", 16));
     let fill: Vec<Tracer> = held.iter().map(|secret| keeper(secret)).collect();
     let extra: Vec<Tracer> = over.iter().map(|secret| keeper(secret)).collect();
-    for round in 0..100 {
+    for round in 0..2000 {
         let sink = Collect::new();
         tracer(&sink, TraceSet::all()).enter(|| {
             fill.iter().for_each(|inner| inner.enter(|| ()));
@@ -532,4 +537,40 @@ fn a_secret_under_8_bytes_is_removed_only_where_its_own_tracer_is() {
         );
     });
     assert_eq!(full_warnings(&sink), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_forked_child_never_waits_on_the_learned_secrets() {
+    let _guard = lock();
+    let build = |secrets: &[String]| {
+        let builder = Tracer::builder().sink(Arc::new(Null));
+        let builder = secrets.iter().fold(builder, |b, secret| b.scrub(secret));
+        builder.build().unwrap()
+    };
+    let (outer, inner) = (build(&[]), build(&keys("bulk", 1024)));
+    let fresh = build(&keys("child", 1));
+    let scope = outer.enter(|| current().unwrap());
+    scope.enter(|| inner.enter(|| ()));
+    let stop = AtomicBool::new(false);
+    let learn = || scope.enter(|| inner.enter(|| ()));
+    let stuck = std::thread::scope(|threads| {
+        for _ in 0..8 {
+            threads.spawn(|| {
+                while !stop.load(Ordering::Relaxed) {
+                    learn();
+                }
+            });
+        }
+        let stuck = first_stuck_child(200, || {
+            learn();
+            scope.enter(|| {
+                fresh.enter(|| ());
+                trace!(Trace::Store, "child.note", text = "child-key-0000");
+            });
+        });
+        stop.store(true, Ordering::Relaxed);
+        stuck
+    });
+    assert_eq!(stuck, None, "a child waited for a thread it does not have");
 }

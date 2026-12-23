@@ -26,8 +26,9 @@ fn scope_enabled(t: Trace) -> bool {
 
 /// Returns the union of the categories that live tracers and their scopes
 /// switch on: a sink's categories, or all of them for one that feeds the log.
-/// Empty when none is alive. Each category is read on its own, so a tracer
-/// built or dropped meanwhile may show for some of its categories only.
+/// Empty when none is alive, except in a forked child, which keeps the counts
+/// held by threads it does not have. Each category is read on its own, so a
+/// tracer built or dropped meanwhile may show for some of its categories only.
 pub fn live_categories() -> TraceSet {
     Trace::ALL
         .into_iter()
@@ -58,7 +59,8 @@ fn sub_counts(counts: &[AtomicU32; COUNT], set: TraceSet) {
 }
 
 /// Moves `count` to `next` of its value, leaving it alone and returning
-/// `false` when there is none. Retries only when another thread moved it.
+/// `false` when there is none. Retries until an exchange succeeds: one fails
+/// when another thread moved the count, and on some targets also without one.
 fn step(count: &AtomicU32, next: impl Fn(u32) -> Option<u32>) -> bool {
     let mut held = count.load(Ordering::Relaxed);
     while let Some(new) = next(held) {
