@@ -1353,49 +1353,24 @@ mod tests {
         }
     }
 
-    struct Unnamed(Box<InMemoryLedger>);
-
-    #[async_trait]
-    impl UsageLedger for Unnamed {
-        async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
-            self.0.period_total(key).await
-        }
-
-        async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
-            self.0.record(key, usage).await
-        }
-    }
-
     #[tokio::test]
-    async fn a_panic_kept_hold_never_shows_on_a_store_at_the_same_address() {
+    async fn a_reservation_left_at_a_stores_address_is_not_counted_by_the_store() {
         let dir = tempfile::tempdir().unwrap();
         let store = troupekit_store_sqlite::SqliteStore::open(dir.path().join("reuse.db"))
             .await
             .unwrap();
-        let limits = capped("goal:store-reuse", 150);
-        let unnamed = Box::new(Unnamed(Box::default()));
-        let address = std::ptr::from_ref(&*unnamed).addr();
-        let held = admit(&limits, &PRICE, 0, 100, &*unnamed)
-            .await
-            .unwrap()
-            .unwrap();
-        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-            let _held = held;
-            panic!("the step panicked after the paid call");
-        }));
-        assert!(unwound.is_err());
-        drop(unnamed);
-        let mut misses = Vec::new();
-        let next = loop {
-            let next = Box::new(store.clone());
-            if std::ptr::from_ref(&*next).addr() == address {
-                break next;
-            }
-            misses.push(next);
-            assert!(misses.len() < 4096, "no store landed on the old address");
-        };
-        assert_eq!(reserved(ledger_id(&*next), "goal:store-reuse"), 0);
-        assert_eq!(check(&limits, &PRICE, 0, 100, &*next).await.unwrap(), None);
+        let store = Box::new(store);
+        let key = "goal:store-reuse";
+        let stale = (
+            LedgerKey::Addr(std::ptr::from_ref(&*store).addr()),
+            key.to_string(),
+        );
+        RESERVED.lock().unwrap().insert(stale.clone(), 100);
+        let counted = reserved(ledger_id(&*store), key);
+        let refused = check(&capped(key, 150), &PRICE, 0, 100, &*store).await;
+        RESERVED.lock().unwrap().remove(&stale);
+        assert_eq!(counted, 0);
+        assert_eq!(refused.unwrap(), None);
     }
 
     #[tokio::test]
