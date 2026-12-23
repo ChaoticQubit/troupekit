@@ -747,6 +747,7 @@ mod tests {
         drop(held);
         assert!(locked(child).current.is_some());
         assert_eq!(names(&dir).iter().filter(|n| is_log_name(n)).count(), 2);
+        drop(first);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
