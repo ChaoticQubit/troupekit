@@ -130,8 +130,9 @@ fn cut(line: &str) -> Cow<'_, str> {
 }
 
 /// Like [`say`], for a notice that stands in no file: it is not cut, and the
-/// queue's limit does not drop it, and a stderr that refuses it gets it again
-/// with the next line. The caller says each such notice once in a process, or
+/// queue's limit does not drop it, and a stderr that takes nothing of it gets
+/// it again with the next line. One taken in part counts as left out, so it
+/// does not hold up the lines behind it. The caller says each such notice once in a process, or
 /// once for each process's log, which bounds how many can wait.
 pub(super) fn say_once(line: &str) {
     assert!(!line.contains('\n'), "a line stays one line");
@@ -227,17 +228,20 @@ impl Writer {
                     count.as_str()
                 }
             };
-            let written = put(&mut out, &mut torn, text);
-            let notice = next.as_ref().is_none_or(|line| line.once);
+            let taken = put(&mut out, &mut torn, text);
+            let again = match &next {
+                Some(line) => line.once && taken == Taken::Nothing,
+                None => taken != Taken::All,
+            };
             let mut state = locked(&self.state);
-            state.held_at = (notice && !written).then_some(arrived);
+            state.held_at = again.then_some(arrived);
             match next {
-                Some(line) if line.once && !written => state.lines.push_front(line),
+                Some(line) if again => state.lines.push_front(line),
                 Some(_) => {
                     state.done += 1;
-                    state.dropped += u64::from(!written);
+                    state.dropped += u64::from(taken != Taken::All);
                 }
-                None if !written => state.dropped += counted,
+                None if again => state.dropped += counted,
                 None => {}
             }
             assert!(state.done <= state.taken, "only queued lines are done");
@@ -246,13 +250,21 @@ impl Writer {
     }
 }
 
-/// Writes `line` and a newline to `out`, and returns whether `out` took the
-/// whole line. `torn` says that the last write ended inside a line, which a
+/// How much of a line stderr took.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taken {
+    All,
+    Part,
+    Nothing,
+}
+
+/// Writes `line` and a newline to `out`, and returns how much of the line
+/// `out` took. `torn` says that the last write ended inside a line, which a
 /// newline of its own then closes. A line that lacks only its newline counts
 /// as taken, because that newline closes it.
-fn put(out: &mut impl Write, torn: &mut bool, line: &str) -> bool {
+fn put(out: &mut impl Write, torn: &mut bool, line: &str) -> Taken {
     if *torn && out.write_all(b"\n").is_err() {
-        return false;
+        return Taken::Nothing;
     }
     let bytes = format!("{line}\n").into_bytes();
     let mut taken = 0;
@@ -265,7 +277,11 @@ fn put(out: &mut impl Write, torn: &mut bool, line: &str) -> bool {
         }
     }
     *torn = taken > 0 && taken < bytes.len();
-    taken + 1 >= bytes.len()
+    match taken {
+        _ if taken + 1 >= bytes.len() => Taken::All,
+        0 => Taken::Nothing,
+        _ => Taken::Part,
+    }
 }
 
 /// The process's stderr: a duplicate of the descriptor for each write, or
@@ -423,6 +439,20 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_taken_in_part_is_counted_and_not_tried_again() {
+        let out = Scripted::default();
+        locked(&out.script).extend([Some(3), None]);
+        let own = writing_to(out.clone());
+        own.hand_over("notice", usize::MAX);
+        wait_until(|| out.writes.load(Ordering::SeqCst) >= 2);
+        own.hand_over("two", QUEUED_MAX);
+        wait_until(|| kept(&out).contains("\ntwo\n"));
+        assert!(!kept(&out).contains("notice"), "{}", kept(&out));
+        let count = "\ntroupekit: lines left out of stderr: 1\n";
+        wait_until(|| kept(&out).contains(count));
+    }
+
+    #[test]
     fn a_refused_notice_is_tried_again_when_the_queue_drops_a_line() {
         let out = Scripted::default();
         locked(&out.script).push_back(None);
@@ -485,9 +515,9 @@ mod tests {
         locked(&out.script).extend([Some(5), None]);
         let mut out = out;
         let mut torn = false;
-        assert!(put(&mut out, &mut torn, "first"));
+        assert_eq!(put(&mut out, &mut torn, "first"), Taken::All);
         assert!(torn);
-        assert!(put(&mut out, &mut torn, "next"));
+        assert_eq!(put(&mut out, &mut torn, "next"), Taken::All);
         assert_eq!(*locked(&out.kept), b"first\nnext\n");
     }
 
