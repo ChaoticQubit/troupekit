@@ -971,14 +971,7 @@ impl UsageLedger for SqliteStore {
         let clock = std::sync::Arc::clone(&self.inner.clock);
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            let id = insert_hold(&tx, held_amount, i64::MAX)?;
-            for key in &keys {
-                tx.execute(
-                    "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
-                    params![id, key],
-                )
-                .map_err(db)?;
-            }
+            let id = insert_hold(&tx, held_amount, i64::MAX, &keys)?;
             let now_ms = clock.now_ms();
             for key in &keys {
                 assert!(read_held(&tx, key, now_ms)? >= amount, "the debt counts");
@@ -1083,17 +1076,10 @@ fn take_hold(
             return Ok(Hold::Crossed(at));
         }
     }
-    let id = insert_hold(&tx, held_amount, expires_at_ms)?;
     let mut keys: Vec<&str> = caps.iter().map(|(k, _)| k.as_str()).collect();
     keys.sort_unstable();
     keys.dedup();
-    for key in &keys {
-        tx.execute(
-            "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
-            params![id, key],
-        )
-        .map_err(db)?;
-    }
+    let id = insert_hold(&tx, held_amount, expires_at_ms, &keys)?;
     for key in &keys {
         assert!(read_held(&tx, key, now_ms)? >= amount, "the hold counts");
     }
@@ -1120,15 +1106,36 @@ fn random_hold_id() -> i64 {
     }
 }
 
-/// Inserts a hold row under a random id, so no caller can name the hold of
-/// another run by counting, and returns the id. An id already taken is
+/// Inserts a hold row under a random id and one key row for each of `keys`,
+/// which come sorted and hold no repeats, and returns the id. The id is random so no caller
+/// can name the hold of another run by counting. An id already taken is
 /// drawn again. A row is deleted only `HOLD_RETENTION_MS` after its end, and
 /// a draw of 63 random bits lands on a deleted id with a chance of 2^-63
 /// per row, so an id is never reused in practice. Fails after
 /// `HOLD_ID_TRIES` taken ids.
-fn insert_hold(tx: &Transaction<'_>, amount: i64, expires_at_ms: i64) -> Result<i64, CoreError> {
+fn insert_hold(
+    tx: &Transaction<'_>,
+    amount: i64,
+    expires_at_ms: i64,
+    keys: &[impl AsRef<str>],
+) -> Result<i64, CoreError> {
+    assert!(
+        keys.windows(2).all(|w| w[0].as_ref() < w[1].as_ref()),
+        "a hold names each key once, in order"
+    );
+    insert_hold_with(tx, amount, expires_at_ms, keys, random_hold_id)
+}
+
+/// [`insert_hold`] with the ids drawn from `next_id`.
+fn insert_hold_with(
+    tx: &Transaction<'_>,
+    amount: i64,
+    expires_at_ms: i64,
+    keys: &[impl AsRef<str>],
+    mut next_id: impl FnMut() -> i64,
+) -> Result<i64, CoreError> {
     for _ in 0..HOLD_ID_TRIES {
-        let id = random_hold_id();
+        let id = next_id();
         let added = tx
             .execute(
                 "INSERT INTO usage_hold (id, amount, expires_at_ms) VALUES (?1, ?2, ?3) \
@@ -1137,6 +1144,13 @@ fn insert_hold(tx: &Transaction<'_>, amount: i64, expires_at_ms: i64) -> Result<
             )
             .map_err(db)?;
         if added == 1 {
+            for key in keys {
+                tx.execute(
+                    "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
+                    params![id, key.as_ref()],
+                )
+                .map_err(db)?;
+            }
             return Ok(id);
         }
     }
@@ -1250,5 +1264,49 @@ mod tests {
         let record = hold_end(&sink);
         assert_eq!(record["level"], "error", "{record}");
         assert_eq!(record["fields"]["reason"], "no_runtime", "{record}");
+    }
+
+    #[tokio::test]
+    async fn a_taken_hold_id_is_drawn_again_and_gets_no_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SqliteStore::open(dir.path().join("s.db")).await.unwrap();
+        let (id, draws, holds, keys) = store
+            .call(|conn| {
+                let tx = immediate(conn)?;
+                insert_hold_with(&tx, 30, 1_000, &["taken"], || 1)?;
+                let mut ids = [1, 2].into_iter();
+                let id = insert_hold_with(&tx, 7, 2_000, &["a", "b"], || ids.next().unwrap())?;
+                let holds = tx
+                    .prepare("SELECT id, amount, expires_at_ms FROM usage_hold ORDER BY id")
+                    .map_err(db)?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                    .map_err(db)?
+                    .collect::<Result<Vec<(i64, i64, i64)>, _>>()
+                    .map_err(db)?;
+                let keys = tx
+                    .prepare(
+                        "SELECT hold, ledger_key FROM usage_hold_key ORDER BY hold, ledger_key",
+                    )
+                    .map_err(db)?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .map_err(db)?
+                    .collect::<Result<Vec<(i64, String)>, _>>()
+                    .map_err(db)?;
+                Ok((id, ids.len(), holds, keys))
+            })
+            .await
+            .unwrap();
+        assert_eq!((id, draws), (2, 0));
+        assert_eq!(holds, [(1, 30, 1_000), (2, 7, 2_000)]);
+        let expected = [(1, "taken"), (2, "a"), (2, "b")].map(|(h, k)| (h, k.to_owned()));
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    #[should_panic(expected = "a hold names each key once, in order")]
+    fn a_repeated_key_trips_the_hold_insert() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = immediate(&mut conn).unwrap();
+        let _ = insert_hold(&tx, 7, 2_000, &["a", "a"]);
     }
 }

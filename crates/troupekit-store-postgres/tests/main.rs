@@ -1413,6 +1413,7 @@ async fn claim_due_refuses_a_lease_past_the_clock() {
     assert_eq!(store.job(run).await.unwrap(), before);
     let next = store.claim_due(1, 500).await.unwrap().remove(0);
     assert_eq!(next.token, held.token + 1);
+    assert_eq!(next.attempts, held.attempts + 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1432,6 +1433,7 @@ async fn claim_refuses_a_lease_past_the_clock() {
     assert_eq!(store.job(unknown).await.unwrap(), None);
     let (next, _) = store.claim(run, 500).await.unwrap().unwrap();
     assert_eq!(next.token, held.token + 1);
+    assert_eq!(next.attempts, held.attempts);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1450,4 +1452,76 @@ async fn renew_refuses_a_lease_past_the_clock() {
     clock.advance(500);
     let next = store.claim_due(1, 500).await.unwrap().remove(0);
     assert_eq!(next.token, held.token + 1);
+    assert_eq!(next.attempts, held.attempts + 1);
+}
+
+/// Every `(hold, ledger_key)` row of `schema`, by hold and then key bytes,
+/// and the number of hold rows.
+async fn hold_rows(url: &str, schema: &str) -> (Vec<(i64, String)>, i64) {
+    let (client, conn) = tokio_postgres::connect(url, NoTls).await.unwrap();
+    let task = tokio::spawn(conn);
+    let keys = format!(
+        "SELECT hold, ledger_key FROM {schema}.usage_hold_key ORDER BY hold, ledger_key COLLATE \"C\""
+    );
+    let keys = client.query(&keys, &[]).await.unwrap();
+    let keys = keys.iter().map(|row| (row.get(0), row.get(1))).collect();
+    let holds = format!("SELECT count(*) FROM {schema}.usage_hold");
+    let holds = client.query_one(&holds, &[]).await.unwrap().get(0);
+    drop(client);
+    task.await.unwrap().unwrap();
+    (keys, holds)
+}
+
+/// The keys of hold `id` among `rows`.
+fn keys_of(rows: &[(i64, String)], id: u64) -> Vec<&str> {
+    let id = i64::try_from(id).unwrap();
+    rows.iter()
+        .filter(|row| row.0 == id)
+        .map(|row| row.1.as_str())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_spend_hold_writes_one_row_for_each_distinct_key() {
+    let Some(url) = url("a_spend_hold_writes_one_row_for_each_distinct_key") else {
+        return;
+    };
+    let schema = fresh_schema();
+    let store = builder(&url, &schema).open().await.unwrap();
+    let caps = [("b", 100), ("a", 100), ("b", 100), ("", 100)];
+    let held = store.try_hold(&caps, 30).await.unwrap().unwrap();
+    let debt = store.hold_debt(&["b", "a", "b", ""], 7).await;
+    let debt = debt.unwrap().unwrap();
+    let bare = store.try_hold(&[], 30).await.unwrap().unwrap();
+    let bare_debt = store.hold_debt(&[], 7).await.unwrap().unwrap();
+    for key in ["", "a", "b"] {
+        assert_eq!(store.held_total(key).await.unwrap(), 37);
+    }
+    let (rows, holds) = hold_rows(&url, &schema).await;
+    assert_eq!(keys_of(&rows, held), ["", "a", "b"]);
+    assert_eq!(keys_of(&rows, debt), ["", "a", "b"]);
+    assert!(keys_of(&rows, bare).is_empty());
+    assert!(keys_of(&rows, bare_debt).is_empty());
+    assert_eq!(holds, 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_failed_key_insert_rolls_the_spend_hold_back() {
+    let Some(url) = url("a_failed_key_insert_rolls_the_spend_hold_back") else {
+        return;
+    };
+    let schema = fresh_schema();
+    let store = builder(&url, &schema).open().await.unwrap();
+    let refuse = format!(
+        "ALTER TABLE {schema}.usage_hold_key ADD CONSTRAINT no_bad CHECK (ledger_key <> 'bad')"
+    );
+    raw(&url, &refuse).await;
+    let held = store.try_hold(&[("bad", 100), ("a", 100)], 30).await;
+    assert!(matches!(held, Err(CoreError::Store(_))), "{held:?}");
+    let debt = store.hold_debt(&["bad", "a"], 7).await;
+    assert!(matches!(debt, Err(CoreError::Store(_))), "{debt:?}");
+    assert_eq!(hold_rows(&url, &schema).await, (Vec::new(), 0));
+    assert_eq!(store.held_total("a").await.unwrap(), 0);
+    let next = store.try_hold(&[("a", 100)], 100).await.unwrap();
+    assert!(next.is_ok(), "{next:?}");
 }
