@@ -640,3 +640,19 @@ fn agents_that_share_one_key_do_not_fill_the_secret_limit() {
     assert!(!log.contains("log.unavailable"));
     assert!(!log.contains("sk-planted"), "a planted key was written");
 }
+
+#[test]
+fn a_log_that_cannot_start_is_reported_once_and_does_not_fail_build() {
+    let ran = child_log("crowd:distinct", None);
+    let warnings: Vec<&str> = ran
+        .stderr
+        .lines()
+        .filter(|line| line.contains("log.unavailable"))
+        .collect();
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains(" warn "), "{warnings:?}");
+    for text in [ran.stderr.clone(), ran.log()] {
+        assert!(!text.contains("sk-planted"), "a planted key was written");
+    }
+    assert!(!ran.log().contains("law.load"));
+}

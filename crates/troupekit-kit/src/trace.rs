@@ -8,7 +8,8 @@ use std::sync::Arc;
 use troupekit_core::ids::RunId;
 use troupekit_core::secret::Secret;
 use troupekit_trace::{
-    JsonlSink, LogLevel, Span, Trace, TraceSet, TraceSink, Tracer, default_trace_path, trace_span,
+    JsonlSink, Level, LogLevel, Span, Trace, TraceError, TraceSet, TraceSink, Tracer,
+    default_trace_path, trace, trace_span,
 };
 
 const DEFAULT_LOG_LEVEL: LogLevel = LogLevel::Off;
@@ -96,7 +97,7 @@ impl TraceConfig {
             builder = builder.log(level);
         }
         let Some(categories) = categories else {
-            let only_log = builder.build().ok();
+            let only_log = builder.build().inspect_err(warn_log_unavailable).ok();
             return Ok(only_log.map(|tracer| Traced { tracer, path: None }));
         };
         builder = builder.categories(categories).content(self.content);
@@ -123,6 +124,20 @@ impl TraceConfig {
             "the tracer keeps the categories"
         );
         Ok(Some(Traced { tracer, path }))
+    }
+}
+
+fn warn_log_unavailable(error: &TraceError) {
+    let plain = Tracer::builder().name("troupekit").log(LogLevel::Warn);
+    if let Ok(tracer) = plain.build() {
+        tracer.enter(|| {
+            trace!(
+                level: Level::Warn,
+                Trace::Agents,
+                "log.unavailable",
+                reason = error.to_string()
+            );
+        });
     }
 }
 
@@ -262,7 +277,8 @@ impl Agent {
     /// [`trace`](Self::trace) limits only the trace file or sink. The log
     /// withholds content, also with
     /// [`trace_content`](Self::trace_content), and never makes `build` or a
-    /// run fail. It has no [`trace_path`](crate::BuiltAgent::trace_path).
+    /// run fail: a log that cannot start is left off with one warning. It
+    /// has no [`trace_path`](crate::BuiltAgent::trace_path).
     ///
     /// A graph does not read the log setting of a node's agent; set it on
     /// the graph.
@@ -373,7 +389,8 @@ impl Graph {
     /// [`trace`](Self::trace) limits only the trace file or sink. The log
     /// withholds content, also with
     /// [`trace_content`](Self::trace_content), and never makes `build` or a
-    /// run fail. It has no [`trace_path`](crate::BuiltGraph::trace_path).
+    /// run fail: a log that cannot start is left off with one warning. It
+    /// has no [`trace_path`](crate::BuiltGraph::trace_path).
     ///
     /// The graph's setting covers its agent nodes and subgraphs; the log
     /// setting of a node's own agent or of a subgraph is not read.
@@ -458,13 +475,11 @@ mod tests {
     }
 
     #[test]
-    fn a_log_that_cannot_be_set_up_is_skipped() {
+    fn a_traced_build_over_the_secret_limit_is_refused() {
         let mut config = TraceConfig::default();
-        config.set_logging(true);
         let secrets: Vec<Secret> = (0..=1024)
             .map(|n| Secret::new(format!("k{n}")).unwrap())
             .collect();
-        assert!(matches!(config.open("o", "n", &secrets), Ok(None)));
         config.set_categories(TraceSet::all());
         config.sink = Some(Arc::new(troupekit_trace::MemorySink::default()));
         assert!(config.open("o", "n", &secrets).is_err());
