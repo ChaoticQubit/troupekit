@@ -79,7 +79,7 @@ pub struct Agent {
     display_name: Option<String>,
     role: Option<String>,
     goal: Option<String>,
-    tools: Vec<Arc<dyn Tool>>,
+    pub(crate) tools: Vec<Arc<dyn Tool>>,
     evals: Vec<String>,
     eval_fns: Vec<(String, EvalFn)>,
     limits: Limits,
@@ -536,8 +536,8 @@ impl Agent {
     pub async fn build(self) -> Result<BuiltAgent, KitError> {
         let floor = troupekit_core::store::check_lease_ms(self.lease_ms);
         floor.map_err(|m| KitError::config(&self.name, m))?;
-        let secrets: Vec<Secret> = self.trace_secret().into_iter().collect();
-        let traced = self.trace.open(&self.name, &self.name, &secrets)?;
+        let keys = crate::trace::model_keys(crate::trace::Brought::Agent(&self));
+        let traced = self.trace.open(&self.name, &self.name, &keys)?;
         match traced {
             Some(t) => {
                 let tracer = t.tracer.clone();

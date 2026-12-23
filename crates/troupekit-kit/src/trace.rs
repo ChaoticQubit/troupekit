@@ -1,6 +1,6 @@
 use crate::agent::Agent;
 use crate::error::KitError;
-use crate::graph::Graph;
+use crate::graph::{Graph, Node};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -25,6 +25,32 @@ pub(crate) struct TraceConfig {
 pub(crate) struct Traced {
     pub tracer: Tracer,
     pub path: Option<PathBuf>,
+}
+
+pub(crate) enum Brought<'a> {
+    Agent(&'a Agent),
+    Graph(&'a Graph),
+}
+
+pub(crate) fn model_keys(root: Brought<'_>) -> Vec<Secret> {
+    let mut keys = Vec::new();
+    let mut unread = vec![root];
+    while let Some(brought) = unread.pop() {
+        match brought {
+            Brought::Agent(agent) => {
+                keys.extend(agent.trace_secret());
+                unread.extend(agent.members.agents().map(Brought::Agent));
+            }
+            Brought::Graph(graph) => {
+                unread.extend(graph.nodes.iter().filter_map(|(_, node)| match node {
+                    Node::Agent(agent) => Some(Brought::Agent(agent)),
+                    Node::Step(_) => None,
+                    Node::Sub(sub) => Some(Brought::Graph(&sub.graph)),
+                }));
+            }
+        }
+    }
+    keys
 }
 
 impl TraceConfig {
@@ -260,8 +286,13 @@ impl Agent {
     }
 
     /// Keeps prompt, reply, tool argument, query and document text in
-    /// spans. Default off: spans then hold only byte counts. Secrets are
-    /// scrubbed either way.
+    /// spans. Default off: spans then hold only byte counts.
+    ///
+    /// Either way, and in the log too, the model API keys are scrubbed: the
+    /// agent's own and those of every member and of every member's members.
+    /// The key of a finished [`BuiltAgent`](crate::BuiltAgent) passed as a
+    /// tool is not removed. A key held inside a tool closure, an embedder, a
+    /// store or a model client is not known here.
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self
@@ -366,8 +397,13 @@ impl Graph {
     }
 
     /// Keeps prompt, reply, tool argument, query and document text in
-    /// spans. Default off: spans then hold only byte counts. Secrets are
-    /// scrubbed either way.
+    /// spans. Default off: spans then hold only byte counts.
+    ///
+    /// Either way, and in the log too, the model API keys are scrubbed: those
+    /// of every agent node, in subgraphs too. The key of a finished
+    /// [`BuiltAgent`](crate::BuiltAgent) passed as a tool is not removed. A
+    /// key held inside a tool closure, an embedder, a store or a model client
+    /// is not known here.
     pub fn trace_content(mut self, on: bool) -> Self {
         self.trace.content = on;
         self

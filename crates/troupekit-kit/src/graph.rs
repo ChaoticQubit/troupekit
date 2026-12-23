@@ -25,7 +25,6 @@ use troupekit_core::clock::Clock;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::InMemCheckpoints;
-use troupekit_core::secret::Secret;
 use troupekit_core::store::{CheckpointStore, JobQueue, LeaseKeeper, check_lease_ms};
 use troupekit_graph::{
     ChildStep, Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
@@ -229,12 +228,8 @@ impl Graph {
     pub async fn build(self) -> Result<BuiltGraph, KitError> {
         let owner = format!("graph:{}", self.name);
         check_lease_ms(self.lease_ms).map_err(|m| KitError::config(&owner, m))?;
-        let secrets: Vec<Secret> = self
-            .agents()
-            .iter()
-            .filter_map(|agent| agent.trace_secret())
-            .collect();
-        let traced = self.trace.open(&owner, &self.name, &secrets)?;
+        let keys = crate::trace::model_keys(crate::trace::Brought::Graph(&self));
+        let traced = self.trace.open(&owner, &self.name, &keys)?;
         match traced {
             Some(t) => {
                 let tracer = t.tracer.clone();
@@ -816,20 +811,6 @@ impl Graph {
                 _ => {}
             }
         }
-    }
-
-    /// Returns every agent of this graph and its subgraphs, in node order.
-    /// Read only.
-    fn agents(&self) -> Vec<&Agent> {
-        let mut out = Vec::new();
-        for (_, node) in &self.nodes {
-            match node {
-                Node::Agent(agent) => out.push(agent.as_ref()),
-                Node::Sub(sub) => out.extend(sub.graph.agents()),
-                Node::Step(_) => {}
-            }
-        }
-        out
     }
 
     #[cfg(feature = "local")]

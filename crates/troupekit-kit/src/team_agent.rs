@@ -101,14 +101,30 @@ impl Members {
     /// tools, then delegates, team members and handoffs. `None` when every
     /// member is private or there is none. Read only.
     pub(crate) fn first_not_private(&self) -> Option<&str> {
-        let team = self.team.iter().flat_map(|(_, list)| list);
-        self.agent_tools
+        self.agents().find(|a| !a.route.private).map(Agent::name)
+    }
+
+    /// Returns every member waiting to be built: agent tools, then
+    /// delegates, team members and handoffs. Names each field, so a new
+    /// kind of member cannot be left out.
+    pub(crate) fn agents(&self) -> impl Iterator<Item = &Agent> {
+        let Members {
+            agent_tools,
+            delegates,
+            delegating: _,
+            tool_names: _,
+            nest: _,
+            team,
+            mode_clash: _,
+            tree_builds: _,
+            handoffs,
+        } = self;
+        let team = team.iter().flat_map(|(_, list)| list);
+        agent_tools
             .iter()
-            .chain(&self.delegates)
+            .chain(delegates)
             .chain(team)
-            .chain(&self.handoffs)
-            .find(|a| !a.route.private)
-            .map(Agent::name)
+            .chain(handoffs)
     }
 
     /// Returns the names of the tools the members became at build.

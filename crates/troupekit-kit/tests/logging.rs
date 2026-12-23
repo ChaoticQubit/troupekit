@@ -1,12 +1,15 @@
 use crate::common::*;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 use troupekit::prelude::{LogLevel, Trace};
-use troupekit::{Agent, Graph, tool};
+use troupekit::{Agent, Graph, TeamMode, Tool, tool};
 use troupekit_core::error::ProviderErrorKind;
+use troupekit_core::message::{ContentPart, Message, Role};
+use troupekit_graph::testing::{FnModel, text_reply};
+use troupekit_providers::{CompletionResponse, Model, StopReason};
 use troupekit_trace::{content, trace};
 
 const CASE: &str = "TROUPEKIT_TEST_KIT_LOG_CASE";
@@ -153,6 +156,119 @@ async fn nested() {
         .unwrap();
 }
 
+const BRINGS: &[(&str, usize)] = &[
+    ("member-run", 1),
+    ("tool", 1),
+    ("delegate", 1),
+    ("nested", 2),
+    ("team", 1),
+    ("handoffs", 1),
+    ("node-own-key", 1),
+    ("subgraph-own-key", 1),
+];
+
+fn planted_key(kind: &str, n: usize) -> String {
+    format!("sk-planted-{kind}-{n}")
+}
+
+fn keyed(kind: &str, n: usize) -> Agent {
+    echo(&format!("m{n}")).api_key(secret(&planted_key(kind, n)))
+}
+
+fn leak(keys: String) -> impl Tool + 'static {
+    tool("add", "Adds a and b", move |_: AddArgs| {
+        let keys = keys.clone();
+        async move {
+            trace!(
+                Trace::Agents,
+                "probe",
+                note = keys.clone(),
+                kept = content(keys.clone())
+            );
+            keys
+        }
+    })
+}
+
+fn prober(kind: &str, count: usize) -> Agent {
+    let keys: Vec<String> = (0..count).map(|n| planted_key(kind, n)).collect();
+    echo("lead")
+        .model_client(calc_model())
+        .tool(leak(keys.join(" ")))
+}
+
+fn watched(agent: Agent) -> Agent {
+    agent
+        .logging(true)
+        .trace([Trace::Agents, Trace::Models, Trace::Tools])
+        .trace_content(true)
+        .trace_file("trace.jsonl")
+}
+
+fn watched_graph(name: &str) -> Graph {
+    Graph::new(name)
+        .logging(true)
+        .trace([Trace::Agents, Trace::Models, Trace::Tools])
+        .trace_content(true)
+        .trace_file("trace.jsonl")
+}
+
+fn calls(name: &'static str) -> Arc<dyn Model> {
+    Arc::new(FnModel::new("fake/m", move |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        if answered {
+            return text_reply("done", 10);
+        }
+        let call = ContentPart::ToolCall {
+            id: "c1".into(),
+            name: name.into(),
+            arguments: json!({"task": "go"}),
+        };
+        Ok(CompletionResponse {
+            message: Message::new(Role::Assistant, vec![call]).unwrap(),
+            usage: Default::default(),
+            stop: StopReason::ToolUse,
+        })
+    }))
+}
+
+async fn brings(kind: &str, count: usize) {
+    let lead = || prober(kind, count);
+    let one = || keyed(kind, 0);
+    let agent = match kind {
+        "member-run" => echo("lead").model_client(calls("m0")).agent_tool(
+            one()
+                .model_client(calc_model())
+                .tool(leak(planted_key(kind, 0))),
+        ),
+        "tool" => lead().agent_tool(one()),
+        "delegate" => lead().delegates([one()]),
+        "nested" => lead().agent_tool(one().agent_tool(keyed(kind, 1))),
+        "team" => lead().members([one()], TeamMode::Coordinate),
+        "handoffs" => lead().handoffs([one()]),
+        graph => return brings_graph(graph, lead()).await,
+    };
+    let built = watched(agent).build().await.unwrap();
+    let _ = built.run("hi").await;
+}
+
+async fn brings_graph(kind: &str, lead: Agent) {
+    let keyed_node = lead.api_key(secret(&planted_key(kind, 0)));
+    let graph = match kind {
+        "node-own-key" => watched_graph("g").agent("a", keyed_node),
+        "subgraph-own-key" => {
+            watched_graph("g").subgraph("s", Graph::new("c").agent("a", keyed_node))
+        }
+        other => panic!("unknown kind {other}"),
+    };
+    let built = graph.build().await.unwrap();
+    let _ = built.run("hi").await;
+}
+
 async fn run_case(case: &str) {
     let (kind, ops) = case.split_once(':').unwrap_or((case, ""));
     match kind {
@@ -216,6 +332,10 @@ async fn run_case(case: &str) {
             second.run("hi").await.unwrap();
         }
         "nested" => nested().await,
+        "brings" => {
+            let (_, count) = BRINGS.iter().find(|(kind, _)| *kind == ops).unwrap();
+            brings(ops, *count).await;
+        }
         "node-settings" => {
             let child = Graph::new("child").logging(true).agent("b", echo("b"));
             Graph::new("g")
@@ -471,4 +591,28 @@ fn the_log_scrubs_a_key_in_a_field_it_keeps() {
 fn a_graph_does_not_read_the_log_setting_of_a_node_or_subgraph() {
     let ran = child_log("node-settings", None);
     assert!(ran.log_files().is_empty(), "{}", ran.log());
+}
+
+#[test]
+fn the_key_of_everything_an_agent_brings_stays_out_of_the_trace_file_and_the_log() {
+    let mut leaks = Vec::new();
+    for (kind, count) in BRINGS {
+        let ran = child_log(&format!("brings:{kind}"), None);
+        let (log, file) = (ran.log(), ran.file("trace.jsonl"));
+        assert!(log.contains("\"probe\""), "{kind}: the log has no probe");
+        assert!(
+            file.contains("\"probe\""),
+            "{kind}: the trace file has no probe"
+        );
+        for n in 0..*count {
+            let key = planted_key(kind, n);
+            if log.contains(&key) {
+                leaks.push(format!("{kind} member {n} in the log"));
+            }
+            if file.contains(&key) {
+                leaks.push(format!("{kind} member {n} in the trace file"));
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "{leaks:#?}");
 }
