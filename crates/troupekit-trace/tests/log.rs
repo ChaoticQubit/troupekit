@@ -5,7 +5,7 @@ use crate::switch::first_stuck_child;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 #[cfg(unix)]
@@ -640,6 +640,24 @@ fn no_descriptor() {
     });
 }
 
+/// Fills stderr, then warns now and then while it is read slowly, and reports
+/// how long those warnings took in all.
+fn slow_reader() {
+    let dir = named_dir();
+    let tracer = logger("slow", LogLevel::Warn);
+    warn(&tracer, WARNINGS);
+    fs::write(dir.join("full"), "").unwrap();
+    wait_for(&dir.join("reading"));
+    let mut waited = Duration::ZERO;
+    for _ in 0..40 {
+        std::thread::sleep(Duration::from_millis(60));
+        let started = Instant::now();
+        warn(&tracer, 1);
+        waited += started.elapsed();
+    }
+    fs::write(dir.join("waited"), waited.as_millis().to_string()).unwrap();
+}
+
 /// Waits for `child`, and kills it when it has not ended within `limit`.
 fn finish(mut child: Child, limit: Duration) -> Output {
     let started = Instant::now();
@@ -765,6 +783,29 @@ fn warnings_reach_stderr_when_no_descriptor_is_free() {
 }
 
 #[test]
+fn warnings_behind_a_slow_reader_do_not_add_up_their_waits() {
+    let dir = scratch_dir("log-stderr-slow");
+    let mut child = piped("slow-reader", &dir);
+    let mut pipe = child.stderr.take().unwrap();
+    let (waited, full, reading) = (dir.join("waited"), dir.join("full"), dir.join("reading"));
+    let reader = std::thread::spawn(move || {
+        wait_for(&full);
+        fs::write(reading, "").unwrap();
+        let mut bytes = [0; 64];
+        while !waited.exists() && pipe.read(&mut bytes).unwrap() > 0 {
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        std::io::copy(&mut pipe, &mut std::io::sink()).unwrap();
+    });
+    assert!(finish(child, Duration::from_secs(90)).status.success());
+    reader.join().unwrap();
+    let waited = fs::read_to_string(dir.join("waited")).unwrap();
+    let waited: u64 = waited.parse().unwrap();
+    assert!(waited < 1000, "40 warnings took {waited} ms");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn child() {
     let Ok(case) = std::env::var(CASE) else {
         return;
@@ -772,6 +813,7 @@ fn child() {
     match case.as_str() {
         #[cfg(unix)]
         "no-descriptor" => no_descriptor(),
+        "slow-reader" => slow_reader(),
         "one" => {
             let tracer = logger("demo", LogLevel::Info);
             tracer.enter(|| {

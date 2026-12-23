@@ -45,7 +45,7 @@ struct State {
     dropped: u64,
     /// Whether the thread was started.
     running: bool,
-    /// A caller's wait ran out and nothing was written since.
+    /// A caller's wait ran out and lines have waited ever since.
     stuck: bool,
 }
 
@@ -128,7 +128,7 @@ impl Writer {
             write_line(line);
             let mut state = locked(&self.state);
             state.done += u64::from(queued);
-            state.stuck = false;
+            state.stuck &= !state.lines.is_empty();
             assert!(state.done <= state.taken, "only queued lines are done");
             self.written.notify_all();
         }
