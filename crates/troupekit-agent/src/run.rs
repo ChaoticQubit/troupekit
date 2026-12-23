@@ -6,7 +6,7 @@ use crate::error::AgentError;
 use crate::eval::{judge_request, judge_verdict, repair_message};
 use crate::io::{AgentIo, ModelHandle};
 use crate::persona::{
-    CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, open_trace, valid_name,
+    CacheMatch, CacheSettings, Persona, RunLog, SavedTrace, open_trace, valid_model, valid_name,
 };
 use crate::record::{self, Shrink};
 use crate::schema::{parse_json, validate};
@@ -29,7 +29,7 @@ use troupekit_core::store::{
 use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, Price, StopReason,
 };
-use troupekit_tools::{OwedEntry, StopFlag, ToolContext, ToolError, ToolOutput};
+use troupekit_tools::{OwedEntry, StopFlag, ToolContext, ToolError, ToolOutput, valid_tool_name};
 use troupekit_trace::{Ctx, Instrumented, Level, Trace, TraceSpec, content, trace, trace_span};
 
 /// Version of the serialized run.
@@ -283,6 +283,26 @@ fn persona_value(name: &str) -> troupekit_trace::Value {
         name.into()
     } else {
         content(name)
+    }
+}
+
+/// A tool name in a record: in clear when it passes [`valid_tool_name`],
+/// else as content.
+fn tool_value(name: &str) -> troupekit_trace::Value {
+    if valid_tool_name(name) {
+        name.into()
+    } else {
+        content(name)
+    }
+}
+
+/// A judge's model selector in a record: in clear when it passes
+/// [`valid_model`], the rule a persona is parsed under, else as content.
+fn selector_value(selector: &str) -> troupekit_trace::Value {
+    if valid_model(selector) {
+        selector.into()
+    } else {
+        content(selector)
     }
 }
 
@@ -661,7 +681,8 @@ fn ledger_failed(name: &'static str, e: &CoreError) {
 
 /// Makes one tool call of a step under its `tool.call` span, which ends
 /// failed with a fixed reason when the call was refused or did not succeed.
-/// A tool the persona does not list is not called, and its name is content.
+/// A tool the persona does not list is not called, and its name is content;
+/// a listed one is named as [`tool_value`] allows.
 async fn call_traced(
     io: &dyn AgentIo,
     pending: &PendingCall,
@@ -670,7 +691,7 @@ async fn call_traced(
     key: String,
 ) -> ToolOutput {
     let name = if allowed {
-        troupekit_trace::Value::from(pending.name.as_str())
+        tool_value(&pending.name)
     } else {
         content(pending.name.as_str())
     };
@@ -3020,7 +3041,7 @@ impl AgentRun {
             Trace::Evals,
             "eval.judge",
             name = "judge",
-            selector = selector.as_str(),
+            selector = selector_value(&selector),
         );
         let handle = match io.model(&selector).await {
             Ok(h) => h,
