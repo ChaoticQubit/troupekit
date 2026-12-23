@@ -18,6 +18,7 @@ const REASON_BYTES_MAX: usize = 512;
 const PREFIX: &str = "troupekit-";
 const SUFFIX: &str = ".jsonl";
 const STAMP_SHAPE: &[u8] = b"00000000T000000.000000Z";
+const OFF_WORDS: [&str; 4] = ["0", "false", "no", "none"];
 const FIRST_LINE: &str =
     "{\"v\":1,\"t\":\"header\",\"trace\":\"0000000000000000\",\"name\":\"troupekit-log\",";
 
@@ -55,15 +56,21 @@ pub enum LogLevel {
 impl LogLevel {
     /// Reads `TROUPEKIT_LOG`.
     ///
-    /// Returns `None` when it is unset or empty, and also when it holds any
-    /// other word than the five levels, so the caller's default applies.
-    /// The first such wrong value of the process writes one warning to
-    /// stderr.
+    /// `0`, `false`, `no` and `none` mean `off`, ignoring case and
+    /// surrounding spaces like the five levels. Returns `None` when the
+    /// variable is unset or empty, and also when it holds any other word, so
+    /// the caller's default applies. The first such wrong value of the
+    /// process writes one warning to stderr.
     pub fn from_env() -> Option<LogLevel> {
         static WARNED: Once = Once::new();
         let value = std::env::var_os("TROUPEKIT_LOG").filter(|value| !value.is_empty())?;
         let text = value.to_string_lossy();
-        let level = text.parse().ok();
+        let word = text.trim();
+        let level = if OFF_WORDS.iter().any(|off| word.eq_ignore_ascii_case(off)) {
+            Some(LogLevel::Off)
+        } else {
+            word.parse().ok()
+        };
         if level.is_none() {
             WARNED.call_once(|| {
                 say(&format!(

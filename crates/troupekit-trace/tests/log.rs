@@ -847,6 +847,16 @@ fn the_level_parses_and_a_wrong_value_warns_once() {
 }
 
 #[test]
+fn the_variable_takes_other_words_for_off() {
+    let dir = scratch_dir("log-env-off");
+    for word in ["0", "false", "no", "none", " FALSE ", "No", "\tNone\n"] {
+        let off = command("env-off", &dir).env("TROUPEKIT_LOG", word).output();
+        assert_eq!(stderr_of(off.unwrap()), "", "{word:?}");
+    }
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn threads_that_start_a_trace_together_log_its_header_first() {
     let dir = scratch_dir("log-race");
     run("race", &dir);

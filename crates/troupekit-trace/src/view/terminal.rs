@@ -135,7 +135,6 @@ fn visible_rows(tree: &SpanTree, only: TraceSet) -> Vec<(usize, usize)> {
         }
         let child_depth = if shown { depth + 1 } else { depth };
         for &child in node.children().iter().rev() {
-            assert!(child > index, "a child is always read after its parent");
             stack.push((child, child_depth));
         }
     }
