@@ -1400,9 +1400,14 @@ impl GraphRun {
     }
 
     /// Keeps the key and arguments of the failed call of branch `index`, the
-    /// first ones it has, so a retry repeats that call.
+    /// first ones it has, so a retry repeats that call. The item of a map body
+    /// is saved with its branch, so it may be saved here under an untracked key
+    /// too.
     fn pin(&mut self, index: usize, args: Map<String, Value>) {
-        let secret = args.iter().any(|(k, v)| self.untracked(k) && !v.is_null());
+        let item = self.branches[index].item.as_ref().map(|it| &it.key);
+        let secret = args
+            .iter()
+            .any(|(k, v)| self.untracked(k) && Some(k) != item && !v.is_null());
         let step = self.steps;
         let call = self.branches[index].call.get_or_insert(CallKey {
             step,

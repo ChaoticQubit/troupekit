@@ -1194,3 +1194,25 @@ async fn a_reload_and_retry_leave_every_saved_call_unchanged() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_reloaded_retry_repeats_a_map_item_under_an_untracked_key() {
+    let probe = probe(1);
+    let toml = format!(
+        "name = 'hidden-item'\nstart = 's'\nuntracked = ['i']\n[state]\nxs = 'list'\ns = 'string?'\ni = 'string?'\ny = 'string?'\nout = 'list?'\n{}[[nodes]]\nid = 'm'\nkind = 'map'\nover = 'xs'\nitem = 'i'\nbody = 'w'\nwrites = 'out'\n{}[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}",
+        step_toml("s", "seed", "", "s"),
+        step_toml("w", "read", "'i'", "y"),
+        edge("s", "m"),
+        edge("m", "e"),
+    );
+    let input = json!({"xs": ["one"]}).as_object().unwrap().clone();
+    let mut run = begun_with(&probe, &toml, input).await;
+    while run.step(&probe.io).await == GraphOutcome::Continue {}
+    assert!(run.retryable());
+    let mut run = reload_and_retry(&run.checkpoint());
+    assert_done(&drive_on(&mut run, &probe).await);
+    let calls = probe.of("read");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[0].1["i"], "one");
+}
