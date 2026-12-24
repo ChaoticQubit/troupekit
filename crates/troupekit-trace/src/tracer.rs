@@ -362,7 +362,10 @@ impl TracerBuilder {
     /// entry brings and that the scope around did not have make one group.
     /// A secret under 8 bytes is not learned, so that a key such as `o` cannot
     /// blank that letter in everyone's records: it is removed only in its own
-    /// tracer's scope and the scopes entered inside it.
+    /// tracer's scope and the scopes entered inside it. A span of an outer
+    /// scope, entered again inside this tracer's scope, brings that outer
+    /// scope back: its records lose the outer scope's secrets and those the
+    /// outer trace has learned, and keep any other secret of this tracer.
     ///
     /// The outer trace remembers up to 64 groups for its whole life. A server
     /// that runs work for many users should enter one tracer per request and
