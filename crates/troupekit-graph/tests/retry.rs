@@ -572,8 +572,12 @@ fn setter() -> String {
 }
 
 async fn begun(probe: &Probe, toml: &str) -> GraphRun {
+    begun_with(probe, toml, Map::new()).await
+}
+
+async fn begun_with(probe: &Probe, toml: &str, input: Map<String, Value>) -> GraphRun {
     let flow = Flow::parse("test/args.toml", toml).unwrap();
-    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &probe.io)
+    let mut run = GraphRun::start(flow, input, Limits::default(), &probe.io)
         .await
         .unwrap();
     assert_eq!(run.step(&probe.io).await, GraphOutcome::Continue);
@@ -1024,5 +1028,169 @@ async fn a_checkpoint_of_a_tool_failure_without_a_tool_branch_is_refused() {
         }
         let what = format!("saved failure {saved_failure}");
         assert_refused(&cp, "no branch is at a tool", &what);
+    }
+}
+
+/// A tool that has not run when its sibling `k` fails: the body `w` of a map
+/// outside its window, or the deferred `d`.
+#[derive(Clone, Copy, Debug)]
+enum Waiting {
+    MapItem,
+    Deferred,
+}
+
+/// `k`, which reads `reads` and fails once, beside `l`, both before an `any`
+/// join, and beside a tool that reads the never set untracked `y`.
+async fn waiting_run(probe: &Probe, waiting: Waiting, reads: &str) -> GraphRun {
+    let (nodes, lead, tail) = match waiting {
+        Waiting::MapItem => (
+            format!(
+                "{}[[nodes]]\nid = 'm'\nkind = 'map'\nover = 'xs'\nitem = 'i'\nbody = 'w'\nwrites = 'm'\nconcurrency = 1\n{}",
+                step_toml("h", "set", "", "h"),
+                step_toml("w", "see", "'i', 'y'", "w")
+            ),
+            "h",
+            "m",
+        ),
+        Waiting::Deferred => (
+            step_toml("d", "see", "'y'", "d") + "defer = true\n",
+            "d",
+            "d",
+        ),
+    };
+    let shared = [
+        step_toml("s", "seed", "", "x"),
+        step_toml("g", "set", "", "g"),
+        step_toml("k", "read", reads, "a"),
+        step_toml("l", "set", "", "b"),
+        "[[nodes]]\nid = 'q'\nkind = 'join'\nmode = 'any'\n".to_string(),
+        "[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n".to_string(),
+    ];
+    let mut edges = vec![
+        edge("s", "g"),
+        edge("s", lead),
+        edge("g", "k"),
+        edge("g", "l"),
+        edge("k", "q"),
+        edge("l", "q"),
+        edge("q", "j"),
+        edge(tail, "j"),
+        edge("j", "e"),
+    ];
+    if lead != tail {
+        edges.push(edge(lead, tail));
+    }
+    let toml = format!(
+        "name = 'waiting'\nstart = 's'\nuntracked = ['x', 'y']\n[state]\nx = 'string?'\ny = 'string?'\nxs = 'list?'\ni = 'string?'\na = 'string?'\nb = 'string?'\ng = 'string?'\nh = 'string?'\nm = 'list?'\nw = 'string?'\nd = 'string?'\n{}{nodes}{}",
+        shared.concat(),
+        edges.concat()
+    );
+    let input = json!({"xs": ["0", "1"]}).as_object().unwrap().clone();
+    let mut run = begun_with(probe, &toml, input).await;
+    assert_eq!(run.step(&probe.io).await, GraphOutcome::Continue);
+    failure_text(run.step(&probe.io).await);
+    run
+}
+
+fn reload_and_retry(cp: &Checkpoint) -> GraphRun {
+    let mut run = GraphRun::from_checkpoint(cp).unwrap();
+    run.retry(None).unwrap();
+    run
+}
+
+fn args_of(probe: &Probe, tool: &str) -> Vec<Value> {
+    probe.of(tool).into_iter().map(|(_, args)| args).collect()
+}
+
+#[tokio::test]
+async fn a_reloaded_retry_calls_a_tool_that_had_not_run_with_its_unset_untracked_key() {
+    for waiting in [Waiting::MapItem, Waiting::Deferred] {
+        let probe = probe(1);
+        let run = waiting_run(&probe, waiting, "'x'").await;
+        let mut run = reload_and_retry(&run.checkpoint());
+        assert_done(&drive_on(&mut run, &probe).await);
+        let expected = match waiting {
+            Waiting::MapItem => vec![json!({"i": "0", "y": null}), json!({"i": "1", "y": null})],
+            Waiting::Deferred => vec![json!({"y": null})],
+        };
+        assert_eq!(args_of(&probe, "see"), expected, "{waiting:?}");
+        assert_eq!(probe.of("read").len(), 1, "{waiting:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_older_checkpoint_calls_a_deferred_tool_with_its_unset_untracked_key() {
+    let probe = probe(1);
+    let nodes = [
+        step_toml("s", "seed", "", "s"),
+        step_toml("a", "read", "", "a"),
+        step_toml("d", "see", "'x'", "d") + "defer = true\n",
+        "[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n".to_string(),
+    ];
+    let edges = [
+        edge("s", "a"),
+        edge("s", "d"),
+        edge("a", "j"),
+        edge("d", "j"),
+        edge("j", "e"),
+    ];
+    let toml = format!(
+        "name = 'older'\nstart = 's'\n{HIDDEN}[state]\nx = 'string?'\ns = 'string?'\na = 'string?'\nd = 'string?'\n{}{}",
+        nodes.concat(),
+        edges.concat()
+    );
+    let mut run = begun(&probe, &toml).await;
+    failure_text(run.step(&probe.io).await);
+    let mut cp = run.checkpoint();
+    let call = failed_branch(&mut cp)["call"].as_object_mut().unwrap();
+    call.remove("args").unwrap();
+    let mut run = reload_and_retry(&cp);
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_eq!(args_of(&probe, "see"), vec![json!({"x": null})]);
+}
+
+#[tokio::test]
+async fn an_unmarked_checkpoint_repeats_a_call_whose_untracked_value_was_never_set() {
+    let probe = probe(1);
+    let toml = format!(
+        "name = 'unmarked'\nstart = 's'\n{HIDDEN}[state]\nx = 'string?'\ns = 'string?'\na = 'string?'\n{}{}[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}",
+        step_toml("s", "seed", "", "s"),
+        step_toml("a", "read", "'x'", "a"),
+        edge("s", "a"),
+        edge("a", "e"),
+    );
+    let mut run = begun(&probe, &toml).await;
+    failure_text(run.step(&probe.io).await);
+    let mut cp = run.checkpoint();
+    let call = failed_branch(&mut cp)["call"].as_object_mut().unwrap();
+    call.remove("args").unwrap();
+    let mut run = reload_and_retry(&cp);
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_eq!(probe.of("read").len(), 2);
+    assert_same_calls(&probe.of("read"), &Value::Null, "unmarked");
+}
+
+/// The saved pin of every branch of `cp`.
+fn saved_calls(cp: &Checkpoint) -> Vec<Option<Value>> {
+    let branches = cp.state["branches"].as_array().unwrap();
+    branches.iter().map(|b| b.get("call").cloned()).collect()
+}
+
+#[tokio::test]
+async fn a_reload_and_retry_leave_every_saved_call_unchanged() {
+    for waiting in [Waiting::MapItem, Waiting::Deferred] {
+        for (reads, held) in [("'x'", true), ("'y'", false), ("", false)] {
+            let what = format!("{waiting:?} reads [{reads}]");
+            let probe = probe(1);
+            let cp = waiting_run(&probe, waiting, reads).await.checkpoint();
+            let again = reload_and_retry(&cp).checkpoint();
+            assert_eq!(saved_calls(&again), saved_calls(&cp), "{what}");
+            let pins: Vec<Value> = saved_calls(&cp).into_iter().flatten().collect();
+            assert_eq!(pins.len(), 1, "{what}: {pins:?}");
+            assert_eq!(pins[0].get("args").is_none(), held, "{what}: {pins:?}");
+            let marked = pins[0].get("unsaved") == Some(&Value::Bool(true));
+            assert_eq!(marked, held, "{what}: {pins:?}");
+            assert!(!cp.state.to_string().contains("first-value"), "{what}");
+        }
     }
 }

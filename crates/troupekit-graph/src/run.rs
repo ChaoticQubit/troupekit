@@ -149,7 +149,8 @@ impl Failure {
 
 /// The step and branch index a failed tool call first ran with and the
 /// arguments it was called with, so a retry repeats that call. Arguments
-/// that hold an untracked value are held in memory only.
+/// that hold an untracked value are held in memory only, and `unsaved` says
+/// that the checkpoint does not have them.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CallKey {
@@ -157,6 +158,8 @@ struct CallKey {
     index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     args: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsaved: bool,
     #[serde(skip)]
     held: Held,
 }
@@ -179,7 +182,8 @@ impl PartialEq for Held {
 }
 
 /// What a tool node's call is made with: its reads now, the arguments it
-/// was first called with, or none, as an untracked value was lost.
+/// was first called with, or none, as they were not saved and are no longer
+/// held.
 #[derive(Clone, Copy)]
 enum CallArgs<'a> {
     Read,
@@ -188,15 +192,14 @@ enum CallArgs<'a> {
 }
 
 impl<'a> CallArgs<'a> {
-    /// Returns what the call of a branch pinned as `call` is made with,
-    /// `secret` when its node reads an untracked key.
-    fn of(call: Option<&'a CallKey>, secret: bool) -> CallArgs<'a> {
+    /// Returns what the call of a branch pinned as `call` is made with.
+    fn of(call: Option<&'a CallKey>) -> CallArgs<'a> {
         let Some(call) = call else {
             return CallArgs::Read;
         };
         match call.args.as_ref().or(call.held.0.as_ref()) {
             Some(args) => CallArgs::Pinned(args),
-            None if secret => CallArgs::Lost,
+            None if call.unsaved => CallArgs::Lost,
             None => CallArgs::Read,
         }
     }
@@ -1362,8 +1365,9 @@ impl GraphRun {
 
     /// Pins the tool branches without a pin in a failed run that an older
     /// version saved, and keeps the pins it has. This version pins a call
-    /// with its arguments where it fails, and a fork, still at step 0, makes
-    /// its calls anew: both are left as they are.
+    /// where it fails, with its arguments or the mark that they were not
+    /// saved, and a fork, still at step 0, makes its calls anew: both are left
+    /// as they are.
     fn pin_older(&mut self) {
         let step = self.steps;
         let tools: Vec<bool> = self.branches.iter().map(|b| self.at_tool(b)).collect();
@@ -1371,7 +1375,7 @@ impl GraphRun {
             tools.iter().any(|t| *t),
             "a tool failure leaves its branch at the tool"
         );
-        let with_args = |c: &CallKey| c.args.is_some() || c.held.0.is_some();
+        let with_args = |c: &CallKey| c.args.is_some() || c.held.0.is_some() || c.unsaved;
         let pinned_here = |b: &Branch| b.call.as_ref().is_some_and(with_args);
         if step == 0 || self.branches.iter().any(pinned_here) {
             return;
@@ -1382,6 +1386,7 @@ impl GraphRun {
                     step,
                     index,
                     args: None,
+                    unsaved: false,
                     held: Held::default(),
                 });
             }
@@ -1403,17 +1408,21 @@ impl GraphRun {
             step,
             index,
             args: None,
+            unsaved: false,
             held: Held::default(),
         });
-        if call.args.is_none() && call.held.0.is_none() {
+        if call.args.is_none() && call.held.0.is_none() && !call.unsaved {
             match secret {
-                true => call.held.0 = Some(args),
+                true => {
+                    call.unsaved = true;
+                    call.held.0 = Some(args);
+                }
                 false => call.args = Some(args),
             }
         }
         assert!(
-            call.args.is_some() || call.held.0.is_some(),
-            "a failed call keeps its arguments"
+            call.args.is_some() || call.unsaved,
+            "a failed call saves its arguments or that it did not"
         );
     }
 
@@ -4620,7 +4629,6 @@ impl GraphRun {
                         (At::Enter, NodeKind::Tool { tool }) => {
                             let (at, index) =
                                 b.call.as_ref().map_or((step, i), |c| (c.step, c.index));
-                            let secret = node.reads.iter().any(|k| untracked.contains(k));
                             let ctx = ToolContext::for_call(run_id, at, index)
                                 .with_max_usd_micros(tool_cap)
                                 .with_max_run_usd_micros(run_cap)
@@ -4632,7 +4640,7 @@ impl GraphRun {
                                 node,
                                 tool,
                                 item: b.item.as_deref(),
-                                args: CallArgs::of(b.call.as_ref(), secret),
+                                args: CallArgs::of(b.call.as_ref()),
                             };
                             let held = hold.take();
                             let call = call_tool(
