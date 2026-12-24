@@ -710,8 +710,10 @@ async fn admit_in_turn(
                 return Err(CoreError::Store(
                     "the usage ledger keeps no holds and has no id, so work that can cost \
                      money under a period cap is refused: take one id from \
-                     next_ledger_id() when the ledger is built and always return it from \
-                     UsageLedger::instance_id, or keep holds"
+                     next_ledger_id() when the ledger is built, always return it from \
+                     UsageLedger::instance_id, and share that one ledger between all runs; \
+                     keep holds instead when several ledgers or processes write the same \
+                     totals"
                         .into(),
                 ));
             }
