@@ -2989,11 +2989,7 @@ impl AgentRun {
         starved: bool,
         run_spent: bool,
     ) -> Result<Vec<Option<budget::Reservation>>, StepOutcome> {
-        let periods = Limits {
-            scope: self.limits.scope.clone(),
-            user: self.limits.user.clone(),
-            ..Limits::default()
-        };
+        let periods = self.limits.periods();
         let amount = match each {
             Some(_) if starved => 0,
             Some(each) if each > 0 && (periods.scope.is_some() || periods.user.is_some()) => {
@@ -3292,9 +3288,6 @@ fn unanswered_call(messages: &[Message]) -> Option<&str> {
         .find(|id| !answered.contains(id))
 }
 
-/// Index hash of the local cache: std SipHash with fixed zero keys. A
-/// toolchain that changes it only makes old entries miss, since a hit
-/// also compares the stored bytes. Input: the bytes. Output: the hash.
 /// The position of the latest user message, the one a lookup by meaning
 /// compares. Output: the index, or `None` without a user message.
 fn last_user(req: &CompletionRequest) -> Option<usize> {
@@ -3414,6 +3407,9 @@ fn request_shape(model: &str, req: &CompletionRequest) -> Vec<u8> {
         .expect("a request serializes")
 }
 
+/// Index hash of the local cache: std SipHash with fixed zero keys. A
+/// toolchain that changes it only makes old entries miss, since a hit
+/// also compares the stored bytes. Input: the bytes. Output: the hash.
 fn sip(bytes: &[u8]) -> u64 {
     use std::hash::Hasher;
     let mut h = std::hash::DefaultHasher::new();

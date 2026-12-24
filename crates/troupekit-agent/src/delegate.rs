@@ -1,4 +1,4 @@
-use crate::budget::{HandedRoom, Limits, PeriodLimit, Reservation};
+use crate::budget::{HandedRoom, Limits, PeriodLimit, Reservation, lower};
 use crate::error::AgentError;
 use crate::io::AgentIo;
 use crate::persona::Persona;
@@ -169,12 +169,8 @@ impl DelegateSettings {
     /// tightened to `max_run_usd_micros` and to `caller`, what the calling
     /// run may still spend on this call. Returns the limits.
     fn member_limits(&self, caller: Option<u64>) -> Limits {
-        let stricter = |a: Option<u64>, b: Option<u64>| match (a, b) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
         let mut limits = self.limits.clone();
-        limits.run = stricter(stricter(limits.run, self.max_run_usd_micros), caller);
+        limits.run = lower(lower(limits.run, self.max_run_usd_micros), caller);
         assert!(
             limits.run <= self.limits.run.or(limits.run),
             "the cap only tightens"
