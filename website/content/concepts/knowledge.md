@@ -49,6 +49,8 @@ The second build embeds nothing because no file changed. In an app, this is what
 > [!NOTE]
 > If your agent's vendor has no embedding model in the catalog, you must set one with `.embedder(..)`. Without it, `build` fails and tells you so.
 
+The index remembers which embedder built it, by the id that `Embedder::id()` returns: a catalog selector such as `openai/text-embedding-3-small`, `local/<model>`, or `hashing:<dims>`. If you build the agent again with a different embedder, `build` fails and tells you to re-ingest, even when both embedders give vectors of the same size. Ingest into a new index name, or delete the old index first. An embedder whose `id()` returns `None` is not checked.
+
 ## What is read
 
 The walk reads text, Markdown and HTML files: `txt`, `md`, `markdown`, `html` and `htm`. It skips hidden entries such as `.git`, and it does not follow symlinks, because a link can point outside the folder you chose.

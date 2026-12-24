@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -331,6 +332,56 @@ def test_aio_graph_cancel_stops_run(tmp_path, name):
     assert editor.requests == 0
 
 
+def test_aio_continue_from_cancel_stops_run(tmp_path):
+    """Cancelling an awaited aio `continue_from` stops the new run after its call.
+
+    Input: a started run continued at message 1 through `troupekit.aio`,
+    cancelled while the new run's first model call waits. Output: passes
+    when no second model call is made.
+    """
+    model = GatedModel("done")
+    native = gated_agent(model, EchoTool(), tmp_path / "runs.db").build()
+    run_id = native.start("hi")
+    handle = aio.AgentHandle(native)
+    asyncio.run(cancel_mid_call(lambda: handle.continue_from(run_id, 1, ""), model))
+    assert model.requests == 1
+
+
+def test_aio_answer_cancel_stops_run(tmp_path):
+    """Cancelling an awaited aio `answer` stops the run before its next node.
+
+    Input: a graph `writer`, approval `ok`, `editor`, then `closer`, paused
+    at `ok` and answered through `troupekit.aio`, cancelled while the
+    editor's first model call waits. Output: passes when the closer's model
+    is never called.
+    """
+    writer = GatedModel("draft")
+    writer.release.set()
+    editor = GatedModel("edited")
+    closer = GatedModel("final")
+    closer.release.set()
+    echo = EchoTool()
+    graph = (
+        troupekit.GraphBuilder("gate")
+        .agent("writer", gated_agent(writer, echo, name="writer"))
+        .approval("ok", "Ship it?")
+        .agent("editor", gated_agent(editor, echo, name="editor"))
+        .agent("closer", gated_agent(closer, echo, name="closer"))
+        .edge("writer", "ok")
+        .edge("ok", "editor")
+        .edge("editor", "closer")
+        .sqlite(str(tmp_path / "graph.db"))
+        .build()
+    )
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        graph.run("go")
+    run_id = excinfo.value.run_id
+    assert run_id
+    handle = aio.GraphHandle(graph)
+    asyncio.run(cancel_mid_call(lambda: handle.answer(run_id, "ok", "true"), editor))
+    assert closer.requests == 0
+
+
 FLOOD_CHUNKS = 3000
 
 
@@ -413,3 +464,188 @@ def test_blocked_transport_chunk_lets_other_python_threads_run():
         pytest.fail(f"the child deadlocked for {RUN_SECONDS_MAX} s")
     assert child.returncode == 0, child.stderr
     assert child.stdout.strip().splitlines()[-1] == str(FLOOD_CHUNKS)
+
+
+LOG_MARKER = "planted-prompt-7f3a"
+LOG_CHILD = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import stub_server
+import troupekit
+
+kind, calls, marker = sys.argv[2], sys.argv[3], sys.argv[4]
+if len(sys.argv) > 5:
+    import pathlib
+
+    named = pathlib.Path(sys.argv[5]) if sys.argv[6] == "Path" else sys.argv[5]
+    troupekit.set_log_dir(named)
+server, state, base_url = stub_server.start([marker])
+
+
+def configure(builder):
+    for call in calls.split(",") if calls else []:
+        if call == "on":
+            builder = builder.logging(True)
+        elif call == "off":
+            builder = builder.logging(False)
+        else:
+            builder = builder.log_level(getattr(troupekit.LogLevel, call))
+    return builder
+
+
+agent = (
+    troupekit.AgentBuilder("logged")
+    .model("stub/stub-model")
+    .catalog_toml(stub_server.catalog_for(base_url))
+    .instructions(marker)
+    .trace_content(True)
+)
+if kind == "agent":
+    handle = configure(agent).build()
+else:
+    handle = configure(troupekit.GraphBuilder("pair").agent("a", agent).trace_content(True)).build()
+assert marker in handle.run(marker)
+assert marker in str(state.body(0))
+server.shutdown()
+"""
+
+
+def child_log(tmp_path, kind, calls, variable=None, named_as=None):
+    """Runs one logged agent or graph in a Python child process.
+
+    Input: a scratch folder, `agent` or `graph`, the builder calls joined by
+    commas and an optional `TROUPEKIT_LOG` value. Output: the text of every
+    log file the child wrote into its `TROUPEKIT_LOG_DIR`, maybe empty. With
+    `named_as` set to `str` or `Path`, that variable is unset and the child
+    names the folder with `set_log_dir` instead.
+    """
+    env = {name: value for name, value in os.environ.items() if name != "TROUPEKIT_LOG"}
+    env["TROUPEKIT_LOG_DIR"] = str(tmp_path / "log")
+    if variable is not None:
+        env["TROUPEKIT_LOG"] = variable
+    named = []
+    if named_as is not None:
+        named = [env.pop("TROUPEKIT_LOG_DIR"), named_as]
+    tests = str(pathlib.Path(__file__).parent)
+    child = subprocess.run(
+        [sys.executable, "-c", LOG_CHILD, tests, kind, calls, LOG_MARKER, *named],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert child.returncode == 0, child.stderr
+    assert not (tmp_path / "logs").exists()
+    return "".join(path.read_text(encoding="utf-8") for path in (tmp_path / "log").glob("*.jsonl"))
+
+
+@pytest.mark.parametrize("kind", ["agent", "graph"])
+@pytest.mark.parametrize(
+    ("calls", "run_logged"),
+    [("", True), ("on", True), ("Info", True), ("Debug", True), ("Warn", False), ("Error", False)],
+)
+def test_log_level_decides_what_is_written(tmp_path, kind, calls, run_logged):
+    """The chosen level decides whether a successful run is logged.
+
+    Input: an agent or graph with one logging call. Output: passes when the
+    run's record is there only at `Info` or `Debug`, and no record holds the
+    planted prompt although `trace_content` is on.
+    """
+    log = child_log(tmp_path, kind, calls)
+    records = [json.loads(line) for line in log.splitlines()]
+    assert (f'{kind}.run"' in log) is run_logged, log
+    assert records or not run_logged, log
+    assert LOG_MARKER not in log
+
+
+@pytest.mark.parametrize("kind", ["agent", "graph"])
+@pytest.mark.parametrize(
+    ("calls", "variable"),
+    [("off", None), ("Off", None), ("on,off", None), ("", "off"), ("Debug", "off")],
+)
+def test_logging_off_writes_nothing(tmp_path, kind, calls, variable):
+    """A switch to off and `TROUPEKIT_LOG=off` both write nothing.
+
+    Input: an agent or graph, its calls and the variable. Output: passes when
+    the log folder holds no record.
+    """
+    assert child_log(tmp_path, kind, calls, variable) == ""
+
+
+@pytest.mark.parametrize("named_as", ["str", "Path"])
+def test_set_log_dir_names_the_folder_of_the_log(tmp_path, named_as):
+    """A run writes to the folder `set_log_dir` named, given as either type.
+
+    Input: a `str` or a `pathlib.Path`. Output: passes when the run's record
+    is in that folder.
+    """
+    log = child_log(tmp_path, "agent", "on", named_as=named_as)
+    assert 'agent.run"' in log, log
+
+
+LOG_DIR_REFUSALS = """
+import pathlib
+import sys
+
+import troupekit
+
+case, first = sys.argv[1], sys.argv[2]
+
+
+def refused(path):
+    try:
+        troupekit.set_log_dir(path)
+    except troupekit.TroupekitError as error:
+        assert error.code == int(troupekit.ErrorCode.InvalidArgument)
+        assert "planted-folder" not in error.message + str(error)
+        return error.message
+    raise AssertionError("the folder was accepted")
+
+
+if case == "empty":
+    assert "empty" in refused("")
+elif case == "second":
+    troupekit.set_log_dir(first)
+    troupekit.set_log_dir(pathlib.Path(first))
+    refused(first + "-other")
+elif case == "not-utf8":
+    assert "UTF-8" in refused(first + "\\udcff")
+else:
+    raise AssertionError(case)
+print("ran")
+"""
+
+
+@pytest.mark.parametrize("case", ["empty", "second", "not-utf8"])
+def test_set_log_dir_refuses_a_wrong_folder(tmp_path, case):
+    """An empty, second or non-UTF-8 folder is refused without its path.
+
+    Input: a case name. Output: passes when a child process gets
+    `InvalidArgument` and the message does not hold the path.
+    """
+    hidden = {"TROUPEKIT_LOG", "TROUPEKIT_LOG_DIR"}
+    child = subprocess.run(
+        [sys.executable, "-c", LOG_DIR_REFUSALS, case, str(tmp_path / "planted-folder")],
+        cwd=tmp_path,
+        env={name: value for name, value in os.environ.items() if name not in hidden},
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert child.returncode == 0, child.stderr
+    assert child.stdout.strip() == "ran"
+
+
+@pytest.mark.parametrize("builder", [troupekit.AgentBuilder, troupekit.GraphBuilder])
+@pytest.mark.parametrize("level", ["info", 3, None])
+def test_wrong_log_level_raises_troupekit_error(builder, level):
+    """A value that is no `LogLevel` is refused as an invalid argument.
+
+    Input: a builder and a wrong level. Output: passes when `log_level` raises
+    `TroupekitError` with code `ErrorCode.InvalidArgument`.
+    """
+    with pytest.raises(troupekit.TroupekitError) as excinfo:
+        builder("wrong").log_level(level)
+    assert excinfo.value.code == int(troupekit.ErrorCode.InvalidArgument)

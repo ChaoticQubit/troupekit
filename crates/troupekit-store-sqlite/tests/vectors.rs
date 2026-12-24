@@ -149,6 +149,55 @@ async fn upsert_then_search_matches_brute_force_in_memory() {
 }
 
 #[tokio::test]
+async fn a_delete_is_seen_by_a_second_handle_and_after_a_reopen() {
+    let t = temp();
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    let vectors = docs(&store).await;
+    vectors
+        .upsert(vec![
+            rec("a", vec![1.0; DIMS], "alpha", &[("k", "v")]),
+            rec("b", vec![0.5; DIMS], "beta", &[("k", "v")]),
+        ])
+        .await
+        .unwrap();
+    let other = SqliteStore::open(&t.path).await.unwrap();
+    let second = docs(&other).await;
+    assert_eq!(
+        second
+            .search(&[1.0; DIMS], 8, &filter(&[]))
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(
+        vectors
+            .delete(&["a".into(), "missing".into()])
+            .await
+            .unwrap(),
+        1
+    );
+    let hits = second.search(&[1.0; DIMS], 8, &filter(&[])).await.unwrap();
+    assert_eq!(ids(&hits), vec!["b"]);
+    assert!(
+        second
+            .search_text("alpha", 8, &filter(&[]))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    drop((vectors, second, store, other));
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    let hits = docs(&store)
+        .await
+        .search(&[1.0; DIMS], 8, &filter(&[]))
+        .await
+        .unwrap();
+    assert_eq!(ids(&hits), vec!["b"]);
+    assert_eq!(count(&t.path, "SELECT count(*) FROM chunk_meta"), 1);
+}
+
+#[tokio::test]
 async fn text_and_meta_round_trip() {
     let t = temp();
     let store = SqliteStore::open(&t.path).await.unwrap();
@@ -173,6 +222,50 @@ async fn text_and_meta_round_trip() {
         .unwrap();
     assert_eq!(hits[0].text, text);
     assert_eq!(hits[0].meta, meta(&pairs));
+}
+
+#[tokio::test]
+async fn an_index_refuses_an_embedder_other_than_the_one_that_built_it() {
+    let t = temp();
+    let built_by = VectorSettings::new(DIMS).with_embedder("onnx/e5-small");
+    let other = VectorSettings::new(DIMS).with_embedder("local/all-minilm");
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    drop(store.vectors("docs", built_by.clone()).await.unwrap());
+    drop(store);
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    let err = store.vectors("docs", other).await.unwrap_err();
+    let CoreError::Store(message) = err else {
+        panic!("expected a Store error, got {err:?}");
+    };
+    assert!(message.contains("onnx/e5-small"), "{message}");
+    assert!(message.contains("re-ingest"), "{message}");
+    assert!(store.vectors("docs", built_by).await.is_ok());
+    assert!(
+        store
+            .vectors("docs", VectorSettings::new(DIMS))
+            .await
+            .is_ok(),
+        "an unnamed embedder is not checked"
+    );
+}
+
+#[tokio::test]
+async fn an_unnamed_index_records_the_first_named_embedder() {
+    let t = temp();
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    drop(
+        store
+            .vectors("docs", VectorSettings::new(DIMS))
+            .await
+            .unwrap(),
+    );
+    let first = VectorSettings::new(DIMS).with_embedder("openai/text-embedding-3-small");
+    drop(store.vectors("docs", first).await.unwrap());
+    let second = VectorSettings::new(DIMS).with_embedder("hashing:8");
+    assert!(matches!(
+        store.vectors("docs", second).await,
+        Err(CoreError::Store(_))
+    ));
 }
 
 #[tokio::test]
@@ -562,6 +655,101 @@ async fn failed_kind_switch_never_publishes_its_generation() {
     assert_eq!(
         ids(&brute.search(&second, 1, &filter(&[])).await.unwrap()),
         ["second"]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_delete_replace_or_remove_keeps_file_and_index() {
+    let t = temp();
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    let vectors = docs(&store).await;
+    let mut rng = Rng(31);
+    let first = ["a0", "a1"]
+        .map(|id| sourced(id, &mut rng, "docs", "a.md"))
+        .to_vec();
+    vectors
+        .replace_source("docs", "a.md", first, "h1")
+        .await
+        .unwrap();
+    let generation = "SELECT generation FROM vector_index WHERE name = 'docs'";
+    for op in ["delete", "replace_source", "remove_source"] {
+        let before = count(&t.path, generation);
+        let loads = vectors.open_report().loads();
+        {
+            let conn = rusqlite::Connection::open(&t.path).unwrap();
+            conn.execute_batch("CREATE TRIGGER block BEFORE UPDATE ON vector_index BEGIN SELECT RAISE(ABORT, 'blocked'); END;")
+                .unwrap();
+        }
+        let result = match op {
+            "delete" => vectors.delete(&["a0".into()]).await.map(|_| ()),
+            "replace_source" => {
+                let next = vec![sourced("a9", &mut rng, "docs", "a.md")];
+                vectors
+                    .replace_source("docs", "a.md", next, "h2")
+                    .await
+                    .map(|_| ())
+            }
+            _ => vectors.remove_source("docs", "a.md").await.map(|_| ()),
+        };
+        store_error(result, "blocked");
+        {
+            let conn = rusqlite::Connection::open(&t.path).unwrap();
+            conn.execute_batch("DROP TRIGGER block").unwrap();
+        }
+        assert_eq!(count(&t.path, generation), before, "{op}");
+        assert_eq!(count(&t.path, "SELECT COUNT(*) FROM chunk"), 2, "{op}");
+        assert_eq!(count(&t.path, "SELECT COUNT(*) FROM chunk_meta"), 4, "{op}");
+        assert_eq!(
+            count(&t.path, "SELECT COUNT(*) FROM chunk_fts_docsize"),
+            2,
+            "{op}"
+        );
+        assert_eq!(
+            vectors
+                .source_hash("docs", "a.md")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("h1"),
+            "{op}"
+        );
+        let hits = vectors
+            .search(&[0.5; DIMS], 10, &filter(&[]))
+            .await
+            .unwrap();
+        let mut found = ids(&hits);
+        found.sort_unstable();
+        assert_eq!(found, ["a0", "a1"], "{op}");
+        assert_eq!(vectors.open_report().loads(), loads + 1, "{op}");
+    }
+}
+
+#[tokio::test]
+async fn search_limits_report_the_first_broken_one() {
+    let t = temp();
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    let settings = VectorSettings::new(DIMS)
+        .with_max_query_terms(1)
+        .with_max_query_chars(20)
+        .with_max_meta_pairs(1);
+    let vectors = store.vectors("docs", settings).await.unwrap();
+    let two = filter(&[("a", "1"), ("b", "2")]);
+    assert!(matches!(
+        vectors.search(&[1.0; 9], 1_001, &two).await,
+        Err(CoreError::DimensionMismatch { .. })
+    ));
+    store_error(vectors.search(&[1.0; DIMS], 1_001, &two).await, "k must be");
+    store_error(
+        vectors.search_text(&"x".repeat(21), 1_001, &two).await,
+        "max_query_chars",
+    );
+    store_error(
+        vectors.search_text("one two", 1_001, &two).await,
+        "k must be",
+    );
+    store_error(
+        vectors.search_text("one two", 1, &two).await,
+        "max_meta_pairs",
     );
 }
 

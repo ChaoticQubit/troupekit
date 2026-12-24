@@ -165,6 +165,7 @@ impl HostModelAdapter {
             input_tokens: reply.input_tokens,
             output_tokens: reply.output_tokens,
             cost_usd_micros: 0,
+            ..Default::default()
         };
         if self.priced {
             usage.input_tokens = usage.input_tokens.max(tokens_of(request_bytes(request)));
@@ -199,6 +200,7 @@ impl HostModelAdapter {
             input_tokens: bytes.saturating_add(REQUEST_OVERHEAD_TOKENS),
             output_tokens: u64::from(request.max_tokens),
             cost_usd_micros: 0,
+            ..Default::default()
         }
     }
 
@@ -440,7 +442,7 @@ fn render_message(
                 }
                 out.push(result);
             }
-            ContentPart::Hosted { .. } => {}
+            ContentPart::Hosted { .. } | ContentPart::Reasoning { .. } => {}
         }
     }
     let role = match message.role {

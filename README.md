@@ -77,7 +77,7 @@ The command line tool is a separate crate. Install it with:
 cargo install troupekit-cli
 ```
 
-It has two commands. `troupekit ingest` builds a searchable index from a folder of documents, and `troupekit trace` shows a trace file in the terminal or as an HTML page.
+It has three commands. `troupekit ingest` builds a searchable index from a folder of documents, `troupekit trace` shows a trace file in the terminal or as an HTML page, and `troupekit logs` prints the process-wide log, filtered by level or followed as it grows.
 
 <p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-build-agent.gif" alt="Animated walkthrough that builds an agent step by step with Agent::new: instructions, a model, an add tool marked #[tool], memory, knowledge from a docs folder, a local GGUF model, a route policy, run limits and tracing, then runs it. The dependency line is cargo add troupekit --features knowledge,llama." width="720"></p>
 
@@ -123,7 +123,7 @@ Why the split:
 | `troupekit-host` | Leased job queue, event log and a runner with worker and serverless step modes, crash-safe resume |
 | `troupekit-store-sqlite` | One SQLite file for checkpoints, memory logs, blobs, the job queue and the usage ledger; optional SQLCipher |
 | `troupekit-trace` | Zero-dependency trace spans, sinks and viewers |
-| `troupekit-cli` | The `troupekit` command: `troupekit ingest <dir>` builds a searchable index in one SQLite file, `troupekit trace <file>` shows a trace |
+| `troupekit-cli` | The `troupekit` command: `troupekit ingest <dir>` builds a searchable index in one SQLite file, `troupekit trace <file>` shows a trace, `troupekit logs` reads the log |
 | `troupekit-ffi-core` | Binding-neutral API: plain Rust handles, records and host traits that the binding crates translate |
 | `troupekit-ffi` | The UniFFI layer for the Swift and Kotlin bindings |
 | `troupekit-py` | The PyO3 layer for the Python bindings; built from source, not on crates.io |

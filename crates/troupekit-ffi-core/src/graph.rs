@@ -1,8 +1,9 @@
-use crate::agent::{AgentBuilder, parse_run_id, refuse_law};
+use crate::agent::{AgentBuilder, LogLevel, parse_run_id, refuse_law};
 use crate::error::{ErrorCode, FfiError};
 use crate::host::{HostTool, TraceListener, guarded, host_tool, trace_categories, trace_sink};
-use crate::records::{GraphResult, Progress};
+use crate::records::{FfiQuestionRoute, FfiReducer, GraphResult, Progress};
 use crate::runtime::{check_input, spawn};
+use crate::store::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -84,6 +85,80 @@ impl GraphBuilder {
         })
     }
 
+    /// Fans node `from` out into the parallel branches `to`, which run in
+    /// the same step; each branch is a chain of nodes that ends at one
+    /// `join`. Output: the same builder, for chaining.
+    pub fn parallel(self: &Arc<Self>, from: String, to: Vec<String>) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &from)?;
+            check_ids(&to)?;
+            Ok(graph.parallel(from, to))
+        })
+    }
+
+    /// Adds join `id`, which waits for every branch in `from` and then
+    /// continues on its one edge; the next node reads each branch's
+    /// output by node id. Output: the same builder, for chaining.
+    pub fn join(self: &Arc<Self>, id: String, from: Vec<String>) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_ids(&from)?;
+            Ok(graph.join(id, from))
+        })
+    }
+
+    /// Adds any-join `id`: the first branch in `from` to arrive goes on
+    /// and the others are dropped. Output: the same builder, for chaining.
+    pub fn join_any(self: &Arc<Self>, id: String, from: Vec<String>) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_ids(&from)?;
+            Ok(graph.join_any(id, from))
+        })
+    }
+
+    /// Adds approval node `id`: the run pauses with `prompt` and fails
+    /// with `Paused` and its run id; `GraphHandle.answer` with `true`
+    /// continues on its one edge, `false` ends the run as declined. The
+    /// node after it reads what fed the approval. Output: the same builder.
+    pub fn approval(self: &Arc<Self>, id: String, prompt: String) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_input("prompt", &prompt)?;
+            Ok(graph.approval(id, prompt))
+        })
+    }
+
+    /// Adds question node `id`: the run pauses with `prompt`, and
+    /// `GraphHandle.answer` with a route's label continues at its target.
+    /// A question has no edge; each target reads what fed the question.
+    /// Output: the same builder, for chaining.
+    pub fn question(
+        self: &Arc<Self>,
+        id: String,
+        prompt: String,
+        routes: Vec<FfiQuestionRoute>,
+    ) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &id)?;
+            check_input("prompt", &prompt)?;
+            for route in &routes {
+                check_input("route label", &route.label)?;
+                check_input("node id", &route.target)?;
+            }
+            Ok(graph.question(id, prompt, routes.into_iter().map(|r| (r.label, r.target))))
+        })
+    }
+
+    /// Sets how join `join` combines what its branches wrote.
+    /// Output: the same builder, for chaining.
+    pub fn reducer(self: &Arc<Self>, join: String, reducer: FfiReducer) -> Arc<Self> {
+        self.update(|graph| {
+            check_input("node id", &join)?;
+            Ok(graph.reducer(join, reducer.into()))
+        })
+    }
+
     /// Connects node `from` to node `to`. Without edges the nodes run in
     /// the order they were added.
     pub fn edge(self: &Arc<Self>, from: String, to: String) -> Arc<Self> {
@@ -97,9 +172,31 @@ impl GraphBuilder {
     /// Keeps graph checkpoints in the SQLite file at `path`, so runs
     /// survive a restart. Needed by `start` and `resume_for`.
     pub fn sqlite(self: &Arc<Self>, path: String) -> Arc<Self> {
+        self.sqlite_with(path, SqliteOptions::default(), None)
+    }
+
+    /// Sets how long this graph's lease on a run lasts, in ms, on storage
+    /// with a job queue, such as `sqlite`. A killed process holds its run
+    /// until the lease ends. `MIN_LEASE_MS` (1_000) to `i64::MAX`; another
+    /// value fails `build` with `Config`. Default: the kit's. Output: the builder.
+    pub fn lease_ms(self: &Arc<Self>, lease_ms: u64) -> Arc<Self> {
+        self.update(|graph| Ok(graph.lease_ms(crate::runtime::lease_ms(lease_ms)?)))
+    }
+
+    /// Keeps checkpoints in the SQLite file at `path` like `sqlite`, with
+    /// `options`, and encrypted under `key` when one is given. A key on a
+    /// build without the `sqlcipher` feature fails `build` with
+    /// `Unsupported`; knowledge or memory on their own files stay plain.
+    /// Output: the same builder, for chaining.
+    pub fn sqlite_with(
+        self: &Arc<Self>,
+        path: String,
+        options: SqliteOptions,
+        key: Option<Arc<StoreKey>>,
+    ) -> Arc<Self> {
         self.update(|graph| {
             check_input("sqlite", &path)?;
-            sqlite_storage(graph, path)
+            crate::store::storage(&path, options, key.as_deref()).map(|s| graph.checkpoints(s))
         })
     }
 
@@ -154,6 +251,37 @@ impl GraphBuilder {
         self.update(|graph| Ok(graph.trace_content(on)))
     }
 
+    /// Turns the process-wide log on at the `Info` level, or off. The same
+    /// as `log_level`; the last call of either wins. Without a call the
+    /// log is on at `Info`; `log_level` says what `TROUPEKIT_LOG` changes, what
+    /// the log holds and where it goes.
+    pub fn logging(self: &Arc<Self>, on: bool) -> Arc<Self> {
+        self.update(|graph| Ok(graph.logging(on)))
+    }
+
+    /// Turns the process-wide log on at `level`, or off with `Off`. The last
+    /// call of this or `logging` wins.
+    ///
+    /// The log holds one JSON line per record of every trace category at or
+    /// above `level`, whatever `trace` lists: runs, model calls, tool calls
+    /// and failures. Prompts, replies and tool text are withheld, also with
+    /// `trace_content` on, and keys are removed. Warnings and errors also go
+    /// to stderr.
+    ///
+    /// It is one log per process, in the folder named by
+    /// `TROUPEKIT_LOG_DIR`, else by [`set_log_dir`](crate::set_log_dir), else `./logs`.
+    /// `TROUPEKIT_LOG=off` turns it off whatever the code says; otherwise the
+    /// code, `Off` included, wins over the variable. Without a call, the
+    /// variable sets the level, and with neither the log is on at `Info`. A
+    /// log that cannot be written never fails `build` or a run.
+    ///
+    /// A phone app has no default folder, so nothing is written there unless
+    /// `TROUPEKIT_LOG_DIR` names one or the app calls [`set_log_dir`](crate::set_log_dir)
+    /// before the first agent or graph is built.
+    pub fn log_level(self: &Arc<Self>, level: LogLevel) -> Arc<Self> {
+        self.update(|graph| Ok(graph.log_level(level.into())))
+    }
+
     /// Writes trace records to the new JSON Lines file `path`; an
     /// existing file is refused at build. Replaces `trace_listener`.
     pub fn trace_jsonl(self: &Arc<Self>, path: String) -> Arc<Self> {
@@ -199,17 +327,10 @@ impl GraphBuilder {
     }
 }
 
-#[cfg(feature = "sqlite")]
-fn sqlite_storage(graph: Graph, path: String) -> Result<Graph, FfiError> {
-    Ok(graph.checkpoints(troupekit_kit::Storage::sqlite(path)))
-}
-
-#[cfg(not(feature = "sqlite"))]
-fn sqlite_storage(_graph: Graph, _path: String) -> Result<Graph, FfiError> {
-    Err(FfiError::new(
-        ErrorCode::Unsupported,
-        "sqlite needs troupekit built with the sqlite feature",
-    ))
+/// Checks every node id in `ids` like any caller string.
+/// Output: the first failed check, or `Ok`.
+fn check_ids(ids: &[String]) -> Result<(), FfiError> {
+    ids.iter().try_for_each(|id| check_input("node id", id))
 }
 
 /// A built graph, ready to run many times.
@@ -217,7 +338,7 @@ fn sqlite_storage(_graph: Graph, _path: String) -> Result<Graph, FfiError> {
 /// Agent nodes report events under their own run ids.
 #[derive(Debug)]
 pub struct GraphHandle {
-    graph: BuiltGraph,
+    pub(crate) graph: BuiltGraph,
 }
 
 impl GraphHandle {

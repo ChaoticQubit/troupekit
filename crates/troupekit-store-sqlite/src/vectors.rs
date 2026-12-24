@@ -1,6 +1,7 @@
+use crate::stores::immediate;
 use crate::{SqliteStore, db};
 use async_trait::async_trait;
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params, params_from_iter};
+use rusqlite::{Connection, OptionalExtension, Transaction, params, params_from_iter};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use troupekit_core::error::CoreError;
@@ -23,6 +24,7 @@ const MAX_META_VALUE_BYTES_DEFAULT: usize = 4096;
 const MAX_BATCH_DEFAULT: usize = 10_000;
 const MAX_QUERY_TERMS_DEFAULT: usize = 32;
 const MAX_QUERY_CHARS_DEFAULT: usize = 2_000;
+const MAX_EMBEDDER_BYTES: usize = 256;
 const KIND_BRUTE: &str = "brute_force";
 const KIND_HNSW: &str = "hnsw";
 const SCOPE_KEY: &str = "scope";
@@ -47,6 +49,7 @@ pub struct VectorSettings {
     max_batch: usize,
     max_query_terms: usize,
     max_query_chars: usize,
+    embedder: Option<String>,
 }
 
 impl VectorSettings {
@@ -66,7 +69,22 @@ impl VectorSettings {
             max_batch: MAX_BATCH_DEFAULT,
             max_query_terms: MAX_QUERY_TERMS_DEFAULT,
             max_query_chars: MAX_QUERY_CHARS_DEFAULT,
+            embedder: None,
         }
+    }
+
+    /// Names the embedder that writes and queries this index, usually
+    /// `Embedder::id()`. The first open with an id records it; an open
+    /// with another id fails with `CoreError::Store`, so vectors of two
+    /// models never mix. 1 to 256 bytes. Default: unnamed, not checked.
+    pub fn with_embedder(mut self, id: impl Into<String>) -> Self {
+        self.embedder = Some(id.into());
+        self
+    }
+
+    /// Returns the embedder id set with `with_embedder`, or None.
+    pub fn embedder(&self) -> Option<&str> {
+        self.embedder.as_deref()
     }
 
     /// Sets the index kind. A kind or HNSW params other than the stored
@@ -285,7 +303,7 @@ impl std::fmt::Debug for SqliteVectors {
 /// never lowered: a handle asking for off on a file that has it on is
 /// refused with `CoreError::Store`, so one store cannot weaken deletes for
 /// another.
-fn fts_secure_delete(tx: &rusqlite::Transaction<'_>, wanted: bool) -> Result<(), CoreError> {
+fn fts_secure_delete(tx: &Transaction<'_>, wanted: bool) -> Result<(), CoreError> {
     let stored: Option<i64> = tx
         .query_row(
             "SELECT v FROM chunk_fts_config WHERE k = 'secure-delete'",
@@ -368,32 +386,39 @@ impl SqliteStore {
         let secure_delete = self.inner.secure_delete;
         let state = self
             .call(move |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
+                let tx = immediate(conn)?;
                 fts_secure_delete(&tx, secure_delete)?;
-                let row: Option<(i64, String, String)> = tx
+                let row: Option<(i64, String, String, Option<String>)> = tx
                     .query_row(
-                        "SELECT dims, kind, params_json FROM vector_index WHERE name = ?1",
+                        "SELECT dims, kind, params_json, embedder FROM vector_index WHERE name = ?1",
                         [&name],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                     )
                     .optional()
                     .map_err(db)?;
                 let kind_changed = match row {
                     None => {
                         tx.execute(
-                            "INSERT INTO vector_index (name, dims, kind, params_json, generation, created_at_ms) \
-                             VALUES (?1, ?2, ?3, ?4, 0, ?5)",
-                            params![name, settings.dims as i64, wanted_kind, wanted_params, now_ms],
+                            "INSERT INTO vector_index (name, dims, kind, params_json, generation, created_at_ms, embedder) \
+                             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+                            params![name, settings.dims as i64, wanted_kind, wanted_params, now_ms, settings.embedder],
                         )
                         .map_err(db)?;
                         false
                     }
-                    Some((dims, kind, params)) => {
+                    Some((dims, kind, params, stored)) => {
                         if usize::try_from(dims).ok() != Some(settings.dims) {
                             return Err(CoreError::DimensionMismatch {
                                 expected: usize::try_from(dims).unwrap_or(0),
                                 actual: settings.dims,
                             });
+                        }
+                        if check_embedder(&name, stored.as_deref(), settings.embedder.as_deref())? {
+                            tx.execute(
+                                "UPDATE vector_index SET embedder = ?2 WHERE name = ?1 AND embedder IS NULL",
+                                params![name, settings.embedder],
+                            )
+                            .map_err(db)?;
                         }
                         kind != wanted_kind || params != wanted_params
                     }
@@ -577,38 +602,32 @@ impl SqliteVectors {
         let now_ms = self.store.inner.clock.now_ms();
         self.store
             .call(move |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-                let mut cached = write_cached(&state);
-                reload_if_needed(&tx, &state, &mut cached)?;
-                cached.stale = true;
-                delete_source_rows(&tx, &state, &mut cached, &scope, &source)?;
-                {
-                    let mut owned = tx.prepare_cached("SELECT 1 FROM chunk WHERE index_name = ?1 AND id = ?2").map_err(db)?;
-                    for record in &records {
-                        if owned.exists(params![state.name, record.id]).map_err(db)? {
-                            return Err(CoreError::Store(format!("record id {} belongs to another source", cut_utf8(&record.id, 64))));
+                write_index(conn, &state, |tx, cached| {
+                    delete_source_rows(tx, &state, cached, &scope, &source)?;
+                    {
+                        let mut owned = tx.prepare_cached("SELECT 1 FROM chunk WHERE index_name = ?1 AND id = ?2").map_err(db)?;
+                        for record in &records {
+                            if owned.exists(params![state.name, record.id]).map_err(db)? {
+                                return Err(CoreError::Store(format!("record id {} belongs to another source", cut_utf8(&record.id, 64))));
+                            }
                         }
                     }
-                }
-                let keys = write_rows(&tx, &state.name, &records)?;
-                for (key, record) in keys.iter().zip(&records) {
-                    cached.index.insert(*key, &record.vector).map_err(index_err)?;
-                }
-                let changes = cached.index.take_changes();
-                write_pages(&tx, &state.name, changes)?;
-                tx.execute(
-                    "INSERT INTO ingest_source (index_name, scope, source, content_hash, chunks, status, error, at_ms) \
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'done', NULL, ?6) \
-                     ON CONFLICT (index_name, scope, source) DO UPDATE SET \
-                     content_hash = excluded.content_hash, chunks = excluded.chunks, status = 'done', error = NULL, at_ms = excluded.at_ms",
-                    params![state.name, scope, source, content_hash, records.len() as i64, now_ms],
-                )
-                .map_err(db)?;
-                let generation = bump_generation(&tx, &state.name)?;
-                tx.commit().map_err(db)?;
-                cached.generation = generation;
-                cached.stale = false;
-                Ok(records.len())
+                    let keys = write_rows(tx, &state.name, &records)?;
+                    for (key, record) in keys.iter().zip(&records) {
+                        cached.index.insert(*key, &record.vector).map_err(index_err)?;
+                    }
+                    let changes = cached.index.take_changes();
+                    write_pages(tx, &state.name, changes)?;
+                    tx.execute(
+                        "INSERT INTO ingest_source (index_name, scope, source, content_hash, chunks, status, error, at_ms) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, 'done', NULL, ?6) \
+                         ON CONFLICT (index_name, scope, source) DO UPDATE SET \
+                         content_hash = excluded.content_hash, chunks = excluded.chunks, status = 'done', error = NULL, at_ms = excluded.at_ms",
+                        params![state.name, scope, source, content_hash, records.len() as i64, now_ms],
+                    )
+                    .map_err(db)?;
+                    Ok(records.len())
+                })
             })
             .await
     }
@@ -661,23 +680,17 @@ impl SqliteVectors {
         let source = source.to_string();
         self.store
             .call(move |conn| {
-                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate).map_err(db)?;
-                let mut cached = write_cached(&state);
-                reload_if_needed(&tx, &state, &mut cached)?;
-                cached.stale = true;
-                let removed = delete_source_rows(&tx, &state, &mut cached, &scope, &source)?;
-                let changes = cached.index.take_changes();
-                write_pages(&tx, &state.name, changes)?;
-                tx.execute(
-                    "DELETE FROM ingest_source WHERE index_name = ?1 AND scope = ?2 AND source = ?3",
-                    params![state.name, scope, source],
-                )
-                .map_err(db)?;
-                let generation = bump_generation(&tx, &state.name)?;
-                tx.commit().map_err(db)?;
-                cached.generation = generation;
-                cached.stale = false;
-                Ok(removed)
+                write_index(conn, &state, |tx, cached| {
+                    let removed = delete_source_rows(tx, &state, cached, &scope, &source)?;
+                    let changes = cached.index.take_changes();
+                    write_pages(tx, &state.name, changes)?;
+                    tx.execute(
+                        "DELETE FROM ingest_source WHERE index_name = ?1 AND scope = ?2 AND source = ?3",
+                        params![state.name, scope, source],
+                    )
+                    .map_err(db)?;
+                    Ok(removed)
+                })
             })
             .await
     }
@@ -792,35 +805,28 @@ impl VectorStore for SqliteVectors {
         let mut span = trace_span!(
             Trace::Knowledge,
             "vectors.upsert",
-            index = self.state.name.as_str(),
+            index = troupekit_trace::content(self.state.name.as_str()),
             records = records.len()
         );
         let result = span
             .instrument(self.store.call(move |conn| {
-                let tx = conn
-                    .transaction_with_behavior(TransactionBehavior::Immediate)
-                    .map_err(db)?;
-                let mut cached = write_cached(&state);
-                reload_if_needed(&tx, &state, &mut cached)?;
-                cached.stale = true;
-                let keys = write_rows(&tx, &state.name, &records)?;
-                for (key, record) in keys.iter().zip(&records) {
-                    cached
-                        .index
-                        .insert(*key, &record.vector)
-                        .map_err(index_err)?;
-                }
-                let changes = cached.index.take_changes();
-                write_pages(&tx, &state.name, changes)?;
-                let generation = bump_generation(&tx, &state.name)?;
-                tx.commit().map_err(db)?;
-                cached.generation = generation;
-                cached.stale = false;
-                Ok(())
+                write_index(conn, &state, |tx, cached| {
+                    let keys = write_rows(tx, &state.name, &records)?;
+                    for (key, record) in keys.iter().zip(&records) {
+                        cached
+                            .index
+                            .insert(*key, &record.vector)
+                            .map_err(index_err)?;
+                    }
+                    let changes = cached.index.take_changes();
+                    write_pages(tx, &state.name, changes)?;
+                    Ok(())
+                })
             }))
             .await;
         if let Err(e) = &result {
             span.fail("vector upsert failed");
+            span.record("reason", e.code());
             span.record("error", troupekit_trace::content(e.to_string()));
         }
         result
@@ -841,19 +847,8 @@ impl VectorStore for SqliteVectors {
         if !query.iter().all(|v| v.is_finite()) {
             return Err(CoreError::Store("query vector must be finite".into()));
         }
-        if k > MAX_K {
-            return Err(CoreError::Store(format!(
-                "k must be at most {MAX_K}, got {k}"
-            )));
-        }
         let settings = read_cached(&self.state).settings.clone();
-        if filter.0.len() > settings.max_meta_pairs {
-            return Err(CoreError::Store(format!(
-                "filter has {} pairs, above max_meta_pairs {}",
-                filter.0.len(),
-                settings.max_meta_pairs
-            )));
-        }
+        check_search(k, filter, &settings)?;
         let state = Arc::clone(&self.state);
         let query = query.to_vec();
         let pairs: Vec<(String, String)> = filter
@@ -882,6 +877,86 @@ impl VectorStore for SqliteVectors {
             })
             .await
     }
+
+    async fn delete(&self, ids: &[String]) -> Result<u64, CoreError> {
+        let settings = read_cached(&self.state).settings.clone();
+        if ids.len() > settings.max_batch {
+            return Err(CoreError::Store(format!(
+                "delete of {} ids, above max_batch {}",
+                ids.len(),
+                settings.max_batch
+            )));
+        }
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let state = Arc::clone(&self.state);
+        let ids = ids.to_vec();
+        self.store
+            .call(move |conn| {
+                write_index(conn, &state, |tx, cached| {
+                    let mut removed = 0u64;
+                    for id in &ids {
+                        let old: Option<(i64, String)> = tx
+                            .prepare_cached(
+                                "SELECT key, text FROM chunk WHERE index_name = ?1 AND id = ?2",
+                            )
+                            .map_err(db)?
+                            .query_row(params![state.name, id], |row| {
+                                Ok((row.get(0)?, row.get(1)?))
+                            })
+                            .optional()
+                            .map_err(db)?;
+                        if let Some((key, text)) = old {
+                            delete_row(tx, key, &text)?;
+                            cached.index.remove(to_id(key)?);
+                            removed += 1;
+                        }
+                    }
+                    assert!(removed <= ids.len() as u64);
+                    let changes = cached.index.take_changes();
+                    write_pages(tx, &state.name, changes)?;
+                    Ok(removed)
+                })
+            })
+            .await
+    }
+}
+
+/// Refuses a `k` above `MAX_K`, then a filter above `max_meta_pairs`.
+fn check_search(k: usize, filter: &Filter, settings: &VectorSettings) -> Result<(), CoreError> {
+    if k > MAX_K {
+        return Err(CoreError::Store(format!(
+            "k must be at most {MAX_K}, got {k}"
+        )));
+    }
+    if filter.0.len() > settings.max_meta_pairs {
+        return Err(CoreError::Store(format!(
+            "filter has {} pairs, above max_meta_pairs {}",
+            filter.0.len(),
+            settings.max_meta_pairs
+        )));
+    }
+    Ok(())
+}
+
+/// Runs one index write in a write transaction and publishes the new
+/// generation after its commit. A failure leaves the cache stale.
+fn write_index<T>(
+    conn: &mut Connection,
+    state: &IndexState,
+    write: impl FnOnce(&Transaction<'_>, &mut Cached) -> Result<T, CoreError>,
+) -> Result<T, CoreError> {
+    let tx = immediate(conn)?;
+    let mut cached = write_cached(state);
+    reload_if_needed(&tx, state, &mut cached)?;
+    cached.stale = true;
+    let out = write(&tx, &mut cached)?;
+    let generation = bump_generation(&tx, &state.name)?;
+    tx.commit().map_err(db)?;
+    cached.generation = generation;
+    cached.stale = false;
+    Ok(out)
 }
 
 /// Deletes every chunk of one source, with its meta and keyword rows,
@@ -923,7 +998,7 @@ fn delete_source_rows(
 /// transaction whose generation matches the cache, so a hit's score and
 /// its text come from the same committed version.
 fn search_snapshot(
-    tx: &rusqlite::Transaction<'_>,
+    tx: &Transaction<'_>,
     state: &IndexState,
     cached: &Cached,
     query: &[f32],
@@ -992,18 +1067,7 @@ impl KeywordStore for SqliteVectors {
                 settings.max_query_chars
             )));
         }
-        if k > MAX_K {
-            return Err(CoreError::Store(format!(
-                "k must be at most {MAX_K}, got {k}"
-            )));
-        }
-        if filter.0.len() > settings.max_meta_pairs {
-            return Err(CoreError::Store(format!(
-                "filter has {} pairs, above max_meta_pairs {}",
-                filter.0.len(),
-                settings.max_meta_pairs
-            )));
-        }
+        check_search(k, filter, &settings)?;
         let (terms, fts) = fts_query(query);
         if terms.len() > settings.max_query_terms {
             return Err(CoreError::Store(format!(
@@ -1105,9 +1169,7 @@ fn refresh(conn: &mut Connection, state: &IndexState) -> Result<(), CoreError> {
             return Ok(());
         }
     }
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(db)?;
+    let tx = immediate(conn)?;
     let mut cached = write_cached(state);
     reload_if_needed(&tx, state, &mut cached)?;
     tx.commit().map_err(db)?;
@@ -1607,7 +1669,34 @@ fn check_settings(settings: &VectorSettings) -> Result<(), CoreError> {
             return Err(CoreError::Store(format!("{field} must be at least 1")));
         }
     }
+    if let Some(id) = &settings.embedder
+        && (id.is_empty() || id.len() > MAX_EMBEDDER_BYTES)
+    {
+        return Err(CoreError::Store(format!(
+            "embedder id must be 1 to {MAX_EMBEDDER_BYTES} bytes, got {}",
+            id.len()
+        )));
+    }
     Ok(())
+}
+
+/// Compares the embedder recorded for index `name` with the one opening
+/// it. Input: the name, the stored id and the wanted id. Output: whether
+/// the wanted id must be recorded, or `CoreError::Store` telling the
+/// caller to re-ingest when both are set and differ.
+fn check_embedder(
+    name: &str,
+    stored: Option<&str>,
+    wanted: Option<&str>,
+) -> Result<bool, CoreError> {
+    match (stored, wanted) {
+        (Some(stored), Some(wanted)) if stored != wanted => Err(CoreError::Store(format!(
+            "vector index `{name}` was built with embedder `{stored}`, not `{wanted}`: \
+             re-ingest the documents into a new index name, or delete the index and ingest again"
+        ))),
+        (None, Some(_)) => Ok(true),
+        _ => Ok(false),
+    }
 }
 
 /// Checks a scope and source used as meta values: not empty and within
@@ -1795,5 +1884,72 @@ mod tests {
         assert_eq!(cut_utf8("abc", 5), "abc");
         assert_eq!(cut_utf8("aé", 2), "a");
         assert_eq!(cut_utf8("aé", 3), "aé");
+    }
+
+    const INDEX: &str = "planted_tenant_index";
+    const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+
+    async fn refused_upsert(dir: &std::path::Path) {
+        let path = dir.join("kb.db");
+        let store = SqliteStore::open(&path).await.unwrap();
+        let vectors = store.vectors(INDEX, VectorSettings::new(4)).await.unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TRIGGER refuse BEFORE INSERT ON chunk \
+                 BEGIN SELECT RAISE(ABORT, 'refused'); END",
+            )
+            .unwrap();
+        let record = VectorRecord {
+            id: "a".into(),
+            vector: vec![1.0, 0.0, 0.0, 0.0],
+            text: "a".into(),
+            meta: Default::default(),
+        };
+        vectors.upsert(vec![record]).await.unwrap_err();
+    }
+
+    #[tokio::test]
+    async fn an_index_name_stays_out_of_the_log_and_the_trace() {
+        use troupekit_trace::{LogLevel, MemorySink, Tracer};
+        if let Some(dir) = std::env::var_os(LOG_CHILD).map(std::path::PathBuf::from) {
+            let sink = Arc::new(MemorySink::default());
+            let tracer = Tracer::builder()
+                .log(LogLevel::Warn)
+                .sink(sink.clone())
+                .build()
+                .unwrap();
+            tracer.in_scope(refused_upsert(&dir)).await;
+            drop(tracer);
+            std::fs::write(dir.join("trace"), sink.lines().join("\n")).unwrap();
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let name = "vectors::tests::an_index_name_stays_out_of_the_log_and_the_trace";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture", "--test-threads=1"])
+            .env(LOG_CHILD, dir.path())
+            .env("TROUPEKIT_LOG_DIR", dir.path().join("logs"))
+            .env_remove("TROUPEKIT_LOG")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success() && stdout.contains("1 passed"),
+            "{stdout}"
+        );
+        let log: String = std::fs::read_dir(dir.path().join("logs"))
+            .into_iter()
+            .flatten()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+            .map(|path| std::fs::read_to_string(path).unwrap())
+            .collect();
+        let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+        for out in [log, trace] {
+            assert!(out.contains("vectors.upsert"), "{out}");
+            assert!(out.contains(r#""reason":"store""#), "{out}");
+            assert!(!out.contains(INDEX), "{out}");
+        }
     }
 }

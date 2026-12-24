@@ -1,7 +1,9 @@
 use crate::agent::AgentBuilder;
 use crate::block::{Cancel, flag, wait, wait_or_cancel};
 use crate::host::{PyTool, PyTraceListener};
-use crate::records::{GraphResult, Progress};
+use crate::records::log_level_of;
+use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, QuestionRoute, Reducer};
+use crate::records::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use pyo3::prelude::*;
 use std::sync::Arc;
@@ -33,8 +35,53 @@ impl GraphBuilder {
         GraphBuilder(self.0.edge(from, to))
     }
 
+    fn parallel(&self, from: String, to: Vec<String>) -> Self {
+        GraphBuilder(self.0.parallel(from, to))
+    }
+
+    fn join(&self, id: String, from: Vec<String>) -> Self {
+        GraphBuilder(self.0.join(id, from))
+    }
+
+    fn join_any(&self, id: String, from: Vec<String>) -> Self {
+        GraphBuilder(self.0.join_any(id, from))
+    }
+
+    fn approval(&self, id: String, prompt: String) -> Self {
+        GraphBuilder(self.0.approval(id, prompt))
+    }
+
+    fn question(&self, id: String, prompt: String, routes: Vec<QuestionRoute>) -> Self {
+        GraphBuilder(
+            self.0
+                .question(id, prompt, routes.into_iter().map(Into::into).collect()),
+        )
+    }
+
+    fn reducer(&self, join: String, reducer: Reducer) -> Self {
+        GraphBuilder(self.0.reducer(join, reducer.into()))
+    }
+
     fn sqlite(&self, path: String) -> Self {
         GraphBuilder(self.0.sqlite(path))
+    }
+
+    fn lease_ms(&self, lease_ms: u64) -> Self {
+        GraphBuilder(self.0.lease_ms(lease_ms))
+    }
+
+    #[pyo3(signature = (path, options=None, key=None))]
+    fn sqlite_with(
+        &self,
+        path: String,
+        options: Option<SqliteOptions>,
+        key: Option<PyRef<'_, StoreKey>>,
+    ) -> Self {
+        let options = options.map_or_else(Default::default, Into::into);
+        GraphBuilder(
+            self.0
+                .sqlite_with(path, options, key.map(|key| key.0.clone())),
+        )
     }
 
     fn max_steps(&self, steps: u32) -> Self {
@@ -55,6 +102,38 @@ impl GraphBuilder {
 
     fn trace_content(&self, on: bool) -> Self {
         GraphBuilder(self.0.trace_content(on))
+    }
+
+    /// Turns the process-wide log on at `LogLevel.Info`, or off. The same as
+    /// `log_level`; the last call of either wins. Without a call the
+    /// log is on at `Info`; `log_level` says what `TROUPEKIT_LOG` changes, what
+    /// the log holds and where it goes.
+    fn logging(&self, on: bool) -> Self {
+        GraphBuilder(self.0.logging(on))
+    }
+
+    /// Turns the process-wide log on at `level`, a `LogLevel`, or off with
+    /// `LogLevel.Off`. The last call of this or `logging` wins. Any other
+    /// value raises `TroupekitError`.
+    ///
+    /// The log holds one JSON line per record of every trace category at or
+    /// above `level`, whatever `trace` lists: runs, model calls, tool calls
+    /// and failures. Prompts, replies and tool text are withheld, also with
+    /// `trace_content` on, and keys are removed. Warnings and errors also go
+    /// to stderr.
+    ///
+    /// It is one log per process, in the folder named by
+    /// `TROUPEKIT_LOG_DIR`, else by `set_log_dir`, else `./logs`.
+    /// `TROUPEKIT_LOG=off` turns it off whatever the code says; otherwise the
+    /// code, `Off` included, wins over the variable. Without a call, the
+    /// variable sets the level, and with neither the log is on at `Info`. A
+    /// log that cannot be written never fails `build` or a run.
+    ///
+    /// A phone app has no default folder, so nothing is written there unless
+    /// `TROUPEKIT_LOG_DIR` names one or the app calls `set_log_dir`
+    /// before the first agent or graph is built.
+    fn log_level(&self, level: &Bound<'_, PyAny>) -> PyResult<Self> {
+        Ok(GraphBuilder(self.0.log_level(log_level_of(level)?)))
     }
 
     fn trace_jsonl(&self, path: String) -> Self {
@@ -133,6 +212,44 @@ impl GraphHandle {
         _cancel: Option<PyRef<'_, Cancel>>,
     ) -> PyResult<Progress> {
         wait_or_cancel(py, self.0.resume_for(run_id, budget_ms), flag(_cancel)).map(Into::into)
+    }
+
+    fn history(&self, py: Python<'_>, run_id: String) -> PyResult<Vec<Checkpoint>> {
+        wait(py, self.0.history(run_id)).map(|h| h.into_iter().map(Into::into).collect())
+    }
+
+    fn fork(&self, py: Python<'_>, run_id: String, step: u64) -> PyResult<String> {
+        wait(py, self.0.fork(run_id, step))
+    }
+
+    fn forks(&self, py: Python<'_>, run_id: String) -> PyResult<Vec<ForkLink>> {
+        wait(py, self.0.forks(run_id)).map(|l| l.into_iter().map(Into::into).collect())
+    }
+
+    fn replay_from(&self, py: Python<'_>, run_id: String, node: String) -> PyResult<String> {
+        wait(py, self.0.replay_from(run_id, node))
+    }
+
+    #[pyo3(signature = (run_id, node, value_json, *, _cancel=None))]
+    fn answer(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        node: String,
+        value_json: String,
+        _cancel: Option<PyRef<'_, Cancel>>,
+    ) -> PyResult<String> {
+        wait_or_cancel(py, self.0.answer(run_id, node, value_json), flag(_cancel))
+    }
+
+    fn update_state(
+        &self,
+        py: Python<'_>,
+        run_id: String,
+        node: String,
+        value_json: String,
+    ) -> PyResult<()> {
+        wait(py, self.0.update_state(run_id, node, value_json))
     }
 
     fn stream(&self, py: Python<'_>, input: String) -> PyResult<RunStream> {

@@ -37,6 +37,8 @@
 //!     verified: true,
 //!     long_context: None,
 //!     search_usd_micros: 0,
+//!     cache_read_usd_micros_per_mtok: None,
+//!     cache_write_usd_micros_per_mtok: None,
 //! };
 //! let agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, price);
 //! let persona = "name = 'helper'\ndisplay_name = 'Helper'\nrole = 'Greets.'\n\
@@ -75,13 +77,18 @@
 
 pub mod condition;
 pub mod error;
+pub mod flow;
+mod flow_check;
 pub mod io;
+pub mod patterns;
 pub mod run;
+pub mod settle;
 pub mod testing;
 pub mod workflow;
 
 pub use condition::{ConditionFn, Conditions};
 pub use error::{GraphError, WorkflowError};
+pub use flow::{BudgetSplit, Flow, FlowKind, GRAPH_FORMAT_FLOW, JoinMode, Reducer};
 pub use io::{GraphIo, SimpleGraphIo};
-pub use run::{GRAPH_FORMAT, GraphOutcome, GraphRun, GraphStatus, HumanAsk, Stop};
+pub use run::{ChildStep, GRAPH_FORMAT, GraphOutcome, GraphRun, GraphStatus, HumanAsk, Stop};
 pub use workflow::{Ask, Edge, Node, NodeKind, Workflow};

@@ -903,16 +903,7 @@ impl GbnfBuilder {
             Some(Value::Array(names)) => names.iter().filter_map(Value::as_str).collect(),
             _ => return Ok(Shape::any()),
         };
-        let kinds: BTreeSet<&'static str> = names
-            .iter()
-            .map(|n| {
-                if *n == "integer" {
-                    "number"
-                } else {
-                    kind_of_name(n)
-                }
-            })
-            .collect();
+        let kinds: BTreeSet<&'static str> = names.iter().map(|n| kind_of_name(n)).collect();
         let tags = if kinds.contains("object") {
             tags_of(obj)
         } else {

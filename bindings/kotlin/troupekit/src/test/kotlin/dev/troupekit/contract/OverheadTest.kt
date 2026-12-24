@@ -10,6 +10,8 @@ import dev.troupekit.HostReply
 import dev.troupekit.HostRequest
 import dev.troupekit.HostTool
 import dev.troupekit.TokenSink
+import dev.troupekit.next
+import dev.troupekit.result
 import dev.troupekit.version
 import java.io.File
 import java.util.concurrent.Semaphore

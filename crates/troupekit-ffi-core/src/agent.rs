@@ -9,6 +9,7 @@ use crate::host_transport::{origin, wrap_transport};
 use crate::records::{KnowledgeConfig, MemoryConfig};
 use crate::records::{Progress, RunResult};
 use crate::runtime::{check_input, spawn};
+use crate::store::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -19,6 +20,33 @@ use troupekit_providers::Catalog;
 use troupekit_providers::Price;
 use troupekit_providers::model::MAX_REPLY_BYTES;
 use troupekit_providers::wire::AuthStyle;
+
+/// How much the process-wide log keeps, as the kit's `LogLevel`. Each
+/// level keeps what the levels before it keep: `Off` nothing, `Error`
+/// failures, `Warn` also warnings, `Info` everything but debugging
+/// detail, `Debug` everything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Off,
+    Error,
+    Warn,
+    Info,
+    Debug,
+}
+
+impl From<LogLevel> for troupekit_kit::prelude::LogLevel {
+    /// Maps each level to the kit level of the same name.
+    /// Output: the level.
+    fn from(value: LogLevel) -> Self {
+        match value {
+            LogLevel::Off => troupekit_kit::prelude::LogLevel::Off,
+            LogLevel::Error => troupekit_kit::prelude::LogLevel::Error,
+            LogLevel::Warn => troupekit_kit::prelude::LogLevel::Warn,
+            LogLevel::Info => troupekit_kit::prelude::LogLevel::Info,
+            LogLevel::Debug => troupekit_kit::prelude::LogLevel::Debug,
+        }
+    }
+}
 
 /// Builder for an agent, driven step by step from the host language.
 ///
@@ -66,7 +94,7 @@ impl AgentBuilder {
         })
     }
 
-    fn update(
+    pub(crate) fn update(
         self: &Arc<Self>,
         change: impl FnOnce(Agent) -> Result<Agent, FfiError>,
     ) -> Arc<Self> {
@@ -217,9 +245,77 @@ impl AgentBuilder {
     /// a restart. Without it checkpoints live in memory and `start` and
     /// `resume_for` are refused.
     pub fn sqlite(self: &Arc<Self>, path: String) -> Arc<Self> {
+        self.sqlite_with(path, SqliteOptions::default(), None)
+    }
+
+    /// Caps spend in one shared period: opens the SQLite file at `path` as
+    /// the usage ledger and refuses a model call that would take the total
+    /// recorded under `key` past `max_usd_micros` (millionths of a US
+    /// dollar). Every agent, process and builder on the same file and key
+    /// shares the one total. The persona's `call_usd` and `run_usd` still
+    /// apply, the stricter of each.
+    ///
+    /// The file is opened here, so a bad path fails `build`. A run that
+    /// would cross the cap pauses with `Paused` and a budget pause.
+    ///
+    /// # Errors
+    ///
+    /// `build` returns `InvalidArgument` for an empty or over-cap `path`
+    /// or `key` and for a zero `max_usd_micros` or `hold_ms`, `Store` when the file
+    /// cannot be opened, and `Unsupported` without the `sqlite` feature.
+    ///
+    /// `hold_ms` is how long a model call's hold on the cap lasts when the
+    /// call never finishes; `None` keeps the store's default of one hour.
+    /// Set it above the longest run, or a stalled call's room is admitted
+    /// again before it ends.
+    pub fn spend_ledger(
+        self: &Arc<Self>,
+        path: String,
+        key: String,
+        max_usd_micros: u64,
+        hold_ms: Option<u64>,
+    ) -> Arc<Self> {
+        self.update(|agent| {
+            check_spend_input("path", &path)?;
+            check_spend_input("key", &key)?;
+            if max_usd_micros == 0 {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "spend_ledger max_usd_micros must be above zero",
+                ));
+            }
+            if hold_ms.is_some_and(|ms| ms == 0 || i64::try_from(ms).is_err()) {
+                return Err(FfiError::new(
+                    ErrorCode::InvalidArgument,
+                    "spend_ledger hold_ms must be 1 to i64::MAX",
+                ));
+            }
+            spend_ledger(agent, &path, key, max_usd_micros, hold_ms)
+        })
+    }
+
+    /// Sets how long this agent's lease on a run lasts, in ms, on storage
+    /// with a job queue, such as `sqlite`. A killed process holds its run
+    /// until the lease ends. `MIN_LEASE_MS` (1_000) to `i64::MAX`; another
+    /// value fails `build` with `Config`. Default: the kit's. Output: the builder.
+    pub fn lease_ms(self: &Arc<Self>, lease_ms: u64) -> Arc<Self> {
+        self.update(|agent| Ok(agent.lease_ms(crate::runtime::lease_ms(lease_ms)?)))
+    }
+
+    /// Keeps checkpoints in the SQLite file at `path` like `sqlite`, with
+    /// `options`, and encrypted under `key` when one is given. A key on a
+    /// build without the `sqlcipher` feature fails `build` with
+    /// `Unsupported`; knowledge or memory on their own files stay plain.
+    /// Output: the same builder, for chaining.
+    pub fn sqlite_with(
+        self: &Arc<Self>,
+        path: String,
+        options: SqliteOptions,
+        key: Option<Arc<StoreKey>>,
+    ) -> Arc<Self> {
         self.update(|agent| {
             check_input("sqlite", &path)?;
-            sqlite_storage(agent, path)
+            crate::store::storage(&path, options, key.as_deref()).map(|s| agent.checkpoints(s))
         })
     }
 
@@ -350,6 +446,40 @@ impl AgentBuilder {
         self.update(|agent| Ok(agent.trace_content(on)))
     }
 
+    /// Turns the process-wide log on at the `Info` level, or off. The same
+    /// as `log_level`; the last call of either wins. Without a call the
+    /// log is on at `Info`; `log_level` says what `TROUPEKIT_LOG` changes, what
+    /// the log holds and where it goes.
+    ///
+    /// A graph does not read this setting of a node's agent; set it on the
+    /// graph.
+    pub fn logging(self: &Arc<Self>, on: bool) -> Arc<Self> {
+        self.update(|agent| Ok(agent.logging(on)))
+    }
+
+    /// Turns the process-wide log on at `level`, or off with `Off`. The last
+    /// call of this or `logging` wins.
+    ///
+    /// The log holds one JSON line per record of every trace category at or
+    /// above `level`, whatever `trace` lists: runs, model calls, tool calls
+    /// and failures. Prompts, replies and tool text are withheld, also with
+    /// `trace_content` on, and keys are removed. Warnings and errors also go
+    /// to stderr.
+    ///
+    /// It is one log per process, in the folder named by
+    /// `TROUPEKIT_LOG_DIR`, else by [`set_log_dir`](crate::set_log_dir), else `./logs`.
+    /// `TROUPEKIT_LOG=off` turns it off whatever the code says; otherwise the
+    /// code, `Off` included, wins over the variable. Without a call, the
+    /// variable sets the level, and with neither the log is on at `Info`. A
+    /// log that cannot be written never fails `build` or a run.
+    ///
+    /// A phone app has no default folder, so nothing is written there unless
+    /// `TROUPEKIT_LOG_DIR` names one or the app calls [`set_log_dir`](crate::set_log_dir)
+    /// before the first agent or graph is built.
+    pub fn log_level(self: &Arc<Self>, level: LogLevel) -> Arc<Self> {
+        self.update(|agent| Ok(agent.log_level(level.into())))
+    }
+
     /// Writes trace records to the new JSON Lines file `path`; an
     /// existing file is refused at build. Replaces `trace_listener`.
     pub fn trace_jsonl(self: &Arc<Self>, path: String) -> Arc<Self> {
@@ -463,7 +593,7 @@ fn with_transport(agent: Agent, host: Arc<dyn HostTransport>) -> Result<Agent, F
 /// restarts.
 #[derive(Debug)]
 pub struct AgentHandle {
-    agent: BuiltAgent,
+    pub(crate) agent: BuiltAgent,
 }
 
 impl AgentHandle {
@@ -610,15 +740,85 @@ pub(crate) fn refuse_law(what: &str, text: &str, is_path: bool) -> FfiError {
     )
 }
 
+fn check_spend_input(what: &str, text: &str) -> Result<(), FfiError> {
+    if text.trim().is_empty() {
+        return Err(FfiError::new(
+            ErrorCode::InvalidArgument,
+            format!("spend_ledger {what} is empty"),
+        ));
+    }
+    check_input(&format!("spend_ledger {what}"), text)
+}
+
 #[cfg(feature = "sqlite")]
-fn sqlite_storage(agent: Agent, path: String) -> Result<Agent, FfiError> {
-    Ok(agent.checkpoints(troupekit_kit::Storage::sqlite(path)))
+fn spend_ledger(
+    agent: Agent,
+    path: &str,
+    key: String,
+    max_usd_micros: u64,
+    hold_ms: Option<u64>,
+) -> Result<Agent, FfiError> {
+    use troupekit_agent::{Limits, PeriodLimit};
+    let runtime = crate::runtime::handle()?;
+    let target = path.to_owned();
+    let opened = std::thread::Builder::new()
+        .name("troupekit-spend-ledger-open".to_owned())
+        .spawn(move || {
+            let mut builder = troupekit_store_sqlite::SqliteStore::builder(target);
+            if let Some(ms) = hold_ms {
+                builder = builder.hold_ms(ms);
+            }
+            runtime.block_on(builder.open())
+        })
+        .map_err(|e| {
+            FfiError::new(
+                ErrorCode::Internal,
+                format!("spend_ledger open thread not started: {e}"),
+            )
+        })?
+        .join()
+        .map_err(|_| FfiError::new(ErrorCode::Panic, "spend_ledger open panicked"))?;
+    let store =
+        opened.map_err(|e| FfiError::new(ErrorCode::Store, format!("spend_ledger {path}: {e}")))?;
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key,
+            max_usd_micros,
+        }),
+        ..Limits::default()
+    };
+    Ok(agent.ledger(Arc::new(store)).limits(limits))
 }
 
 #[cfg(not(feature = "sqlite"))]
-fn sqlite_storage(_agent: Agent, _path: String) -> Result<Agent, FfiError> {
+fn spend_ledger(
+    _agent: Agent,
+    _path: &str,
+    _key: String,
+    _max_usd_micros: u64,
+    _hold_ms: Option<u64>,
+) -> Result<Agent, FfiError> {
     Err(FfiError::new(
         ErrorCode::Unsupported,
-        "sqlite needs troupekit built with the sqlite feature",
+        "spend_ledger needs troupekit built with the sqlite feature",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use troupekit_kit::prelude::LogLevel as Kit;
+
+    #[test]
+    fn every_log_level_maps_to_its_own_kit_level() {
+        for (level, kit) in [
+            (LogLevel::Off, Kit::Off),
+            (LogLevel::Error, Kit::Error),
+            (LogLevel::Warn, Kit::Warn),
+            (LogLevel::Info, Kit::Info),
+            (LogLevel::Debug, Kit::Debug),
+        ] {
+            assert_eq!(Kit::from(level), kit);
+        }
+    }
 }

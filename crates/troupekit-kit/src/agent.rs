@@ -2,20 +2,26 @@ use crate::built::{BuiltAgent, Discard, Input, RunOutcome};
 use crate::error::KitError;
 use crate::laws::Laws;
 use crate::model::{ModelChoice, builtin_catalog, resolve};
+use crate::route::same_arc;
 use crate::storage::Storage;
 use crate::tool::AsTool;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 use toml::Value as Toml;
+use troupekit_agent::persona::CacheMatch;
 use troupekit_agent::{
-    AgentRun, EvalFn, EventSink, InMemoryLedger, Limits, ModelHandle, Persona, SimpleIo,
+    AgentRun, Embedder, EvalFn, EventSink, InMemoryLedger, Limits, ModelHandle, Persona, SimpleIo,
     UsageLedger,
 };
+use troupekit_core::inmem::{InMemInteractions, InMemResponseCache, InMemVectors};
 use troupekit_core::message::{Message, Role};
+use troupekit_core::redact::RedactConfig;
 use troupekit_core::secret::Secret;
+use troupekit_core::store::{CheckpointStore, InteractionStore, ResponseCache, VectorStore};
 use troupekit_providers::catalog::VendorSpec;
-use troupekit_providers::{Catalog, Model, Price, Transport};
+use troupekit_providers::{CacheMode, Catalog, Model, Price, Transport};
 use troupekit_tools::{Tool, ToolRegistry, Toolkit};
 
 mod from_toml;
@@ -73,7 +79,7 @@ pub struct Agent {
     display_name: Option<String>,
     role: Option<String>,
     goal: Option<String>,
-    tools: Vec<Arc<dyn Tool>>,
+    pub(crate) tools: Vec<Arc<dyn Tool>>,
     evals: Vec<String>,
     eval_fns: Vec<(String, EvalFn)>,
     limits: Limits,
@@ -91,8 +97,12 @@ pub struct Agent {
     model_client: Option<Arc<dyn Model>>,
     price: Option<Price>,
     events: Option<Arc<dyn EventSink>>,
-    ledger: Option<Arc<dyn UsageLedger>>,
-    retries: u32,
+    pub(crate) ledger: Option<Arc<dyn UsageLedger>>,
+    pub(crate) leader_ledger: Option<Arc<dyn UsageLedger>>,
+    pub(crate) leader_store: Option<Arc<dyn CheckpointStore>>,
+    pub(crate) retries: u32,
+    pub(crate) retries_set: bool,
+    lease_ms: i64,
     law_paths: Vec<PathBuf>,
     inline_laws: Vec<String>,
     auto_laws: bool,
@@ -105,6 +115,16 @@ pub struct Agent {
     pub(crate) download: bool,
     #[cfg(feature = "local")]
     pub(crate) local_settings: troupekit_local::LocalChatSettings,
+    pub(crate) members: crate::team_agent::Members,
+    record: Option<RedactConfig>,
+    record_file: Option<PathBuf>,
+    interactions: Option<Arc<dyn InteractionStore>>,
+    cache_mode: Option<CacheMode>,
+    cache_ttl: Option<Duration>,
+    cache_similar: Option<f32>,
+    response_cache: Option<Arc<dyn ResponseCache>>,
+    cache_embedder: Option<(Arc<dyn Embedder>, bool)>,
+    cache_vectors: Option<Arc<dyn VectorStore>>,
 }
 
 impl Agent {
@@ -139,7 +159,11 @@ impl Agent {
             price: None,
             events: None,
             ledger: None,
+            leader_ledger: None,
+            leader_store: None,
             retries: DEFAULT_RETRIES,
+            retries_set: false,
+            lease_ms: crate::graph::DEFAULT_LEASE_MS,
             law_paths: Vec::new(),
             inline_laws: Vec::new(),
             auto_laws: true,
@@ -152,6 +176,16 @@ impl Agent {
             download: false,
             #[cfg(feature = "local")]
             local_settings: troupekit_local::LocalChatSettings::default(),
+            members: crate::team_agent::Members::default(),
+            record: None,
+            record_file: None,
+            interactions: None,
+            cache_mode: None,
+            cache_ttl: None,
+            cache_similar: None,
+            response_cache: None,
+            cache_embedder: None,
+            cache_vectors: None,
         }
     }
 
@@ -280,6 +314,97 @@ impl Agent {
         self
     }
 
+    /// Turns on the interaction record: every model and tool call of a run
+    /// is stored after `redact` removes personal data. Off by default.
+    /// `RedactConfig::default()` records with no redaction rules.
+    pub fn record(mut self, redact: RedactConfig) -> Self {
+        self.record = Some(redact);
+        self.record_file = None;
+        self
+    }
+
+    /// Turns the interaction record on with no redaction rules, or off.
+    /// `#[agent(record = true)]` calls it. Default off.
+    pub fn record_enabled(mut self, on: bool) -> Self {
+        self.record_file = None;
+        self.record = match (on, self.record.take()) {
+            (true, kept) => Some(kept.unwrap_or_default()),
+            (false, _) => None,
+        };
+        self
+    }
+
+    /// Turns the interaction record on with the redaction rules in the
+    /// TOML file at `path` (the keys of `[record.redact]`), read at
+    /// `build`. `#[agent(record = "redact.toml")]` calls it.
+    pub fn record_file(mut self, path: impl AsRef<Path>) -> Self {
+        self.record = None;
+        self.record_file = Some(path.as_ref().to_path_buf());
+        self
+    }
+
+    /// Writes the interaction record to `store`. Default: the `sqlite`
+    /// storage file, or memory for `memory` storage; `custom` storage
+    /// needs this when the record is on, or `build` fails.
+    pub fn interactions(mut self, store: Arc<dyn InteractionStore>) -> Self {
+        self.interactions = Some(store);
+        self
+    }
+
+    /// Sets which caches the agent uses: `Off`, `Local`, `Provider` (the
+    /// default) or `Both`. The local cache also needs the record on and
+    /// `cache_ttl`; without them it does nothing.
+    pub fn cache_mode(mut self, mode: CacheMode) -> Self {
+        self.cache_mode = Some(mode);
+        self
+    }
+
+    /// Sets how long a local cache entry answers. No default; whole
+    /// seconds, at least one, checked at `build`.
+    pub fn cache_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = Some(ttl);
+        self
+    }
+
+    /// Matches local cache entries by meaning: a hit needs a similarity
+    /// of at least `threshold`, between 0.0 and 1.0. Needs an embedder.
+    pub fn cache_similar(mut self, threshold: f32) -> Self {
+        self.cache_similar = Some(threshold);
+        self
+    }
+
+    /// Embeds request text for `cache_similar` with `embedder`, a cloud
+    /// one, so a private agent refuses it at `build`. Each embed is billed
+    /// to the run and its ledger keys. Returns the builder.
+    pub fn cache_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.cache_embedder = Some((embedder, false));
+        self
+    }
+
+    /// Embeds request text for `cache_similar` with `embedder`, which runs
+    /// on this device, so a private agent may use it. Returns the builder.
+    pub fn on_device_cache_embedder(mut self, embedder: Arc<dyn Embedder>) -> Self {
+        self.cache_embedder = Some((embedder, true));
+        self
+    }
+
+    /// Keeps the vectors of `cache_similar` in `store`, which should hold
+    /// nothing else. Default: the `sqlite` storage file, in an index per
+    /// cache embedder, so matches by meaning outlive the process; memory
+    /// for other storage. Returns the builder.
+    pub fn cache_vectors(mut self, store: Arc<dyn VectorStore>) -> Self {
+        self.cache_vectors = Some(store);
+        self
+    }
+
+    /// Keeps the local response cache in `store`. Default: the `sqlite`
+    /// storage file, or memory for `memory` storage; `custom` storage
+    /// needs this when the local cache is on, or `build` fails.
+    pub fn response_cache(mut self, store: Arc<dyn ResponseCache>) -> Self {
+        self.response_cache = Some(store);
+        self
+    }
+
     /// Sets where run checkpoints live.
     /// Defaults to [`Storage::memory`], fresh per run.
     pub fn checkpoints(mut self, storage: Storage) -> Self {
@@ -317,6 +442,10 @@ impl Agent {
 
     /// Serves `model` for the selector instead of connecting one.
     /// For tests, aliases and custom hosts; needs no key or network.
+    /// With a key from [`api_key`](Self::api_key) or the environment (for a
+    /// selector without a vendor, only the variable that
+    /// [`api_key_env`](Self::api_key_env) names), the messages of its errors
+    /// have that key replaced by `[redacted]`.
     pub fn model_client(mut self, model: Arc<dyn Model>) -> Self {
         self.model_client = Some(model);
         self
@@ -337,19 +466,30 @@ impl Agent {
     }
 
     /// Records usage in `ledger` for period limits and a route's daily
-    /// cloud spend.
-    ///
-    /// By default limits count in memory per built agent, and route spend
-    /// goes to the `Storage::sqlite` file, else in memory per built agent.
+    /// cloud spend. Default: limits count in memory per built agent, shared
+    /// with the agent's tool members that set no ledger; route spend goes
+    /// to the `Storage::sqlite` file, else in memory per built agent.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
         self
     }
 
     /// Sets how often a transient provider failure is retried per run.
-    /// At most 32, checked at [`build`](Self::build); defaults to 3.
+    /// At most 32, checked at `build`; defaults to 3, and a team leader
+    /// left unset keeps the team flow's 5. Returns the builder.
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = retries;
+        self.retries_set = true;
+        self
+    }
+
+    /// Sets this agent's lease on a run's job, in ms, on storage with a job
+    /// queue, renewed every third of it while the run steps; default 30_000,
+    /// at least `MIN_LEASE_MS` (1_000) or `build` refuses it. A process
+    /// killed mid-run holds the run until the lease ends and `resume` is
+    /// refused until then; faster takeover is not in this release.
+    pub fn lease_ms(mut self, lease_ms: i64) -> Self {
+        self.lease_ms = lease_ms;
         self
     }
 
@@ -398,15 +538,19 @@ impl Agent {
     ///   (feature `local`); `KitError::Context` when memory or knowledge
     ///   cannot be set up (feature `knowledge`).
     pub async fn build(self) -> Result<BuiltAgent, KitError> {
-        let secrets: Vec<Secret> = self.trace_secret().into_iter().collect();
-        let traced = self.trace.open(&self.name, &self.name, &secrets)?;
-        match traced {
+        let floor = troupekit_core::store::check_lease_ms(self.lease_ms);
+        floor.map_err(|m| KitError::config(&self.name, m))?;
+        let keys = crate::trace::model_keys(crate::trace::Brought::Agent(&self));
+        let traced = self.trace.open(&self.name, &self.name, &keys)?;
+        let bare = self.trace.bare(&self.name, &keys)?;
+        let built = match traced {
             Some(t) => {
                 let tracer = t.tracer.clone();
                 tracer.in_scope(self.build_in(Some(t))).await
             }
             None => self.build_in(None).await,
-        }
+        };
+        Ok(built?.with_bare(bare))
     }
 
     pub(crate) fn trace_secret(&self) -> Option<Secret> {
@@ -417,7 +561,10 @@ impl Agent {
         )
     }
 
-    async fn build_in(self, traced: Option<crate::trace::Traced>) -> Result<BuiltAgent, KitError> {
+    pub(crate) async fn build_in(
+        self,
+        traced: Option<crate::trace::Traced>,
+    ) -> Result<BuiltAgent, KitError> {
         if self.retries > MAX_RETRIES {
             return Err(KitError::config(
                 &self.name,
@@ -427,14 +574,29 @@ impl Agent {
                 ),
             ));
         }
+        if let (true, Some(member)) = (self.route.private, self.members.first_not_private()) {
+            let m = format!(
+                "member `{member}` is not private: a private agent takes only private members"
+            );
+            return Err(KitError::config(&self.name, m));
+        }
+        if self.members.has_tools() {
+            let flat = self.attach_members().await?;
+            return Box::pin(flat.build_in(traced)).await;
+        }
+        if self.members.is_team() {
+            return self.build_team(traced).await;
+        }
         #[cfg(feature = "local")]
         let this = self.load_local(&mut crate::local::Loads::new()).await?;
         #[cfg(not(feature = "local"))]
         let this = self;
-        let (store, durable) = this.storage.open().await?;
+        let (store, durable, opened_record, opened_cache, queue) = this.storage.open().await?;
+        let store = store.or_else(|| this.leader_store.clone());
         let ledger = this
             .ledger
             .clone()
+            .or_else(|| this.leader_ledger.clone())
             .unwrap_or_else(|| Arc::new(InMemoryLedger::default()));
         let route_ledger = this
             .ledger
@@ -444,7 +606,47 @@ impl Agent {
         #[cfg(feature = "knowledge")]
         let (this, preamble) = {
             this.prepare(None, &route_ledger)?;
-            crate::memory::attach(this).await?
+            let limits = this.limits.clone();
+            let retries = this.retries;
+            let hold = if this.knowledge.is_some() {
+                troupekit_agent::budget::hold_period_room(&limits, ledger.as_ref()).await?
+            } else {
+                None
+            };
+            let cap = hold
+                .as_ref()
+                .map(troupekit_agent::budget::PeriodHold::amount);
+            let spent = std::sync::Mutex::new(troupekit_core::event::Usage::default());
+            let recorder = crate::memory::Recorder::new(&limits, ledger.as_ref(), retries);
+            let attached = crate::memory::attach(this, &spent, cap, &recorder).await;
+            let owed = recorder.into_owed();
+            if let Some(source) = owed.error {
+                assert!(
+                    !owed.owed.is_empty(),
+                    "an unrecorded key comes with its error"
+                );
+                let debts = crate::memory::hold_debts(ledger.as_ref(), &owed.owed, retries).await;
+                let paid = owed
+                    .owed
+                    .iter()
+                    .filter(|(_, u)| u.cost_usd_micros > 0)
+                    .count();
+                if debts.held.len() == paid
+                    && let Some(hold) = hold
+                {
+                    crate::memory::release_room(ledger.as_ref(), hold, retries).await;
+                }
+                return Err(KitError::SpendNotRecorded {
+                    owed: owed.owed,
+                    debt_holds: debts.held,
+                    unconfirmed_debts: debts.unconfirmed,
+                    source,
+                });
+            }
+            if let Some(hold) = hold {
+                crate::memory::release_room(ledger.as_ref(), hold, retries).await;
+            }
+            attached?
         };
         let prepared = this.prepare(None, &route_ledger)?;
         let mut io = SimpleIo::new(prepared.registry);
@@ -455,24 +657,60 @@ impl Agent {
         }
         io.events = this.events.clone().unwrap_or_else(|| Arc::new(Discard));
         io.ledger = ledger;
+        io.interactions = this.interactions.clone().or(opened_record).or_else(|| {
+            let in_memory = this.storage.is_memory() && prepared.persona.record.is_some();
+            in_memory.then(|| Arc::new(InMemInteractions::default()) as Arc<dyn InteractionStore>)
+        });
+        io.response_cache = this.response_cache.clone().or(opened_cache).or_else(|| {
+            let in_memory = this.storage.is_memory() && prepared.persona.cache.mode.uses_local();
+            in_memory.then(|| Arc::new(InMemResponseCache::default()) as Arc<dyn ResponseCache>)
+        });
+        io.cache_embedder = this.cache_embedder.as_ref().map(|(e, _)| e.clone());
+        io.cache_vectors =
+            match (this.cache_vectors.clone(), io.cache_embedder.as_ref()) {
+                (Some(vectors), _) => Some(vectors),
+                (None, Some(embedder)) if embedder.dims() > 0 => {
+                    let dims = embedder.dims();
+                    let similar = matches!(prepared.persona.cache.matching, CacheMatch::Similar(_));
+                    let durable = if similar {
+                        this.storage
+                            .cache_vectors(dims, embedder.id().as_deref())
+                            .await?
+                    } else {
+                        None
+                    };
+                    Some(durable.unwrap_or_else(|| {
+                        Arc::new(InMemVectors::new(dims)) as Arc<dyn VectorStore>
+                    }))
+                }
+                (None, _) => None,
+            };
         let probe = vec![Message::text(Role::User, "build check")];
         AgentRun::new(&prepared.persona, probe, this.limits.clone(), &io).await?;
+        let member_tools = this.members.tool_names().to_vec();
+        let private = this.route.private;
         let built = BuiltAgent::new(
             prepared.persona,
             io,
             this.limits,
             store,
+            route_ledger.clone(),
             this.retries,
             prepared.laws,
         )
-        .with_trace(traced);
+        .with_trace(traced)
+        .with_queue(queue, this.lease_ms)
+        .with_member_tools(member_tools)
+        .with_private(private);
         #[cfg(feature = "knowledge")]
         let built = built.with_preamble(preamble);
         Ok(built)
     }
 
     pub(crate) fn graph_conflict(&self) -> Option<&'static str> {
-        if self.limits != Limits::default() {
+        if !self.members.is_empty() {
+            Some("agent tools, delegates, members or handoffs; graphs do not take them yet")
+        } else if self.limits != Limits::default() {
             Some("limits; set them on the graph")
         } else if !self.law_paths.is_empty() || !self.inline_laws.is_empty() {
             Some("laws; set them on the graph")
@@ -480,6 +718,8 @@ impl Agent {
             Some("ledger; set it on the graph")
         } else if self.trace.is_on() {
             Some("tracing; set it on the graph")
+        } else if self.trace.sets_log() {
+            Some("logging; set it on the graph")
         } else if self.has_context() {
             Some("memory or knowledge; graphs do not take them in 0.2")
         } else {
@@ -544,17 +784,10 @@ impl Agent {
     }
 
     pub(crate) fn same_model(&self, other: &Agent) -> bool {
-        fn same<T: ?Sized>(a: &Option<Arc<T>>, b: &Option<Arc<T>>) -> bool {
-            match (a, b) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
-        }
         self.model == other.model
-            && same(&self.model_client, &other.model_client)
+            && same_arc(&self.model_client, &other.model_client)
             && self.price == other.price
-            && same(&self.transport, &other.transport)
+            && same_arc(&self.transport, &other.transport)
             && self.api_key == other.api_key
             && self.api_key_env == other.api_key_env
             && self.catalog == other.catalog
@@ -644,7 +877,7 @@ impl Agent {
         Some(spec)
     }
 
-    #[cfg(any(feature = "knowledge", feature = "local"))]
+    /// Returns the agent name given to `Agent::new`. Read only.
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -686,6 +919,13 @@ impl Agent {
         }
         self.check_private_knowledge()?;
         self.check_private_tools()?;
+        if let (true, Some((_, false))) = (self.route.private, &self.cache_embedder) {
+            return Err(KitError::config(
+                name,
+                "a private agent cannot send prompts to a cloud cache embedder: \
+                 use .on_device_cache_embedder(..)",
+            ));
+        }
         let mut registry = ToolRegistry::new();
         for tool in &self.tools {
             registry.register(tool.clone())?;
@@ -787,11 +1027,71 @@ impl Agent {
         if let Some(tokens) = self.max_tokens {
             table.insert("max_tokens".into(), Toml::Integer(i64::from(tokens)));
         }
+        self.merge_record_cache(&self.name, &mut table)?;
         let text = toml::to_string(&table).map_err(|e| {
             KitError::config(&self.name, format!("persona does not serialize: {e}"))
         })?;
         let persona = Persona::parse(&format!("agent:{}", self.name), &text)?;
         Ok((persona, text))
+    }
+    /// Writes the builder's record and cache settings into a persona
+    /// `table`: a builder record replaces the table's `[record]`, and each
+    /// builder cache key replaces that key of `[cache]`. A record file is
+    /// read here. Input: the error source and the table. Output: `Ok`, or
+    /// the error naming an unreadable file or a bad TTL.
+    pub(crate) fn merge_record_cache(
+        &self,
+        source: &str,
+        table: &mut toml::Table,
+    ) -> Result<(), KitError> {
+        if self.cache_mode.is_some() || self.cache_ttl.is_some() || self.cache_similar.is_some() {
+            let mut cache = match table.remove("cache") {
+                Some(Toml::Table(kept)) => kept,
+                _ => toml::Table::new(),
+            };
+            if let Some(mode) = self.cache_mode {
+                let mode = Toml::try_from(mode).expect("a cache mode serializes");
+                cache.insert("mode".into(), mode);
+            }
+            if let Some(ttl) = self.cache_ttl {
+                let secs = ttl.as_secs();
+                if secs == 0 || ttl.subsec_nanos() != 0 {
+                    return Err(KitError::config(
+                        source,
+                        format!("cache_ttl must be whole seconds, at least 1, got {ttl:?}"),
+                    ));
+                }
+                cache.insert("ttl".into(), Toml::String(format!("{secs}s")));
+            }
+            if let Some(threshold) = self.cache_similar {
+                let mut similar = toml::Table::new();
+                similar.insert("similar".into(), Toml::Float(f64::from(threshold)));
+                cache.insert("match".into(), Toml::Table(similar));
+            }
+            table.insert("cache".into(), Toml::Table(cache));
+        }
+        let from_file = match &self.record_file {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|e| {
+                    KitError::config(source, format!("record file {}: {e}", path.display()))
+                })?;
+                let rules: RedactConfig = toml::from_str(&text).map_err(|e| {
+                    KitError::config(source, format!("record file {}: {e}", path.display()))
+                })?;
+                Some(rules)
+            }
+            None => None,
+        };
+        if let Some(redact) = from_file.as_ref().or(self.record.as_ref()) {
+            let redact = Toml::try_from(redact).map_err(|e| {
+                KitError::config(source, format!("record.redact does not serialize: {e}"))
+            })?;
+            let mut record = toml::Table::new();
+            record.insert("enabled".into(), Toml::Boolean(true));
+            record.insert("redact".into(), redact);
+            table.insert("record".into(), Toml::Table(record));
+        }
+        Ok(())
     }
 }
 

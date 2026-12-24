@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::sync::Arc;
 use troupekit::prelude::Trace;
 use troupekit::{Agent, Graph};
+use troupekit_core::message::Message;
 use troupekit_trace::MemorySink;
 
 fn echo(name: &str) -> Agent {
@@ -73,6 +74,25 @@ async fn tracing_true_writes_jsonl_with_all_categories_enabled() {
         .expect("the run span ends");
     assert!(end["fields"]["run_id"].as_str().unwrap().len() > 8);
     assert!(names(&records, "start").contains(&"model.call".to_owned()));
+}
+
+#[tokio::test]
+async fn a_streamed_run_that_does_not_start_records_a_reason() {
+    let sink = Arc::new(MemorySink::default());
+    let built = echo("echo")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    assert!(built.stream(Vec::<Message>::new()).await.is_err());
+    drop(built);
+    let records = records(&sink.lines());
+    let reasons: Vec<&Value> = records
+        .iter()
+        .filter_map(|record| record["fields"].get("reason"))
+        .collect();
+    assert_eq!(reasons, ["agent"], "{records:#?}");
 }
 
 #[tokio::test]
@@ -278,6 +298,7 @@ async fn streamed_agent_run_writes_its_spans() {
         .find(|r| r["t"] == "end" && r["span"] == run["span"])
         .expect("the run span ends");
     assert_eq!(end["fields"]["run_id"], outcome.run_id().to_string());
+    assert_eq!(end["ok"], true, "{end}");
     assert!(names(&records, "start").contains(&"model.call".to_owned()));
 }
 
@@ -320,10 +341,53 @@ async fn streamed_graph_run_writes_its_spans() {
     drop(stream);
     drop(built);
     let records = records(&sink.lines());
-    assert_eq!(root(&records, "graph.run")["parent"], 0);
+    let run = root(&records, "graph.run");
+    assert_eq!(run["parent"], 0);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == run["span"])
+        .expect("the run span ends");
+    assert_eq!(end["ok"], true, "{end}");
     let starts = names(&records, "start");
     assert!(starts.contains(&"graph.step".to_owned()));
     assert!(starts.contains(&"model.call".to_owned()));
+}
+
+#[tokio::test]
+async fn graph_answer_is_traced() {
+    let sink = Arc::new(MemorySink::default());
+    let built = Graph::new("gate")
+        .agent("first", echo("first"))
+        .approval("ok", "Ship it?")
+        .agent("second", echo("second"))
+        .edge("first", "ok")
+        .edge("ok", "second")
+        .tracing(true)
+        .trace_to(sink.clone())
+        .build()
+        .await
+        .unwrap();
+    let id = match built.run_with("hi").await.unwrap_err() {
+        troupekit::KitError::Paused { run_id, .. } => run_id,
+        other => panic!("expected a pause, got {other}"),
+    };
+    let before = names(&records(&sink.lines()), "start");
+    let steps_before = before.iter().filter(|n| *n == "graph.step").count();
+    assert_eq!(before.iter().filter(|n| *n == "graph.run").count(), 1);
+    built
+        .answer(id, "ok", serde_json::json!(true))
+        .await
+        .unwrap();
+    let after = names(&records(&sink.lines()), "start");
+    assert_eq!(
+        after.iter().filter(|n| *n == "graph.run").count(),
+        2,
+        "answer opens its own root span"
+    );
+    assert!(
+        after.iter().filter(|n| *n == "graph.step").count() > steps_before,
+        "the steps after the answer are traced"
+    );
 }
 
 #[tokio::test]
@@ -343,6 +407,34 @@ async fn graph_refuses_a_persona_that_turns_on_its_own_tracing() {
         err.to_string().contains("turns on tracing in its persona"),
         "{err}"
     );
+}
+
+#[tokio::test]
+async fn an_agent_with_members_writes_one_trace_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let shapes = [
+        ("tool", echo("lead").agent_tool(echo("helper"))),
+        ("delegate", echo("lead").delegates([echo("helper")])),
+        ("team", echo("lead").manages([echo("helper")])),
+        (
+            "both",
+            echo("lead")
+                .agent_tool(echo("helper"))
+                .manages([echo("worker")]),
+        ),
+    ];
+    for (shape, agent) in shapes {
+        let path = dir.path().join(format!("{shape}.jsonl"));
+        let built = agent.tracing(true).trace_file(&path).build().await;
+        let built = built.unwrap_or_else(|e| panic!("{shape}: {e}"));
+        assert_eq!(built.trace_path(), Some(path.as_path()), "{shape}");
+        drop(built);
+        let headers = records(&file_lines(&path))
+            .iter()
+            .filter(|r| r["t"] == "header")
+            .count();
+        assert_eq!(headers, 1, "{shape}");
+    }
 }
 
 struct Hangs;

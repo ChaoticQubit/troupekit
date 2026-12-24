@@ -1,2 +1,5 @@
 [alias]
 xtask = "run --locked --quiet --package xtask --"
+
+[env]
+TROUPEKIT_LOG_DIR = { value = "target/test-logs", relative = true }

@@ -1,7 +1,7 @@
 use crate::common::*;
 use std::path::PathBuf;
 use std::sync::Arc;
-use troupekit::{Agent, Graph, KitError};
+use troupekit::{Agent, Graph, KitError, TeamMode};
 use troupekit_local::{
     ChatMessage, Flow, GenParams, GenStop, Generation, LocalError, LocalInfo, LocalMetrics,
     LocalModel,
@@ -102,6 +102,30 @@ async fn config_error(agent: Agent) -> String {
         Err(other) => panic!("expected a Config error, got {other}"),
         Ok(_) => panic!("expected build to fail"),
     }
+}
+
+#[tokio::test]
+async fn a_private_agent_takes_only_an_on_device_cache_embedder() {
+    use troupekit_context::embed::HashingEmbedder;
+    let embedder = Arc::new(HashingEmbedder::new(64));
+    let err = cloud_agent("private")
+        .local(on_device("from the device", 0))
+        .private(true)
+        .cache_embedder(embedder.clone())
+        .build()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("on_device_cache_embedder"),
+        "{err}"
+    );
+    cloud_agent("private")
+        .local(on_device("from the device", 0))
+        .private(true)
+        .on_device_cache_embedder(embedder)
+        .build()
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -448,4 +472,31 @@ async fn local_settings_reach_the_on_device_sampler() {
     let saw = device.saw_sampling.lock().expect("lock").clone();
     assert!(!saw.is_empty(), "the device model was called");
     assert!(saw.iter().all(|s| *s == (0.0, 42)), "{saw:?}");
+}
+
+#[tokio::test]
+async fn team_refuses_an_on_device_agent_until_teams_load_one() {
+    let local = |name: &str| {
+        Agent::new(name)
+            .instructions("Answer.")
+            .local(on_device("x", 0))
+    };
+    let member = cloud_agent("lead").members([local("a")], TeamMode::Route);
+    let text = config_error(member).await;
+    assert!(
+        text.contains("team agent `a` runs an on-device model"),
+        "{text}"
+    );
+    let handoff = cloud_agent("lead").handoffs([local("a")]);
+    let text = config_error(handoff).await;
+    assert!(
+        text.contains("team agent `a` runs an on-device model"),
+        "{text}"
+    );
+    let leader = local("lead").members([cloud_agent("a")], TeamMode::Route);
+    let text = config_error(leader).await;
+    assert!(
+        text.contains("team agent `lead` runs an on-device model"),
+        "{text}"
+    );
 }

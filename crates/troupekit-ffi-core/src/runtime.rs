@@ -108,11 +108,7 @@ where
     T: Send + 'static,
     F: Future<Output = Result<T, FfiError>> + Send + 'static,
 {
-    let runtime = match RUNTIME.get_or_init(start) {
-        Ok(runtime) => runtime,
-        Err(message) => return Err(FfiError::new(ErrorCode::Internal, message.clone())),
-    };
-    let task = runtime.spawn(task);
+    let task = handle()?.spawn(task);
     let _abort = AbortOnDrop(task.abort_handle());
     match task.await {
         Ok(result) => result,
@@ -175,6 +171,18 @@ fn panic_text(payload: Box<dyn Any + Send>) -> String {
             Err(_) => "a panic without a message".to_string(),
         },
     }
+}
+
+/// Converts a lease length from a binding to the kit's `i64`. The kit's
+/// build refuses a length under `MIN_LEASE_MS` itself. Input: the length
+/// in ms. Output: it as `i64`, or `Config` for a value over `i64::MAX`.
+pub(crate) fn lease_ms(lease_ms: u64) -> Result<i64, FfiError> {
+    i64::try_from(lease_ms).map_err(|_| {
+        FfiError::new(
+            ErrorCode::Config,
+            format!("lease_ms {lease_ms} is over i64::MAX"),
+        )
+    })
 }
 
 #[cfg(test)]

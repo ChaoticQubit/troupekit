@@ -22,10 +22,10 @@ troupekit-graph = { path = "../troupekit-graph", version = "0.4.7", default-feat
 troupekit-macros = { path = "../troupekit-macros", version = "0.4.7" }
 troupekit-context = { path = "../troupekit-context", version = "0.4.7", optional = true }
 troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.4.7", optional = true }
+troupekit-store-postgres = { path = "../troupekit-store-postgres", version = "0.4.7", optional = true }
 troupekit-local = { path = "../troupekit-local", version = "0.4.7", default-features = false, optional = true }
 serde.workspace = true
 serde_json.workspace = true
-schemars = "1"
 toml.workspace = true
 thiserror.workspace = true
 async-trait.workspace = true
@@ -34,6 +34,7 @@ tokio = { workspace = true, features = ["time"] }
 [features]
 default = ["sqlite", "reqwest"]
 sqlite = ["dep:troupekit-store-sqlite"]
+postgres = ["dep:troupekit-store-postgres"]
 knowledge = ["sqlite", "dep:troupekit-context", "troupekit-providers/embeddings", "troupekit-local?/embed"]
 local = ["dep:troupekit-local"]
 llama = ["local", "troupekit-local/llama"]
@@ -41,7 +42,8 @@ reqwest = ["troupekit-agent/reqwest", "troupekit-graph/reqwest", "troupekit-prov
 
 [dev-dependencies]
 troupekit-local = { path = "../troupekit-local", version = "0.4.7", default-features = false }
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+troupekit-context = { path = "../troupekit-context", version = "0.4.7" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "test-util"] }
 tempfile = "3"
 
 [[test]]
@@ -62,6 +64,11 @@ required-features = ["local"]
 name = "local_toml_cache"
 path = "tests/local_toml_cache.rs"
 required-features = ["local", "knowledge"]
+
+[[test]]
+name = "postgres_pools"
+path = "tests/postgres_pools.rs"
+required-features = ["postgres"]
 
 [[test]]
 name = "trace_env_key"

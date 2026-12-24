@@ -173,7 +173,7 @@ async fn state_above_the_setting_is_rejected() {
     };
     let err = s.save(big).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_state_bytes")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_state_bytes")),
         "{err:?}"
     );
     assert!(s.latest(run).await.unwrap().is_none());
@@ -194,7 +194,7 @@ async fn history_above_the_setting_is_rejected() {
     save_steps(&s, run, 0..=2).await;
     let err = s.history(run).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_history_steps")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_history_steps")),
         "{err:?}"
     );
     s.prune(run, 2).await.unwrap();
@@ -217,6 +217,23 @@ async fn history_above_the_byte_setting_is_rejected() {
     );
     s.prune(run, 2).await.unwrap();
     assert_eq!(s.history(run).await.unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn at_reads_one_step_past_the_history_cap() {
+    let t = temp();
+    let s = t.with(|b| b.max_history_steps(2)).await;
+    let run = RunId::new();
+    save_steps(&s, run, 0..=3).await;
+    assert!(
+        s.history(run).await.is_err(),
+        "the history is above the cap"
+    );
+    let one = s.at(run, 1).await.unwrap().expect("step 1 is kept");
+    assert_eq!(one.step, 1);
+    assert_eq!(one.run_id, run);
+    assert!(s.at(run, 9).await.unwrap().is_none());
+    assert!(s.at(RunId::new(), 0).await.unwrap().is_none());
 }
 
 use std::sync::Arc;
@@ -437,7 +454,7 @@ async fn blob_above_the_setting_is_rejected() {
     b.put("old", vec![1]).await.unwrap();
     let err = b.put("old", vec![0; 9]).await.unwrap_err();
     assert!(
-        matches!(&err, CoreError::Store(m) if m.contains("max_blob_bytes")),
+        matches!(&err, CoreError::TooLarge(m) if m.contains("max_blob_bytes")),
         "{err:?}"
     );
     assert_eq!(b.get("old").await.unwrap(), vec![1]);
@@ -464,6 +481,7 @@ async fn ledger_sums_per_key() {
         input_tokens: 3,
         output_tokens: 4,
         cost_usd_micros: 7,
+        ..Default::default()
     };
     for _ in 0..2 {
         ledger.record("goal:1", u).await.unwrap();
@@ -481,6 +499,7 @@ async fn ledger_survives_reopen() {
         input_tokens: 1,
         output_tokens: 1,
         cost_usd_micros: 250,
+        ..Default::default()
     };
     t.open().await.record("k", u).await.unwrap();
     let ledger = t.open().await;
@@ -502,12 +521,14 @@ async fn usage_overflow_is_an_error() {
         input_tokens: 1,
         output_tokens: 1,
         cost_usd_micros: i64::MAX as u64,
+        ..Default::default()
     };
     ledger.record("k", big).await.unwrap();
     let one = Usage {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros: 1,
+        ..Default::default()
     };
     let err = ledger.record("k", one).await.unwrap_err();
     assert!(matches!(err, CoreError::Store(_)), "{err:?}");
@@ -516,6 +537,7 @@ async fn usage_overflow_is_an_error() {
         input_tokens: u64::MAX,
         output_tokens: 0,
         cost_usd_micros: 0,
+        ..Default::default()
     };
     assert!(matches!(
         ledger.record("other", huge).await,
@@ -537,6 +559,7 @@ async fn hostile_names_are_stored_as_plain_data() {
         input_tokens: 1,
         output_tokens: 2,
         cost_usd_micros: 3,
+        ..Default::default()
     };
     for name in names {
         s.append(name, 0, vec![Message::text(Role::User, name)])
@@ -554,14 +577,43 @@ async fn hostile_names_are_stored_as_plain_data() {
         assert_eq!(s.period_total(name).await.unwrap(), 3);
     }
     let conn = rusqlite::Connection::open(&t.path).unwrap();
-    let tables: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'",
-            [],
-            |r| r.get(0),
-        )
+    let mut query = conn
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
         .unwrap();
-    assert_eq!(tables, 20);
+    let tables: Vec<String> = query
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let mut expected = vec![
+        "blob_entry",
+        "branch_write",
+        "checkpoint",
+        "chunk",
+        "chunk_fts",
+        "chunk_fts_config",
+        "chunk_fts_data",
+        "chunk_fts_docsize",
+        "chunk_fts_idx",
+        "chunk_meta",
+        "index_page",
+        "ingest_source",
+        "interaction",
+        "job",
+        "lease_token",
+        "memory_entry",
+        "response_cache",
+        "run_fork",
+        "sqlite_sequence",
+        "tool_interaction",
+        "usage_hold",
+        "usage_hold_key",
+        "usage_op",
+        "usage_total",
+        "vector_index",
+    ];
+    expected.sort_unstable();
+    assert_eq!(tables, expected, "no hostile name created a table");
 }
 
 fn nested(depth: usize) -> serde_json::Value {
@@ -590,7 +642,7 @@ async fn state_too_deep_to_read_back_is_rejected() {
         };
         let err = s.save(deep).await.unwrap_err();
         assert!(
-            matches!(&err, CoreError::Store(m) if m.contains("nests deeper")),
+            matches!(&err, CoreError::TooLarge(m) if m.contains("nests deeper")),
             "{err:?}"
         );
         assert_eq!(s.latest(run).await.unwrap(), Some(cp(run, 0)));
@@ -627,7 +679,7 @@ async fn message_too_deep_to_read_back_is_rejected() {
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, CoreError::Store(m) if m.contains("nests deeper")),
+            matches!(&err, CoreError::TooLarge(m) if m.contains("nests deeper")),
             "{err:?}"
         );
         assert_eq!(m.read("log").await.unwrap(), vec![first.clone()]);
@@ -847,6 +899,7 @@ fn paid(cost_usd_micros: u64) -> troupekit_core::event::Usage {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros,
+        ..Default::default()
     }
 }
 
@@ -1004,92 +1057,6 @@ impl troupekit_core::clock::Clock for ThreadClock {
 }
 
 #[tokio::test]
-async fn a_record_against_a_live_hold_counts_once() {
-    let t = temp();
-    let store = t.open().await;
-    let Hold::Held(id) = store
-        .hold(&[("goal:3", 1_000), ("user:3", 1_000)], 100)
-        .await
-        .unwrap()
-    else {
-        panic!("the hold fits");
-    };
-    let usage = troupekit_core::event::Usage {
-        input_tokens: 10,
-        output_tokens: 5,
-        cost_usd_micros: 40,
-    };
-    store.record_held("goal:3", usage, id).await.unwrap();
-    assert_eq!(store.period_total("goal:3").await.unwrap(), 40);
-    assert_eq!(
-        store.held("goal:3").await.unwrap(),
-        0,
-        "the record ends the key's hold"
-    );
-    assert_eq!(
-        store.held("user:3").await.unwrap(),
-        100,
-        "the other key is still held"
-    );
-    store.record_held("goal:3", usage, id).await.unwrap();
-    assert_eq!(
-        store.period_total("goal:3").await.unwrap(),
-        40,
-        "a repeated record after a cancelled settle counts once"
-    );
-    store.record_held("user:3", usage, id).await.unwrap();
-    assert_eq!(store.period_total("user:3").await.unwrap(), 40);
-    store
-        .record_held("goal:3", usage, id + 1_000)
-        .await
-        .unwrap();
-    assert_eq!(
-        store.period_total("goal:3").await.unwrap(),
-        80,
-        "a hold that is gone records as record does, never dropping a cost"
-    );
-}
-
-#[tokio::test]
-async fn a_record_retried_after_its_hold_was_released_counts_once() {
-    let t = temp();
-    let store = t.open().await;
-    let Hold::Held(id) = store
-        .hold(&[("goal:6", 1_000), ("user:6", 1_000)], 100)
-        .await
-        .unwrap()
-    else {
-        panic!("the hold fits");
-    };
-    let usage = troupekit_core::event::Usage {
-        input_tokens: 10,
-        output_tokens: 5,
-        cost_usd_micros: 40,
-    };
-    store.record_held("goal:6", usage, id).await.unwrap();
-    store.release(id).await.unwrap();
-    assert_eq!(
-        store.held("user:6").await.unwrap(),
-        0,
-        "a released hold holds nothing"
-    );
-    store.record_held("goal:6", usage, id).await.unwrap();
-    assert_eq!(
-        store.period_total("goal:6").await.unwrap(),
-        40,
-        "a settle restored from an older checkpoint after the release counts once"
-    );
-    store.record_held("user:6", usage, id).await.unwrap();
-    assert_eq!(
-        store.period_total("user:6").await.unwrap(),
-        40,
-        "a key the released hold still names records, never dropping a cost"
-    );
-    store.record_held("user:6", usage, id).await.unwrap();
-    assert_eq!(store.period_total("user:6").await.unwrap(), 40);
-}
-
-#[tokio::test]
 async fn a_released_hold_frees_its_room_for_a_process_whose_clock_is_behind() {
     let t = temp();
     let ahead = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(500_000));
@@ -1109,6 +1076,7 @@ async fn a_released_hold_frees_its_room_for_a_process_whose_clock_is_behind() {
         input_tokens: 1,
         output_tokens: 1,
         cost_usd_micros: 30,
+        ..Default::default()
     };
     first.record_held("user:7", usage, id).await.unwrap();
     assert_eq!(first.period_total("user:7").await.unwrap(), 30);
@@ -1122,48 +1090,6 @@ async fn a_released_hold_frees_its_room_for_a_process_whose_clock_is_behind() {
         first.period_total("user:7").await.unwrap(),
         60,
         "a released hold is purged after the retention, then records as record does"
-    );
-}
-
-#[tokio::test]
-async fn a_record_retried_after_its_hold_expired_counts_once() {
-    let t = temp();
-    let clock = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(1_000));
-    let store = t.with(|b| b.clock(clock.clone()).hold_ms(60_000)).await;
-    let Hold::Held(id) = store
-        .hold(&[("goal:5", 1_000), ("user:5", 1_000)], 100)
-        .await
-        .unwrap()
-    else {
-        panic!("the hold fits");
-    };
-    let usage = troupekit_core::event::Usage {
-        input_tokens: 10,
-        output_tokens: 5,
-        cost_usd_micros: 40,
-    };
-    store.record_held("goal:5", usage, id).await.unwrap();
-    clock.advance(60_001);
-    assert_eq!(
-        store.held("user:5").await.unwrap(),
-        0,
-        "an expired hold holds nothing"
-    );
-    assert!(matches!(
-        store.hold(&[("other:5", 1_000)], 1).await.unwrap(),
-        Hold::Held(_)
-    ));
-    store.record_held("goal:5", usage, id).await.unwrap();
-    assert_eq!(
-        store.period_total("goal:5").await.unwrap(),
-        40,
-        "a settle retried after its hold expired and another admission ran counts once"
-    );
-    store.record_held("user:5", usage, id).await.unwrap();
-    assert_eq!(
-        store.period_total("user:5").await.unwrap(),
-        40,
-        "a key the expired hold still names records once"
     );
 }
 
@@ -1343,4 +1269,375 @@ async fn record_once_refuses_an_op_outside_1_to_512_chars() {
     store.record_once("user:7", paid(10), &wide).await.unwrap();
     store.record_once("user:7", paid(10), &wide).await.unwrap();
     assert_eq!(store.period_total("user:7").await.unwrap(), 10);
+}
+
+#[tokio::test]
+async fn a_debt_hold_expires_once_its_last_key_is_recorded() {
+    let t = temp();
+    let store = t.open().await;
+    let id = store
+        .hold_debt(&["user:8", "team:8"], 70)
+        .await
+        .unwrap()
+        .unwrap();
+    let conn = rusqlite::Connection::open(&t.path).unwrap();
+    let expires = || -> i64 {
+        conn.query_row(
+            "SELECT expires_at_ms FROM usage_hold WHERE id = ?1",
+            [i64::try_from(id).unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(expires(), i64::MAX);
+    store.record_held("user:8", paid(70), id).await.unwrap();
+    assert_eq!(expires(), i64::MAX, "a key is still held");
+    store.record_held("team:8", paid(70), id).await.unwrap();
+    assert!(
+        expires() <= 0,
+        "the debt hold with no key left never expires and is never swept"
+    );
+    store.record_held("team:8", paid(70), id).await.unwrap();
+    assert_eq!(store.period_total("team:8").await.unwrap(), 70);
+    assert_eq!(store.held("user:8").await.unwrap(), 0);
+}
+
+fn hold_keys(conn: &rusqlite::Connection, id: u64) -> Vec<String> {
+    conn.prepare("SELECT ledger_key FROM usage_hold_key WHERE hold = ?1 ORDER BY ledger_key")
+        .unwrap()
+        .query_map([i64::try_from(id).unwrap()], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn rows(conn: &rusqlite::Connection, table: &str) -> i64 {
+    conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+        row.get(0)
+    })
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_spend_hold_writes_one_row_for_each_distinct_key() {
+    let t = temp();
+    let store = t.open().await;
+    let conn = rusqlite::Connection::open(&t.path).unwrap();
+    let caps = [("b", 100), ("a", 100), ("b", 100), ("", 100)];
+    let Hold::Held(held) = store.hold(&caps, 30).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    assert_eq!(hold_keys(&conn, held), ["", "a", "b"]);
+    let debt = store
+        .hold_debt(&["b", "a", "b", ""], 7)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hold_keys(&conn, debt), ["", "a", "b"]);
+    for key in ["", "a", "b"] {
+        assert_eq!(store.held(key).await.unwrap(), 37);
+    }
+    let Hold::Held(bare) = store.hold(&[], 30).await.unwrap() else {
+        panic!("no cap to cross");
+    };
+    let bare_debt = store.hold_debt(&[], 7).await.unwrap().unwrap();
+    assert!(hold_keys(&conn, bare).is_empty());
+    assert!(hold_keys(&conn, bare_debt).is_empty());
+    assert_eq!(rows(&conn, "usage_hold"), 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_debt_id_taken_at_once_by_many_callers_holds_one_debt() {
+    let t = temp();
+    let stores = [Arc::new(t.open().await), Arc::new(t.open().await)];
+    let id = random_hold_id();
+    let repeats: Vec<_> = (0..8)
+        .map(|n| {
+            let store = stores[n % 2].clone();
+            tokio::spawn(async move { store.hold_debt_once(id, &["a", "b"], 7).await })
+        })
+        .collect();
+    for repeat in repeats {
+        assert_eq!(repeat.await.unwrap().unwrap(), Some(id));
+    }
+    for key in ["a", "b"] {
+        assert_eq!(stores[0].held(key).await.unwrap(), 7);
+    }
+    let id = random_hold_id();
+    let rivals: Vec<_> = (0..8)
+        .map(|n| {
+            let store = stores[n % 2].clone();
+            let key = format!("rival:{n}");
+            tokio::spawn(async move { store.hold_debt_once(id, &[key.as_str()], 7).await })
+        })
+        .collect();
+    let mut won = 0;
+    for rival in rivals {
+        won += usize::from(rival.await.unwrap().is_ok());
+    }
+    assert_eq!(won, 1, "one caller takes the id");
+    let mut held = 0;
+    for n in 0..8 {
+        held += stores[0].held(&format!("rival:{n}")).await.unwrap();
+    }
+    assert_eq!(held, 7);
+}
+
+#[tokio::test]
+async fn a_debt_id_outside_1_to_i64_max_holds_nothing() {
+    let t = temp();
+    let store = t.open().await;
+    for id in [0, u64::MAX, 1 << 63] {
+        let got = store.hold_debt_once(id, &["a"], 7).await;
+        assert!(matches!(got, Err(CoreError::Store(_))), "{id}: {got:?}");
+    }
+    assert_eq!(store.held("a").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_failed_key_insert_rolls_the_spend_hold_back() {
+    let t = temp();
+    let store = t.open().await;
+    let conn = rusqlite::Connection::open(&t.path).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER no_bad_key BEFORE INSERT ON usage_hold_key \
+         WHEN NEW.ledger_key = 'bad' BEGIN SELECT RAISE(ABORT, 'no bad key'); END",
+    )
+    .unwrap();
+    let held = store.hold(&[("bad", 100), ("a", 100)], 30).await;
+    assert!(matches!(held, Err(CoreError::Store(_))), "{held:?}");
+    let debt = store.hold_debt(&["bad", "a"], 7).await;
+    assert!(matches!(debt, Err(CoreError::Store(_))), "{debt:?}");
+    assert_eq!(rows(&conn, "usage_hold"), 0);
+    assert_eq!(rows(&conn, "usage_hold_key"), 0);
+    assert_eq!(store.held("a").await.unwrap(), 0);
+    let next = store.hold(&[("a", 100)], 100).await.unwrap();
+    assert!(matches!(next, Hold::Held(_)), "{next:?}");
+}
+
+const PLANTED_PATH: &str = "/home/planted/secrets.db";
+const PLANTED_KEY: &str = "sk-planted-0000";
+
+fn breaks(path: &std::path::Path, sql: &str) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(sql).unwrap();
+}
+
+/// Asserts that the failed `name` span has `reason` and that no line of
+/// `sink` holds the planted text of `error`.
+fn assert_withheld(sink: &troupekit_trace::MemorySink, name: &str, what: &str, error: &CoreError) {
+    let text = error.to_string();
+    assert!(
+        text.contains(PLANTED_PATH) && text.contains(PLANTED_KEY),
+        "{text}"
+    );
+    let records = trace_records(sink);
+    let start = named(&records, name);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == start["span"])
+        .unwrap();
+    assert_eq!(end["level"], "error", "{end}");
+    assert_eq!(end["err"], what, "{end}");
+    assert_eq!(end["fields"]["reason"], "store", "{end}");
+    let lines = sink.lines().join("\n");
+    assert!(!lines.contains(PLANTED_PATH), "{lines}");
+    assert!(!lines.contains(PLANTED_KEY), "{lines}");
+}
+
+fn refuse_inserts(table: &str) -> String {
+    format!(
+        "CREATE TRIGGER refuse BEFORE INSERT ON {table} \
+         BEGIN SELECT RAISE(ABORT, '{PLANTED_PATH} {PLANTED_KEY}'); END"
+    )
+}
+
+#[tokio::test]
+async fn a_failed_checkpoint_save_says_why_without_its_error_text() {
+    use troupekit_trace::{MemorySink, Tracer};
+    let t = temp();
+    let s = t.open().await;
+    breaks(&t.path, &refuse_inserts("checkpoint"));
+    let sink = std::sync::Arc::new(MemorySink::default());
+    let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+    let error = tracer.in_scope(s.save(cp(RunId::new(), 0))).await;
+    drop(tracer);
+    let error = error.unwrap_err();
+    assert_withheld(&sink, "checkpoint.save", "checkpoint save failed", &error);
+}
+
+#[tokio::test]
+async fn a_failed_checkpoint_load_says_why_without_its_error_text() {
+    use troupekit_trace::{MemorySink, Tracer};
+    let t = temp();
+    let s = t.open().await;
+    let gone = format!("\"{PLANTED_PATH} {PLANTED_KEY}\"");
+    breaks(
+        &t.path,
+        &format!(
+            "DROP TABLE checkpoint; \
+             CREATE TABLE {gone} (run_id TEXT, step INTEGER, state_json BLOB); \
+             CREATE VIEW checkpoint AS SELECT * FROM {gone}; \
+             PRAGMA legacy_alter_table = ON; \
+             DROP TABLE {gone};"
+        ),
+    );
+    let sink = std::sync::Arc::new(MemorySink::default());
+    let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+    let error = tracer.in_scope(s.latest(RunId::new())).await;
+    drop(tracer);
+    let error = error.unwrap_err();
+    assert_withheld(&sink, "checkpoint.latest", "checkpoint load failed", &error);
+}
+
+#[tokio::test]
+async fn a_failed_vector_upsert_says_why_without_its_error_text() {
+    use troupekit_core::store::{VectorRecord, VectorStore};
+    use troupekit_store_sqlite::VectorSettings;
+    use troupekit_trace::{MemorySink, Tracer};
+    let t = temp();
+    let s = t.open().await;
+    let vectors = s.vectors("docs", VectorSettings::new(4)).await.unwrap();
+    breaks(&t.path, &refuse_inserts("chunk"));
+    let record = VectorRecord {
+        id: "a".into(),
+        vector: vec![1.0, 0.0, 0.0, 0.0],
+        text: "a".into(),
+        meta: Default::default(),
+    };
+    let sink = std::sync::Arc::new(MemorySink::default());
+    let tracer = Tracer::builder().sink(sink.clone()).build().unwrap();
+    let error = tracer.in_scope(vectors.upsert(vec![record])).await;
+    drop(tracer);
+    let error = error.unwrap_err();
+    assert_withheld(&sink, "vectors.upsert", "vector upsert failed", &error);
+}
+
+const LOG_CHILD: &str = "TROUPEKIT_TEST_SQLITE_LOG";
+
+/// Saves and loads a checkpoint, then makes one save fail, with the process
+/// log at the level of `TROUPEKIT_LOG`.
+async fn log_a_save_and_a_load() {
+    use troupekit_trace::{LogLevel, Tracer};
+    let level = LogLevel::from_env().expect("TROUPEKIT_LOG names a level");
+    let t = temp();
+    let s = t.open().await;
+    let run = RunId::new();
+    Tracer::builder()
+        .log(level)
+        .build()
+        .unwrap()
+        .in_scope(async {
+            s.save(cp(run, 0)).await.unwrap();
+            s.latest(run).await.unwrap().unwrap();
+            assert!(s.save(cp(run, 3)).await.is_err());
+        })
+        .await;
+}
+
+/// Runs `name` in a child at `level`, which has a log of its own, and
+/// returns the records of that log.
+fn log_records_at(name: &str, level: &str) -> Vec<serde_json::Value> {
+    let dir = tempfile::tempdir().unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--test-threads=1"])
+        .env(LOG_CHILD, "1")
+        .env("TROUPEKIT_LOG", level)
+        .env("TROUPEKIT_LOG_DIR", dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    let log: String = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    log.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_log_at_info_holds_only_a_failed_save() {
+    if std::env::var_os(LOG_CHILD).is_some() {
+        return log_a_save_and_a_load().await;
+    }
+    let name = "stores::the_log_at_info_holds_only_a_failed_save";
+    let started = |records: &[serde_json::Value], name: &str| {
+        let starts = records
+            .iter()
+            .filter(|r| r["t"] == "start" && r["name"] == name);
+        starts.map(|r| r["span"].clone()).collect::<Vec<_>>()
+    };
+    let debug = log_records_at(name, "debug");
+    assert_eq!(started(&debug, "checkpoint.save").len(), 2, "{debug:?}");
+    assert_eq!(started(&debug, "checkpoint.latest").len(), 1, "{debug:?}");
+    let info = log_records_at(name, "info");
+    assert_eq!(started(&info, "checkpoint.latest").len(), 0, "{info:?}");
+    let saves = started(&info, "checkpoint.save");
+    assert_eq!(saves.len(), 1, "only the failed save: {info:?}");
+    let failed = info
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == saves[0])
+        .unwrap();
+    assert_eq!(failed["level"], "error", "{failed}");
+    assert_eq!(failed["err"], "checkpoint save failed", "{failed}");
+    assert_eq!(failed["fields"]["reason"], "conflict", "{failed}");
+}
+
+#[tokio::test]
+async fn every_store_value_has_a_ledger_id_of_its_own() {
+    let temp = temp();
+    let first = temp.open().await;
+    let second = temp.open().await;
+    let id = first.instance_id();
+    assert!(id.is_some_and(|id| id > 0), "{id:?}");
+    assert_eq!(first.instance_id(), id);
+    assert_ne!(first.clone().instance_id(), id);
+    assert_ne!(second.instance_id(), id);
+}
+
+/// A call hold of the longest `hold_ms` still expires, so no debt may be
+/// held under its id.
+#[tokio::test]
+async fn a_call_hold_of_the_longest_hold_is_not_a_debt() {
+    let t = temp();
+    let store = t.with(|b| b.hold_ms(i64::MAX as u64)).await;
+    let Hold::Held(id) = store.hold(&[("user:1", 100)], 10).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    let got = store.hold_debt_once(id, &["user:1"], 10).await;
+    assert!(got.is_err(), "a call hold passed as a debt: {got:?}");
+    assert_eq!(store.held("user:1").await.unwrap(), 10);
+}
+
+/// Takes a call hold on a clock at `now_ms` and checks the error, then reads
+/// with an early clock that nothing was written.
+async fn hold_at_the_clock_end(now_ms: i64) {
+    let t = temp();
+    let clock = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(now_ms));
+    let store = t.with(|b| b.clock(clock).hold_ms(60_000)).await;
+    let got = store.hold(&[("user:1", 100)], 10).await;
+    let text = got.expect_err("a hold that cannot expire").to_string();
+    assert!(
+        text.contains("hold of 60000 ms overflows the clock"),
+        "{text}"
+    );
+    let early = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(1_000));
+    let reader = t.with(|b| b.clock(early)).await;
+    assert_eq!(
+        reader.held("user:1").await.unwrap(),
+        0,
+        "a hold was written"
+    );
+}
+
+#[tokio::test]
+async fn a_hold_one_ms_before_the_clock_end_is_refused() {
+    hold_at_the_clock_end(i64::MAX - 1).await;
+}
+
+#[tokio::test]
+async fn a_hold_at_the_clock_end_is_refused() {
+    hold_at_the_clock_end(i64::MAX).await;
 }

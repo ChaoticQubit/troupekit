@@ -1,19 +1,24 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo, VecSink};
+use troupekit_agent::{
+    InMemoryLedger, Limits, MemorySource, PeriodLimit, PersonaLoader, SimpleIo, VecSink,
+};
 use troupekit_core::clock::FixedClock;
-use troupekit_core::error::{ProviderError, ProviderErrorKind};
-use troupekit_core::event::{EventBody, PauseReason};
-use troupekit_core::message::{Message, Role};
+use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
+use troupekit_core::event::{EventBody, PauseReason, Usage};
+use troupekit_core::inmem::InMemCheckpoints;
+use troupekit_core::message::{ContentPart, Message, Role};
+use troupekit_core::store::{CheckpointStore, Hold, UsageLedger};
 use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{
     Ask, Conditions, GraphError, GraphOutcome, GraphRun, GraphStatus, SimpleGraphIo, Stop, Workflow,
 };
-use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, Price};
+use troupekit_providers::{CompletionRequest, CompletionResponse, Delta, Model, Price, StopReason};
 use troupekit_tools::{ToolError, ToolOutput, ToolRegistry};
+use troupekit_trace::{LogLevel, MemorySink, Tracer};
 
 const PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,
@@ -21,6 +26,8 @@ const PRICE: Price = Price {
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
 fn last_user(req: &CompletionRequest) -> String {
@@ -170,6 +177,42 @@ fn linear() -> (Fixture, SaveLog) {
         fixture(planner_model(), saving_tool(log.clone()), Conditions::new()),
         log,
     )
+}
+
+const SKIPPABLE_LAST: &str = "name = 'report'\n[crew]\nprocess = 'sequential'\n\
+    [crew.state]\ngo = 'bool'\n\
+    [[crew.tasks]]\nid = 'research'\nagent = 'writer'\ndescription = 'Collect facts.'\n\
+    [[crew.tasks]]\nid = 'write'\nagent = 'writer'\ndescription = 'Write the report.'\n\
+    context = ['research']\nwhen = 'go'\n";
+
+#[tokio::test]
+async fn crew_whose_last_task_is_skipped_answers_with_the_task_before() {
+    let model = FnModel::new("fake/m", |req| {
+        let asked = req
+            .messages
+            .iter()
+            .map(Message::text_content)
+            .collect::<String>();
+        let reply = if asked.contains("Collect facts.") {
+            "facts"
+        } else {
+            "report"
+        };
+        text_reply(reply, 10)
+    });
+    let f = fixture(model, ToolRegistry::new(), Conditions::new());
+    for (go, answer, calls) in [(false, "facts", 1), (true, "report", 2)] {
+        let flow = troupekit_graph::patterns::load("test/crew.toml", SKIPPABLE_LAST).unwrap();
+        let start = input(&[("input", json!("rust")), ("go", json!(go))]);
+        let mut run = GraphRun::start(flow, start, Limits::default(), &f.io)
+            .await
+            .unwrap();
+        let GraphOutcome::Done(state) = drive(&mut run, &f.io).await else {
+            panic!("the crew finishes with go = {go}");
+        };
+        assert_eq!(state.get("output"), Some(&json!(answer)), "go = {go}");
+        assert_eq!(run.usage().input_tokens, 10 * calls, "go = {go}");
+    }
 }
 
 #[tokio::test]
@@ -326,6 +369,40 @@ async fn bad_output_type_fails_the_run() {
         panic!("typed output finishes");
     };
     assert_eq!(state["n"], json!(7));
+}
+
+#[tokio::test]
+async fn absent_nullable_read_is_null_for_tools_and_agents() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = log.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |args, _| {
+            let seen = seen.clone();
+            async move {
+                seen.lock().unwrap().push(args);
+                Ok(ToolOutput::text("done"))
+            }
+        }))
+        .unwrap();
+    let model = FnModel::new("fake/m", |req| text_reply(&last_user(req), 10));
+    let f = fixture(model, tools, Conditions::new());
+    let text = "name = 'w'\nstart = 'a'\n[state]\nmaybe = 'string?'\nnote = 'string'\nreply = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nreads = ['maybe']\nwrites = 'note'\n[[nodes]]\nid = 'w'\nkind = 'agent'\npersona = 'writer'\nreads = ['maybe']\nwrites = 'reply'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'w'\n[[edges]]\nfrom = 'w'\nto = 'e'\n";
+    let mut run = GraphRun::new(wf(text), Map::new(), Limits::default(), &f.io)
+        .await
+        .unwrap();
+    let GraphOutcome::Done(state) = drive(&mut run, &f.io).await else {
+        panic!("an absent nullable read does not fail the run");
+    };
+    assert_eq!(log.lock().unwrap().as_slice(), &[json!({"maybe": null})]);
+    assert!(
+        state["reply"]
+            .as_str()
+            .unwrap()
+            .contains(r#"{"maybe":null}"#),
+        "{state:?}"
+    );
+    assert!(!state.contains_key("maybe"));
 }
 
 #[tokio::test]
@@ -908,6 +985,50 @@ async fn budget_pause_becomes_waiting_budget_and_raise_resumes() {
     assert_eq!(f.model.calls(), 1);
 }
 
+/// A ledger that keeps no holds and has no id.
+#[derive(Default)]
+struct NoIdNoHolds(troupekit_agent::InMemoryLedger);
+
+#[async_trait]
+impl troupekit_agent::UsageLedger for NoIdNoHolds {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.0.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.0.record(key, usage).await
+    }
+}
+
+#[tokio::test]
+async fn a_capped_graph_call_on_a_ledger_without_holds_or_an_id_is_refused() {
+    let model = FnModel::new("fake/m", |_| text_reply("ok", 10));
+    let model = Arc::new(model);
+    let mut agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model.clone(), PRICE);
+    agent.ledger = Arc::new(NoIdNoHolds::default());
+    let writer = MemorySource::new("test", [persona("writer", "")]);
+    let io = SimpleGraphIo::new(Arc::new(agent), PersonaLoader::new(vec![Arc::new(writer)]));
+    let text = "name = 'one'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'One.'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let limits = Limits {
+        scope: Some(troupekit_agent::PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = GraphRun::new(wf(text), Map::new(), limits, &io)
+        .await
+        .unwrap();
+    let out = drive(&mut run, &io).await;
+    let shown = format!("{out:?}");
+    assert!(shown.contains("instance_id"), "{shown}");
+    assert_eq!(model.calls(), 0);
+}
+
 #[tokio::test]
 async fn graph_run_budget_spans_nodes() {
     let model = FnModel::new("fake/m", |_| text_reply("ok", 200_000));
@@ -1021,7 +1142,7 @@ async fn paused_run_survives_checkpoint() {
     let run = approval_run(&f).await;
     let cp = run.checkpoint();
     let mut back = GraphRun::from_checkpoint(&cp).unwrap();
-    assert_eq!(back, run);
+    assert_eq!(back.checkpoint(), cp);
     assert_eq!(back.pending_human(), run.pending_human());
     assert!(matches!(back.step(&f.io).await, GraphOutcome::Waiting(_)));
     back.resume("approve", json!(true)).unwrap();
@@ -1519,6 +1640,190 @@ async fn only_a_host_kind_marks_the_graph_host_failed() {
     }
 }
 
+fn spending_tool(reply: ToolOutput, caps: Arc<Mutex<Vec<Option<u64>>>>) -> (Fixture, Workflow) {
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, ctx| {
+            caps.lock().unwrap().push(ctx.max_usd_micros);
+            let reply = reply.clone();
+            async move { Ok(reply) }
+        }))
+        .unwrap();
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    (fixture(planner_model(), tools, Conditions::new()), wf(text))
+}
+
+#[tokio::test]
+async fn tool_node_spend_is_capped_and_charged_to_the_run() {
+    let spend = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let limits = Limits {
+        run: Some(1_000),
+        ..Limits::default()
+    };
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::text("ok").with_usage(spend), caps.clone());
+    let mut run = GraphRun::new(w, Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(*caps.lock().unwrap(), [Some(1_000)]);
+    assert_eq!(run.usage().cost_usd_micros, 700);
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::error("member paused").with_usage(spend), caps);
+    let mut run = GraphRun::new(w, Map::new(), limits, &f.io).await.unwrap();
+    assert!(matches!(run.step(&f.io).await, GraphOutcome::Failed(_)));
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        700,
+        "a failed call still charges its spend"
+    );
+}
+
+#[tokio::test]
+async fn tool_node_spend_is_recorded_once_per_ledger_key() {
+    let spend = troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 700,
+        ..Default::default()
+    };
+    let limits = Limits {
+        scope: Some(troupekit_agent::PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let total = |f: &Fixture| {
+        let agent = f.io.agent.clone();
+        async move { agent.ledger().period_total("goal:1").await.unwrap() }
+    };
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let (f, w) = spending_tool(ToolOutput::text("ok").with_usage(spend), caps.clone());
+    let mut run = GraphRun::new(w, Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(total(&f).await, 700);
+    let recorded = ToolOutput::text("ok")
+        .with_usage(spend)
+        .with_recorded_keys(vec!["goal:1".into()]);
+    let (f, w) = spending_tool(recorded, caps);
+    let mut run = GraphRun::new(w, Map::new(), limits, &f.io).await.unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    assert_eq!(
+        total(&f).await,
+        0,
+        "the tool already recorded it in this ledger"
+    );
+    assert_eq!(run.usage().cost_usd_micros, 700);
+}
+
+#[tokio::test]
+async fn two_graph_runs_of_one_user_never_both_spend_the_room_in_tool_nodes() {
+    let gate = Arc::new(tokio::sync::Barrier::new(2));
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, ctx| {
+            let gate = gate.clone();
+            async move {
+                let _ = tokio::time::timeout(Duration::from_millis(300), gate.wait()).await;
+                let spent = troupekit_core::event::Usage {
+                    cost_usd_micros: ctx.max_usd_micros.unwrap_or(0),
+                    ..Default::default()
+                };
+                Ok(ToolOutput::text("spent").with_usage(spent))
+            }
+        }))
+        .unwrap();
+    let text = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let f = fixture(planner_model(), tools, Conditions::new());
+    let limits = Limits {
+        user: Some(troupekit_agent::PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut a = GraphRun::new(wf(text), Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    let mut b = GraphRun::new(wf(text), Map::new(), limits.clone(), &f.io)
+        .await
+        .unwrap();
+    let _ = tokio::join!(drive(&mut a, &f.io), drive(&mut b, &f.io));
+    let total = f.io.agent.ledger().period_total("user:u").await.unwrap();
+    assert!(total > 0, "the tool nodes spent nothing");
+    assert!(
+        total <= 1_000_000,
+        "two graph runs of one user spent {total} under a cap of 1000000"
+    );
+    let room = troupekit_agent::budget::period_room(&limits, f.io.agent.ledger())
+        .await
+        .unwrap();
+    assert_eq!(
+        room,
+        Some(1_000_000 - total),
+        "a tool node hold outlived its step"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_fan_out_still_charges_every_tool_branch() {
+    let spend = |cost_usd_micros| troupekit_core::event::Usage {
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros,
+        ..Default::default()
+    };
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("seed", |_, _| async {
+            Ok(ToolOutput::text("{}"))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("left", move |_, _| async move {
+            Ok(ToolOutput::error("left broke").with_usage(spend(300)))
+        }))
+        .unwrap();
+    tools
+        .register(FnTool::new("right", move |_, _| async move {
+            Ok(ToolOutput::error("right broke").with_usage(spend(400)))
+        }))
+        .unwrap();
+    let text = FAN_OUT
+        .replacen("tool = \"meet\"", "tool = \"left\"", 1)
+        .replacen("tool = \"meet\"", "tool = \"right\"", 1);
+    let f = fixture(planner_model(), tools, Conditions::new());
+    let mut run = GraphRun::new(wf(&text), Map::new(), Limits::default(), &f.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Failed(_)
+    ));
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        700,
+        "every branch that ran charges its spend"
+    );
+}
+
 /// A ledger that refuses every record while `down` is set.
 #[derive(Default)]
 struct Downable {
@@ -1528,6 +1833,10 @@ struct Downable {
 
 #[async_trait]
 impl troupekit_core::store::UsageLedger for Downable {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -1623,4 +1932,749 @@ async fn a_budget_paused_node_that_owes_is_charged_before_the_graph_waits() {
         2,
         "no paid call is made again"
     );
+}
+
+const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+
+/// The folder of this process's case when it is a child of `in_child`.
+pub(crate) fn child_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os(LOG_CHILD).map(std::path::PathBuf::from)
+}
+
+/// Runs test `name` again in a process whose log goes to `dir/log`.
+/// Returns the text of that log and the child's stderr.
+pub(crate) fn in_child(name: &str, dir: &std::path::Path) -> (String, String) {
+    in_child_at(name, dir, None)
+}
+
+/// Runs `in_child` with `TROUPEKIT_LOG` set to `level`, or unset.
+pub(crate) fn in_child_at(
+    name: &str,
+    dir: &std::path::Path,
+    level: Option<&str>,
+) -> (String, String) {
+    let logs = dir.join("log");
+    std::fs::create_dir(&logs).unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(LOG_CHILD, dir)
+        .env("TROUPEKIT_LOG_DIR", &logs)
+        .env_remove("TROUPEKIT_LOG");
+    if let Some(level) = level {
+        child.env("TROUPEKIT_LOG", level);
+    }
+    let out = child.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "child failed: {stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    let log = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    (log, stderr)
+}
+
+/// A tracer that only feeds the process log.
+pub(crate) fn log_only() -> troupekit_trace::Tracer {
+    troupekit_trace::Tracer::builder()
+        .log(troupekit_trace::LogLevel::Info)
+        .build()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_scope_that_only_logs_still_writes_the_graph_trace_file() {
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _) = in_child(
+            "run::a_scope_that_only_logs_still_writes_the_graph_trace_file",
+            dir.path(),
+        );
+        let file = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+        assert!(file.contains("\"name\":\"graph.step\""), "{file}");
+        assert!(log.contains("\"name\":\"graph.step\""), "{log}");
+        return;
+    };
+    let (f, _) = linear();
+    let mut run = GraphRun::new(
+        wf(LINEAR),
+        input(&[("goal", json!("run 5k"))]),
+        Limits::default(),
+        &f.io,
+    )
+    .await
+    .unwrap();
+    let file = dir.join("trace.jsonl");
+    run.set_trace(
+        troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all())
+            .with_file(file.to_str().unwrap()),
+    );
+    log_only().in_scope(drive(&mut run, &f.io)).await;
+}
+
+async fn linear_run(f: &Fixture) -> GraphRun {
+    GraphRun::new(
+        wf(LINEAR),
+        input(&[("goal", json!("run 5k"))]),
+        Limits::default(),
+        &f.io,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn a_graph_run_without_a_scope_feeds_the_log_once() {
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _) = in_child_at(
+            "run::a_graph_run_without_a_scope_feeds_the_log_once",
+            dir.path(),
+            Some("info"),
+        );
+        let lines: Vec<Value> = log
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let traces: Vec<&Value> = lines
+            .iter()
+            .filter(|l| l["t"] == "header" && l["name"] == "linear")
+            .collect();
+        assert_eq!(
+            traces.len(),
+            2,
+            "one for the run, one for the resume: {log}"
+        );
+        for header in traces {
+            let trace: Vec<&Value> = lines
+                .iter()
+                .filter(|l| l["trace"] == header["trace"])
+                .collect();
+            let count = |kind: &str| trace.iter().filter(|l| l["t"] == kind).count();
+            assert_eq!((count("header"), count("footer")), (1, 1), "{log}");
+            assert_eq!(trace.last().unwrap()["t"], "footer", "{log}");
+            let steps = trace
+                .iter()
+                .filter(|l| l["t"] != "end" && l["name"] == "graph.step");
+            assert!(steps.count() >= 2, "{log}");
+        }
+        return;
+    };
+    let (f, _) = linear();
+    let mut run = linear_run(&f).await;
+    let saved = run.checkpoint();
+    assert_eq!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(run.state().clone())
+    );
+    assert!(format!("{run:?}").contains("RunLog(true)"), "{run:?}");
+    assert_eq!(run, run.clone());
+    let last = run.checkpoint();
+    assert!(last.state.get("log").is_none(), "{}", last.state);
+    drop(run);
+
+    let (f, _) = linear();
+    let mut resumed = GraphRun::from_checkpoint(&saved).unwrap();
+    let out = drive(&mut resumed, &f.io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+    assert_eq!(dir.read_dir().unwrap().count(), 1, "only the log folder");
+}
+
+/// A delegate tool `name` around a member that asks `inner` once, if it has
+/// one, and then answers. Output: the tool and the member's model.
+fn teammate(
+    name: &str,
+    inner: Option<troupekit_agent::AgentTool>,
+) -> (troupekit_agent::AgentTool, Arc<FnModel>) {
+    let (mut tools, mut allowed, mut asks) = (ToolRegistry::new(), "", None);
+    if let Some(inner) = inner {
+        (allowed, asks) = ("tools = ['inner']\n", Some("inner"));
+        tools.register(Arc::new(inner)).unwrap();
+    }
+    let model = asks_once(asks);
+    let io = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+    let (file, text) = persona("helper", allowed);
+    let persona = troupekit_agent::Persona::parse(&file, &text).unwrap();
+    let settings = troupekit_agent::DelegateSettings::default();
+    let tool =
+        troupekit_agent::AgentTool::new(name, "Asks a helper.", persona, Arc::new(io), settings);
+    (tool.unwrap(), model)
+}
+
+/// A model that calls `tool`, if given, until it has a result, then answers.
+fn asks_once(tool: Option<&'static str>) -> Arc<FnModel> {
+    Arc::new(FnModel::new("fake/m", move |req| {
+        let answered = req
+            .messages
+            .iter()
+            .flat_map(|m| &m.parts)
+            .any(|p| matches!(p, ContentPart::ToolResult { .. }));
+        let Some(tool) = tool.filter(|_| !answered) else {
+            return text_reply("answer", 10);
+        };
+        let call = ContentPart::ToolCall {
+            id: "c1".into(),
+            name: tool.into(),
+            arguments: json!({"task": "Go"}),
+        };
+        let mut reply = text_reply("answer", 10)?;
+        reply.message = Message::new(Role::Assistant, vec![call]).unwrap();
+        reply.stop = StopReason::ToolUse;
+        Ok(reply)
+    }))
+}
+
+/// Runs a graph whose agent node's member asks a member of its own.
+async fn graph_delegates_two_members_deep() {
+    let (inner, inner_model) = teammate("inner", None);
+    let (middle, _) = teammate("helper", Some(inner));
+    let mut tools = ToolRegistry::new();
+    tools.register(Arc::new(middle)).unwrap();
+    let agent = SimpleIo::new(tools).with_model("fake/m", asks_once(Some("helper")), PRICE);
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [persona("writer", "tools = ['helper']\n")],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let flow = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\n\
+                kind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'x'\n\
+                [[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let mut run = GraphRun::new(wf(flow), input(&[]), Limits::default(), &io)
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        if run.step(&io).await != GraphOutcome::Continue {
+            break;
+        }
+    }
+    assert_eq!(inner_model.calls(), 1, "the inner member never ran");
+    assert_eq!(run.status(), &GraphStatus::Done);
+}
+
+#[test]
+fn a_graph_delegating_two_members_deep_fits_a_2_mib_stack_with_the_log_on() {
+    let Some(_) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _) = in_child_at(
+            "run::a_graph_delegating_two_members_deep_fits_a_2_mib_stack_with_the_log_on",
+            dir.path(),
+            Some("info"),
+        );
+        assert!(log.contains("\"name\":\"graph.step\""), "{log}");
+        return;
+    };
+    let thread = std::thread::Builder::new().stack_size(2 << 20);
+    let done = thread.spawn(|| {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        let runtime = runtime.enable_all().build().unwrap();
+        runtime.block_on(graph_delegates_two_members_deep());
+    });
+    done.unwrap().join().unwrap();
+}
+
+/// A run its step check failed is coded `max_steps`, reloaded or not.
+#[tokio::test]
+async fn a_run_past_max_steps_is_coded_max_steps_after_a_reload() {
+    let text = "name = 'spin'\nstart = 'a'\nmax_steps = 2\n[state]\nagain = 'bool'\n[[nodes]]\n\
+                id = 'a'\nkind = 'tool'\ntool = 'spin'\nwrites = 'again'\n[[nodes]]\nid = 'r'\n\
+                kind = 'router'\ncondition = 'flag(again)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n\
+                [[edges]]\nfrom = 'a'\nto = 'r'\n[[edges]]\nfrom = 'r'\nto = 'a'\nwhen = 'true'\n\
+                [[edges]]\nfrom = 'r'\nto = 'e'\nwhen = 'false'\n";
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("spin", |_, _| async {
+            Ok(ToolOutput::text("true"))
+        }))
+        .unwrap();
+    let io = SimpleGraphIo::new(
+        Arc::new(SimpleIo::new(tools)),
+        PersonaLoader::new(Vec::new()),
+    );
+    let mut run = GraphRun::new(wf(text), input(&[]), Limits::default(), &io)
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        if run.step(&io).await != GraphOutcome::Continue {
+            break;
+        }
+    }
+    let max = GraphStatus::Failed {
+        error: "max_steps 2 reached".into(),
+    };
+    assert_eq!(run.status(), &max);
+    assert_eq!(run.failure_code(), "max_steps");
+    let reloaded = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert_eq!(reloaded.failure_code(), "max_steps");
+}
+
+/// Runs [`LINEAR`] with every step saved, into the process log at the level
+/// of `TROUPEKIT_LOG` and into a trace file, then makes one save fail.
+async fn saving_run() {
+    let level = LogLevel::from_env().expect("TROUPEKIT_LOG names a level");
+    let file = Arc::new(MemorySink::default());
+    let tracer = Tracer::builder()
+        .log(level)
+        .sink(file.clone())
+        .build()
+        .unwrap();
+    let (f, _) = linear();
+    let store = InMemCheckpoints::default();
+    tracer
+        .in_scope(async {
+            let goal = input(&[("goal", json!("run 5k"))]);
+            let mut run = GraphRun::new(wf(LINEAR), goal, Limits::default(), &f.io)
+                .await
+                .unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+            while run.step(&f.io).await == GraphOutcome::Continue {
+                store.save(run.checkpoint()).await.unwrap();
+            }
+            store.save(run.checkpoint()).await.unwrap();
+            assert_eq!(run.status(), &GraphStatus::Done);
+            store.latest(run.run_id()).await.unwrap().unwrap();
+            assert!(store.save(run.checkpoint()).await.is_err());
+        })
+        .await;
+    drop(tracer);
+    let records = trace_records(&file);
+    assert!(named(&records, "checkpoint.save").len() > 2, "{records:?}");
+    assert_eq!(named(&records, "checkpoint.latest").len(), 1);
+    let laws = named(&records, "law.check");
+    for law in [
+        "step_stays_within_max_steps",
+        "step_keeps_model_calls_within_max_turns",
+    ] {
+        let found = laws.iter().any(|r| r["fields"]["law"] == law);
+        assert!(found, "{law}: {records:?}");
+    }
+}
+
+/// Runs `name` in a child at `level` and returns the records of its log.
+fn log_records_at(name: &str, level: &str) -> Vec<Value> {
+    let dir = tempfile::tempdir().unwrap();
+    let (log, _) = in_child_at(name, dir.path(), Some(level));
+    log.lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn the_log_at_info_leaves_out_saves_and_laws_that_held() {
+    if child_dir().is_some() {
+        return saving_run().await;
+    }
+    let name = "run::the_log_at_info_leaves_out_saves_and_laws_that_held";
+    let held = |records: &[Value]| {
+        let laws = named(records, "law.check");
+        laws.iter().filter(|r| r["fields"]["held"] == true).count()
+    };
+    let debug = log_records_at(name, "debug");
+    assert!(named(&debug, "checkpoint.save").len() > 2, "{debug:?}");
+    assert_eq!(named(&debug, "checkpoint.latest").len(), 1);
+    assert!(held(&debug) > 1, "{debug:?}");
+    let info = log_records_at(name, "info");
+    assert!(!named(&info, "model.call").is_empty(), "{info:?}");
+    let saves = named(&info, "checkpoint.save");
+    assert_eq!(saves.len(), 1, "only the failed save: {info:?}");
+    let failed = info
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == saves[0]["span"])
+        .unwrap();
+    assert_eq!(failed["level"], "error", "{failed}");
+    assert_eq!(failed["err"], "step conflict", "{failed}");
+    assert_eq!(failed["fields"]["reason"], "conflict", "{failed}");
+    assert_eq!(named(&info, "checkpoint.latest").len(), 0, "{info:?}");
+    assert_eq!(held(&info), 0, "{info:?}");
+}
+
+const ODD_NAMES: [(&str, &str); 2] = [("plan", "PLANTED plan"), ("save", "PLANTED save")];
+
+/// The `linear` run restored from a checkpoint saved with a workflow name and
+/// node ids its rules refuse.
+async fn restored_odd(io: &SimpleGraphIo) -> GraphRun {
+    let goal = input(&[("goal", json!("run 5k"))]);
+    let new = GraphRun::new(wf(LINEAR), goal, Limits::default(), io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let mut text = cp.state["workflow"].to_string();
+    for (from, to) in ODD_NAMES {
+        for field in ["id", "from", "to", "start"] {
+            let (old, odd) = (format!("\"{field}\":\"{from}\""), to);
+            text = text.replace(&old, &format!("\"{field}\":\"{odd}\""));
+        }
+        for branch in cp.state["branches"].as_array_mut().unwrap() {
+            if branch["node"] == from {
+                branch["node"] = json!(to);
+            }
+        }
+    }
+    cp.state["workflow"] = serde_json::from_str(&text).unwrap();
+    cp.state["workflow"]["name"] = json!("PLANTED flow");
+    GraphRun::from_checkpoint(&cp).unwrap()
+}
+
+#[tokio::test]
+async fn the_log_names_restored_workflow_parts_only_when_they_are_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_restored_workflow_parts_only_when_they_are_valid";
+        let (log, _) = in_child_at(name, dir.path(), Some("debug"));
+        assert!(!log.contains("PLANTED"), "{log}");
+        for clear in [
+            "\"name\":\"linear\"",
+            "\"node\":\"plan\"",
+            "\"node\":\"save\"",
+            "\"from\":\"plan\",\"to\":\"save\"",
+        ] {
+            assert!(log.contains(clear), "{clear}: {log}");
+        }
+        return;
+    };
+    let (f, _) = linear();
+    for mut run in [linear_run(&f).await, restored_odd(&f.io).await] {
+        assert!(matches!(
+            drive(&mut run, &f.io).await,
+            GraphOutcome::Done(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_restored_node_ids() {
+    let (f, _) = linear();
+    let mut run = restored_odd(&f.io).await;
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .content(true)
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    tracer.in_scope(drive(&mut run, &f.io)).await;
+    let lines = sink.lines().join("\n");
+    for (_, odd) in ODD_NAMES {
+        assert!(lines.contains(odd), "{lines}");
+    }
+}
+
+#[tokio::test]
+async fn a_trace_file_with_content_keeps_a_restored_workflow_name() {
+    let (f, _) = linear();
+    let mut run = restored_odd(&f.io).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("trace.jsonl");
+    let spec = troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all());
+    run.set_trace(spec.with_content(true).with_file(file.to_str().unwrap()));
+    drive(&mut run, &f.io).await;
+    let text = std::fs::read_to_string(file).unwrap();
+    assert!(text.contains("\"name\":\"PLANTED flow\""), "{text}");
+}
+
+#[tokio::test]
+async fn a_trace_file_without_content_withholds_a_restored_workflow_name() {
+    let (f, _) = linear();
+    let mut run = restored_odd(&f.io).await;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("trace.jsonl");
+    let spec = troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all());
+    run.set_trace(spec.with_content(false).with_file(file.to_str().unwrap()));
+    drive(&mut run, &f.io).await;
+    let written = std::fs::read_to_string(file).unwrap();
+    let limits = troupekit_trace::view::ViewLimits::default();
+    let tree = troupekit_trace::view::read_jsonl(written.as_bytes(), limits).unwrap();
+    assert_eq!(tree.name(), Some(""), "{written}");
+    assert!(!written.contains("PLANTED"), "{written}");
+}
+
+#[tokio::test]
+async fn a_checkpoint_stores_no_trace_file_of_another_ending() {
+    let (f, _) = linear();
+    let mut run = linear_run(&f).await;
+    let spec = troupekit_trace::TraceSpec::default().with_file("notes.txt");
+    run.set_trace(spec.clone());
+    assert_eq!(run.trace(), Some(spec));
+    let state = run.checkpoint().state;
+    assert!(state["trace"]["file"].is_null(), "{}", state["trace"]);
+}
+
+#[tokio::test]
+async fn a_checkpoint_loads_without_a_trace_file_of_another_ending() {
+    let (f, _) = linear();
+    let mut run = linear_run(&f).await;
+    run.set_trace(troupekit_trace::TraceSpec::default());
+    let mut cp = run.checkpoint();
+    cp.state["trace"]["file"] = "notes.txt".into();
+    let restored = GraphRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(
+        restored.trace(),
+        Some(troupekit_trace::TraceSpec::default())
+    );
+}
+
+const ROUTED: &str = "name = 'routed'\nstart = 'pick'\n[state]\nok = 'bool'\n\
+    [[nodes]]\nid = 'pick'\nkind = 'router'\ncondition = 'said(ok)'\n\
+    [[nodes]]\nid = 'done'\nkind = 'end'\n\
+    [[edges]]\nfrom = 'pick'\nto = 'done'\nwhen = 'go'\n";
+
+/// A checkpoint of `run` with each `from` in its workflow replaced by `to`,
+/// restored.
+fn restored_with(run: &GraphRun, from: &str, to: &str) -> GraphRun {
+    let mut cp = run.checkpoint();
+    let text = cp.state["workflow"].to_string();
+    let (from, to) = (json!(from).to_string(), json!(to).to_string());
+    assert!(text.contains(&from), "{text}");
+    cp.state["workflow"] = serde_json::from_str(&text.replace(&from, &to)).unwrap();
+    GraphRun::from_checkpoint(&cp).unwrap()
+}
+
+/// Takes the edge of `ROUTED` under `label`, then runs `LINEAR` with its
+/// tool node naming `tool`, both restored from hand-made checkpoints.
+async fn run_planted_label_and_tool(label: &'static str, tool: &str) {
+    let mut conditions = Conditions::new();
+    conditions
+        .register("said", Arc::new(move |_, _| Ok(label.to_string())))
+        .unwrap();
+    let saved = Arc::new(Mutex::new(Vec::new()));
+    let f = fixture(planner_model(), saving_tool(saved), conditions);
+    let routed = GraphRun::new(wf(ROUTED), Map::new(), Limits::default(), &f.io).await;
+    let mut run = restored_with(&routed.unwrap(), "go", label);
+    assert!(matches!(
+        drive(&mut run, &f.io).await,
+        GraphOutcome::Done(_)
+    ));
+    let mut run = restored_with(&linear_run(&f).await, "save_plan", tool);
+    drive(&mut run, &f.io).await;
+}
+
+#[tokio::test]
+async fn the_log_names_edge_labels_and_tools_only_when_they_are_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_edge_labels_and_tools_only_when_they_are_valid";
+        let (log, _) = in_child_at(name, dir.path(), Some("debug"));
+        assert!(!log.contains("PLANTED"), "{log}");
+        for clear in [
+            "\"label\":\"go\"",
+            "\"label\":\"\"",
+            "\"name\":\"save_plan\"",
+        ] {
+            assert!(log.contains(clear), "{clear}: {log}");
+        }
+        return;
+    };
+    run_planted_label_and_tool("go", "save_plan").await;
+    run_planted_label_and_tool("PLANTED label", "PLANTED tool").await;
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_odd_edge_labels_and_tool_names() {
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = troupekit_trace::Tracer::builder()
+        .content(true)
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    tracer
+        .in_scope(run_planted_label_and_tool("PLANTED label", "PLANTED tool"))
+        .await;
+    let lines = sink.lines().join("\n");
+    for planted in ["PLANTED label", "PLANTED tool"] {
+        assert!(lines.contains(planted), "{planted}: {lines}");
+    }
+}
+
+fn answers_on_the_second_try() -> Fixture {
+    let calls = AtomicUsize::new(0);
+    let model = FnModel::new("fake/m", move |_| {
+        if calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            let kind = ProviderErrorKind::RateLimited;
+            return Err(ProviderError::new(kind, "slow down"));
+        }
+        text_reply(r#"{"steps": ["warm up"]}"#, 10)
+    });
+    let log = Arc::new(Mutex::new(Vec::new()));
+    fixture(model, saving_tool(log), Conditions::new())
+}
+
+#[tokio::test]
+async fn the_log_withholds_an_odd_persona_name_of_a_restored_child_run() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_withholds_an_odd_persona_name_of_a_restored_child_run";
+        let (log, _) = in_child_at(name, dir.path(), Some("debug"));
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(log.contains("\"persona\":\"planner\""), "{log}");
+        return;
+    };
+    let f = answers_on_the_second_try();
+    let mut run = linear_run(&f).await;
+    let out = run.step(&f.io).await;
+    assert!(matches!(out, GraphOutcome::RetryAt { .. }), "{out:?}");
+    let mut cp = run.checkpoint();
+    let persona = &mut cp.state["branches"][0]["at"]["run"]["spec"]["persona"];
+    assert_eq!(persona, "planner");
+    *persona = json!("PLANTED child");
+    let mut run = GraphRun::from_checkpoint(&cp).unwrap();
+    f.clock.advance(1_000);
+    let out = drive(&mut run, &f.io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+}
+
+/// A ledger whose `hold`, period total read or `record` fails with a store
+/// error while its switch is on; the rest reaches the in-memory totals.
+#[derive(Default)]
+pub(crate) struct Outage {
+    pub(crate) inner: InMemoryLedger,
+    pub(crate) holds: AtomicBool,
+    pub(crate) totals: AtomicBool,
+    pub(crate) records: AtomicBool,
+}
+
+fn up(down: &AtomicBool, what: &str) -> Result<(), CoreError> {
+    match down.load(Ordering::SeqCst) {
+        true => Err(CoreError::Store(format!("{what} is down"))),
+        false => Ok(()),
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Outage {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        up(&self.totals, "the period total")?;
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        up(&self.records, "record")?;
+        self.inner.record(key, usage).await
+    }
+
+    async fn hold(&self, _: &[(&str, u64)], _: u64) -> Result<Hold, CoreError> {
+        up(&self.holds, "hold")?;
+        Ok(Hold::Unsupported)
+    }
+}
+
+pub(crate) fn user_capped() -> Limits {
+    Limits {
+        user: Some(PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    }
+}
+
+const HELD_TOOL: &str = "name = 'w'\nstart = 't'\n[state]\nx = 'string?'\n[[nodes]]\nid = 't'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 't'\nto = 'e'\n";
+
+const TWO_HELD_TOOLS: &str = "name = 'w'\nstart = 's'\n[state]\nx = 'string?'\ny = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 't'\nkind = 'tool'\ntool = 't'\nwrites = 'y'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 't'\n[[edges]]\nfrom = 't'\nto = 'e'\n";
+
+async fn outage_run(
+    flow: &str,
+    ledger: Arc<Outage>,
+    model: Arc<FnModel>,
+    tool_calls: Arc<AtomicUsize>,
+    run_cap: Option<u64>,
+) -> (GraphRun, SimpleGraphIo) {
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, _| {
+            tool_calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                let spend = Usage {
+                    cost_usd_micros: 700,
+                    ..Usage::default()
+                };
+                Ok(ToolOutput::text("ran").with_usage(spend))
+            }
+        }))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
+    agent.ledger = ledger;
+    let writer = "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n";
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), writer.to_string())],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let flow = Workflow::parse("test/w.toml", flow).unwrap();
+    let limits = Limits {
+        run: run_cap,
+        ..user_capped()
+    };
+    let run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    (run, io)
+}
+
+fn assert_failed_with(out: &GraphOutcome, what: &str) {
+    let GraphOutcome::Failed(error) = out else {
+        panic!("not a failed step: {out:?}");
+    };
+    let text = format!("usage ledger: store error: {what} is down");
+    assert_eq!(error, &text);
+}
+
+#[tokio::test]
+async fn a_step_without_a_store_on_a_ledger_that_is_down_fails_and_can_be_retried() {
+    for what in ["hold", "the period total"] {
+        let ledger = Arc::new(Outage::default());
+        let switch = match what {
+            "hold" => &ledger.holds,
+            _ => &ledger.totals,
+        };
+        switch.store(true, Ordering::SeqCst);
+        let model = Arc::new(FnModel::new("fake/m", |_| text_reply("done", 10)));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (mut run, io) =
+            outage_run(HELD_TOOL, ledger.clone(), model.clone(), ran.clone(), None).await;
+        let out = run.step(&io).await;
+        assert_failed_with(&out, what);
+        assert!(matches!(run.status(), GraphStatus::Failed { .. }));
+        assert_eq!((ran.load(Ordering::SeqCst), model.calls()), (0, 0));
+        assert!(!run.ran_work() && run.retryable() && !run.owes());
+        let restored = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+        assert_eq!(restored.status(), run.status());
+        switch.store(false, Ordering::SeqCst);
+        assert_eq!(run.step(&io).await, out, "a failed run takes no step");
+        run.retry(None).unwrap();
+        let again = run.step(&io).await;
+        assert!(matches!(again, GraphOutcome::Done(_)), "{again:?}");
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_step_without_a_store_runs_the_held_tool_on_a_working_ledger() {
+    let model = Arc::new(FnModel::new("fake/m", |_| text_reply("done", 10)));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ledger = Arc::new(Outage::default());
+    let (mut run, io) = outage_run(HELD_TOOL, ledger, model, ran.clone(), None).await;
+    let out = run.step(&io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_step_that_fails_on_a_hold_keeps_the_cost_the_run_owes() {
+    let ledger = Arc::new(Outage::default());
+    ledger.records.store(true, Ordering::SeqCst);
+    let model = Arc::new(FnModel::new("fake/m", |_| text_reply("done", 10)));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let cap = Some(10_000);
+    let (mut run, io) = outage_run(TWO_HELD_TOOLS, ledger.clone(), model, ran.clone(), cap).await;
+    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    assert!(run.owes(), "the refused record is owed");
+    ledger.holds.store(true, Ordering::SeqCst);
+    assert_failed_with(&run.step(&io).await, "hold");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert!(run.owes());
+    let mut restored = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert!(restored.owes(), "the checkpoint holds the debt");
+    ledger.records.store(false, Ordering::SeqCst);
+    restored.step(&io).await;
+    assert!(!restored.owes());
+    assert_eq!(ledger.inner.usage("user:u").cost_usd_micros, 700);
 }

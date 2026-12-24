@@ -344,6 +344,7 @@ async fn spend_past_the_cap(ledger: &troupekit_agent::InMemoryLedger) {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros: 1_000,
+        ..Default::default()
     };
     ledger.record("user-1", spent).await.unwrap();
 }
@@ -518,16 +519,22 @@ async fn gated_agent(model: &Arc<FirstCallGated>) -> troupekit::BuiltAgent {
         .unwrap()
 }
 
-/// A ledger that refuses every record while `down` is set, as a SQLite
-/// ledger does when another process holds the lock past its timeout.
+/// A ledger that refuses every record while `down` is set, and the next
+/// `refusals` records after that, as a SQLite ledger does when another
+/// process holds the lock past its timeout.
 #[derive(Default)]
 struct Downable {
     inner: troupekit_agent::InMemoryLedger,
     down: std::sync::atomic::AtomicBool,
+    refusals: Mutex<usize>,
 }
 
 #[async_trait]
 impl troupekit_core::store::UsageLedger for Downable {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }
@@ -537,7 +544,13 @@ impl troupekit_core::store::UsageLedger for Downable {
         key: &str,
         usage: troupekit_core::event::Usage,
     ) -> Result<(), CoreError> {
-        if self.down.load(std::sync::atomic::Ordering::SeqCst) {
+        let refused = {
+            let mut left = self.refusals.lock().unwrap();
+            let refused = *left > 0;
+            *left = left.saturating_sub(1);
+            refused
+        };
+        if self.down.load(std::sync::atomic::Ordering::SeqCst) || refused {
             return Err(CoreError::Store("database is locked".into()));
         }
         self.inner.record(key, usage).await
@@ -571,6 +584,41 @@ async fn owing_agent(store: Arc<InMemCheckpoints>, ledger: Arc<Downable>) -> tro
         .build()
         .await
         .unwrap()
+}
+
+/// An agent on `Storage::sqlite_store` leases its run on the file's job
+/// queue while a step is in flight, as on `Storage::sqlite`: another store
+/// of the same file sees the lease, so a second worker is refused.
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn a_sqlite_store_builder_run_holds_the_queue_lease() {
+    use troupekit_core::store::JobQueue;
+    use troupekit_store_sqlite::SqliteStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("leased.db");
+    let model = Arc::new(FirstCallGated::default());
+    let built = Agent::new("gated")
+        .instructions("Answer.")
+        .model("fake/m")
+        .model_client(model.clone())
+        .checkpoints(Storage::sqlite_store(SqliteStore::builder(&path)))
+        .build()
+        .await
+        .unwrap();
+    let run_id = built.start("hello").await.unwrap();
+    let running = tokio::spawn({
+        let built = built.clone();
+        async move { built.resume(run_id).await }
+    });
+    model.entered.notified().await;
+    let other = SqliteStore::open(&path).await.unwrap();
+    let left = other.lease_left_ms(run_id).await.unwrap();
+    assert!(
+        left.is_some_and(|ms| ms > 0),
+        "the run holds no lease on the file's queue: {left:?}"
+    );
+    model.release.notify_one();
+    assert_eq!(running.await.unwrap().unwrap(), "answered");
 }
 
 #[tokio::test]
@@ -761,5 +809,149 @@ async fn resume_for_records_the_cost_a_run_still_owes() {
         ledger.period_total("user-1").await.unwrap(),
         10,
         "the owed reply is charged"
+    );
+}
+
+#[derive(serde::Deserialize, troupekit::JsonSchema)]
+struct PayIn {
+    input: String,
+}
+
+/// A one-step graph whose tool reports 700 micro-dollars of spend, which
+/// the graph records under `user-1` in `ledger`, saving to `store`.
+/// Output: the built graph.
+async fn paying_graph(
+    store: Arc<InMemCheckpoints>,
+    ledger: Arc<Downable>,
+) -> troupekit::BuiltGraph {
+    paying_graph_with(store, ledger, None).await
+}
+
+/// `paying_graph` with `retries` tries in a row, when given, in place of
+/// the builder's default. Output: the built graph.
+async fn paying_graph_with(
+    store: Arc<InMemCheckpoints>,
+    ledger: Arc<Downable>,
+    retries: Option<u32>,
+) -> troupekit::BuiltGraph {
+    let pay = troupekit_tools::typed_tool(
+        "pay",
+        "pays for the input",
+        |args: PayIn, _ctx| async move {
+            let spend = troupekit_core::event::Usage {
+                cost_usd_micros: 700,
+                ..Default::default()
+            };
+            Ok(troupekit_tools::ToolOutput::text(args.input).with_usage(spend))
+        },
+    );
+    let graph = troupekit::Graph::new("payer")
+        .step("pay", pay)
+        .limits(troupekit_agent::Limits {
+            user: Some(troupekit_agent::PeriodLimit {
+                key: "user-1".into(),
+                max_usd_micros: 1_000_000,
+            }),
+            ..Default::default()
+        })
+        .ledger(ledger)
+        .checkpoints(Storage::custom(store));
+    let graph = match retries {
+        Some(n) => graph.retries(n),
+        None => graph,
+    };
+    graph.build().await.unwrap()
+}
+
+/// A graph run that ends while its tool's spend is refused is not
+/// reported done: `resume_for` stays pending while the ledger is down,
+/// and once it is back the next window records the spend once and
+/// returns the output.
+#[tokio::test]
+async fn graph_resume_for_is_pending_while_its_spend_is_owed() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    let built = paying_graph(Arc::new(InMemCheckpoints::default()), ledger.clone()).await;
+    let run_id = built.start("hi").await.unwrap();
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let progress = built
+        .resume_for(run_id, Duration::from_millis(200))
+        .await
+        .unwrap();
+    assert!(
+        matches!(progress, Progress::Pending { .. }),
+        "an owing run is not done: {progress:?}"
+    );
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let progress = built.resume_for(run_id, LONG).await.unwrap();
+    assert!(matches!(progress, Progress::Done(_)), "{progress:?}");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    let again = built.resume_for(run_id, LONG).await.unwrap();
+    assert!(matches!(again, Progress::Done(_)), "{again:?}");
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
+    );
+}
+
+/// A graph `run` whose ledger refuses the tool's spend, the retry at the
+/// end of that step and the ending step's try returns only after a later
+/// try records it, so the caller never gets an output whose cost is
+/// outside the ledger.
+#[tokio::test]
+async fn graph_run_returns_after_its_owed_spend_is_recorded() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    *ledger.refusals.lock().unwrap() = 3;
+    let built = paying_graph(Arc::new(InMemCheckpoints::default()), ledger.clone()).await;
+    let report = built.run_with("hi").await.unwrap();
+    assert_eq!(report.output(), &serde_json::json!("hi"));
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "the owed spend is recorded before the run returns"
+    );
+}
+/// A graph `run_with` whose tool's 700 the ledger refuses past the retry
+/// cap fails with `Retries` naming the run, the key and the amount, and a
+/// later `resume_for`, once the ledger is back, records the 700 once.
+#[tokio::test]
+async fn graph_run_with_names_the_debt_it_still_owes_when_its_tries_run_out() {
+    use troupekit_core::store::UsageLedger;
+    let ledger = Arc::new(Downable::default());
+    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+    let built = paying_graph_with(
+        Arc::new(InMemCheckpoints::default()),
+        ledger.clone(),
+        Some(0),
+    )
+    .await;
+    let err = built.run_with("hi").await.unwrap_err();
+    let KitError::Retries {
+        run_id, last_error, ..
+    } = err
+    else {
+        panic!("expected Retries, got {err}");
+    };
+    assert!(last_error.starts_with("usage ledger: "), "{last_error}");
+    assert!(last_error.contains(&run_id.to_string()), "{last_error}");
+    assert!(last_error.contains("user-1 700 micro-USD"), "{last_error}");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 0);
+    ledger
+        .down
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let progress = built.resume_for(run_id, LONG).await.unwrap();
+    assert!(matches!(progress, Progress::Done(_)), "{progress:?}");
+    assert_eq!(ledger.period_total("user-1").await.unwrap(), 700);
+    let again = built.resume_for(run_id, LONG).await.unwrap();
+    assert!(matches!(again, Progress::Done(_)), "{again:?}");
+    assert_eq!(
+        ledger.period_total("user-1").await.unwrap(),
+        700,
+        "recorded once"
     );
 }

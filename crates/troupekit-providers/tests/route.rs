@@ -1,3 +1,6 @@
+use crate::common::{
+    PLANTED_KEY, PLANTED_PROMPT, assert_failures, child_tracer, traced_and_logged,
+};
 use troupekit_providers::route::{NetworkMode, RouteError, RoutePolicy, Thermal};
 
 const FULL: &str = r#"
@@ -496,6 +499,7 @@ fn answer(text: &str, cost_usd_micros: u64) -> CompletionResponse {
             input_tokens: 10,
             output_tokens: 10,
             cost_usd_micros,
+            ..Default::default()
         },
         stop: StopReason::EndTurn,
     }
@@ -573,6 +577,8 @@ fn price(input: u64, output: u64) -> Price {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     }
 }
 
@@ -798,6 +804,7 @@ fn cut_after_usage() -> FailedCall {
             input_tokens: 10,
             output_tokens: 10,
             cost_usd_micros: 0,
+            ..Default::default()
         },
     }
 }
@@ -833,6 +840,111 @@ impl Model for FailsBilled {
         _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, FailedCall> {
         Err(cut_after_usage())
+    }
+}
+
+struct CutAfterDelta(&'static str);
+
+#[async_trait]
+impl Model for CutAfterDelta {
+    fn id(&self) -> &str {
+        self.0
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("the route asks for the billed call")
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("the route asks for the billed call")
+    }
+
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        let mut failed = cut_after_usage();
+        failed.error.message = "cut whole".into();
+        Err(failed)
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        on_delta(&Delta::ToolCallArgs {
+            index: 0,
+            json: "{".into(),
+        });
+        let mut failed = cut_after_usage();
+        failed.error.message = "cut mid-stream".into();
+        Err(failed)
+    }
+}
+
+fn two_cuts() -> Usage {
+    Usage {
+        input_tokens: 20,
+        output_tokens: 20,
+        cost_usd_micros: 30,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_routed_stream_stops_at_a_delta_and_bills_every_target() {
+    let ledger = Arc::new(RecordingLedger::default());
+    let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+    let local: Arc<dyn Model> = Arc::new(CutAfterDelta("local"));
+    let model = billed_pair("", local, cloud, ledger.clone());
+    let mut seen = 0;
+    let failed = model
+        .stream_billed(&req(), &mut |_: &Delta| seen += 1)
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.message, "cut mid-stream");
+    assert_eq!(failed.usage, two_cuts());
+    assert_eq!((seen, ledger.costs()), (1, vec![30]));
+
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, local_calls) = scripted("local", vec![]);
+    let cloud: Arc<dyn Model> = Arc::new(CutAfterDelta("cloud"));
+    let model = billed_pair("", local, cloud, ledger.clone());
+    let failed = model
+        .stream_billed(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.message, "cut mid-stream");
+    assert_eq!(failed.usage.cost_usd_micros, 30);
+    assert_eq!(ledger.costs(), [30]);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_routed_call_that_fails_everywhere_bills_every_target() {
+    for (stream, message) in [(false, "cut whole"), (true, "cut after usage")] {
+        let ledger = Arc::new(RecordingLedger::default());
+        let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+        let local: Arc<dyn Model> = if stream {
+            Arc::new(FailsBilled("local"))
+        } else {
+            Arc::new(CutAfterDelta("local"))
+        };
+        let model = billed_pair("", local, cloud, ledger.clone());
+        let failed = if stream {
+            model.stream_billed(&req(), &mut |_: &Delta| {}).await
+        } else {
+            model.complete_billed(&req()).await
+        }
+        .unwrap_err();
+        assert_eq!(failed.error.message, message);
+        assert_eq!(failed.usage, two_cuts(), "stream {stream}");
+        assert_eq!(ledger.costs(), [30], "stream {stream}");
     }
 }
 
@@ -914,11 +1026,28 @@ async fn a_failed_remote_call_before_a_fallback_is_charged_and_billed() {
     assert_eq!(
         reply.usage,
         Usage {
+            input_tokens: 10,
+            output_tokens: 10,
+            cost_usd_micros: 0,
+            ..Default::default()
+        },
+        "a plain call returns the local reply's own usage"
+    );
+    assert_eq!(ledger.costs(), [30], "the failed cloud try is charged");
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+    let model = billed_pair("", local, cloud, ledger.clone());
+    let billed = model.complete_billed(&req()).await.unwrap();
+    assert_eq!(
+        billed.usage,
+        Usage {
             input_tokens: 20,
             output_tokens: 20,
-            cost_usd_micros: 30
+            cost_usd_micros: 30,
+            ..Default::default()
         },
-        "the reply bills the failed cloud try too"
+        "the billed reply carries the failed cloud try too"
     );
     assert_eq!(ledger.costs(), [30], "only the remote try is charged");
 }
@@ -952,6 +1081,7 @@ async fn a_failed_remote_call_is_charged_its_bound_and_every_allowed_search() {
         input_tokens: r.max_input_tokens(),
         output_tokens: u64::from(r.max_tokens),
         cost_usd_micros: 0,
+        ..Default::default()
     };
     let want = searched.cost_usd_micros(&tokens) + 2 * 10_000;
     assert_eq!(
@@ -1036,6 +1166,8 @@ async fn failed_spend_write_still_counts_and_is_retried() {
         .find(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_spend_recorded")
         .expect("the failed write is traced");
     assert_eq!(law["fields"]["held"], false);
+    assert_eq!(law["fields"]["reason"], "store");
+    assert_eq!(law["level"], "error");
     assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
     assert_eq!(
         *ledger.total.lock().unwrap(),
@@ -1072,6 +1204,100 @@ async fn parked_spend_is_written_by_the_next_read() {
         1_000_000,
         "the cap read wrote the parked spend"
     );
+}
+
+/// A ledger that holds every call and fails every `record_held` while
+/// `down`. Counts the writes tried and keeps the hold id and cost of each
+/// write that landed.
+#[derive(Default)]
+struct UnwritingLedger {
+    down: std::sync::atomic::AtomicBool,
+    holds: AtomicUsize,
+    tries: AtomicUsize,
+    written: Mutex<Vec<(u64, u64)>>,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for UnwritingLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.written.lock().unwrap().iter().map(|w| w.1).sum())
+    }
+
+    async fn record(&self, _: &str, _: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        unreachable!("held spend is written with record_held")
+    }
+
+    async fn hold(
+        &self,
+        _: &[(&str, u64)],
+        _: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        let id = self.holds.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn record_held(
+        &self,
+        _: &str,
+        usage: Usage,
+        hold: u64,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.tries.fetch_add(1, Ordering::SeqCst);
+        if self.down.load(Ordering::SeqCst) {
+            return Err(troupekit_core::error::CoreError::Store("disk full".into()));
+        }
+        let mut written = self.written.lock().unwrap();
+        written.push((hold, usage.cost_usd_micros));
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_pass_of_failed_writes_is_one_record_and_each_charge_is_written_once() {
+    let ledger = Arc::new(UnwritingLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    let costs: Vec<u64> = (1..=20).map(|n| 39_500 + n * 1_000).collect();
+    let steps = costs.iter().map(|c| Step::Reply(*c)).collect();
+    let (cloud, _) = scripted("cloud", steps);
+    let (local, _) = scripted(
+        "local",
+        vec![Step::Reply(0), Step::Reply(0), Step::Reply(0)],
+    );
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    for _ in &costs {
+        assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    }
+    let sum: u64 = costs.iter().sum();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    let tried = ledger.tries.load(Ordering::SeqCst);
+    let reply = tracer.in_scope(model.complete(&req())).await.unwrap();
+    assert_eq!(text(&reply), "local", "the parked spend reaches the cap");
+    drop(tracer);
+    assert_eq!(ledger.tries.load(Ordering::SeqCst) - tried, 20, "one pass");
+    let laws: Vec<_> = traced_records(&sink)
+        .into_iter()
+        .filter(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_spend_recorded")
+        .collect();
+    assert_eq!(laws.len(), 1, "one record for the pass");
+    assert_eq!(laws[0]["level"], "error");
+    assert_eq!(laws[0]["fields"]["held"], false);
+    assert_eq!(laws[0]["fields"]["failed"], 20);
+    assert_eq!(laws[0]["fields"]["owed_usd_micros"], sum);
+    assert_eq!(laws[0]["fields"]["reason"], "store");
+    ledger.down.store(false, Ordering::SeqCst);
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "local");
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "local");
+    let mut written = ledger.written.lock().unwrap().clone();
+    written.sort_unstable();
+    let expected: Vec<(u64, u64)> = (1..).zip(costs).collect();
+    assert_eq!(written, expected, "each charge is written once");
 }
 
 /// A remote model that signals when a call starts and answers only once
@@ -1140,6 +1366,361 @@ async fn in_flight_remote_call_holds_the_cap() {
     );
     assert_eq!(gate.calls.load(Ordering::SeqCst), 1);
     assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+}
+
+/// A ledger that keeps holds, as one shared by several processes does:
+/// a hold fits when the total plus the live holds plus the amount stays
+/// within the cap. Its first `refusals` records fail with a store error.
+#[derive(Default)]
+struct HoldingLedger {
+    total: Mutex<u64>,
+    holds: Mutex<std::collections::BTreeMap<u64, u64>>,
+    next: AtomicUsize,
+    records: AtomicUsize,
+    gate: Option<Arc<Gated>>,
+    refusals: AtomicUsize,
+}
+
+/// Takes one refusal from `left` when any remain, with a compare-exchange
+/// loop that runs on every toolchain from the 1.85 MSRV on. Input: the
+/// count. Output: true when a refusal was taken, so the record fails.
+fn take_refusal(left: &AtomicUsize) -> bool {
+    let mut n = left.load(Ordering::SeqCst);
+    loop {
+        if n == 0 {
+            return false;
+        }
+        match left.compare_exchange(n, n - 1, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(seen) => n = seen,
+        }
+    }
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for HoldingLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.total.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        let refused = take_refusal(&self.refusals);
+        if refused {
+            return Err(troupekit_core::error::CoreError::Store(
+                "ledger down".into(),
+            ));
+        }
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        let first = self.records.fetch_add(1, Ordering::SeqCst) == 0;
+        if let (true, Some(gate)) = (first, &self.gate) {
+            gate.entered.notify_one();
+            gate.release.notified().await;
+        }
+        Ok(())
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        let mut holds = self.holds.lock().unwrap();
+        let used = *self.total.lock().unwrap() + holds.values().sum::<u64>();
+        if let Some(at) = caps.iter().position(|(_, max)| used + amount > *max) {
+            return Ok(troupekit_core::store::Hold::Crossed(at));
+        }
+        let id = self.next.fetch_add(1, Ordering::SeqCst) as u64;
+        holds.insert(id, amount);
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn held(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.holds.lock().unwrap().values().sum())
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.holds.lock().unwrap().remove(&id);
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn an_in_flight_call_in_one_process_holds_the_cap_for_another() {
+    let ledger = Arc::new(HoldingLedger::default());
+    let gate = Arc::new(Gated::default());
+    let costly = price(0, 100_000_000_000);
+    let host = |cloud: Arc<dyn Model>, local: Arc<dyn Model>| {
+        RoutedModel::builder(pair_policy(""))
+            .on_device("local", local, Price::FREE)
+            .remote("cloud", cloud, costly)
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .ledger(ledger.clone())
+            .build()
+            .unwrap()
+    };
+    let (local_a, _) = scripted("local", vec![]);
+    let (local_b, local_b_calls) = scripted("local", vec![Step::Reply(0)]);
+    let (cloud_b, cloud_b_calls) = scripted("cloud", vec![Step::Reply(0)]);
+    let a = host(gate.clone(), local_a);
+    let b = host(cloud_b, local_b);
+    let request = req();
+    let first = a.complete(&request);
+    let second = async {
+        gate.entered.notified().await;
+        assert!(
+            *ledger.holds.lock().unwrap().values().next().unwrap() > 0,
+            "the in-flight call holds in the ledger"
+        );
+        let reply = b.complete(&req()).await;
+        gate.release.notify_one();
+        reply
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    assert_eq!(
+        text(&second.unwrap()),
+        "local",
+        "the other process sees the hold"
+    );
+    assert_eq!(cloud_b_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(local_b_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        ledger.holds.lock().unwrap().is_empty(),
+        "a charged call releases its hold"
+    );
+}
+
+/// A remote model whose call number `waits`, counted from 0, signals and
+/// answers only once released; every other call answers at once. Each
+/// answer costs `cost`.
+struct Ordered {
+    waits: usize,
+    cost: u64,
+    calls: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl Ordered {
+    fn new(waits: usize, cost: u64) -> Arc<Ordered> {
+        Arc::new(Ordered {
+            waits,
+            cost,
+            calls: AtomicUsize::new(0),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl Model for Ordered {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == self.waits {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(answer("cloud", self.cost))
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+fn held_by(ledger: &Arc<HoldingLedger>, cloud: Arc<dyn Model>) -> RoutedModel {
+    let (local, _) = scripted("local", vec![]);
+    RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(0, 1_000_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap()
+}
+
+/// A charge's ledger hold is released once its own spend is written, even
+/// when another call parked spend under the same day key while the write
+/// ran.
+#[tokio::test]
+async fn a_charge_releases_its_hold_when_other_spend_is_still_parked() {
+    let gate = Arc::new(Gated::default());
+    let ledger = Arc::new(HoldingLedger {
+        gate: Some(gate.clone()),
+        ..HoldingLedger::default()
+    });
+    let cloud = Ordered::new(0, 5_000);
+    let model = held_by(&ledger, cloud.clone());
+    let request = req();
+    let b = model.complete(&request);
+    let a = async {
+        cloud.entered.notified().await;
+        model.complete(&req()).await
+    };
+    let steer = async {
+        gate.entered.notified().await;
+        cloud.release.notify_one();
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        gate.release.notify_one();
+    };
+    let (b, a, ()) = tokio::join!(b, a, steer);
+    assert_eq!(text(&a.unwrap()), "cloud");
+    assert_eq!(text(&b.unwrap()), "cloud");
+    assert_eq!(cloud.calls.load(Ordering::SeqCst), 2);
+    assert!(
+        ledger.holds.lock().unwrap().is_empty(),
+        "each charge released its own hold: {:?}",
+        ledger.holds.lock().unwrap()
+    );
+}
+
+/// A charge whose own write is refused keeps its ledger hold; the next
+/// write that lands its spend releases it.
+#[tokio::test]
+async fn a_refused_charge_keeps_its_hold_until_its_spend_is_written() {
+    let ledger = Arc::new(HoldingLedger {
+        refusals: AtomicUsize::new(1),
+        ..HoldingLedger::default()
+    });
+    let cloud = Ordered::new(usize::MAX, 5_000);
+    let model = held_by(&ledger, cloud.clone());
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(
+        ledger.holds.lock().unwrap().len(),
+        1,
+        "the refused spend keeps its hold"
+    );
+    assert_eq!(*ledger.total.lock().unwrap(), 0);
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert!(
+        ledger.holds.lock().unwrap().is_empty(),
+        "the later write landed both spends"
+    );
+    assert!(*ledger.total.lock().unwrap() > 0);
+}
+
+/// A flush that holds nothing of its own, here the next call's admission
+/// read, writes a refused charge's spend and releases that charge's hold
+/// before the next call is answered.
+#[tokio::test]
+async fn a_flush_that_lands_a_refused_charge_releases_its_hold() {
+    let ledger = Arc::new(HoldingLedger {
+        refusals: AtomicUsize::new(1),
+        ..HoldingLedger::default()
+    });
+    let cloud = Ordered::new(1, 5_000);
+    let model = held_by(&ledger, cloud.clone());
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    let first: Vec<u64> = ledger.holds.lock().unwrap().keys().copied().collect();
+    assert_eq!(first.len(), 1);
+    let request = req();
+    let next = model.complete(&request);
+    let check = async {
+        cloud.entered.notified().await;
+        let live: Vec<u64> = ledger.holds.lock().unwrap().keys().copied().collect();
+        assert!(
+            *ledger.total.lock().unwrap() > 0,
+            "the admission flush wrote the parked spend"
+        );
+        assert!(
+            !live.contains(&first[0]),
+            "the flush released the first hold: {live:?}"
+        );
+        assert_eq!(live.len(), 1, "only the call in flight holds");
+        cloud.release.notify_one();
+    };
+    let (reply, ()) = tokio::join!(next, check);
+    assert_eq!(text(&reply.unwrap()), "cloud");
+    assert!(ledger.holds.lock().unwrap().is_empty());
+}
+
+/// Each target's bound, 16 output tokens, costs 600_000 of the 1_000_000
+/// daily cap. The failed cloud call is billed its bound, so the spare
+/// fits only once the cloud's hold is freed: with that hold kept, spend,
+/// hold and the spare's bound cross the cap and the spare is refused.
+#[tokio::test]
+async fn a_failed_remote_call_frees_its_ledger_hold_for_the_fallback() {
+    let policy = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\ndefault = \"cloud\"\norder = [\"cloud\", \"spare\"]\n\
+         [[target]]\nid = \"cloud\"\ntiers = [\"large\"]\n\
+         [[target]]\nid = \"spare\"\ntiers = [\"large\"]\n\
+         [budget]\ncloud_usd_per_day = 1.0\n",
+    )
+    .unwrap();
+    for stream in [false, true] {
+        let ledger = Arc::new(HoldingLedger::default());
+        let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+        let (spare, spare_calls) = scripted("spare", vec![Step::Reply(0)]);
+        let bound_600k = price(0, 37_500_000_000);
+        let model = RoutedModel::builder(policy.clone())
+            .remote("cloud", cloud, bound_600k)
+            .remote("spare", spare, bound_600k)
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .ledger(ledger.clone())
+            .build()
+            .unwrap();
+        let reply = if stream {
+            model.stream(&req(), &mut |_: &Delta| {}).await
+        } else {
+            model.complete(&req()).await
+        };
+        assert_eq!(text(&reply.unwrap()), "spare");
+        assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            spare_calls.load(Ordering::SeqCst),
+            1,
+            "the failed call's hold was gone"
+        );
+        assert!(ledger.holds.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_charge_records_its_spend_once() {
+    let gate = Arc::new(Gated::default());
+    let ledger = Arc::new(HoldingLedger {
+        gate: Some(gate.clone()),
+        ..HoldingLedger::default()
+    });
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![Step::Reply(0), Step::Reply(0)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1_000_000, 2_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    let request = req();
+    tokio::select! {
+        _ = model.complete(&request) => panic!("the first record is gated"),
+        _ = gate.entered.notified() => {}
+    }
+    gate.release.notify_one();
+    let second = model.complete(&req()).await.unwrap();
+    assert_eq!(text(&second), "cloud");
+    for _ in 0..100 {
+        if ledger.records.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        *ledger.total.lock().unwrap(),
+        60,
+        "each reply costs 30 and is recorded once"
+    );
 }
 
 #[tokio::test]
@@ -1275,14 +1856,14 @@ fn a_routed_view_reports_the_extra_calls_of_the_targets_it_reaches() {
     });
     let (local, _) = scripted("local", vec![]);
     let model = RoutedModel::builder(pair_policy(""))
-        .on_device("local", local, Price::FREE)
+        .on_device("local", Arc::new(ZeroFailures(local)), Price::FREE)
         .remote("cloud", gate, price(1, 2))
         .build()
         .unwrap();
     assert_eq!(
         model.extra_calls(&req()),
-        1,
-        "a routed call was budgeted as one call"
+        2,
+        "the cloud target's two calls and the free local target's reply"
     );
     let extra: Vec<(String, u32)> = model
         .views("r")
@@ -1292,11 +1873,69 @@ fn a_routed_view_reports_the_extra_calls_of_the_targets_it_reaches() {
     assert_eq!(
         extra,
         [
-            ("r".to_owned(), 1),
+            ("r".to_owned(), 2),
             ("r:private".to_owned(), 0),
             ("r:small".to_owned(), 0),
             ("r:large".to_owned(), 1),
         ]
+    );
+}
+
+#[test]
+fn a_metered_route_reserves_a_try_for_a_free_http_target() {
+    let (free, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .remote("local", free, Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .build()
+        .unwrap();
+    assert_eq!(
+        model.extra_calls(&req()),
+        1,
+        "a free target's failure can carry billable usage, so its try is reserved"
+    );
+}
+
+struct ZeroFailures(Arc<dyn Model>);
+
+#[async_trait]
+impl Model for ZeroFailures {
+    fn id(&self) -> &str {
+        self.0.id()
+    }
+
+    fn failures_carry_usage(&self) -> bool {
+        false
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        self.0.complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.0.stream(req, on_delta).await
+    }
+}
+
+#[test]
+fn a_route_reserves_the_free_local_target_a_cloud_failure_can_move_the_call_to() {
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", Arc::new(ZeroFailures(local)), Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .build()
+        .unwrap();
+    assert!(model.failures_carry_usage(), "the cloud target's can");
+    assert_eq!(
+        model.extra_calls(&req()),
+        1,
+        "a cloud failure's spend joins the local reply's usage, which a parent prices, so the local try is reserved"
     );
 }
 
@@ -1371,19 +2010,37 @@ async fn remote_fallback_rechecks_the_cap() {
 
 #[tokio::test]
 async fn last_failure_emits_no_fallback() {
-    let (local, _) = scripted("local", vec![Step::Fail(ProviderErrorKind::Server)]);
-    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
-    let model = routed(pair_policy(""), local, cloud);
-    let sink = Arc::new(troupekit_trace::MemorySink::default());
-    let tracer = tracer_into(&sink);
-    assert!(tracer.in_scope(model.complete(&req())).await.is_err());
-    drop(tracer);
-    let fallbacks: Vec<_> = traced_records(&sink)
-        .into_iter()
-        .filter(|r| r["t"] == "event" && r["name"] == "route.fallback")
-        .collect();
-    assert_eq!(fallbacks.len(), 1, "only the attempt that followed");
-    assert_eq!(fallbacks[0]["fields"]["from"], "cloud");
+    let mut spans = Vec::new();
+    for stream in [false, true] {
+        let (local, _) = scripted("local", vec![Step::Fail(ProviderErrorKind::Server)]);
+        let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+        let model = routed(pair_policy(""), local, cloud);
+        let sink = Arc::new(troupekit_trace::MemorySink::default());
+        let tracer = tracer_into(&sink);
+        let failed = if stream {
+            let mut ignore = |_: &Delta| {};
+            tracer.in_scope(model.stream(&req(), &mut ignore)).await
+        } else {
+            tracer.in_scope(model.complete(&req())).await
+        };
+        assert!(failed.is_err());
+        drop(tracer);
+        let records = traced_records(&sink);
+        let fallbacks: Vec<_> = records
+            .iter()
+            .filter(|r| r["t"] == "event" && r["name"] == "route.fallback")
+            .collect();
+        assert_eq!(fallbacks.len(), 1, "only the attempt that followed");
+        assert_eq!(fallbacks[0]["fields"]["from"], "cloud");
+        let decided: Vec<_> = records
+            .iter()
+            .filter(|r| r["t"] == "end")
+            .map(|r| r["fields"].clone())
+            .collect();
+        assert_eq!(decided.len(), 1, "the route closes its one span");
+        spans.push(decided);
+    }
+    assert_eq!(spans[0], spans[1], "a stream records the same span fields");
 }
 
 #[tokio::test]
@@ -1787,10 +2444,54 @@ async fn a_remote_target_metered_below_its_declared_price_bills_the_declared_pri
     let reply = model.complete(&req()).await.unwrap();
     assert_eq!(text(&reply), "cloud");
     assert_eq!(
-        reply.usage.cost_usd_micros, 60,
+        reply.usage.cost_usd_micros, 30,
+        "the reply's own try at the declared price"
+    );
+    assert_eq!(ledger.costs(), [60], "the ledger bills both tries");
+
+    let (model, ledger) = declared_cloud("", retried_at(lower), declared);
+    let (reply, spent) = model.complete_split(&req()).await.unwrap();
+    assert_eq!(
+        (reply.usage.cost_usd_micros, spent.cost_usd_micros),
+        (30, 30)
+    );
+    assert_eq!(ledger.costs(), [60]);
+
+    let (model, ledger) = declared_cloud("", retried_at(lower), declared);
+    let billed = model.complete_billed(&req()).await.unwrap();
+    assert_eq!(
+        billed.usage.cost_usd_micros, 60,
         "two tries of 30 at the declared price"
     );
     assert_eq!(ledger.costs(), [60]);
+
+    let (model, ledger) = declared_cloud("", retried_at(lower), declared);
+    let streamed = model.stream(&req(), &mut |_: &Delta| {}).await.unwrap();
+    assert_eq!(streamed.usage.cost_usd_micros, 30);
+    assert_eq!(ledger.costs(), [60]);
+}
+
+#[tokio::test]
+async fn a_cheaper_long_context_rate_is_refused_at_build() {
+    let declared = Price {
+        long_context: Some(LongContextPrice {
+            above_input_tokens: 15,
+            input_usd_micros_per_mtok: 0,
+            output_usd_micros_per_mtok: 0,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
+        }),
+        ..price(1_000_000, 2_000_000)
+    };
+    let (local, _) = scripted("local", vec![]);
+    let err = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", retried_at(price(1, 1)), declared)
+        .build()
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(err, RouteError::Bind { .. }), "{err}");
+    assert!(err.to_string().contains("below its base price"), "{err}");
 }
 
 #[tokio::test]
@@ -1800,6 +2501,8 @@ async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tri
             above_input_tokens: 15,
             input_usd_micros_per_mtok: 4_000_000,
             output_usd_micros_per_mtok: 8_000_000,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
         }),
         ..price(1_000_000, 2_000_000)
     };
@@ -1807,6 +2510,7 @@ async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tri
         input_tokens: 20,
         output_tokens: 20,
         cost_usd_micros: 0,
+        ..Default::default()
     };
     assert_eq!(
         declared.cost_usd_micros(&summed),
@@ -1815,7 +2519,18 @@ async fn a_retried_target_metered_at_its_declared_price_bills_the_sum_of_its_tri
     );
     let (model, ledger) = declared_cloud("", retried_at(declared), declared);
     let reply = model.complete(&req()).await.unwrap();
-    assert_eq!(reply.usage.cost_usd_micros, 60, "two short tries of 30");
+    assert_eq!(
+        reply.usage.cost_usd_micros, 30,
+        "a plain call returns the reply's own short try"
+    );
+    assert_eq!(
+        ledger.costs(),
+        [60],
+        "the ledger bills two short tries of 30"
+    );
+    let (model, ledger) = declared_cloud("", retried_at(declared), declared);
+    let billed = model.complete_billed(&req()).await.unwrap();
+    assert_eq!(billed.usage.cost_usd_micros, 60, "two short tries of 30");
     assert_eq!(ledger.costs(), [60]);
 }
 
@@ -2511,7 +3226,7 @@ async fn a_failed_remote_call_bills_the_search_allowance() {
 /// lands and then reports an error, as a write whose answer was lost does.
 #[derive(Default)]
 struct LostAnswer {
-    store: HoldHandle,
+    store: HoldingLedger,
     writes: AtomicUsize,
     recorded: Mutex<std::collections::BTreeSet<u64>>,
 }
@@ -2587,19 +3302,22 @@ async fn held_spend_whose_write_answer_was_lost_is_recorded_once() {
     );
     assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 2);
-    let store = ledger.store.0.lock().unwrap();
     assert_eq!(
-        store.total, 600,
+        *ledger.store.total.lock().unwrap(),
+        600,
         "a parked write retried after it landed counted twice"
     );
-    assert!(store.holds.is_empty(), "every charged call's hold ended");
+    assert!(
+        ledger.store.holds.lock().unwrap().is_empty(),
+        "every charged call's hold ended"
+    );
 }
 
 /// A spend store whose holds each hold one key, as `SqliteStore`'s do:
-/// `record_held` on a live hold adds the spend only under the key the hold
-/// holds, once, and does nothing for any other key. `same_id` makes every
-/// hold return id 1, and the first `failures` writes are refused before
-/// they land.
+/// `record_held` adds the spend once, only under the key a live hold holds.
+/// `same_id` makes every hold return id 1, the first `failures` writes are
+/// refused, `at_hold` keeps the total each hold saw, and `keep_released`
+/// keeps a released hold holding no key, so it records nothing after.
 #[derive(Default)]
 struct KeyedHolds {
     totals: Mutex<std::collections::BTreeMap<String, u64>>,
@@ -2607,6 +3325,8 @@ struct KeyedHolds {
     next: AtomicUsize,
     same_id: bool,
     failures: AtomicUsize,
+    at_hold: Mutex<Vec<u64>>,
+    keep_released: bool,
 }
 
 impl KeyedHolds {
@@ -2618,9 +3338,7 @@ impl KeyedHolds {
     /// Refuses the write while `failures` is above 0, counting it down.
     /// Output: the error, or `Ok` to let the write land.
     fn refuse(&self) -> Result<(), troupekit_core::error::CoreError> {
-        let left = self.failures.load(Ordering::SeqCst);
-        if left > 0 {
-            self.failures.store(left - 1, Ordering::SeqCst);
+        if take_refusal(&self.failures) {
             return Err(troupekit_core::error::CoreError::Store("disk full".into()));
         }
         Ok(())
@@ -2654,6 +3372,7 @@ impl troupekit_core::store::UsageLedger for KeyedHolds {
         } else {
             self.next.fetch_add(1, Ordering::SeqCst) as u64 + 1
         };
+        self.at_hold.lock().unwrap().push(self.total());
         let key = caps[0].0.to_string();
         self.holds.lock().unwrap().insert(id, (key, amount));
         Ok(troupekit_core::store::Hold::Held(id))
@@ -2669,7 +3388,13 @@ impl troupekit_core::store::UsageLedger for KeyedHolds {
     }
 
     async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
-        self.holds.lock().unwrap().remove(&id);
+        let mut holds = self.holds.lock().unwrap();
+        match holds.get_mut(&id) {
+            Some((key, _)) if self.keep_released => key.clear(),
+            _ => {
+                holds.remove(&id);
+            }
+        }
         Ok(())
     }
 
@@ -2745,7 +3470,7 @@ async fn held_spend_of_a_call_that_ends_on_the_next_day_is_recorded() {
 async fn a_ledger_that_reuses_a_parked_hold_id_records_both_calls() {
     let ledger = Arc::new(KeyedHolds {
         same_id: true,
-        failures: AtomicUsize::new(2),
+        failures: AtomicUsize::new(3),
         ..KeyedHolds::default()
     });
     let (cloud, cloud_calls) = scripted("cloud", vec![Step::Reply(300), Step::Reply(200)]);
@@ -2754,5 +3479,694 @@ async fn a_ledger_that_reuses_a_parked_hold_id_records_both_calls() {
     assert_eq!(ledger.total(), 0, "the first write failed and stays parked");
     assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
     assert_eq!(cloud_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        *ledger.at_hold.lock().unwrap(),
+        [0, 0],
+        "the second hold reused id 1 while the first call's spend was parked"
+    );
     assert_eq!(ledger.total(), 500, "a reused hold id lost a call's spend");
+}
+
+/// A cloud model whose first reply costs 300 and whose later replies use
+/// nothing, so their charge costs 0.
+#[derive(Default)]
+struct ThenFree(AtomicUsize);
+
+#[async_trait]
+impl Model for ThenFree {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let mut reply = answer("cloud", 300);
+        if self.0.fetch_add(1, Ordering::SeqCst) > 0 {
+            reply.usage = Usage::default();
+        }
+        Ok(reply)
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_free_call_on_a_reused_parked_hold_id_keeps_the_first_spend() {
+    let ledger = Arc::new(KeyedHolds {
+        same_id: true,
+        failures: AtomicUsize::new(4),
+        keep_released: true,
+        ..KeyedHolds::default()
+    });
+    let cloud = Arc::new(ThenFree::default());
+    let model = cloud_only(cloud.clone(), ledger.clone());
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(ledger.total(), 0, "every write so far was refused");
+    assert_eq!(
+        ledger.at_hold.lock().unwrap()[..],
+        [0, 0],
+        "the free call reused id 1 while the first call's spend was parked"
+    );
+    assert_eq!(text(&model.complete(&req()).await.unwrap()), "cloud");
+    assert_eq!(cloud.0.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        ledger.total(),
+        300,
+        "the free call released the parked hold, so its spend recorded nothing"
+    );
+}
+
+/// A ledger that keeps no holds and whose second `hold` call signals
+/// `entered`, then waits for `release`, so a test acts while an
+/// admission waits on the store. Records add up the cost.
+#[derive(Default)]
+struct SlowHold {
+    total: Mutex<u64>,
+    holds: AtomicUsize,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SlowHold {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.total.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        *self.total.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+
+    async fn hold(
+        &self,
+        _: &[(&str, u64)],
+        _: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        if self.holds.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(troupekit_core::store::Hold::Unsupported)
+    }
+}
+
+/// A cloud model whose first call signals `entered`, waits for
+/// `release` and reports `cost`; later calls report `cost` at once.
+#[derive(Default)]
+struct CostlyGated {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    calls: AtomicUsize,
+    cost: u64,
+}
+
+#[async_trait]
+impl Model for CostlyGated {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        Ok(answer("cloud", self.cost))
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_charge_cancelled_while_an_admission_waits_on_the_store_is_counted() {
+    let ledger = Arc::new(SlowHold::default());
+    let cloud = Arc::new(CostlyGated {
+        cost: 2_000_000,
+        ..CostlyGated::default()
+    });
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let model = Arc::new(
+        RoutedModel::builder(pair_policy(""))
+            .on_device("local", local, Price::FREE)
+            .remote("cloud", cloud.clone(), price(1, 2))
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .ledger(ledger.clone())
+            .build()
+            .unwrap(),
+    );
+    let first = tokio::spawn({
+        let model = model.clone();
+        async move { model.complete(&req()).await }
+    });
+    cloud.entered.notified().await;
+    let second = tokio::spawn({
+        let model = model.clone();
+        async move { model.complete(&req()).await }
+    });
+    ledger.entered.notified().await;
+    cloud.release.notify_one();
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    first.abort();
+    assert!(
+        first.await.unwrap_err().is_cancelled(),
+        "the first call's charge waits on the admission lock"
+    );
+    ledger.release.notify_one();
+    let second = tokio::time::timeout(std::time::Duration::from_secs(5), second)
+        .await
+        .expect("the second call ended")
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        text(&second),
+        "local",
+        "the cancelled charge parked a cost past the cap, and the cloud call started anyway"
+    );
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cloud.calls.load(Ordering::SeqCst), 1);
+}
+
+/// A store that holds every call and whose `release` always fails, as a
+/// store does when another process keeps it locked. Counts releases.
+#[derive(Default)]
+struct StuckRelease {
+    holds: AtomicUsize,
+    releases: AtomicUsize,
+}
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for StuckRelease {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(0)
+    }
+
+    async fn record(&self, _: &str, _: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        Ok(())
+    }
+
+    async fn hold(
+        &self,
+        _: &[(&str, u64)],
+        _: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        let id = self.holds.fetch_add(1, Ordering::SeqCst) as u64 + 1;
+        Ok(troupekit_core::store::Hold::Held(id))
+    }
+
+    async fn release(&self, _: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.releases.fetch_add(1, Ordering::SeqCst);
+        Err(troupekit_core::error::CoreError::Store("locked".into()))
+    }
+}
+
+#[tokio::test]
+async fn a_failed_release_of_a_route_store_hold_is_traced() {
+    let ledger = Arc::new(StuckRelease::default());
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Auth)]);
+    let model = RoutedModel::builder(pair_policy("[fallback]\non_error = false\n"))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, price(1_000_000, 2_000_000))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    let failed = tracer.in_scope(model.complete_billed(&req())).await;
+    drop(tracer);
+    assert_eq!(failed.unwrap_err().usage, Usage::default());
+    assert_eq!(ledger.holds.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.releases.load(Ordering::SeqCst), 1);
+    let law = traced_records(&sink)
+        .into_iter()
+        .find(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_hold_released")
+        .expect("the failed release of the call's store hold is traced");
+    assert_eq!(law["fields"]["held"], false);
+}
+
+#[test]
+fn a_failed_release_of_a_cancelled_call_s_store_hold_is_traced() {
+    let ledger = Arc::new(StuckRelease::default());
+    let cloud = Arc::new(HeldCloud {
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let model = cloud_only(cloud.clone(), ledger.clone());
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        tracer
+            .in_scope(async {
+                let request = req();
+                let call = model.complete(&request);
+                tokio::pin!(call);
+                tokio::select! {
+                    done = &mut call => panic!("the call ended with the gate shut: {done:?}"),
+                    () = cloud.entered.notified() => {}
+                }
+                assert_eq!(ledger.releases.load(Ordering::SeqCst), 0);
+            })
+            .await;
+        for _ in 0..100 {
+            if ledger.releases.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    drop(tracer);
+    assert_eq!(ledger.holds.load(Ordering::SeqCst), 1);
+    assert_eq!(ledger.releases.load(Ordering::SeqCst), 1);
+    let laws: Vec<_> = traced_records(&sink)
+        .into_iter()
+        .filter(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_hold_released")
+        .collect();
+    assert_eq!(
+        laws.len(),
+        1,
+        "the failed release in the drop task is traced"
+    );
+    assert_eq!(laws[0]["fields"]["held"], false);
+    assert_eq!(laws[0]["fields"]["reason"], "store");
+    assert_eq!(laws[0]["level"], "error");
+}
+
+#[test]
+fn a_dropped_call_records_its_failed_release_in_its_own_trace() {
+    let ledger = Arc::new(StuckRelease::default());
+    let cloud = Arc::new(HeldCloud {
+        entered: tokio::sync::Notify::new(),
+        gate: tokio::sync::Semaphore::new(0),
+        calls: AtomicUsize::new(0),
+    });
+    let model = cloud_only(cloud.clone(), ledger.clone());
+    let own = Arc::new(troupekit_trace::MemorySink::default());
+    let other = Arc::new(troupekit_trace::MemorySink::default());
+    let (own_tracer, other_tracer) = (tracer_into(&own), tracer_into(&other));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let request = req();
+        let mut call = model.complete(&request);
+        own_tracer
+            .in_scope(async {
+                tokio::select! {
+                    done = &mut call => panic!("the call ended with the gate shut: {done:?}"),
+                    () = cloud.entered.notified() => {}
+                }
+            })
+            .await;
+        other_tracer.in_scope(async move { drop(call) }).await;
+        for _ in 0..100 {
+            if ledger.releases.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    });
+    drop(own_tracer);
+    drop(other_tracer);
+    assert_eq!(ledger.releases.load(Ordering::SeqCst), 1);
+    let releases = |sink: &troupekit_trace::MemorySink| {
+        let records = traced_records(sink).into_iter();
+        records
+            .filter(|r| r["fields"]["law"] == "route_hold_released")
+            .count()
+    };
+    assert_eq!(releases(&other), 0, "nothing in the dropper's trace");
+    assert_eq!(
+        releases(&own),
+        1,
+        "the failed release is in the call's trace"
+    );
+    let last = traced_records(&own).pop().unwrap();
+    assert_eq!(last["t"], "footer", "the release left the trace closed");
+}
+
+#[test]
+fn a_remote_price_billing_cannot_bound_is_refused_at_build() {
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![]);
+    let bad = Price {
+        cache_read_usd_micros_per_mtok: Some(9),
+        ..price(1, 2)
+    };
+    let err = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud, bad)
+        .build()
+        .map(|_| ())
+        .unwrap_err();
+    assert!(matches!(err, RouteError::Bind { .. }), "{err}");
+}
+
+fn cache_priced(price: Price, write: u64, permille: Option<u64>) -> Price {
+    Price {
+        cache_write_usd_micros_per_mtok: Some(
+            troupekit_providers::CacheWritePrice::new(write, permille).unwrap(),
+        ),
+        ..price
+    }
+}
+
+#[test]
+fn a_route_view_prices_every_usage_at_least_as_high_as_each_target() {
+    use troupekit_providers::catalog::LongContextPrice;
+    let sol = cache_priced(price(5_000_000, 30_000_000), 6_250_000, Some(2500));
+    let tiered = Price {
+        long_context: Some(LongContextPrice {
+            above_input_tokens: 200_000,
+            input_usd_micros_per_mtok: 4_000_000,
+            output_usd_micros_per_mtok: 45_000_000,
+            cache_read_usd_micros_per_mtok: Some(1_000_000),
+            cache_write_usd_micros_per_mtok: Some(5_000_000),
+        }),
+        cache_read_usd_micros_per_mtok: Some(500_000),
+        ..cache_priced(price(3_000_000, 15_000_000), 3_750_000, Some(1000))
+    };
+    let (local, _) = scripted("local", vec![]);
+    let (cloud, _) = scripted("cloud", vec![]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, sol)
+        .remote("cloud", cloud, tiered)
+        .build()
+        .unwrap();
+    let view = model.price();
+    let shapes = |input: u64| {
+        [
+            Usage {
+                input_tokens: input,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+            Usage {
+                input_tokens: input,
+                cache_write_tokens: input,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+            Usage {
+                input_tokens: input,
+                cache_write_tokens: input,
+                cache_write_1h_tokens: input,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+            Usage {
+                input_tokens: input,
+                cache_read_tokens: input / 2,
+                cache_write_tokens: input / 2,
+                cache_write_1h_tokens: input / 4,
+                output_tokens: 1000,
+                ..Default::default()
+            },
+        ]
+    };
+    for input in [0, 1_000, 200_000, 200_001, 300_000, 1_000_000] {
+        for usage in shapes(input) {
+            for target in [sol, tiered] {
+                assert!(
+                    view.cost_usd_micros(&usage) >= target.cost_usd_micros(&usage),
+                    "{usage:?}"
+                );
+                assert!(
+                    view.worst_case_cost_usd_micros(&usage)
+                        >= target.worst_case_cost_usd_micros(&usage),
+                    "{usage:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_metered_route_reserves_the_free_local_target_after_a_counted_failure() {
+    let policy = RoutePolicy::parse(
+        "office.toml",
+        "name = \"office\"\ndefault = \"cloud\"\norder = [\"cloud\", \"local\"]\n[[target]]\nid = \"cloud\"\n[[target]]\nid = \"local\"\n[fallback]\non_error = true\n",
+    )
+    .unwrap();
+    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+    let (local, local_calls) = scripted("local", vec![Step::Reply(0)]);
+    let route = RoutedModel::builder(policy)
+        .on_device("local", Arc::new(ZeroFailures(local)), Price::FREE)
+        .remote("cloud", cloud, price(1, 2))
+        .build()
+        .unwrap();
+    let metered = MeteredModel::new(Box::new(route), price(1, 2));
+    let request = req();
+    let extra = metered.extra_calls(&request);
+    assert_eq!(
+        extra, 1,
+        "the cloud try and the free local reply are both reserved through the meter"
+    );
+    let reply = metered.complete_billed(&request).await.unwrap();
+    assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 1);
+    let bound = u64::from(request.max_tokens);
+    assert!(
+        reply.usage.output_tokens > 10,
+        "the reply carries the cloud failure's tokens as well as the local reply's"
+    );
+    assert!(
+        reply.usage.output_tokens <= u64::from(extra + 1) * bound,
+        "the reply bills more tries than the meter reserved"
+    );
+}
+
+#[derive(Default)]
+struct SharedPlainLedger(Mutex<u64>);
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for SharedPlainLedger {
+    async fn period_total(&self, _: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(*self.0.lock().unwrap())
+    }
+
+    async fn record(&self, _: &str, usage: Usage) -> Result<(), troupekit_core::error::CoreError> {
+        *self.0.lock().unwrap() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn two_routes_on_one_ledger_share_one_cloud_cap() {
+    let ledger: Arc<dyn troupekit_core::store::UsageLedger> =
+        Arc::new(SharedPlainLedger::default());
+    let gate_a = Arc::new(Gated::default());
+    let gate_b = Arc::new(Gated::default());
+    let costly = price(0, 100_000_000_000);
+    let build = |cloud: Arc<Gated>| {
+        let (local, _) = scripted("local", vec![Step::Reply(0)]);
+        RoutedModel::builder(pair_policy(""))
+            .on_device("local", local, Price::FREE)
+            .remote("cloud", cloud, costly)
+            .ledger(ledger.clone())
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .build()
+            .unwrap()
+    };
+    let leader = build(gate_a.clone());
+    let member = build(gate_b.clone());
+    let r0 = req();
+    let first = leader.complete(&r0);
+    let second = async {
+        gate_a.entered.notified().await;
+        let r = req();
+        let out = tokio::time::timeout(std::time::Duration::from_secs(5), member.complete(&r))
+            .await
+            .expect("second call finished")
+            .unwrap();
+        gate_a.release.notify_one();
+        out
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    assert_eq!(
+        text(&second),
+        "local",
+        "a route sharing the ledger reserved the cap the first route holds"
+    );
+    assert_eq!(gate_b.calls.load(Ordering::SeqCst), 0);
+}
+
+#[derive(Default)]
+struct KeyedPlainLedger(Mutex<std::collections::HashMap<String, u64>>);
+
+#[async_trait]
+impl troupekit_core::store::UsageLedger for KeyedPlainLedger {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        Ok(self.0.lock().unwrap().get(key).copied().unwrap_or(0))
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        *self.0.lock().unwrap().entry(key.to_string()).or_default() += usage.cost_usd_micros;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn a_call_across_midnight_is_recorded_under_the_day_it_was_admitted() {
+    const DAY: i64 = 86_400_000;
+    let day = 20_800_i64;
+    let ledger = Arc::new(KeyedPlainLedger::default());
+    let clock = Arc::new(FixedClock::new((day + 1) * DAY - 1_000));
+    let cloud = GatedCloud::costing(0);
+    let (local, _) = scripted("local", vec![Step::Reply(0)]);
+    let model = RoutedModel::builder(pair_policy(""))
+        .on_device("local", local, Price::FREE)
+        .remote("cloud", cloud.clone(), price(0, 100_000_000_000))
+        .ledger(ledger.clone())
+        .clock(clock.clone())
+        .build()
+        .unwrap();
+    let r0 = req();
+    let first = model.complete(&r0);
+    let second = async {
+        cloud.entered.notified().await;
+        clock.advance(2_000);
+        let r = req();
+        let out = model.complete(&r).await.unwrap();
+        cloud.release.notify_one();
+        out
+    };
+    let (first, second) = tokio::join!(first, second);
+    assert_eq!(text(&first.unwrap()), "cloud");
+    assert_eq!(text(&second), "cloud");
+    let key = |d: i64| format!("route/office/remote/{d}");
+    let total = |d: i64| ledger.0.lock().unwrap().get(&key(d)).copied().unwrap_or(0);
+    let today = total(day + 1);
+    let yesterday = total(day);
+    assert_eq!(today, 1_000_000, "today's spend counts only today's call");
+    assert_eq!(
+        yesterday, 1_000_000,
+        "the first call is under its admission day"
+    );
+}
+
+/// A remote model whose reply reports no usage, so it costs nothing.
+struct Unmetered;
+
+#[async_trait]
+impl Model for Unmetered {
+    fn id(&self) -> &str {
+        "cloud"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        let mut reply = answer("cloud", 0);
+        reply.usage = Usage::default();
+        Ok(reply)
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        self.complete(req).await
+    }
+}
+
+#[tokio::test]
+async fn a_failed_release_after_a_free_reply_is_traced_in_the_call_s_scope() {
+    let ledger = Arc::new(StuckRelease::default());
+    let cloud = Arc::new(Unmetered);
+    let policy = RoutePolicy::parse(
+        "r.toml",
+        "name = \"r\"\n[[target]]\nid = \"cloud\"\n[budget]\ncloud_usd_per_day = 1.0\n",
+    )
+    .unwrap();
+    let model = RoutedModel::builder(policy)
+        .remote("cloud", cloud, price(1, 2))
+        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+        .ledger(ledger.clone())
+        .build()
+        .unwrap();
+    let sink = Arc::new(troupekit_trace::MemorySink::default());
+    let tracer = tracer_into(&sink);
+    tracer.in_scope(model.complete(&req())).await.unwrap();
+    drop(tracer);
+    assert_eq!(ledger.releases.load(Ordering::SeqCst), 1);
+    let law = traced_records(&sink)
+        .into_iter()
+        .find(|r| r["name"] == "law.check" && r["fields"]["law"] == "route_hold_released")
+        .expect("the failed release after the charge is traced");
+    assert_eq!(law["fields"]["reason"], "store");
+}
+
+fn planted_target(status: u16) -> Arc<dyn Model> {
+    let endpoint = troupekit_providers::model::Endpoint {
+        protocol: troupekit_providers::wire::Protocol::OpenAi,
+        base_url: format!("https://gw.test/{PLANTED_KEY}/v1"),
+        auth: troupekit_providers::wire::AuthStyle::Bearer,
+        quirks: Default::default(),
+    };
+    let reply = troupekit_providers::transport::Scripted::body(status, PLANTED_PROMPT);
+    let transport = troupekit_providers::transport::ScriptedTransport::new(vec![reply]);
+    let key = troupekit_core::secret::Secret::new(PLANTED_KEY.into()).unwrap();
+    let model = troupekit_providers::model::HttpModel::new(
+        "vendor/m-1",
+        "m-1",
+        endpoint,
+        Some(key),
+        Arc::new(transport),
+    );
+    Arc::new(model.unwrap())
+}
+
+#[tokio::test]
+async fn a_route_with_no_answer_says_why_the_last_target_failed() {
+    let test = "route::a_route_with_no_answer_says_why_the_last_target_failed";
+    if let Some(seen) = traced_and_logged(test) {
+        assert_failures(
+            &seen,
+            "model.http",
+            &[("error", "server"), ("error", "auth")],
+        );
+        assert_failures(&seen, "route.fallback", &[("warn", "server")]);
+        assert_failures(&seen, "route.decide", &[("error", "auth")]);
+        let ended = seen
+            .0
+            .iter()
+            .find(|r| r["t"] == "end" && r["level"] == "error" && !r["fields"]["plan"].is_null());
+        assert_eq!(
+            ended.expect("route.decide ends")["fields"]["plan_reason"],
+            ""
+        );
+        return;
+    }
+    let model = routed(pair_policy(""), planted_target(401), planted_target(500));
+    let request = CompletionRequest::user(PLANTED_PROMPT, 16);
+    child_tracer()
+        .in_scope(model.complete(&request))
+        .await
+        .unwrap_err();
 }

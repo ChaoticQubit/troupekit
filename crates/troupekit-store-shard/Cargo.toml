@@ -1,0 +1,50 @@
+[package]
+name = "troupekit-store-shard"
+description = "Sharding for Troupekit stores: route runs, logs, blobs and jobs across several databases by hash or by tenant."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme.workspace = true
+keywords = ["sharding", "tenant", "checkpoint", "llm", "agents"]
+categories = ["database"]
+rust-version.workspace = true
+autotests = false
+
+[dependencies]
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.7" }
+troupekit-core.workspace = true
+async-trait.workspace = true
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.4.7", optional = true }
+
+[features]
+sqlite = ["dep:troupekit-store-sqlite"]
+
+[dev-dependencies]
+troupekit-store-shard = { path = ".", features = ["sqlite"] }
+tempfile = "3"
+troupekit-store-sqlite = { path = "../troupekit-store-sqlite", version = "0.4.7" }
+troupekit-store-conformance = { path = "../troupekit-store-conformance" }
+troupekit-host = { path = "../troupekit-host", default-features = false, version = "0.4.7" }
+troupekit-agent = { path = "../troupekit-agent", default-features = false, version = "0.4.7" }
+troupekit-graph = { path = "../troupekit-graph", default-features = false, version = "0.4.7" }
+troupekit-tools = { path = "../troupekit-tools", version = "0.4.7" }
+troupekit-providers = { path = "../troupekit-providers", default-features = false, version = "0.4.7" }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time", "sync"] }
+serde_json.workspace = true
+
+[[test]]
+name = "main"
+path = "tests/main.rs"
+
+[[test]]
+name = "tenant_child"
+path = "tests/tenant_child.rs"
+
+[[test]]
+name = "ledger_scope"
+path = "tests/ledger_scope.rs"
+
+[lints]
+workspace = true

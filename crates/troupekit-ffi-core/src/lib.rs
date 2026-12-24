@@ -37,8 +37,10 @@
 //! ```
 
 mod agent;
+mod cancel;
 mod error;
 mod graph;
+mod history;
 mod host;
 mod host_model;
 #[cfg(test)]
@@ -50,11 +52,14 @@ mod host_transport;
 mod host_transport_tests;
 mod records;
 mod runtime;
+mod store;
 mod stream;
 #[cfg(test)]
 mod stream_tests;
+mod team;
 
-pub use agent::{AgentBuilder, AgentHandle};
+pub use agent::{AgentBuilder, AgentHandle, LogLevel};
+pub use cancel::{CancelToken, until_cancelled};
 pub use error::{ErrorCode, FfiError};
 pub use graph::{GraphBuilder, GraphHandle};
 #[cfg(feature = "knowledge")]
@@ -63,13 +68,47 @@ pub use host::{
     EventListener, HostModel, HostTool, HostTransport, HttpSink, TokenSink, TraceListener,
 };
 pub use records::{
-    FfiEvent, FfiEventKind, FfiPause, FfiUsage, GraphResult, HostError, HostHeader,
-    HostHttpRequest, HostMessage, HostModelCaps, HostReply, HostRequest, Progress, RunResult,
+    FfiCheckpoint, FfiEvent, FfiEventKind, FfiForkLink, FfiPause, FfiQuestionRoute, FfiReducer,
+    FfiTeamMode, FfiUsage, GraphResult, HostError, HostHeader, HostHttpRequest, HostMessage,
+    HostModelCaps, HostReply, HostRequest, Progress, RunResult,
 };
 #[cfg(feature = "knowledge")]
 pub use records::{KnowledgeConfig, MemoryConfig};
 pub use runtime::{RuntimeSettings, init};
+pub use store::{SqliteOptions, StoreDurability, StoreKey};
 pub use stream::RunStream;
+
+/// Names the folder of the process log.
+///
+/// Call this before the first agent or graph is built. A non-empty
+/// `TROUPEKIT_LOG_DIR` wins: the call then succeeds and changes nothing.
+/// The folder is set once for the process, and nothing is created until the
+/// first record. It does not turn the log on.
+///
+/// On iOS and Android nothing is written without a folder. On iOS, the app
+/// first creates a folder inside its Application Support folder, then
+/// excludes it from backup, then passes it here. On Android, pass a folder
+/// inside `context.noBackupFilesDir`.
+/// Keep the folder private to the app, because the log names tools, agents
+/// and models.
+///
+/// # Errors
+///
+/// [`ErrorCode::InvalidArgument`] for an empty path, for a relative path
+/// that cannot be made absolute, and when the process already has another
+/// folder, or wrote its first record on a phone without one. The message
+/// never holds the path.
+///
+/// # Examples
+///
+/// ```no_run
+/// troupekit_ffi_core::set_log_dir("/data/app/no_backup/troupekit".into())?;
+/// # Ok::<(), troupekit_ffi_core::FfiError>(())
+/// ```
+pub fn set_log_dir(path: String) -> Result<(), FfiError> {
+    troupekit_trace::set_log_dir(path)
+        .map_err(|error| FfiError::new(ErrorCode::InvalidArgument, error.to_string()))
+}
 
 /// Returns the troupekit version this library was built from.
 ///

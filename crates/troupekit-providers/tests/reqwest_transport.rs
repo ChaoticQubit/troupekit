@@ -5,6 +5,7 @@ use std::net::TcpListener;
 use std::thread;
 use std::time::Duration;
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
+use troupekit_core::http::HttpErrorKind;
 use troupekit_providers::reqwest_transport::ReqwestTransport;
 use troupekit_providers::transport::{HttpRequest, Method, Transport, read_body};
 
@@ -106,6 +107,83 @@ async fn a_refused_connection_is_a_network_error() {
         .err()
         .unwrap();
     assert_eq!(ProviderError::from(err).kind, ProviderErrorKind::Network);
+}
+
+#[tokio::test]
+async fn reqwest_maps_a_refused_connect_to_connect() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let t = ReqwestTransport::new().unwrap();
+    let err = t
+        .send(post(&format!("http://127.0.0.1:{port}/x")))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind, HttpErrorKind::Connect);
+}
+
+#[tokio::test]
+async fn a_caller_supplied_client_bills_a_connect_error_as_network() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let t = ReqwestTransport::from_client(reqwest::Client::new());
+    let err = t
+        .send(post(&format!("http://127.0.0.1:{port}/x")))
+        .await
+        .err()
+        .unwrap();
+    assert_eq!(err.kind, HttpErrorKind::Network);
+}
+
+#[tokio::test]
+#[ignore = "needs a network that drops SYN to 10.255.255.1"]
+async fn a_connect_timeout_is_a_connect_error() {
+    let t = ReqwestTransport::with_timeouts(Duration::from_millis(200), Duration::from_secs(5))
+        .unwrap();
+    let started = std::time::Instant::now();
+    match t.send(post("http://10.255.255.1:81/x")).await {
+        Ok(reply) => panic!("a blackhole address answered {}", reply.status),
+        Err(err) => {
+            assert_eq!(err.kind, HttpErrorKind::Connect, "{}", err.message);
+            assert!(
+                started.elapsed() >= Duration::from_millis(150),
+                "refused before the connect timeout: {}",
+                err.message
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_close_after_the_request_was_read_is_network() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut socket, _) = listener.accept().unwrap();
+        let mut seen = Vec::new();
+        let mut buf = [0u8; 4096];
+        while !request_complete(&seen) {
+            let n = socket.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            seen.extend_from_slice(&buf[..n]);
+        }
+    });
+    let err = ReqwestTransport::new()
+        .unwrap()
+        .send(post(&url))
+        .await
+        .err()
+        .unwrap();
+    server.join().unwrap();
+    assert_eq!(err.kind, HttpErrorKind::Network, "{}", err.message);
 }
 
 #[tokio::test]

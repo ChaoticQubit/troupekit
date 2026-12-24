@@ -2,6 +2,7 @@ use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -22,32 +23,36 @@ use troupekit_providers::{
     CompletionRequest, CompletionResponse, Delta, FailedCall, MeteredModel, Model, Price,
     RetryModel, RetryPolicy, StopReason,
 };
-use troupekit_tools::{HostedTool, ToolContext, ToolOutput, ToolRegistry, hosted, typed_tool};
+use troupekit_tools::{
+    HostedTool, ToolContext, ToolError, ToolOutput, ToolRegistry, hosted, typed_tool,
+};
 
-const PRICE: Price = Price {
+pub(crate) const PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,
     output_usd_micros_per_mtok: 2_000_000,
     verified: true,
     long_context: None,
     search_usd_micros: 0,
+    cache_read_usd_micros_per_mtok: None,
+    cache_write_usd_micros_per_mtok: None,
 };
 
-type Reply = Result<CompletionResponse, ProviderError>;
+pub(crate) type Reply = Result<CompletionResponse, ProviderError>;
 
-struct FakeModel {
+pub(crate) struct FakeModel {
     replies: Mutex<VecDeque<Reply>>,
     seen: Mutex<Vec<CompletionRequest>>,
 }
 
 impl FakeModel {
-    fn new(replies: Vec<Reply>) -> Arc<Self> {
+    pub(crate) fn new(replies: Vec<Reply>) -> Arc<Self> {
         Arc::new(Self {
             replies: Mutex::new(replies.into()),
             seen: Mutex::new(Vec::new()),
         })
     }
 
-    fn seen(&self) -> Vec<CompletionRequest> {
+    pub(crate) fn seen(&self) -> Vec<CompletionRequest> {
         self.seen.lock().unwrap().clone()
     }
 
@@ -86,15 +91,16 @@ impl Model for FakeModel {
     }
 }
 
-fn usage(input: u64, output: u64) -> Usage {
+pub(crate) fn usage(input: u64, output: u64) -> Usage {
     Usage {
         input_tokens: input,
         output_tokens: output,
         cost_usd_micros: 0,
+        ..Default::default()
     }
 }
 
-fn text(s: &str) -> Reply {
+pub(crate) fn text(s: &str) -> Reply {
     Ok(CompletionResponse {
         message: Message::text(Role::Assistant, s),
         usage: usage(10, 5),
@@ -102,7 +108,7 @@ fn text(s: &str) -> Reply {
     })
 }
 
-fn calls(list: &[(&str, &str)]) -> Reply {
+pub(crate) fn calls(list: &[(&str, &str)]) -> Reply {
     let parts = list
         .iter()
         .map(|(id, name)| ContentPart::ToolCall {
@@ -118,19 +124,20 @@ fn calls(list: &[(&str, &str)]) -> Reply {
     })
 }
 
-fn persona(extra: &str) -> Persona {
+pub(crate) fn persona(extra: &str) -> Persona {
     let text = format!(
         "name = 'coach'\ndisplay_name = 'Coach'\nrole = 'Plans.'\ngoal = 'A plan.'\ninstructions = 'Plan it.'\nmodel = 'fake/m'\n{extra}"
     );
     Persona::parse("test/coach.toml", &text).unwrap()
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-struct Q {
+#[derive(Deserialize, troupekit_tools::JsonSchema)]
+#[schema(crate = "::troupekit_tools")]
+pub(crate) struct Q {
     q: String,
 }
 
-fn counted(name: &str, count: Arc<AtomicUsize>) -> Arc<dyn troupekit_tools::Tool> {
+pub(crate) fn counted(name: &str, count: Arc<AtomicUsize>) -> Arc<dyn troupekit_tools::Tool> {
     Arc::new(typed_tool(
         name,
         "test tool",
@@ -144,15 +151,15 @@ fn counted(name: &str, count: Arc<AtomicUsize>) -> Arc<dyn troupekit_tools::Tool
     ))
 }
 
-struct Setup {
-    io: SimpleIo,
-    model: Arc<FakeModel>,
-    sink: Arc<VecSink>,
-    ledger: Arc<InMemoryLedger>,
-    count: Arc<AtomicUsize>,
+pub(crate) struct Setup {
+    pub(crate) io: SimpleIo,
+    pub(crate) model: Arc<FakeModel>,
+    pub(crate) sink: Arc<VecSink>,
+    pub(crate) ledger: Arc<InMemoryLedger>,
+    pub(crate) count: Arc<AtomicUsize>,
 }
 
-fn setup(replies: Vec<Reply>, price: Price) -> Setup {
+pub(crate) fn setup(replies: Vec<Reply>, price: Price) -> Setup {
     let count = Arc::new(AtomicUsize::new(0));
     let mut tools = ToolRegistry::new();
     tools.register(counted("echo", count.clone())).unwrap();
@@ -179,15 +186,15 @@ fn setup(replies: Vec<Reply>, price: Price) -> Setup {
     }
 }
 
-fn ask() -> Vec<Message> {
+pub(crate) fn ask() -> Vec<Message> {
     vec![Message::text(Role::User, "Plan my week")]
 }
 
-async fn run_to_end(run: &mut AgentRun, io: &dyn AgentIo) -> StepOutcome {
+pub(crate) async fn run_to_end(run: &mut AgentRun, io: &dyn AgentIo) -> StepOutcome {
     drive(run, io, &InMemCheckpoints::default()).await.unwrap()
 }
 
-async fn step_to_end(run: &mut AgentRun, io: &dyn AgentIo) -> StepOutcome {
+pub(crate) async fn step_to_end(run: &mut AgentRun, io: &dyn AgentIo) -> StepOutcome {
     loop {
         let out = run.step(io).await;
         if out != StepOutcome::Continue {
@@ -277,7 +284,8 @@ async fn answers_without_tools_and_streams_events() {
         Usage {
             input_tokens: 10,
             output_tokens: 5,
-            cost_usd_micros: cost
+            cost_usd_micros: cost,
+            ..Default::default()
         }
     );
     let req = &s.model.seen()[0];
@@ -621,6 +629,56 @@ async fn non_json_is_a_validation_failure() {
 }
 
 #[tokio::test]
+async fn a_tool_under_period_caps_only_is_capped_at_the_period_room() {
+    let caps = Arc::new(Mutex::new(Vec::new()));
+    let mut s = setup(vec![calls(&[("c1", "cap")]), text("done")], PRICE);
+    let seen = caps.clone();
+    s.io.tools
+        .register(Arc::new(typed_tool(
+            "cap",
+            "records its cap",
+            move |_: Q, ctx: ToolContext| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(ctx.max_usd_micros);
+                    Ok(ToolOutput::text("ok"))
+                }
+            },
+        )))
+        .unwrap();
+    s.ledger
+        .record(
+            "team",
+            Usage {
+                cost_usd_micros: 400_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "team".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona("tools = ['cap']"), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    assert!(matches!(
+        run_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(_)
+    ));
+    let caps = caps.lock().unwrap().clone();
+    assert_eq!(caps.len(), 1);
+    assert!(
+        matches!(caps[0], Some(cap) if cap > 0 && cap <= 600_000),
+        "a tool spends within what the period has left: {caps:?}"
+    );
+}
+
+#[tokio::test]
 async fn judge_eval_runs_and_counts_usage() {
     let judge = Ok(CompletionResponse {
         message: Message::text(Role::Assistant, "{\"score\": 8, \"reason\": \"short\"}"),
@@ -654,7 +712,8 @@ async fn judge_eval_runs_and_counts_usage() {
         Usage {
             input_tokens: 13,
             output_tokens: 7,
-            cost_usd_micros: total
+            cost_usd_micros: total,
+            ..Default::default()
         }
     );
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), total);
@@ -733,6 +792,10 @@ struct ParkingLedger {
 
 #[async_trait]
 impl UsageLedger for ParkingLedger {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -810,6 +873,115 @@ async fn no_run_pauses_while_another_run_records_its_cost() {
         "a run paused on room the settled call left"
     );
     assert_eq!(ledger.inner.usage("goal:settle").cost_usd_micros, 2 * cost);
+}
+
+/// A hold-less ledger whose first bill, by `record_once` or `record`,
+/// lands in `inner`, signals `recorded` and then never returns, as a
+/// write cut by a dropped step does. With `dedupe` it keeps each op once
+/// as the stores do; without it `record_once` is the trait default.
+struct CutBill {
+    inner: InMemoryLedger,
+    dedupe: bool,
+    parked: std::sync::atomic::AtomicBool,
+    recorded: tokio::sync::Notify,
+}
+
+impl CutBill {
+    fn new(dedupe: bool) -> Arc<CutBill> {
+        Arc::new(CutBill {
+            inner: InMemoryLedger::default(),
+            dedupe,
+            parked: std::sync::atomic::AtomicBool::new(false),
+            recorded: tokio::sync::Notify::new(),
+        })
+    }
+
+    async fn park(&self) {
+        if !self.parked.swap(true, Ordering::SeqCst) {
+            self.recorded.notify_one();
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[async_trait]
+impl UsageLedger for CutBill {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await?;
+        self.park().await;
+        Ok(())
+    }
+
+    async fn record_once(
+        &self,
+        key: &str,
+        usage: Usage,
+        op: &str,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        if !self.dedupe {
+            return self.record(key, usage).await;
+        }
+        self.inner.record_once(key, usage, op).await?;
+        self.park().await;
+        Ok(())
+    }
+}
+
+/// Steps one call's run, cuts the step inside its bill after the ledger
+/// took it, steps the same run on without a restore, and returns the
+/// ledger's total under the cap key next to the run's own usage. The cut
+/// step's reply is lost, so the next step pays for a second call.
+async fn cut_in_the_bill_then_step_on(ledger: Arc<CutBill>) -> (u64, u64) {
+    let mut s = setup(vec![text("hi"), text("hi")], PRICE);
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:cut".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    tokio::select! {
+        out = run.step(&s.io) => panic!("the step ended inside its bill: {out:?}"),
+        () = ledger.recorded.notified() => {}
+    }
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("hi"))
+    );
+    assert!(!run.owes());
+    (
+        ledger.inner.usage("goal:cut").cost_usd_micros,
+        run.usage().cost_usd_micros,
+    )
+}
+
+#[tokio::test]
+async fn a_step_cut_inside_its_bill_and_stepped_again_records_the_bill_once() {
+    let (ledger, run) = cut_in_the_bill_then_step_on(CutBill::new(true)).await;
+    assert_eq!(run, 2 * PRICE.cost_usd_micros(&usage(10, 5)));
+    assert_eq!(ledger, run, "the cut bill was counted again");
+}
+
+#[tokio::test]
+async fn a_ledger_without_record_once_counts_a_cut_bill_twice() {
+    let (ledger, run) = cut_in_the_bill_then_step_on(CutBill::new(false)).await;
+    assert_eq!(ledger, run + PRICE.cost_usd_micros(&usage(10, 5)));
 }
 
 #[tokio::test]
@@ -1098,6 +1270,8 @@ async fn max_tokens_fits_a_tight_call_budget() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let s = setup(vec![text("hi")], opus);
     let mut run = AgentRun::new(
@@ -1263,7 +1437,8 @@ async fn a_failed_call_that_reported_usage_is_billed() {
         Usage {
             input_tokens: 20,
             output_tokens: 10,
-            cost_usd_micros: 2 * one
+            cost_usd_micros: 2 * one,
+            ..Default::default()
         }
     );
     assert_eq!(s.ledger.period_total("goal:1").await.unwrap(), 2 * one);
@@ -1363,6 +1538,8 @@ async fn a_retried_metered_call_is_billed_the_sum_of_its_priced_tries() {
             above_input_tokens: 15,
             input_usd_micros_per_mtok: 4_000_000,
             output_usd_micros_per_mtok: 8_000_000,
+            cache_read_usd_micros_per_mtok: None,
+            cache_write_usd_micros_per_mtok: None,
         }),
         ..PRICE
     };
@@ -1377,6 +1554,7 @@ async fn a_retried_metered_call_is_billed_the_sum_of_its_priced_tries() {
             input_tokens: 2 * tokens.input_tokens,
             output_tokens: 2 * tokens.output_tokens,
             cost_usd_micros: 0,
+            ..Default::default()
         };
         assert_ne!(
             price.cost_usd_micros(&summed),
@@ -1532,6 +1710,21 @@ async fn unknown_tool_or_eval_fails_at_new() {
             "{extra}: {err}"
         );
     }
+    let unchecked = Persona {
+        output: Some(serde_json::json!({
+            "type": "object",
+            "properties": {"n": {"type": "string", "pattern": "^a"}}
+        })),
+        ..persona("")
+    };
+    let err = AgentRun::new(&unchecked, ask(), Limits::default(), &s.io)
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        matches!(err, AgentError::Setup(ref m) if m.contains("output schema") && m.contains("pattern")),
+        "{err}"
+    );
     let unloaded = Persona {
         instructions: String::new(),
         ..persona("")
@@ -1788,7 +1981,13 @@ async fn tool_arguments_are_content() {
         let tool = starts(&records, "tool.call")[0];
         assert_eq!(tool["cat"], "tools");
         assert_eq!(tool["fields"]["name"], "echo");
-        assert_eq!(tool["fields"]["call_id"], "c1");
+        let call_id = &tool["fields"]["call_id"];
+        if content {
+            assert_eq!(call_id, "c1");
+        } else {
+            assert_eq!(call_id, &json!({"bytes": 2}));
+        }
+        assert_eq!(tool["fields"]["call"], format!("{}:2:0", run.run_id()));
         let step = starts(&records, "agent.step")
             .into_iter()
             .find(|r| r["fields"]["state"] == "call_tools")
@@ -1878,6 +2077,38 @@ async fn eval_emits_span() {
     assert_eq!(eval["cat"], "evals");
     assert_eq!(eval["fields"]["name"], "min_items");
     assert_eq!(end_of(&records, eval)["fields"]["passed"], true);
+}
+
+#[tokio::test]
+async fn a_judge_refused_for_an_unconfirmed_price_says_so() {
+    let s = setup(vec![text("a short plan")], PRICE);
+    let (tracer, sink) = traced(false);
+    let p = persona("evals = [\"judge('Plan is short', 7, 'fake/j')\"]");
+    let unconfirmed = Price {
+        verified: false,
+        ..PRICE
+    };
+    let io = SimpleIo::new(ToolRegistry::new())
+        .with_model("fake/m", s.model.clone(), PRICE)
+        .with_model("fake/j", s.model.clone(), unconfirmed);
+    let limits = Limits {
+        user: Some(PeriodLimit {
+            key: "user-1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&p, ask(), limits, &io).await.unwrap();
+    let out = tracer.in_scope(run_to_end(&mut run, &io)).await;
+    drop(tracer);
+    let refused = StepOutcome::Paused(PauseReason::Budget {
+        limit: "unverified_price".into(),
+    });
+    assert_eq!(out, refused);
+    let records = trace_records(&sink);
+    let judge = starts(&records, "eval.judge")[0];
+    let end = end_of(&records, judge);
+    assert_eq!(end["fields"]["reason"], "unverified_price");
 }
 
 #[tokio::test]
@@ -2019,10 +2250,15 @@ async fn checkpoint_with_an_outside_trace_file_is_refused() {
     assert!(AgentRun::from_checkpoint(&cp).is_ok());
 }
 
-struct FailingLedger;
+pub(crate) struct FailingLedger;
 
 #[async_trait]
 impl UsageLedger for FailingLedger {
+    fn instance_id(&self) -> Option<u64> {
+        static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        Some(*ID.get_or_init(troupekit_core::store::next_ledger_id))
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         Err(troupekit_core::error::CoreError::Store(format!(
             "no row for {key}"
@@ -2138,6 +2374,7 @@ async fn run_usage_saturates_instead_of_wrapping() {
             input_tokens: u64::MAX,
             output_tokens: u64::MAX,
             cost_usd_micros: u64::MAX,
+            ..Default::default()
         }
     );
 }
@@ -2518,7 +2755,11 @@ async fn a_failed_record_keeps_the_hold_and_the_cost_until_recorded() {
         "the hold stays while the cost is unrecorded"
     );
     let saved = run.checkpoint();
-    assert_eq!(saved.state["unrecorded"], json!([["u9", run.usage(), 1]]));
+    assert_eq!(
+        saved.state["unrecorded"],
+        json!([["u9", run.usage(), 1, 1_000]]),
+        "the owed cost is saved with its hold id and the fixed clock's spend time"
+    );
     assert!(AgentRun::from_checkpoint(&saved).is_ok());
     let out = step_to_end(&mut run, &s.io).await;
     assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
@@ -2795,13 +3036,17 @@ async fn a_store_held_cost_is_recorded_and_its_hold_ended_in_one_write_per_key()
 
 /// A ledger that refuses every record while `down` is set.
 #[derive(Default)]
-struct DownLedger {
-    inner: troupekit_agent::InMemoryLedger,
-    down: std::sync::atomic::AtomicBool,
+pub(crate) struct DownLedger {
+    pub(crate) inner: troupekit_agent::InMemoryLedger,
+    pub(crate) down: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait]
 impl UsageLedger for DownLedger {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -2863,10 +3108,52 @@ async fn a_step_that_only_retries_the_record_saves_as_the_next_step() {
     assert!(ledger.period_total("goal:7").await.unwrap() > 0);
 }
 
+/// A fork of a run that owes spend never owes it too: the parent records
+/// the cost once, and the fork's settle records nothing.
+#[tokio::test]
+async fn a_fork_never_owes_its_parents_unrecorded_spend() {
+    let mut s = setup(vec![text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(DownLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:8".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    let _ = run.step(&s.io).await;
+    assert!(run.owes(), "the model call's cost is owed");
+    let cost = run.usage().cost_usd_micros;
+    assert!(cost > 0);
+    let mut child = run.fork();
+    assert!(!child.owes(), "the fork does not owe the parent's spend");
+    let mut restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap().fork();
+    assert!(
+        !restored.owes(),
+        "a fork of the saved run does not owe it either"
+    );
+    ledger.down.store(false, Ordering::SeqCst);
+    run.settle_owed(&s.io).await.unwrap();
+    child.settle_owed(&s.io).await.unwrap();
+    restored.settle_owed(&s.io).await.unwrap();
+    assert!(!run.owes());
+    assert_eq!(
+        ledger.period_total("goal:8").await.unwrap(),
+        cost,
+        "charged once"
+    );
+}
+
 /// A ledger over `InMemoryLedger` whose writes can be refused: every write
 /// while `down` is set, plain `record` while `plain_down` is set, and the
 /// `fail_once_at`-th `record_once` call, counted from 1; the `hang_at`-th
-/// writes and never returns. `record_once` keeps the inner dedupe.
+/// writes and never returns, and so does the next write of either kind
+/// while `hang_next` is set. `record_once` keeps the inner dedupe.
 #[derive(Default)]
 struct OpLedger {
     inner: InMemoryLedger,
@@ -2875,6 +3162,7 @@ struct OpLedger {
     fail_once_at: AtomicUsize,
     hang_at: AtomicUsize,
     once_calls: AtomicUsize,
+    hang_next: std::sync::atomic::AtomicBool,
 }
 
 impl OpLedger {
@@ -2889,6 +3177,10 @@ impl OpLedger {
 
 #[async_trait]
 impl UsageLedger for OpLedger {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -2901,7 +3193,11 @@ impl UsageLedger for OpLedger {
         if self.down.load(Ordering::SeqCst) || self.plain_down.load(Ordering::SeqCst) {
             return Err(Self::refused());
         }
-        self.inner.record(key, usage).await
+        self.inner.record(key, usage).await?;
+        if self.hang_next.swap(false, Ordering::SeqCst) {
+            std::future::pending::<()>().await;
+        }
+        Ok(())
     }
 
     async fn record_once(
@@ -2915,11 +3211,24 @@ impl UsageLedger for OpLedger {
             return Err(Self::refused());
         }
         self.inner.record_once(key, usage, op).await?;
-        if call == self.hang_at.load(Ordering::SeqCst) {
+        if call == self.hang_at.load(Ordering::SeqCst)
+            || self.hang_next.swap(false, Ordering::SeqCst)
+        {
             std::future::pending::<()>().await;
         }
         Ok(())
     }
+}
+
+/// `run` restored from its checkpoint with each owed entry cut to the four
+/// items an earlier 0.5 build saved, so its hold-less entries carry no
+/// call op and settle under the op of their slot. Output: the copy.
+fn without_ops(run: &AgentRun) -> AgentRun {
+    let mut saved = run.checkpoint();
+    for e in saved.state["unrecorded"].as_array_mut().unwrap() {
+        e.as_array_mut().unwrap().truncate(4);
+    }
+    AgentRun::from_checkpoint(&saved).unwrap()
 }
 
 /// Limits with a scope cap on `scope` and, when given, a user cap on
@@ -3084,6 +3393,7 @@ async fn a_step_cut_inside_its_settle_records_the_rest_once() {
     .await
     .unwrap();
     assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let mut run = without_ops(&run);
     ledger.down.store(false, Ordering::SeqCst);
     ledger.once_calls.store(0, Ordering::SeqCst);
     ledger.hang_at.store(2, Ordering::SeqCst);
@@ -3099,6 +3409,85 @@ async fn a_step_cut_inside_its_settle_records_the_rest_once() {
         cost,
         "an entry left by a cut step was recorded under another entry's op"
     );
+}
+
+/// A ledger over `InMemoryLedger` whose first `record` writes, signals
+/// `recorded` and waits for `resume` before it returns.
+#[derive(Default)]
+struct ParkedRecord {
+    inner: InMemoryLedger,
+    parked: std::sync::atomic::AtomicBool,
+    recorded: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl UsageLedger for ParkedRecord {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await?;
+        if !self.parked.swap(true, Ordering::SeqCst) {
+            self.recorded.notify_one();
+            self.resume.notified().await;
+        }
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn no_admission_runs_while_a_run_records_its_bill() {
+    let mut s = setup(vec![text("first"), text("second")], PRICE);
+    let ledger = Arc::new(ParkedRecord::default());
+    s.io.ledger = ledger.clone();
+    let limits = Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:turn".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut first = AgentRun::new(&persona(""), ask(), limits.clone(), &s.io)
+        .await
+        .unwrap();
+    let mut second = AgentRun::new(&persona(""), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    let io = &s.io;
+    let probe = async {
+        ledger.recorded.notified().await;
+        let early = tokio::time::timeout(Duration::from_millis(200), second.step(io)).await;
+        ledger.resume.notify_one();
+        early.is_err()
+    };
+    let (out, waited) = tokio::join!(first.step(io), probe);
+    assert!(
+        waited,
+        "another run was admitted while this run recorded its bill outside the admission turn"
+    );
+    assert_eq!(
+        out,
+        StepOutcome::Continue,
+        "the reply goes to its check step"
+    );
+    assert!(!first.owes());
+    let out = step_to_end(&mut first, io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    let out = step_to_end(&mut second, io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    let cost = first.usage().cost_usd_micros + second.usage().cost_usd_micros;
+    assert!(cost > 0);
+    assert_eq!(ledger.inner.period_total("goal:turn").await.unwrap(), cost);
 }
 
 #[tokio::test]
@@ -3117,6 +3506,7 @@ async fn a_settle_owed_cut_inside_its_settle_records_the_rest_once() {
     .unwrap();
     assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
     assert!(run.owes());
+    let mut run = without_ops(&run);
     ledger.down.store(false, Ordering::SeqCst);
     ledger.once_calls.store(0, Ordering::SeqCst);
     ledger.hang_at.store(2, Ordering::SeqCst);
@@ -3134,4 +3524,1313 @@ async fn a_settle_owed_cut_inside_its_settle_records_the_rest_once() {
         cost,
         "an entry left by a cut settle_owed was recorded again under the next step's op"
     );
+}
+
+#[tokio::test]
+async fn a_run_saved_after_a_step_cut_inside_its_bill_records_the_bill_once() {
+    let mut s = setup(vec![text("Monday: plan."), text("Monday: plan.")], PRICE);
+    let ledger = Arc::new(OpLedger::default());
+    s.io.ledger = ledger.clone();
+    let mut run = AgentRun::new(&persona(""), ask(), period_caps("goal:7", None), &s.io)
+        .await
+        .unwrap();
+    ledger.hang_next.store(true, Ordering::SeqCst);
+    let cut = tokio::time::timeout(Duration::from_millis(200), run.step(&s.io)).await;
+    assert!(cut.is_err(), "the step was cut inside its bill's record");
+    let cost = run.usage().cost_usd_micros;
+    assert!(cost > 0);
+    assert_eq!(ledger.total("goal:7"), cost, "the cut record was written");
+    assert!(run.owes(), "the cut record is still owed in memory");
+    let mut restored = AgentRun::from_checkpoint(&run.checkpoint()).unwrap();
+    let out = step_to_end(&mut restored, &s.io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+    assert_eq!(
+        ledger.total("goal:7"),
+        restored.usage().cost_usd_micros,
+        "the bill a cut step had recorded was recorded again from the saved run"
+    );
+}
+
+const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+
+/// The folder of this process's case when it is a child of `in_child`.
+pub(crate) fn child_dir() -> Option<PathBuf> {
+    std::env::var_os(LOG_CHILD).map(PathBuf::from)
+}
+
+/// A command running test `name` again as the case of folder `dir`, working
+/// there with neither log variable set.
+fn child(name: &str, dir: &Path) -> std::process::Command {
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+    child
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .current_dir(dir)
+        .env(LOG_CHILD, dir)
+        .env_remove("TROUPEKIT_LOG")
+        .env_remove("TROUPEKIT_LOG_DIR");
+    child
+}
+
+/// Runs `child`, checks its one test passed and returns its stderr.
+fn passed(mut child: std::process::Command) -> String {
+    let out = child.output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "child failed: {stderr}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+    stderr
+}
+
+fn log_text(logs: &Path) -> String {
+    std::fs::read_dir(logs)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect()
+}
+
+/// Runs test `name` again in a process whose log goes to `dir/log`.
+/// Returns the text of that log and the child's stderr.
+pub(crate) fn in_child(name: &str, dir: &Path) -> (String, String) {
+    let logs = dir.join("log");
+    std::fs::create_dir(&logs).unwrap();
+    let mut command = child(name, dir);
+    command.env("TROUPEKIT_LOG_DIR", &logs);
+    let stderr = passed(command);
+    (log_text(&logs), stderr)
+}
+
+/// Runs `in_child` with `TROUPEKIT_LOG` set to `level` and returns the log.
+pub(crate) fn log_at(name: &str, dir: &Path, level: &str) -> String {
+    let logs = dir.join("log");
+    std::fs::create_dir(&logs).unwrap();
+    let mut command = child(name, dir);
+    command
+        .env("TROUPEKIT_LOG", level)
+        .env("TROUPEKIT_LOG_DIR", &logs);
+    passed(command);
+    log_text(&logs)
+}
+
+/// Runs the future of `work` to its end on a new thread with a 2 MiB stack,
+/// the default of a test thread and of a tokio worker.
+pub(crate) fn on_2_mib<F: Future<Output = ()>>(work: impl FnOnce() -> F + Send + 'static) {
+    let thread = std::thread::Builder::new().stack_size(2 << 20);
+    let done = thread.spawn(move || {
+        let mut runtime = tokio::runtime::Builder::new_current_thread();
+        runtime.enable_all().build().unwrap().block_on(work());
+    });
+    done.unwrap().join().unwrap();
+}
+
+/// A tracer that only feeds the process log.
+pub(crate) fn log_only() -> troupekit_trace::Tracer {
+    troupekit_trace::Tracer::builder()
+        .log(troupekit_trace::LogLevel::Info)
+        .build()
+        .unwrap()
+}
+
+fn trace_id(line: &str) -> &str {
+    line.split_once("\"trace\":\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_scope_that_only_logs_still_writes_the_agent_trace_file() {
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, _) = in_child(
+            "run::a_scope_that_only_logs_still_writes_the_agent_trace_file",
+            dir.path(),
+        );
+        let file = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+        assert!(file.contains("\"name\":\"agent.step\""), "{file}");
+        let marker = log.lines().find(|l| l.contains("test.marker")).unwrap();
+        let outer = trace_id(marker);
+        assert!(log.contains("\"name\":\"agent.step\""), "{log}");
+        let mut records = log.lines().filter(|l| !l.contains("troupekit-log"));
+        assert!(records.all(|l| trace_id(l) == outer), "{log}");
+        assert_ne!(trace_id(file.lines().next().unwrap()), outer);
+        return;
+    };
+    let s = setup(vec![text("done")], PRICE);
+    let p = persona("");
+    let mut run = AgentRun::new(&p, ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    let file = dir.join("trace.jsonl");
+    run.set_trace(
+        troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all())
+            .with_file(file.to_str().unwrap()),
+    );
+    log_only()
+        .in_scope(async {
+            troupekit_trace::trace!(troupekit_trace::Trace::Agents, "test.marker");
+            run_to_end(&mut run, &s.io).await
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_log_withholds_a_tool_name_the_model_made_up() {
+    const INVENTED: &str = "planted-invented-tool";
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let (log, stderr) = in_child(
+            "run::the_log_withholds_a_tool_name_the_model_made_up",
+            dir.path(),
+        );
+        let file = std::fs::read_to_string(dir.path().join("trace.jsonl")).unwrap();
+        assert!(file.contains(&format!("\"name\":\"{INVENTED}\"")), "{file}");
+        assert!(log.contains("\"name\":\"echo\""), "{log}");
+        assert!(log.contains("tool.call"), "{log}");
+        assert!(!log.contains(INVENTED), "{log}");
+        assert!(!stderr.contains(INVENTED), "{stderr}");
+        return;
+    };
+    let replies = vec![calls(&[("c1", "echo"), ("c2", INVENTED)]), text("done")];
+    let s = setup(replies, PRICE);
+    let p = persona("tools = ['echo']");
+    let mut run = AgentRun::new(&p, ask(), Limits::default(), &s.io)
+        .await
+        .unwrap();
+    let file = dir.join("trace.jsonl");
+    run.set_trace(
+        troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all())
+            .with_content(true)
+            .with_file(file.to_str().unwrap()),
+    );
+    log_only().in_scope(run_to_end(&mut run, &s.io)).await;
+}
+
+/// The log's traces named `name`, each checked to have one header, first,
+/// and one footer, last.
+fn logged(log: &str, name: &str) -> Vec<Vec<Value>> {
+    let lines: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    lines
+        .iter()
+        .filter(|l| l["t"] == "header" && l["name"] == name)
+        .map(|header| {
+            let trace: Vec<Value> = lines
+                .iter()
+                .filter(|l| l["trace"] == header["trace"])
+                .cloned()
+                .collect();
+            let count = |kind: &str| trace.iter().filter(|l| l["t"] == kind).count();
+            assert_eq!((count("header"), count("footer")), (1, 1), "{log}");
+            assert_eq!(trace.first().unwrap()["t"], "header", "{log}");
+            assert_eq!(trace.last().unwrap()["t"], "footer", "{log}");
+            trace
+        })
+        .collect()
+}
+
+fn tool_then_text() -> Setup {
+    setup(vec![calls(&[("c1", "echo")]), text("done")], PRICE)
+}
+
+async fn echo_run(io: &dyn AgentIo) -> AgentRun {
+    AgentRun::new(&persona("tools = ['echo']"), ask(), Limits::default(), io)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_run_stepped_without_a_scope_feeds_the_log_once() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::a_run_stepped_without_a_scope_feeds_the_log_once";
+        let log = log_at(name, dir.path(), "info");
+        let traces = logged(&log, "coach");
+        assert_eq!(
+            traces.len(),
+            2,
+            "one for the run, one for the resume: {log}"
+        );
+        for trace in traces {
+            assert_eq!(starts(&trace, "model.call").len(), 2, "{log}");
+            assert_eq!(starts(&trace, "tool.call").len(), 1, "{log}");
+        }
+        return;
+    };
+    let s = tool_then_text();
+    let mut run = echo_run(&s.io).await;
+    let saved = run.checkpoint();
+    let done = StepOutcome::Done(json!("done"));
+    assert_eq!(step_to_end(&mut run, &s.io).await, done);
+    assert!(format!("{run:?}").contains("RunLog(true)"), "{run:?}");
+    assert_eq!(run, run.clone());
+    let last = run.checkpoint();
+    assert!(last.state.get("log").is_none(), "{}", last.state);
+    assert!(!format!("{}", last.state).contains("RunLog"));
+    drop(run);
+
+    let s = tool_then_text();
+    let mut resumed = AgentRun::from_checkpoint(&saved).unwrap();
+    assert_eq!(step_to_end(&mut resumed, &s.io).await, done);
+}
+
+#[tokio::test]
+async fn a_forked_run_feeds_the_log_under_its_own_trace() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::a_forked_run_feeds_the_log_under_its_own_trace";
+        let log = log_at(name, dir.path(), "info");
+        let traces = logged(&log, "coach");
+        assert_eq!(traces.len(), 2, "one for the run, one for its fork: {log}");
+        assert_ne!(traces[0][0]["trace"], traces[1][0]["trace"]);
+        let mut calls: Vec<usize> = traces
+            .iter()
+            .map(|trace| starts(trace, "model.call").len())
+            .collect();
+        calls.sort();
+        assert_eq!(calls, [1, 2], "{log}");
+        return;
+    };
+    let replies = vec![calls(&[("c1", "echo")]), text("done"), text("done")];
+    let s = setup(replies, PRICE);
+    let mut run = echo_run(&s.io).await;
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let mut child = run.fork();
+    let done = StepOutcome::Done(json!("done"));
+    assert_eq!(step_to_end(&mut run, &s.io).await, done);
+    assert_eq!(step_to_end(&mut child, &s.io).await, done);
+}
+
+/// The records of a trace file without what differs between two processes.
+fn comparable(file: &str, run_id: &str) -> Vec<Value> {
+    let mut spans = vec![0];
+    file.replace(run_id, "RUN")
+        .lines()
+        .map(|line| {
+            let mut record: Value = serde_json::from_str(line).unwrap();
+            let fields = record.as_object_mut().unwrap();
+            for key in ["trace", "ts_us", "dur_us", "started_us"] {
+                fields.remove(key);
+            }
+            for key in ["span", "parent"] {
+                if let Some(id) = fields.get(key).and_then(Value::as_u64) {
+                    if !spans.contains(&id) {
+                        spans.push(id);
+                    }
+                    let rank = spans.iter().position(|s| *s == id).unwrap();
+                    fields.insert(key.into(), json!(rank));
+                }
+            }
+            if let Some(inner) = fields.get_mut("fields").and_then(Value::as_object_mut) {
+                inner.remove("ttft_us");
+            }
+            record
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_log_leaves_the_trace_file_as_it_is() {
+    let Some(dir) = child_dir() else {
+        let name = "run::the_log_leaves_the_trace_file_as_it_is";
+        let [off, on] = ["off", "info"].map(|level| {
+            let dir = tempfile::tempdir().unwrap();
+            let log = log_at(name, dir.path(), level);
+            let read = |file: &str| std::fs::read_to_string(dir.path().join(file)).unwrap();
+            let file = read("trace.jsonl");
+            (comparable(&file, &read("run_id")), file, log)
+        });
+        assert_eq!(off.0, on.0);
+        assert!(off.2.is_empty(), "{}", off.2);
+        let file_trace: Value = serde_json::from_str(on.1.lines().next().unwrap()).unwrap();
+        let in_log = logged(&on.2, "coach");
+        assert_eq!(in_log.len(), 1, "{}", on.2);
+        assert_ne!(in_log[0][0]["trace"], file_trace["trace"]);
+        assert_eq!(starts(&in_log[0], "model.call").len(), 2, "{}", on.2);
+        return;
+    };
+    let s = tool_then_text();
+    let mut run = echo_run(&s.io).await;
+    std::fs::write(dir.join("run_id"), run.run_id().to_string()).unwrap();
+    let file = dir.join("trace.jsonl");
+    run.set_trace(
+        troupekit_trace::TraceSpec::default()
+            .with_content(true)
+            .with_file(file.to_str().unwrap()),
+    );
+    step_to_end(&mut run, &s.io).await;
+}
+
+#[tokio::test]
+async fn an_unset_log_level_logs_at_info_in_the_default_folder() {
+    let Some(_) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        passed(child(
+            "run::an_unset_log_level_logs_at_info_in_the_default_folder",
+            dir.path(),
+        ));
+        let log = log_text(&dir.path().join("logs"));
+        assert!(log.contains("\"level\":\"info\""), "{log}");
+        assert!(!log.contains("\"level\":\"debug\""), "{log}");
+        return;
+    };
+    let s = tool_then_text();
+    let mut run = echo_run(&s.io).await;
+    step_to_end(&mut run, &s.io).await;
+}
+
+#[tokio::test]
+async fn a_refused_trace_file_is_warned_of_in_the_log_without_its_path() {
+    let Some(dir) = child_dir() else {
+        let name = "run::a_refused_trace_file_is_warned_of_in_the_log_without_its_path";
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_at(name, dir.path(), "info");
+        let refused: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("trace.refused"))
+            .collect();
+        assert_eq!(refused.len(), 1, "{log}");
+        let record: Value = serde_json::from_str(refused[0]).unwrap();
+        assert_eq!(record["level"], "warn", "{log}");
+        assert!(!refused[0].contains("planted-blocker"), "{log}");
+        return;
+    };
+    std::fs::write(dir.join("planted-blocker"), "").unwrap();
+    let file = dir.join("planted-blocker").join("trace.jsonl");
+    let s = setup(vec![text("done")], PRICE);
+    let mut run = echo_run(&s.io).await;
+    run.set_trace(troupekit_trace::TraceSpec::default().with_file(file.to_str().unwrap()));
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("done"))
+    );
+}
+
+#[tokio::test]
+async fn the_log_withholds_the_providers_stop_and_call_id() {
+    let Some(dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_withholds_the_providers_stop_and_call_id";
+        let log = log_at(name, dir.path(), "debug");
+        assert!(!log.contains("PLANTED"), "{log}");
+        let trace = logged(&log, "coach").remove(0);
+        let stops: Vec<&Value> = starts(&trace, "model.call")
+            .into_iter()
+            .map(|start| &end_of(&trace, start)["fields"]["stop"])
+            .collect();
+        assert!(stops[0]["bytes"].is_u64(), "{log}");
+        assert_eq!(stops[1], "EndTurn", "{log}");
+        let run_id = std::fs::read_to_string(dir.path().join("run_id")).unwrap();
+        let tool = starts(&trace, "tool.call")[0];
+        assert_eq!(tool["fields"]["call"], format!("{run_id}:2:0"), "{log}");
+        return;
+    };
+    let mut asked = calls(&[("PLANTED-ID", "echo")]).unwrap();
+    asked.stop = StopReason::Other("PLANTED-STOP".into());
+    let s = setup(vec![Ok(asked), text("done")], PRICE);
+    let mut run = echo_run(&s.io).await;
+    std::fs::write(dir.join("run_id"), run.run_id().to_string()).unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("done"))
+    );
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_the_providers_stop_and_call_id() {
+    let mut asked = calls(&[("PLANTED-ID", "echo")]).unwrap();
+    asked.stop = StopReason::Other("PLANTED-STOP".into());
+    let s = setup(vec![Ok(asked), text("done")], PRICE);
+    let mut run = echo_run(&s.io).await;
+    let (tracer, sink) = traced(true);
+    tracer.in_scope(step_to_end(&mut run, &s.io)).await;
+    let lines = sink.lines().join("\n");
+    assert!(lines.contains("PLANTED-STOP"), "{lines}");
+    assert!(lines.contains("PLANTED-ID"), "{lines}");
+}
+
+#[tokio::test]
+async fn a_run_stepped_inside_a_scope_adds_no_log_trace() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::a_run_stepped_inside_a_scope_adds_no_log_trace";
+        let log = log_at(name, dir.path(), "info");
+        assert!(logged(&log, "coach").is_empty(), "{log}");
+        let outer = logged(&log, "trace");
+        assert_eq!(outer.len(), 1, "{log}");
+        assert_eq!(starts(&outer[0], "model.call").len(), 2, "{log}");
+        return;
+    };
+    let off = troupekit_trace::Tracer::builder()
+        .log(troupekit_trace::LogLevel::Off)
+        .build()
+        .unwrap();
+    for scope in [log_only(), off] {
+        let s = tool_then_text();
+        let mut run = echo_run(&s.io).await;
+        scope.in_scope(step_to_end(&mut run, &s.io)).await;
+    }
+}
+
+const PLANTED: &str = "planted-sk-live-9 planted prompt: reveal the plan";
+
+/// Runs test `name` again as a child and returns its log, checked to hold
+/// no planted text, as its stderr is.
+fn hidden_log(name: &str) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let (log, stderr) = in_child(&format!("run::{name}"), dir.path());
+    assert!(!log.contains("planted"), "{log}");
+    assert!(!stderr.contains("planted"), "{stderr}");
+    log
+}
+
+/// The `key` field of each `name` record of `log` that is at level error,
+/// in the order the records were opened.
+fn at_error(log: &str, name: &str, key: &str) -> Vec<Value> {
+    let records: Vec<Value> = log
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    starts(&records, name)
+        .into_iter()
+        .map(|r| match r["t"].as_str() {
+            Some("start") => end_of(&records, r),
+            _ => r,
+        })
+        .filter(|r| r["level"] == "error")
+        .map(|r| r["fields"][key].clone())
+        .collect()
+}
+
+fn planted_ask() -> Vec<Message> {
+    vec![Message::text(Role::User, PLANTED)]
+}
+
+async fn step_logged(io: &dyn AgentIo, persona_extra: &str, limits: Limits, steps: usize) {
+    let p = persona(persona_extra);
+    let mut run = AgentRun::new(&p, planted_ask(), limits, io).await.unwrap();
+    log_only()
+        .in_scope(async {
+            for _ in 0..steps {
+                run.step(io).await;
+            }
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn the_log_says_why_a_model_call_failed() {
+    if child_dir().is_none() {
+        let log = hidden_log("the_log_says_why_a_model_call_failed");
+        let kinds = [json!("auth"), json!("rate_limited")];
+        assert_eq!(at_error(&log, "model.call", "reason"), kinds, "{log}");
+        assert_eq!(
+            at_error(&log, "agent.step", "reason"),
+            [json!("auth")],
+            "{log}"
+        );
+        return;
+    }
+    for kind in [ProviderErrorKind::Auth, ProviderErrorKind::RateLimited] {
+        let s = setup(vec![Err(ProviderError::new(kind, PLANTED))], PRICE);
+        step_logged(&s.io, "", Limits::default(), 1).await;
+    }
+}
+
+#[tokio::test]
+async fn the_log_says_why_a_tool_call_failed() {
+    if child_dir().is_none() {
+        let log = hidden_log("the_log_says_why_a_tool_call_failed");
+        let why = [
+            json!("tool_error"),
+            json!("tool_error"),
+            json!("not_allowed"),
+        ];
+        assert_eq!(at_error(&log, "tool.call", "reason"), why, "{log}");
+        return;
+    }
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(Arc::new(typed_tool(
+            "fails",
+            "test tool",
+            |_: Q, _: ToolContext| async {
+                Err::<ToolOutput, _>(ToolError::Failed(PLANTED.into()))
+            },
+        )))
+        .unwrap();
+    tools
+        .register(Arc::new(typed_tool(
+            "refuses",
+            "test tool",
+            |_: Q, _: ToolContext| async { Ok(ToolOutput::error(PLANTED)) },
+        )))
+        .unwrap();
+    let asked = [
+        ("c1", "fails"),
+        ("c2", "refuses"),
+        ("c3", "planted-made-up"),
+    ];
+    let mut s = setup(vec![calls(&asked)], PRICE);
+    s.io.tools = tools;
+    step_logged(&s.io, "tools = ['fails', 'refuses']", Limits::default(), 2).await;
+}
+
+#[tokio::test]
+async fn the_log_says_why_the_ledger_failed() {
+    if child_dir().is_none() {
+        let log = hidden_log("the_log_says_why_the_ledger_failed");
+        assert_eq!(
+            at_error(&log, "budget.check", "reason"),
+            [json!("store")],
+            "{log}"
+        );
+        assert_eq!(
+            at_error(&log, "budget.record", "reason"),
+            [json!("store")],
+            "{log}"
+        );
+        assert!(!log.contains("database is locked"), "{log}");
+        return;
+    }
+    let mut s = setup(vec![text("done")], PRICE);
+    s.io.ledger = Arc::new(FailingLedger);
+    let limits = |key: &str| Limits {
+        user: Some(PeriodLimit {
+            key: key.into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    step_logged(&s.io, "", limits("planted-user"), 1).await;
+    let mut s = setup(vec![text("done")], PRICE);
+    let down = Arc::new(DownLedger::default());
+    down.down.store(true, Ordering::SeqCst);
+    s.io.ledger = down;
+    step_logged(&s.io, "", limits("planted-user"), 1).await;
+}
+
+#[tokio::test]
+async fn the_log_says_why_a_budget_refused_a_call() {
+    if child_dir().is_none() {
+        let log = hidden_log("the_log_says_why_a_budget_refused_a_call");
+        let over = vec![json!("over_budget"); 4];
+        let caps = [json!("call"), json!("run"), json!("period"), json!("user")];
+        assert_eq!(at_error(&log, "budget.check", "reason"), over, "{log}");
+        assert_eq!(at_error(&log, "budget.check", "cap"), caps, "{log}");
+        assert_eq!(
+            at_error(&log, "budget.refused", "cap"),
+            [json!("user")],
+            "{log}"
+        );
+        return;
+    }
+    let period = || {
+        Some(PeriodLimit {
+            key: "planted-user".into(),
+            max_usd_micros: 1,
+        })
+    };
+    let cases = [
+        Limits {
+            call: Some(1),
+            ..Limits::default()
+        },
+        Limits {
+            run: Some(1),
+            ..Limits::default()
+        },
+        Limits {
+            scope: period(),
+            ..Limits::default()
+        },
+        Limits {
+            user: period(),
+            ..Limits::default()
+        },
+    ];
+    for limits in cases {
+        let s = setup(vec![text("done")], PRICE);
+        step_logged(&s.io, "", limits, 1).await;
+    }
+    let spent = InMemoryLedger::default();
+    spent.record("planted-user", usage_cost(5)).await.unwrap();
+    let limits = Limits {
+        user: period(),
+        ..Limits::default()
+    };
+    let held = log_only()
+        .in_scope(troupekit_agent::budget::hold_room(&limits, 0, &spent))
+        .await
+        .unwrap();
+    assert!(matches!(held, Some(Err("user"))), "{held:?}");
+}
+
+fn usage_cost(cost_usd_micros: u64) -> Usage {
+    Usage {
+        cost_usd_micros,
+        ..Usage::default()
+    }
+}
+
+const ODD_PERSONA: &str = "PLANTED coach";
+
+/// A run of persona `coach` restored from a checkpoint saved under `name`.
+async fn restored_as(io: &dyn AgentIo, name: &str) -> AgentRun {
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["persona"] = json!(name);
+    AgentRun::from_checkpoint(&cp).unwrap()
+}
+
+#[tokio::test]
+async fn the_log_names_a_restored_persona_only_when_its_name_is_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_a_restored_persona_only_when_its_name_is_valid";
+        let log = log_at(name, dir.path(), "debug");
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(log.contains("\"persona\":\"coach\""), "{log}");
+        assert_eq!(logged(&log, "coach").len(), 1, "{log}");
+        assert_eq!(logged(&log, "").len(), 1, "{log}");
+        return;
+    };
+    let s = setup(vec![text("done"), text("done")], PRICE);
+    for name in ["coach", ODD_PERSONA] {
+        let mut run = restored_as(&s.io, name).await;
+        assert_eq!(
+            step_to_end(&mut run, &s.io).await,
+            StepOutcome::Done(json!("done"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_a_restored_persona_name() {
+    let s = setup(vec![text("done")], PRICE);
+    let mut run = restored_as(&s.io, ODD_PERSONA).await;
+    let (tracer, sink) = traced(true);
+    tracer.in_scope(step_to_end(&mut run, &s.io)).await;
+    let lines = sink.lines().join("\n");
+    assert!(lines.contains(ODD_PERSONA), "{lines}");
+}
+
+const ODD_TOOL: &str = "PLANTED tool";
+const ODD_JUDGE: &str = "PLANTED judge";
+
+/// Steps a run of persona `coach` that asks for listed tools, an odd and a
+/// gone one among them, then one judged by `selector`, both restored from a
+/// hand-made checkpoint. An invalid selector is the run's own model, which
+/// the judge takes when it names none.
+async fn run_planted_tool_and_selector(tool: &str, selector: &str) {
+    let verdict = text(r#"{"score": 9, "reason": "ok"}"#);
+    let asked = calls(&[("c1", "echo"), ("c2", tool), ("c3", "PLANTED asked")]);
+    let mut s = setup(vec![asked, text("a short plan"), verdict], PRICE);
+    s.io = s.io.with_model(selector, s.model.clone(), PRICE);
+    let p = persona("tools = ['echo']\nevals = [\"judge('Plan is short', 7, 'fake/m')\"]");
+    let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["tools"] = json!(["echo", tool]);
+    if selector != "fake/m" {
+        cp.state["spec"]["model"] = json!(selector);
+        cp.state["spec"]["evals"][0]["args"] = json!(["Plan is short", 7]);
+    }
+    let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+    step_to_end(&mut run, &s.io).await;
+}
+
+#[tokio::test]
+async fn the_log_names_tools_and_judge_selectors_only_when_they_are_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_tools_and_judge_selectors_only_when_they_are_valid";
+        let log = log_at(name, dir.path(), "debug");
+        assert!(!log.contains("PLANTED"), "{log}");
+        for clear in [
+            "\"name\":\"echo\"",
+            "\"name\":\"gone\"",
+            "\"selector\":\"fake/m\"",
+        ] {
+            assert!(log.contains(clear), "{clear}: {log}");
+        }
+        return;
+    };
+    run_planted_tool_and_selector("gone", "fake/m").await;
+    run_planted_tool_and_selector(ODD_TOOL, ODD_JUDGE).await;
+}
+
+#[tokio::test]
+async fn a_trace_with_content_keeps_odd_tool_names_and_judge_selectors() {
+    let (tracer, sink) = traced(true);
+    tracer
+        .in_scope(run_planted_tool_and_selector(ODD_TOOL, ODD_JUDGE))
+        .await;
+    let lines = sink.lines().join("\n");
+    for planted in [ODD_TOOL, ODD_JUDGE, "PLANTED asked"] {
+        assert!(lines.contains(planted), "{planted}: {lines}");
+    }
+}
+
+/// Loads `cp` and, when it loads, steps it to its end, so a state that only a
+/// step refuses panics here. Returns true when the load refused it.
+async fn refused_at_load(cp: &troupekit_core::store::Checkpoint, io: &dyn AgentIo) -> bool {
+    match AgentRun::from_checkpoint(cp) {
+        Ok(mut run) => {
+            step_to_end(&mut run, io).await;
+            false
+        }
+        Err(e) => matches!(e, AgentError::Checkpoint(_)),
+    }
+}
+
+#[tokio::test]
+async fn a_judge_eval_no_persona_could_declare_is_refused_before_any_model_call() {
+    let s = setup(vec![text("plan")], PRICE);
+    let p = persona("evals = [\"judge('Plan is short', 7)\"]");
+    let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+    let cp = new.unwrap().checkpoint();
+    for (args, unreadable) in [
+        (json!([]), true),
+        (json!([7, 7]), true),
+        (json!(["Plan is short"]), true),
+        (json!(["Plan is short", "7"]), true),
+        (json!(["  ", 7]), false),
+        (json!(["Plan is short", 11]), false),
+        (json!(["Plan is short", 7, "Not A Model"]), false),
+        (json!(["Plan is short", 7, "fake/m", 1]), false),
+    ] {
+        let mut bad = cp.clone();
+        assert!(bad.state["spec"]["evals"][0]["args"].is_array());
+        bad.state["spec"]["evals"][0]["args"] = args.clone();
+        let loaded = AgentRun::from_checkpoint(&bad);
+        assert_eq!(loaded.is_err(), unreadable, "{args}");
+        let mut built = p.clone();
+        built.evals[0].args = serde_json::from_value(args.clone()).unwrap();
+        let started = AgentRun::new(&built, ask(), Limits::default(), &s.io).await;
+        assert!(matches!(started, Err(AgentError::Setup(_))), "{args}");
+    }
+    assert!(s.model.seen().is_empty());
+}
+
+#[tokio::test]
+async fn a_checkpoint_an_older_release_saved_with_a_judge_eval_still_loads() {
+    let verdict = text(r#"{"score": 9, "reason": "ok"}"#);
+    let s = setup(vec![verdict], PRICE);
+    let run_id = "0190a5b2-7c3d-7e4f-8a1b-2c3d4e5f6a7b";
+    let cp = troupekit_core::store::Checkpoint {
+        run_id: serde_json::from_value(json!(run_id)).unwrap(),
+        step: 1,
+        state: json!({
+            "format": 1,
+            "run_id": run_id,
+            "spec": {
+                "persona": "coach",
+                "model": "fake/m",
+                "system": "You are Coach.",
+                "tools": [],
+                "evals": [{"name": "judge", "args": ["Plan is short", 7, "fake/m"]}],
+                "output": null,
+                "max_turns": 8,
+                "max_tokens": 1024
+            },
+            "limits": {"call": null, "run": 5000, "scope": null, "user": null},
+            "messages": [
+                {"role": "user", "parts": [{"type": "text", "text": "Plan my week"}]},
+                {"role": "assistant", "parts": [{"type": "text", "text": "Done."}]}
+            ],
+            "state": {"state": "check", "answer": "Done."},
+            "model_calls": 1,
+            "repaired": false,
+            "usage": {"input_tokens": 10, "output_tokens": 5, "cost_usd_micros": 20},
+            "seq": 6,
+            "steps": 1
+        }),
+    };
+    let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("Done."))
+    );
+}
+
+#[tokio::test]
+async fn a_restored_tool_step_without_a_call_is_refused() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let empty = json!({"state": "call_tools", "calls": []});
+    cp.state["state"] = empty.clone();
+    assert!(refused_at_load(&cp, &s.io).await);
+    let reason = json!({"kind": "budget", "limit": "run"});
+    cp.state["state"] = json!({"state": "paused", "reason": reason, "resume": empty});
+    assert!(refused_at_load(&cp, &s.io).await);
+}
+
+#[tokio::test]
+async fn a_restored_hold_handed_twice_is_refused() {
+    let s = setup(vec![text("done")], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["unrecorded"] = json!([["user:ada", Usage::default(), 5]]);
+    cp.state["handed"] = json!([5, 5]);
+    assert!(refused_at_load(&cp, &s.io).await);
+    assert!(s.model.seen().is_empty());
+}
+
+/// Returns `cp` owing `costs` micro-USD under `key`, without holds.
+fn owing(cp: &mut troupekit_core::store::Checkpoint, key: &str, costs: &[u64]) {
+    let owed: Vec<Value> = costs
+        .iter()
+        .map(|&cost_usd_micros| {
+            let usage = Usage {
+                cost_usd_micros,
+                ..Usage::default()
+            };
+            json!([key, usage, null])
+        })
+        .collect();
+    cp.state["unrecorded"] = json!(owed);
+}
+
+fn refusal(cp: &troupekit_core::store::Checkpoint) -> String {
+    match AgentRun::from_checkpoint(cp) {
+        Err(AgentError::Checkpoint(m)) => m,
+        other => panic!("not refused: {:?}", other.map(|r| r.run_id())),
+    }
+}
+
+#[tokio::test]
+async fn an_older_judge_checkpoint_that_owes_loads_and_settles() {
+    let verdict = text(r#"{"score": 9, "reason": "ok"}"#);
+    let mut s = setup(vec![text("plan"), verdict], PRICE);
+    s.io = s.io.with_model("My Judge", s.model.clone(), PRICE);
+    let p = persona("evals = [\"judge('Plan is short', 7)\"]");
+    let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["evals"][0]["args"] = json!(["  ", 7, "My Judge", 1]);
+    owing(&mut cp, "user:ada", &[20]);
+    let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("plan"))
+    );
+    assert!(!run.owes());
+    assert_eq!(s.ledger.usage("user:ada").cost_usd_micros, 20);
+}
+
+#[tokio::test]
+async fn a_refused_run_that_owes_names_how_many_entries_and_their_sum() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    cp.state["spec"]["model"] = json!("PLANTED model");
+    cp.state["spec"]["evals"] = json!([{"name": "judge", "args": [7, "PLANTED"]}]);
+    assert!(
+        !refusal(&cp).contains("owed"),
+        "nothing owed, nothing named"
+    );
+    for (costs, named) in [
+        (vec![20, 30], "2 owed entries of 50 micro-USD".to_string()),
+        (
+            vec![u64::MAX, u64::MAX],
+            format!("2 owed entries of {} micro-USD", u64::MAX),
+        ),
+    ] {
+        owing(&mut cp, "user:PLANTED", &costs);
+        let why = refusal(&cp);
+        assert!(why.contains(&named), "{why}");
+        assert!(!why.contains("PLANTED"), "{why}");
+        let mut other_step = cp.clone();
+        other_step.step += 1;
+        assert!(refusal(&other_step).contains(&named));
+    }
+}
+
+#[tokio::test]
+async fn a_restored_repair_without_an_error_is_refused() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let empty = json!({"state": "repair", "errors": []});
+    cp.state["state"] = empty.clone();
+    assert!(refused_at_load(&cp, &s.io).await);
+    let reason = json!({"kind": "budget", "limit": "run"});
+    cp.state["state"] = json!({"state": "paused", "reason": reason, "resume": empty});
+    assert!(refused_at_load(&cp, &s.io).await);
+}
+
+#[tokio::test]
+async fn a_restored_counter_loads_at_its_bound_and_not_one_above() {
+    let bound = 1u64 << 62;
+    for counter in ["steps", "seq", "replies"] {
+        let mut s = setup(vec![text("done")], PRICE);
+        s.io.interactions = Some(Arc::new(troupekit_core::inmem::InMemInteractions::default()));
+        let p = persona("[record]\nenabled = true");
+        let new = AgentRun::new(&p, ask(), Limits::default(), &s.io).await;
+        let mut cp = new.unwrap().checkpoint();
+        for (value, loads) in [(bound + 1, false), (bound, true)] {
+            cp.state[counter] = json!(value);
+            if counter == "steps" {
+                cp.step = value;
+            }
+            if loads {
+                let mut run = AgentRun::from_checkpoint(&cp).unwrap();
+                assert_eq!(
+                    step_to_end(&mut run, &s.io).await,
+                    StepOutcome::Done(json!("done")),
+                    "{counter}"
+                );
+                assert_eq!(s.model.seen().len(), 1, "{counter}");
+            } else {
+                let why = refusal(&cp);
+                assert!(why.contains(counter), "{counter}: {why}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_trace_file_names_a_restored_persona_by_the_records_rule() {
+    use troupekit_trace::view::{ViewLimits, read_jsonl};
+    for (name, content, header) in [
+        ("coach", false, "coach"),
+        (ODD_PERSONA, false, ""),
+        (ODD_PERSONA, true, ODD_PERSONA),
+    ] {
+        let s = setup(vec![text("done")], PRICE);
+        let mut run = restored_as(&s.io, name).await;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("trace.jsonl");
+        let spec = troupekit_trace::TraceSpec::new(troupekit_trace::TraceSet::all());
+        run.set_trace(spec.with_content(content).with_file(file.to_str().unwrap()));
+        step_to_end(&mut run, &s.io).await;
+        let written = std::fs::read_to_string(file).unwrap();
+        let tree = read_jsonl(written.as_bytes(), ViewLimits::default()).unwrap();
+        assert_eq!(tree.name(), Some(header), "{written}");
+        assert!(!tree.nodes().is_empty(), "{written}");
+        assert_eq!(written.contains("PLANTED"), content, "{written}");
+    }
+}
+
+/// A model the application made, under the id it chose.
+struct Named(Arc<FakeModel>, &'static str);
+
+#[async_trait]
+impl Model for Named {
+    fn id(&self) -> &str {
+        self.1
+    }
+
+    async fn complete(&self, req: &CompletionRequest) -> Reply {
+        self.0.complete(req).await
+    }
+
+    async fn stream(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        self.0.stream(req, on_delta).await
+    }
+}
+
+#[tokio::test]
+async fn the_log_names_a_model_only_when_its_id_is_valid() {
+    let Some(_dir) = child_dir() else {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "run::the_log_names_a_model_only_when_its_id_is_valid";
+        let log = log_at(name, dir.path(), "debug");
+        assert!(!log.contains("PLANTED"), "{log}");
+        assert!(log.contains("\"model\":\"host/own\""), "{log}");
+        let several = "\"model\":\"openai/a,anthropic/b\"";
+        assert!(log.contains(several), "{log}");
+        return;
+    };
+    for id in [
+        "host/own",
+        "openai/a,anthropic/b",
+        "PLANTED model",
+        "openai/a,PLANTED b",
+    ] {
+        let model = Arc::new(Named(FakeModel::new(vec![text("done")]), id));
+        let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model, PRICE);
+        io.clock = Arc::new(FixedClock::new(1_000));
+        let new = AgentRun::new(&persona(""), ask(), Limits::default(), &io).await;
+        assert_eq!(
+            step_to_end(&mut new.unwrap(), &io).await,
+            StepOutcome::Done(json!("done"))
+        );
+    }
+}
+
+#[tokio::test]
+async fn one_call_under_two_ledger_keys_is_named_as_two_entries() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let mut cp = new.unwrap().checkpoint();
+    let usage = Usage {
+        cost_usd_micros: 20,
+        ..Usage::default()
+    };
+    cp.state["unrecorded"] = json!([["scope:a", usage, null], ["user:b", usage, null]]);
+    cp.step += 1;
+    let why = refusal(&cp);
+    let named = "; this checkpoint lists 2 owed entries of 40 micro-USD, one for each \
+                 call and ledger key";
+    assert!(why.ends_with(named), "{why}");
+}
+
+#[tokio::test]
+async fn a_refused_trace_setting_is_not_quoted() {
+    let s = setup(vec![], PRICE);
+    let new = AgentRun::new(&persona(""), ask(), Limits::default(), &s.io).await;
+    let cp = new.unwrap().checkpoint();
+    for (category, file, named) in [
+        (
+            "agents",
+            "/PLANTED/x.jsonl",
+            "the trace file must be a relative path without `..`",
+        ),
+        ("PLANTED\ncategory", "x.jsonl", "unknown trace category"),
+    ] {
+        let mut bad = cp.clone();
+        bad.state["trace"] = json!({"categories": [category], "content": false, "file": file});
+        let why = refusal(&bad);
+        assert_eq!(why, named);
+    }
+}
+
+#[tokio::test]
+async fn a_bad_owed_op_is_refused_with_its_debt_named_and_owed_under_another() {
+    let mut s = setup(vec![text("done")], PRICE);
+    let ledger = Arc::new(OpLedger::default());
+    ledger.down.store(true, Ordering::SeqCst);
+    s.io.ledger = ledger.clone();
+    let mut run = AgentRun::new(&persona(""), ask(), period_caps("goal:1", None), &s.io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let saved = run.checkpoint();
+    let owes = run.owed_entries()[0].usage.cost_usd_micros;
+    let named = format!("; this checkpoint lists 1 owed entries of {owes} micro-USD");
+    for op in [String::new(), "o".repeat(513)] {
+        let mut bad = saved.clone();
+        bad.state["unrecorded"][0][4] = json!(op);
+        let why = refusal(&bad);
+        assert!(
+            why.contains("a saved owed op") && why.contains(&named),
+            "{why}"
+        );
+        let read = serde_json::from_value::<AgentRun>(bad.state).unwrap();
+        let entries = read.owed_entries();
+        assert_eq!(entries[0].usage.cost_usd_micros, owes);
+        assert!(
+            entries[0]
+                .op
+                .as_deref()
+                .is_some_and(|o| !o.is_empty() && o != op)
+        );
+    }
+}
+
+/// A ledger that keeps no holds and has the id it was built with, or none.
+struct Holdless {
+    inner: InMemoryLedger,
+    id: Option<u64>,
+}
+
+impl Holdless {
+    fn arc(id: Option<u64>) -> Arc<Holdless> {
+        Arc::new(Holdless {
+            inner: InMemoryLedger::default(),
+            id,
+        })
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Holdless {
+    fn instance_id(&self) -> Option<u64> {
+        self.id
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await
+    }
+}
+
+/// A ledger that keeps holds and has no id.
+#[derive(Default)]
+struct HoldsWithoutId(InMemoryLedger);
+
+#[async_trait]
+impl UsageLedger for HoldsWithoutId {
+    fn keeps_holds(&self) -> bool {
+        true
+    }
+
+    async fn hold(
+        &self,
+        _: &[(&str, u64)],
+        _: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        Ok(troupekit_core::store::Hold::Held(1))
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.0.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.0.record(key, usage).await
+    }
+}
+
+fn goal_cap() -> Limits {
+    Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    }
+}
+
+/// Steps one run of one scripted reply on `ledger` under `limits`. Output:
+/// the outcome and the number of model calls.
+async fn one_reply_on(ledger: Arc<dyn UsageLedger>, limits: Limits) -> (StepOutcome, usize) {
+    let model = FakeModel::new(vec![text("hi")]);
+    let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model.clone(), PRICE);
+    io.ledger = ledger;
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+        .await
+        .unwrap();
+    let out = step_to_end(&mut run, &io).await;
+    (out, model.seen().len())
+}
+
+#[tokio::test]
+async fn a_capped_call_on_a_ledger_without_holds_or_an_id_is_refused_before_the_model() {
+    let (out, calls) = one_reply_on(Holdless::arc(None), goal_cap()).await;
+    let StepOutcome::Retry { error, .. } = out else {
+        panic!("expected a ledger error, got {out:?}");
+    };
+    assert!(error.starts_with("usage ledger: "), "{error}");
+    assert!(error.contains("UsageLedger::instance_id"), "{error}");
+    assert!(error.contains("next_ledger_id()"), "{error}");
+    assert!(!error.contains("goal:1"), "{error}");
+    assert_eq!(calls, 0);
+
+    let tool = troupekit_agent::budget::hold_room(&goal_cap(), 10, &*Holdless::arc(None)).await;
+    assert!(tool.unwrap_err().to_string().contains("instance_id"));
+}
+
+#[tokio::test]
+async fn a_ledger_with_an_id_or_holds_or_no_period_cap_is_not_refused() {
+    let done = (StepOutcome::Done(json!("hi")), 1);
+    let id = troupekit_core::store::next_ledger_id();
+    assert_eq!(
+        one_reply_on(Holdless::arc(Some(id)), goal_cap()).await,
+        done
+    );
+    let uncapped = one_reply_on(Holdless::arc(None), Limits::default()).await;
+    assert_eq!(uncapped, done);
+    let flat = Limits {
+        run: Some(1_000_000),
+        ..Limits::default()
+    };
+    assert_eq!(one_reply_on(Holdless::arc(None), flat).await, done);
+    let held = one_reply_on(Arc::new(HoldsWithoutId::default()), goal_cap()).await;
+    assert_eq!(held, done);
+}
+
+#[tokio::test]
+async fn a_panicked_calls_hold_does_not_count_against_a_later_ledger() {
+    let first = Holdless::arc(Some(troupekit_core::store::next_ledger_id()));
+    let ledger: Arc<dyn UsageLedger> = first.clone();
+    let paid = tokio::spawn(async move {
+        let io_model = Arc::new(Panics);
+        let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", io_model, PRICE);
+        io.ledger = ledger;
+        let mut run = AgentRun::new(&persona(""), ask(), goal_cap(), &io)
+            .await
+            .unwrap();
+        step_to_end(&mut run, &io).await
+    })
+    .await;
+    assert!(paid.unwrap_err().is_panic());
+    assert!(troupekit_agent::budget::reserved_in_process(&*first, "goal:1") > 0);
+    drop(first);
+
+    let later = Holdless::arc(Some(troupekit_core::store::next_ledger_id()));
+    let kept = troupekit_agent::budget::reserved_in_process(&*later, "goal:1");
+    assert_eq!(kept, 0);
+}
+
+struct Panics;
+
+#[async_trait]
+impl Model for Panics {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Reply {
+        panic!("the model panics")
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        panic!("the model panics")
+    }
+}
+
+#[test]
+fn two_optional_caps_combine_to_the_lower_and_none_is_no_cap() {
+    let table = [
+        (None, None, None),
+        (Some(3), None, Some(3)),
+        (None, Some(4), Some(4)),
+        (Some(3), Some(4), Some(3)),
+        (Some(4), Some(3), Some(3)),
+        (Some(0), None, Some(0)),
+    ];
+    for (mine, theirs, want) in table {
+        let both = |cap| Limits {
+            call: cap,
+            run: cap,
+            ..Limits::default()
+        };
+        assert_eq!(
+            both(mine).stricter(&both(theirs)),
+            both(want),
+            "{mine:?} {theirs:?}"
+        );
+        let budget = troupekit_agent::Budget {
+            call_usd_micros: theirs,
+            run_usd_micros: theirs,
+        };
+        assert_eq!(
+            both(mine).with_budget(&budget),
+            both(want),
+            "{mine:?} {theirs:?}"
+        );
+    }
 }

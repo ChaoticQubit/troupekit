@@ -1,4 +1,4 @@
-use crate::harness::{ANTHROPIC, GEMINI, Mode, OPENAI, Online, Spend, nonce};
+use crate::harness::{ANTHROPIC, GEMINI, Mode, OPENAI, OPENAI_RESPONSES, Online, Spend, nonce};
 use crate::row;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -128,6 +128,16 @@ async fn tool_call_openai() {
         Mode::Online
     );
     tool_round_trip(OPENAI, &row).await;
+}
+
+#[tokio::test]
+async fn tool_call_openai_responses() {
+    let row = row!(
+        "tool.macro.openai_responses",
+        "agents::tool_call_openai_responses",
+        Mode::Online
+    );
+    tool_round_trip(OPENAI_RESPONSES, &row).await;
 }
 
 #[tokio::test]

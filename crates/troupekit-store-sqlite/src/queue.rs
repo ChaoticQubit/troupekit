@@ -95,10 +95,29 @@ fn parse_run(text: &str) -> Result<RunId, CoreError> {
 }
 
 fn read_job(conn: &Connection, run: &str) -> Result<Option<(JobState, u32)>, CoreError> {
+    Ok(read_held(conn, run)?.map(|held| (held.state, held.attempts)))
+}
+
+/// One run's job row: its state, attempts, whether it is private (a
+/// lease `claim` took on a run no worker queued, on a failed job or on a
+/// done job, or that lease's failure, which `claim_due` never takes) and,
+/// on a private lease, the error of the failed job it took over or
+/// whether it took over a done job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Held {
+    state: JobState,
+    attempts: u32,
+    private: bool,
+    held_error: Option<String>,
+    held_done: bool,
+}
+
+/// Reads `run`'s job. Output: the row, or `None` for a run with no job.
+fn read_held(conn: &Connection, run: &str) -> Result<Option<Held>, CoreError> {
     let row = conn
         .query_row(
-            "SELECT state, claim_at_ms, token, next_due_ms, error, attempts FROM job \
-             WHERE run_id = ?1",
+            "SELECT state, claim_at_ms, token, next_due_ms, error, attempts, private, \
+             held_error, held_done FROM job WHERE run_id = ?1",
             [run],
             |r| {
                 let row = Row {
@@ -108,13 +127,27 @@ fn read_job(conn: &Connection, run: &str) -> Result<Option<(JobState, u32)>, Cor
                     next_due_ms: r.get(3)?,
                     error: r.get(4)?,
                 };
-                Ok((row, r.get::<_, i64>(5)?))
+                Ok((
+                    row,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, bool>(8)?,
+                ))
             },
         )
         .optional()
         .map_err(db)?;
-    row.map(|(row, attempts)| Ok((to_state(row)?, to_attempts(attempts)?)))
-        .transpose()
+    row.map(|(row, attempts, private, held_error, held_done)| {
+        Ok(Held {
+            state: to_state(row)?,
+            attempts: to_attempts(attempts)?,
+            private,
+            held_error,
+            held_done,
+        })
+    })
+    .transpose()
 }
 
 fn write_job(
@@ -123,14 +156,52 @@ fn write_job(
     state: &JobState,
     attempts: u32,
 ) -> Result<(), CoreError> {
-    let row = to_row(state)?;
+    write_held(
+        tx,
+        run,
+        &Held {
+            state: state.clone(),
+            attempts,
+            private: false,
+            held_error: None,
+            held_done: false,
+        },
+    )
+}
+
+/// Writes `run`'s job as `held`: private only for a lease with no
+/// enqueue or a failure, a held error or held done job only on a private
+/// lease, never both. Output: the store error.
+fn write_held(tx: &Transaction<'_>, run: &str, held: &Held) -> Result<(), CoreError> {
+    let private_lease = matches!(
+        held.state,
+        JobState::Leased {
+            next_due_ms: None,
+            ..
+        }
+    );
+    assert!(
+        !held.private || private_lease || matches!(held.state, JobState::Failed { .. }),
+        "only a lease with no enqueue or a failure is private"
+    );
+    assert!(
+        held.held_error.is_none() || (held.private && private_lease),
+        "only a private lease holds a failure"
+    );
+    assert!(
+        !held.held_done || (held.private && private_lease && held.held_error.is_none()),
+        "only a private lease holds a done job, and not with a failure"
+    );
+    let row = to_row(&held.state)?;
     let written = tx
         .execute(
-            "INSERT INTO job (run_id, state, claim_at_ms, token, next_due_ms, error, attempts) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (run_id) DO UPDATE SET \
+            "INSERT INTO job (run_id, state, claim_at_ms, token, next_due_ms, error, attempts, \
+             private, held_error, held_done) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10) \
+             ON CONFLICT (run_id) DO UPDATE SET \
              state = excluded.state, claim_at_ms = excluded.claim_at_ms, \
              token = excluded.token, next_due_ms = excluded.next_due_ms, \
-             error = excluded.error, attempts = excluded.attempts",
+             error = excluded.error, attempts = excluded.attempts, private = excluded.private, \
+             held_error = excluded.held_error, held_done = excluded.held_done",
             params![
                 run,
                 row.state,
@@ -138,12 +209,15 @@ fn write_job(
                 row.token,
                 row.next_due_ms,
                 row.error,
-                attempts
+                held.attempts,
+                held.private,
+                held.held_error,
+                held.held_done
             ],
         )
         .map_err(db)?;
     assert_eq!(written, 1);
-    assert_eq!(read_job(tx, run)?, Some((state.clone(), attempts)));
+    assert_eq!(read_held(tx, run)?.as_ref(), Some(held));
     Ok(())
 }
 
@@ -158,6 +232,31 @@ fn next_token(tx: &Transaction<'_>) -> Result<u64, CoreError> {
     let token = u64::try_from(last).map_err(|_| corrupt(format!("lease token {last}")))?;
     assert!(token > 0, "tokens start at 1");
     Ok(token)
+}
+
+/// Returns the end of a lease of `lease_ms` that starts at `now`, or a
+/// store error when it overflows the clock.
+fn lease_end(now: i64, lease_ms: i64) -> Result<i64, CoreError> {
+    now.checked_add(lease_ms)
+        .ok_or_else(|| CoreError::Store(format!("lease of {lease_ms} ms overflows the clock")))
+}
+
+/// Checks that `state` is the lease with token `actual`. Output: the
+/// lease's `next_due_ms`, or `Conflict` for another lease or none.
+fn held_by(state: &JobState, actual: u64) -> Result<Option<i64>, CoreError> {
+    match state {
+        JobState::Leased {
+            token, next_due_ms, ..
+        } if *token == actual => Ok(*next_due_ms),
+        JobState::Leased { token, .. } => Err(CoreError::Conflict {
+            expected: *token,
+            actual,
+        }),
+        _ => Err(CoreError::Conflict {
+            expected: 0,
+            actual,
+        }),
+    }
 }
 
 fn earlier(a: Option<i64>, b: i64) -> i64 {
@@ -187,7 +286,7 @@ fn due_runs(tx: &Transaction<'_>, now: i64, limit: usize) -> Result<Vec<String>,
     let mut stmt = tx
         .prepare_cached(
             "SELECT run_id FROM job WHERE claim_at_ms IS NOT NULL AND claim_at_ms <= ?1 \
-             ORDER BY claim_at_ms, run_id LIMIT ?2",
+             AND private = 0 ORDER BY claim_at_ms, run_id LIMIT ?2",
         )
         .map_err(db)?;
     let rows = stmt
@@ -258,6 +357,7 @@ impl SqliteStore {
     async fn end_lease(
         &self,
         lease: &Lease,
+        keep_attempts: bool,
         f: impl FnOnce(Option<i64>) -> JobState + Send + 'static,
     ) -> Result<(), CoreError> {
         let run_id = lease.run_id;
@@ -265,24 +365,32 @@ impl SqliteStore {
         self.call(move |conn| {
             let tx = immediate(conn)?;
             let run = run_id.to_string();
-            let (state, _) = read_job(&tx, &run)?
+            let Held {
+                state,
+                attempts,
+                private,
+                held_done,
+                ..
+            } = read_held(&tx, &run)?
                 .ok_or_else(|| CoreError::NotFound(format!("job for run {run_id}")))?;
-            let JobState::Leased {
-                token, next_due_ms, ..
-            } = state
-            else {
-                return Err(CoreError::Conflict {
-                    expected: 0,
-                    actual,
-                });
-            };
-            if token != actual {
-                return Err(CoreError::Conflict {
-                    expected: token,
-                    actual,
-                });
+            let next_due_ms = held_by(&state, actual)?;
+            let next = f(next_due_ms);
+            if private && !held_done && next == JobState::Done {
+                let removed = tx
+                    .execute("DELETE FROM job WHERE run_id = ?1", [&run])
+                    .map_err(db)?;
+                assert_eq!(removed, 1, "the private job was read in this transaction");
+                return tx.commit().map_err(db);
             }
-            write_job(&tx, &run, &f(next_due_ms), 0)?;
+            let attempts = if keep_attempts { attempts } else { 0 };
+            let ended = Held {
+                private: private && matches!(next, JobState::Failed { .. }),
+                state: next,
+                attempts,
+                held_error: None,
+                held_done: false,
+            };
+            write_held(&tx, &run, &ended)?;
             tx.commit().map_err(db)
         })
         .await
@@ -310,9 +418,7 @@ impl JobQueue for SqliteStore {
         self.call(move |conn| {
             let tx = immediate(conn)?;
             let now = clock.now_ms();
-            let until_ms = now.checked_add(lease_ms).ok_or_else(|| {
-                CoreError::Store(format!("lease of {lease_ms} ms overflows the clock"))
-            })?;
+            let until_ms = lease_end(now, lease_ms)?;
             assert!(until_ms > now, "a lease ends after it starts");
             let runs = due_runs(&tx, now, limit)?;
             let mut leases = Vec::with_capacity(runs.len());
@@ -328,7 +434,7 @@ impl JobQueue for SqliteStore {
     }
 
     async fn complete(&self, lease: &Lease) -> Result<(), CoreError> {
-        self.end_lease(lease, |next| match next {
+        self.end_lease(lease, false, |next| match next {
             Some(due_ms) => JobState::Pending { due_ms },
             None => JobState::Done,
         })
@@ -337,13 +443,126 @@ impl JobQueue for SqliteStore {
 
     async fn fail(&self, lease: &Lease, error: &str) -> Result<(), CoreError> {
         let error = error.to_string();
-        self.end_lease(lease, move |_| JobState::Failed { error })
+        self.end_lease(lease, false, move |_| JobState::Failed { error })
             .await
     }
 
     async fn reschedule(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
-        self.end_lease(lease, move |next| JobState::Pending {
+        self.end_lease(lease, false, move |next| JobState::Pending {
             due_ms: earlier(next, due_ms),
+        })
+        .await
+    }
+
+    async fn retry(&self, lease: &Lease, due_ms: i64) -> Result<(), CoreError> {
+        self.end_lease(lease, true, move |next| JobState::Pending {
+            due_ms: earlier(next, due_ms),
+        })
+        .await
+    }
+
+    async fn claim(
+        &self,
+        run_id: RunId,
+        lease_ms: i64,
+    ) -> Result<Option<(Lease, Option<JobState>)>, CoreError> {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        let clock = self.inner.clock.clone();
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let now = clock.now_ms();
+            let until_ms = lease_end(now, lease_ms)?;
+            let run = run_id.to_string();
+            let current = read_held(&tx, &run)?;
+            let next_due_ms = match current.as_ref().map(|h| &h.state) {
+                Some(JobState::Leased { until_ms: held, .. }) if *held > now => {
+                    return Ok(None);
+                }
+                Some(JobState::Leased { next_due_ms, .. }) => *next_due_ms,
+                _ => None,
+            };
+            let attempts = current.as_ref().map_or(0, |h| h.attempts);
+            let private = current.as_ref().is_none_or(|h| {
+                h.private || matches!(h.state, JobState::Failed { .. } | JobState::Done)
+            });
+            let prior = current.and_then(|h| match h.state {
+                JobState::Leased { .. } if h.private && h.held_done => Some(JobState::Done),
+                JobState::Leased { .. } if h.private => {
+                    h.held_error.map(|error| JobState::Failed { error })
+                }
+                state => Some(state),
+            });
+            let held_error = match &prior {
+                Some(JobState::Failed { error }) if private => Some(error.clone()),
+                _ => None,
+            };
+            let held_done = private && prior == Some(JobState::Done);
+            let token = next_token(&tx)?;
+            let held = Held {
+                state: JobState::Leased {
+                    token,
+                    until_ms,
+                    next_due_ms,
+                },
+                attempts,
+                private,
+                held_error,
+                held_done,
+            };
+            write_held(&tx, &run, &held)?;
+            tx.commit().map_err(db)?;
+            let lease = Lease {
+                run_id,
+                token,
+                attempts,
+            };
+            Ok(Some((lease, prior)))
+        })
+        .await
+    }
+
+    fn renews(&self) -> bool {
+        true
+    }
+
+    async fn lease_left_ms(&self, run_id: RunId) -> Result<Option<i64>, CoreError> {
+        let clock = self.inner.clock.clone();
+        self.call(move |conn| {
+            let now = clock.now_ms();
+            Ok(
+                match read_held(conn, &run_id.to_string())?.map(|h| h.state) {
+                    Some(JobState::Leased { until_ms, .. }) if until_ms > now => {
+                        Some(until_ms - now)
+                    }
+                    _ => None,
+                },
+            )
+        })
+        .await
+    }
+
+    async fn renew(&self, lease: &Lease, lease_ms: i64) -> Result<(), CoreError> {
+        assert!(lease_ms > 0, "a lease lasts some time");
+        let clock = self.inner.clock.clone();
+        let run_id = lease.run_id;
+        let actual = lease.token;
+        self.call(move |conn| {
+            let tx = immediate(conn)?;
+            let until_ms = lease_end(clock.now_ms(), lease_ms)?;
+            let run = run_id.to_string();
+            let held = read_held(&tx, &run)?
+                .ok_or_else(|| CoreError::NotFound(format!("job for run {run_id}")))?;
+            let next_due_ms = held_by(&held.state, actual)?;
+            let renewed = Held {
+                state: JobState::Leased {
+                    token: actual,
+                    until_ms,
+                    next_due_ms,
+                },
+                ..held
+            };
+            write_held(&tx, &run, &renewed)?;
+            tx.commit().map_err(db)
         })
         .await
     }

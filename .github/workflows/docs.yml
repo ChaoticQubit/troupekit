@@ -49,7 +49,8 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-xtask-${{ hashFiles('Cargo.lock') }}
+          key: ${{ runner.os }}-docs-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-docs-
 
       - name: stable toolchain
         run: rustup update stable --no-self-update && rustup default stable
@@ -100,10 +101,18 @@ jobs:
         run: |
           out="$GITHUB_WORKSPACE/website/build/html"
           google-chrome --version
-          google-chrome --headless=new --no-sandbox --disable-gpu \
-            --no-pdf-header-footer --run-all-compositor-stages-before-draw \
-            --generate-pdf-document-outline \
-            --print-to-pdf="$out/troupekit.pdf" "file://$out/print.html"
+          for try in 1 2 3; do
+            rm -f "$out/troupekit.pdf"
+            code=0
+            google-chrome --headless=new --no-sandbox --disable-gpu \
+              --no-pdf-header-footer --run-all-compositor-stages-before-draw \
+              --generate-pdf-document-outline \
+              --print-to-pdf="$out/troupekit.pdf" "file://$out/print.html" || code=$?
+            if [ -s "$out/troupekit.pdf" ]; then
+              break
+            fi
+            echo "try $try: chrome exited $code and wrote no PDF"
+          done
           test -s "$out/troupekit.pdf"
           head -c 5 "$out/troupekit.pdf" | grep -q '%PDF-'
           ls -l "$out/troupekit.pdf"
@@ -117,8 +126,8 @@ jobs:
           args: >-
             --no-progress
             --max-concurrency 4
-            --max-retries 4
-            --retry-wait-time 5
+            --max-retries 5
+            --retry-wait-time 10
             --exclude '^https://github\.com/[^/]+/[^/]+/blob/[0-9a-f]{40}/'
             --exclude '^https://docs\.rs/troupekit'
             --exclude '^https://github\.com/ChaoticQubit/troupekit/blob/main/CONTRIBUTING\.md$'

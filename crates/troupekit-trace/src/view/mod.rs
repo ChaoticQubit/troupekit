@@ -27,11 +27,13 @@
 //! ```
 
 mod html;
+mod link;
 mod parse;
 mod terminal;
 mod tree;
 
 pub use html::{render_html, render_html_only};
+pub(crate) use terminal::escape;
 pub use terminal::{TermOptions, render_terminal};
 pub use tree::{FieldValue, Node, NodeKind, SpanTree};
 
@@ -135,6 +137,10 @@ impl From<io::Error> for ViewError {
 /// Reading stops early at the record limit or the memory budget, and the
 /// tree says so.
 ///
+/// A span or event hangs under its parent span of the same trace wherever
+/// the parent's line stands, and stays a root when that line never comes or
+/// the link would close a loop.
+///
 /// # Errors
 ///
 /// Returns [`ViewError::Io`] when `reader` fails.
@@ -174,6 +180,7 @@ pub fn read_jsonl<R: BufRead>(mut reader: R, limits: ViewLimits) -> Result<SpanT
         }
     }
     assert!(records <= limits.records_max);
+    tree.link();
     Ok(tree)
 }
 

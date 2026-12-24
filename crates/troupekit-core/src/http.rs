@@ -194,12 +194,16 @@ pub trait Transport: Send + Sync {
 /// Kind of a failed transport call.
 ///
 /// `Invalid` is a malformed request, `Blocked` a refused address or scheme,
-/// `Network` a failed connection or read, `Rejected` a reply that broke a
-/// request rule, such as one past a reply cap, `Timeout` a time limit.
+/// `Connect` a connection that could not be made, so no request byte left,
+/// `Network` a failed read or any other transport failure, `Rejected` a
+/// reply that broke a request rule, such as one past a reply cap, `Timeout`
+/// a time limit. The enum is non-exhaustive: match it with a wildcard arm.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HttpErrorKind {
     Invalid,
     Blocked,
+    Connect,
     Network,
     Timeout,
     Rejected,
@@ -235,7 +239,7 @@ impl From<HttpError> for ProviderError {
             HttpErrorKind::Invalid | HttpErrorKind::Blocked | HttpErrorKind::Rejected => {
                 ProviderErrorKind::BadRequest
             }
-            HttpErrorKind::Network => ProviderErrorKind::Network,
+            HttpErrorKind::Network | HttpErrorKind::Connect => ProviderErrorKind::Network,
         };
         ProviderError::new(kind, e.message)
     }
@@ -357,6 +361,7 @@ mod tests {
             (HttpErrorKind::Timeout, ProviderErrorKind::Stalled),
             (HttpErrorKind::Invalid, ProviderErrorKind::BadRequest),
             (HttpErrorKind::Network, ProviderErrorKind::Network),
+            (HttpErrorKind::Connect, ProviderErrorKind::Network),
             (HttpErrorKind::Blocked, ProviderErrorKind::BadRequest),
             (HttpErrorKind::Rejected, ProviderErrorKind::BadRequest),
         ];

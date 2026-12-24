@@ -7,22 +7,29 @@ use std::ops::{Add, AddAssign};
 /// Cost is in millionths of a US dollar. Totals combine with `+` and `+=`,
 /// which saturate at `u64::MAX` per field: a total never wraps below the
 /// real spend, so an overflowed cost still crosses every budget limit.
-///
-/// # Examples
-///
-/// ```
-/// use troupekit_core::event::Usage;
-///
-/// let mut total = Usage { input_tokens: 10, output_tokens: 2, cost_usd_micros: u64::MAX };
-/// total += Usage { input_tokens: 5, output_tokens: 1, cost_usd_micros: 7 };
-/// assert_eq!(total.input_tokens, 15);
-/// assert_eq!(total.cost_usd_micros, u64::MAX);
-/// ```
+/// `input_tokens` is the whole prompt; `cache_read_tokens` and
+/// `cache_write_tokens` are the parts of it a provider cache served or
+/// stored, and `local_cache_hits` counts replies served by the local cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub cost_usd_micros: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_read_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub local_cache_hits: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub cache_write_1h_tokens: u64,
+}
+
+/// Leaves a zero cache count out of a serialized `Usage`, so usage with
+/// no cache traffic saves the same JSON as before the cache fields, and a
+/// saved checkpoint reserializes unchanged. Input: the count.
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 impl Add for Usage {
@@ -32,6 +39,12 @@ impl Add for Usage {
             input_tokens: self.input_tokens.saturating_add(o.input_tokens),
             output_tokens: self.output_tokens.saturating_add(o.output_tokens),
             cost_usd_micros: self.cost_usd_micros.saturating_add(o.cost_usd_micros),
+            cache_read_tokens: self.cache_read_tokens.saturating_add(o.cache_read_tokens),
+            cache_write_tokens: self.cache_write_tokens.saturating_add(o.cache_write_tokens),
+            local_cache_hits: self.local_cache_hits.saturating_add(o.local_cache_hits),
+            cache_write_1h_tokens: self
+                .cache_write_1h_tokens
+                .saturating_add(o.cache_write_1h_tokens),
         }
     }
 }
@@ -114,23 +127,83 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn usage_written_by_0_4_loads_with_zero_cache_counts() {
+        let old = json!({"input_tokens": 3, "output_tokens": 4, "cost_usd_micros": 5});
+        let usage: Usage = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            usage,
+            Usage {
+                input_tokens: 3,
+                output_tokens: 4,
+                cost_usd_micros: 5,
+                ..Default::default()
+            }
+        );
+    }
+
+    #[test]
+    fn usage_sums_carry_the_cache_counts() {
+        let a = Usage {
+            cache_read_tokens: 2,
+            cache_write_tokens: 3,
+            local_cache_hits: 1,
+            ..Default::default()
+        };
+        let sum = a + a;
+        assert_eq!(
+            (
+                sum.cache_read_tokens,
+                sum.cache_write_tokens,
+                sum.local_cache_hits
+            ),
+            (4, 6, 2)
+        );
+    }
+
+    #[test]
+    fn usage_sums_saturate() {
+        let top = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: 1,
+            cost_usd_micros: u64::MAX,
+            ..Default::default()
+        };
+        let one = Usage {
+            input_tokens: 1,
+            output_tokens: 1,
+            cost_usd_micros: 1,
+            ..Default::default()
+        };
+        let sum = Usage {
+            input_tokens: u64::MAX,
+            output_tokens: 2,
+            cost_usd_micros: u64::MAX,
+            ..Default::default()
+        };
+        assert_eq!(top + one, sum);
+    }
+
+    #[test]
     fn usage_adds() {
         let mut u = Usage {
             input_tokens: 10,
             output_tokens: 5,
             cost_usd_micros: 30,
+            ..Default::default()
         };
         u += Usage {
             input_tokens: 1,
             output_tokens: 2,
             cost_usd_micros: 3,
+            ..Default::default()
         };
         assert_eq!(
             u,
             Usage {
                 input_tokens: 11,
                 output_tokens: 7,
-                cost_usd_micros: 33
+                cost_usd_micros: 33,
+                ..Default::default()
             }
         );
     }
@@ -141,11 +214,13 @@ mod tests {
             input_tokens: u64::MAX,
             output_tokens: u64::MAX - 1,
             cost_usd_micros: u64::MAX,
+            ..Default::default()
         };
         let one = Usage {
             input_tokens: 1,
             output_tokens: 5,
             cost_usd_micros: 1,
+            ..Default::default()
         };
         let sum = max + one;
         assert_eq!(
@@ -153,7 +228,8 @@ mod tests {
             Usage {
                 input_tokens: u64::MAX,
                 output_tokens: u64::MAX,
-                cost_usd_micros: u64::MAX
+                cost_usd_micros: u64::MAX,
+                ..Default::default()
             }
         );
         let mut total = one;

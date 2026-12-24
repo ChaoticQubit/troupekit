@@ -135,11 +135,31 @@ CREATE TABLE usage_hold_key (
 CREATE INDEX usage_hold_key_hold ON usage_hold_key (hold);
 ";
 
-/// The record-once table, text for text 0.5's step 6, made on a version 3
-/// file after `migrate` without a version change. 0.5's step 6 then finds
-/// it in place and leaves it, since both statements say `IF NOT EXISTS`.
-/// Never edited.
-pub(crate) const USAGE_OP: &str = "
+const STEP_4: &str = "
+CREATE TABLE branch_write (
+  run_id TEXT NOT NULL,
+  step INTEGER NOT NULL CHECK (step >= 0),
+  branch INTEGER NOT NULL CHECK (branch BETWEEN 0 AND 4294967295),
+  node TEXT NOT NULL,
+  write_json BLOB NOT NULL,
+  PRIMARY KEY (run_id, step, branch)
+) STRICT, WITHOUT ROWID;
+
+CREATE TABLE run_fork (
+  child TEXT NOT NULL PRIMARY KEY,
+  parent TEXT NOT NULL,
+  parent_step INTEGER NOT NULL CHECK (parent_step >= 0),
+  CHECK (child <> parent)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX run_fork_parent ON run_fork (parent, child);
+";
+
+const STEP_5: &str = "
+ALTER TABLE vector_index ADD COLUMN embedder TEXT CHECK (embedder IS NULL OR length(embedder) BETWEEN 1 AND 256);
+";
+
+const STEP_6: &str = "
 CREATE TABLE IF NOT EXISTS usage_op (
   op TEXT NOT NULL CHECK (length(op) BETWEEN 1 AND 512),
   ledger_key TEXT NOT NULL,
@@ -150,60 +170,54 @@ CREATE TABLE IF NOT EXISTS usage_op (
 CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
 ";
 
-/// Makes `usage_op` with `USAGE_OP` on a file at version `latest`, left
-/// at that version. When the table and its index are already there it
-/// only reads, so open never waits on another writer for it; otherwise it
-/// makes them in one `BEGIN IMMEDIATE` transaction. A file at any other
-/// version is refused untouched with `CoreError::Store`.
-pub(crate) fn make_usage_op(conn: &mut Connection, latest: u32) -> Result<(), CoreError> {
-    if usage_op_made(conn)? {
-        return at_version(read_header(conn)?, latest);
-    }
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(db)?;
-    at_version(read_header(&tx)?, latest)?;
-    tx.execute_batch(USAGE_OP).map_err(db)?;
-    assert!(usage_op_made(&tx)?, "usage_op and its index were made");
-    assert_eq!(
-        read_header(&tx)?.user_version,
-        latest,
-        "usage_op keeps the version"
-    );
-    tx.commit().map_err(db)
-}
+const STEP_7: &str = "
+CREATE TABLE interaction (
+  run_id TEXT NOT NULL,
+  step INTEGER NOT NULL CHECK (step >= 0),
+  seq INTEGER NOT NULL CHECK (seq >= 0),
+  row_json BLOB NOT NULL,
+  PRIMARY KEY (run_id, step, seq)
+) STRICT, WITHOUT ROWID;
 
-/// Tells whether the file has both the `usage_op` table and its
-/// `usage_op_at` index, in one read.
-fn usage_op_made(conn: &Connection) -> Result<bool, CoreError> {
-    let found: i64 = conn
-        .query_row(
-            "SELECT count(*) FROM sqlite_schema WHERE \
-             (type = 'table' AND name = 'usage_op') OR (type = 'index' AND name = 'usage_op_at')",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(db)?;
-    assert!((0..=2).contains(&found), "one table and one index");
-    Ok(found == 2)
-}
+CREATE TABLE tool_interaction (
+  run_id TEXT NOT NULL,
+  step INTEGER NOT NULL CHECK (step >= 0),
+  call_id TEXT NOT NULL,
+  row_json BLOB NOT NULL,
+  PRIMARY KEY (run_id, step, call_id)
+) STRICT, WITHOUT ROWID;
 
-/// Refuses a `header` whose version is not `latest`, such as a file a
-/// newer troupekit migrated meanwhile, with `CoreError::Store`.
-fn at_version(header: Header, latest: u32) -> Result<(), CoreError> {
-    let version = header.user_version;
-    if version != latest {
-        return Err(CoreError::Store(format!(
-            "store is version {version}, this troupekit reads up to {latest}"
-        )));
-    }
-    Ok(())
-}
+CREATE TABLE response_cache (
+  id INTEGER PRIMARY KEY,
+  scope TEXT NOT NULL,
+  key BLOB NOT NULL,
+  key_hash INTEGER NOT NULL,
+  reply_json BLOB NOT NULL,
+  expires_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX response_cache_hash ON response_cache (scope, key_hash);
+CREATE INDEX response_cache_expiry ON response_cache (expires_ms);
+";
+
+const STEP_8: &str = "
+ALTER TABLE job ADD COLUMN private INTEGER NOT NULL DEFAULT 0
+  CHECK (private IN (0, 1) AND (private = 0 OR state = 'failed'
+    OR (state = 'leased' AND next_due_ms IS NULL)));
+ALTER TABLE job ADD COLUMN held_error TEXT
+  CHECK (held_error IS NULL OR (private = 1 AND state = 'leased'));
+ALTER TABLE job ADD COLUMN held_done INTEGER NOT NULL DEFAULT 0
+  CHECK (held_done IN (0, 1) AND (held_done = 0 OR
+    (private = 1 AND state = 'leased' AND held_error IS NULL)));
+";
 
 /// Ordered migration scripts. Step `n` takes a file from version `n - 1`
 /// to `n`. A released step is never edited; a schema change is a new step
-/// appended at the end.
-pub(crate) const STEPS: &[&str] = &[STEP_1, STEP_2, STEP_3];
+/// appended at the end. Step 3 is the step v0.4.1 released; 0.5's steps
+/// follow it, so a file opened by 0.4.1 gets every 0.5 table.
+pub(crate) const STEPS: &[&str] = &[
+    STEP_1, STEP_2, STEP_3, STEP_4, STEP_5, STEP_6, STEP_7, STEP_8,
+];
 
 /// What the header of a store file says before any migration.
 /// Read by `read_header` on any connection, keyed or not.
@@ -309,6 +323,256 @@ mod tests {
         rows.map(Result::unwrap).collect()
     }
 
+    /// Step 3 exactly as v0.4.1 released it. A file 0.4.1 opened is at
+    /// version 3 with these tables.
+    const RELEASED_0_4_1_STEP_3: &str = "
+CREATE TABLE usage_hold (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  amount INTEGER NOT NULL CHECK (amount > 0),
+  expires_at_ms INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX usage_hold_expiry ON usage_hold (expires_at_ms);
+
+CREATE TABLE usage_hold_key (
+  hold INTEGER NOT NULL,
+  ledger_key TEXT NOT NULL,
+  PRIMARY KEY (ledger_key, hold)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX usage_hold_key_hold ON usage_hold_key (hold);
+";
+
+    fn columns(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY name")
+            .unwrap();
+        let rows = stmt.query_map([table], |row| row.get(0)).unwrap();
+        rows.map(Result::unwrap).collect()
+    }
+
+    /// Step 6 exactly as the 0.5 line ships it and 0.4.3 copies it byte for
+    /// byte: the record-once op table, created only when missing, so a
+    /// version 3 file that 0.4.3 gave the table still migrates. A file that
+    /// has it at version 6 gets the cache tables from step 7.
+    const LANDED_0_5_STEP_6: &str = "
+CREATE TABLE IF NOT EXISTS usage_op (
+  op TEXT NOT NULL CHECK (length(op) BETWEEN 1 AND 512),
+  ledger_key TEXT NOT NULL,
+  at_ms INTEGER NOT NULL,
+  PRIMARY KEY (op, ledger_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS usage_op_at ON usage_op (at_ms);
+";
+
+    /// An up-to-date file opens while another connection holds the write
+    /// lock: migrate only reads its version and takes no write lock.
+    #[test]
+    fn an_up_to_date_file_migrates_while_another_connection_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        let mut first = Connection::open(&path).unwrap();
+        assert_eq!(migrate(&mut first, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        let writer = Connection::open(&path).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let mut conn = Connection::open(&path).unwrap();
+        conn.busy_timeout(std::time::Duration::from_millis(50))
+            .unwrap();
+        assert_eq!(migrate(&mut conn, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        writer.execute_batch("ROLLBACK").unwrap();
+    }
+
+    #[test]
+    fn step_6_is_the_record_once_step_the_0_5_line_landed() {
+        assert_eq!(STEPS[5], LANDED_0_5_STEP_6);
+        assert_eq!(crate::SCHEMA_VERSION, 8);
+    }
+
+    /// A version 3 file that 0.4.3 gave the record-once table at open, with
+    /// the step 6 text, migrates to the latest version. The table keeps
+    /// refusing an empty op and still takes each (op, key) pair once.
+    #[test]
+    fn a_version_3_file_that_already_has_the_op_table_migrates() {
+        let mut conn = memory();
+        assert_eq!(migrate(&mut conn, &STEPS[..3]).unwrap(), 3);
+        conn.execute_batch(STEPS[5]).unwrap();
+        assert_eq!(read_header(&conn).unwrap().user_version, 3);
+        assert_eq!(migrate(&mut conn, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        assert_eq!(
+            read_header(&conn).unwrap().user_version,
+            crate::SCHEMA_VERSION
+        );
+        let insert = |conn: &Connection, op: &str| {
+            conn.execute(
+                "INSERT INTO usage_op (op, ledger_key, at_ms) VALUES (?1, 'user:1', 1)",
+                [op],
+            )
+        };
+        insert(&conn, "r:1@0#0").unwrap();
+        assert!(
+            insert(&conn, "r:1@0#0").is_err(),
+            "an (op, key) pair is taken once"
+        );
+        assert!(insert(&conn, "").is_err(), "an empty op is refused");
+        let kept: i64 = conn
+            .query_row("SELECT COUNT(*) FROM usage_op", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kept, 1);
+    }
+
+    /// Opens a version 6 file holding one record-once op through the
+    /// store. The file must reach the newest version with the cache
+    /// tables, and the kept op must still stop a repeated record from
+    /// counting again.
+    #[tokio::test]
+    async fn a_version_6_file_gets_the_cache_tables_and_keeps_its_ops() {
+        use troupekit_core::store::UsageLedger;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v6.db");
+        let now_ms = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        {
+            let mut conn = Connection::open(&path).unwrap();
+            assert_eq!(migrate(&mut conn, &STEPS[..6]).unwrap(), 6);
+            assert!(!tables(&conn).iter().any(|t| t == "response_cache"));
+            conn.execute(
+                "INSERT INTO usage_op (op, ledger_key, at_ms) VALUES ('r:1@0#0', 'user:1', ?1)",
+                [now_ms],
+            )
+            .unwrap();
+        }
+        let store = crate::SqliteStore::open(&path).await.unwrap();
+        let usage = troupekit_core::event::Usage {
+            cost_usd_micros: 40,
+            ..Default::default()
+        };
+        store.record_once("user:1", usage, "r:1@0#0").await.unwrap();
+        assert_eq!(
+            store.period_total("user:1").await.unwrap(),
+            0,
+            "an op the version 6 file kept counted again after the upgrade"
+        );
+        store.record_once("user:1", usage, "r:1@0#1").await.unwrap();
+        assert_eq!(store.period_total("user:1").await.unwrap(), 40);
+        drop(store);
+        let conn = Connection::open(&path).unwrap();
+        assert_eq!(
+            read_header(&conn).unwrap().user_version,
+            crate::SCHEMA_VERSION
+        );
+        let names = tables(&conn);
+        for table in [
+            "usage_op",
+            "interaction",
+            "tool_interaction",
+            "response_cache",
+        ] {
+            assert!(
+                names.iter().any(|n| n == table),
+                "{table} missing: {names:?}"
+            );
+        }
+    }
+
+    /// A version 7 file with a pending and a leased job migrates to the
+    /// newest version with both jobs kept and neither private, so a worker
+    /// still takes a queued job and an expired worker lease. A private row
+    /// must be a lease with no enqueue during it.
+    #[test]
+    fn a_version_7_file_keeps_its_jobs_and_none_is_private() {
+        let mut conn = memory();
+        assert_eq!(migrate(&mut conn, &STEPS[..7]).unwrap(), 7);
+        conn.execute_batch(
+            "INSERT INTO job (run_id, state, claim_at_ms, attempts) VALUES ('p', 'pending', 5, 0);
+             INSERT INTO job (run_id, state, claim_at_ms, token, attempts) VALUES ('l', 'leased', 9, 3, 1);",
+        )
+        .unwrap();
+        assert_eq!(migrate(&mut conn, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        let private: Vec<(String, i64)> = conn
+            .prepare("SELECT run_id, private FROM job ORDER BY run_id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(private, [("l".to_string(), 0), ("p".to_string(), 0)]);
+        let insert = |sql: &str| conn.execute_batch(sql);
+        assert!(insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, attempts, private) VALUES ('q', 'pending', 5, 0, 1)"
+        )
+        .is_err(), "a pending job was private");
+        assert!(insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, next_due_ms, attempts, private) VALUES ('n', 'leased', 9, 4, 7, 0, 1)"
+        )
+        .is_err(), "a private lease had an enqueue");
+        insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, private) VALUES ('k', 'leased', 9, 5, 0, 1)",
+        )
+        .unwrap();
+        insert(
+            "INSERT INTO job (run_id, state, error, attempts, private) VALUES ('f', 'failed', 'x', 0, 1)",
+        )
+        .unwrap();
+        assert!(insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, held_error) VALUES ('w', 'leased', 9, 6, 0, 'x')"
+        )
+        .is_err(), "a worker lease held a failure");
+        assert!(insert(
+            "INSERT INTO job (run_id, state, error, attempts, private, held_error) VALUES ('g', 'failed', 'x', 0, 1, 'x')"
+        )
+        .is_err(), "a failed job held a failure");
+        insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, private, held_error) VALUES ('h', 'leased', 9, 7, 0, 1, 'x')",
+        )
+        .unwrap();
+        assert!(insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, held_done) VALUES ('d', 'leased', 9, 8, 0, 1)"
+        )
+        .is_err(), "a worker lease held a done job");
+        assert!(insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, private, held_error, held_done) VALUES ('e', 'leased', 9, 9, 0, 1, 'x', 1)"
+        )
+        .is_err(), "a lease held a failure and a done job");
+        insert(
+            "INSERT INTO job (run_id, state, claim_at_ms, token, attempts, private, held_done) VALUES ('i', 'leased', 9, 10, 0, 1, 1)",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn step_3_is_the_step_0_4_1_released() {
+        assert_eq!(STEPS[2], RELEASED_0_4_1_STEP_3);
+    }
+
+    #[test]
+    fn a_file_0_4_1_opened_gets_every_later_table() {
+        let mut conn = memory();
+        assert_eq!(
+            migrate(&mut conn, &[STEP_1, STEP_2, RELEASED_0_4_1_STEP_3]).unwrap(),
+            3
+        );
+        assert_eq!(migrate(&mut conn, STEPS).unwrap(), crate::SCHEMA_VERSION);
+        let names = tables(&conn);
+        for table in ["usage_hold", "usage_hold_key", "branch_write", "run_fork"] {
+            assert!(
+                names.iter().any(|n| n == table),
+                "{table} missing: {names:?}"
+            );
+        }
+        assert!(
+            columns(&conn, "vector_index")
+                .iter()
+                .any(|c| c == "embedder"),
+            "vector_index.embedder missing"
+        );
+    }
+
     #[test]
     fn fresh_database_migrates_to_latest() {
         let mut conn = memory();
@@ -320,6 +584,7 @@ mod tests {
             tables(&conn),
             [
                 "blob_entry",
+                "branch_write",
                 "checkpoint",
                 "chunk",
                 "chunk_fts",
@@ -330,12 +595,17 @@ mod tests {
                 "chunk_meta",
                 "index_page",
                 "ingest_source",
+                "interaction",
                 "job",
                 "lease_token",
                 "memory_entry",
+                "response_cache",
+                "run_fork",
                 "sqlite_sequence",
+                "tool_interaction",
                 "usage_hold",
                 "usage_hold_key",
+                "usage_op",
                 "usage_total",
                 "vector_index"
             ]
@@ -412,16 +682,17 @@ mod tests {
     fn newer_file_is_refused_with_both_versions() {
         let mut conn = memory();
         migrate(&mut conn, STEPS).unwrap();
-        conn.pragma_update(None, "user_version", 5).unwrap();
+        let newer = crate::SCHEMA_VERSION + 1;
+        conn.pragma_update(None, "user_version", newer).unwrap();
         let err = migrate(&mut conn, STEPS).unwrap_err();
         assert_eq!(
             err,
             CoreError::Store(format!(
-                "store is version 5, this troupekit reads up to {}",
+                "store is version {newer}, this troupekit reads up to {}",
                 crate::SCHEMA_VERSION
             ))
         );
-        assert_eq!(read_header(&conn).unwrap().user_version, 5);
+        assert_eq!(read_header(&conn).unwrap().user_version, newer);
     }
 
     #[test]
@@ -471,28 +742,5 @@ mod tests {
         assert_eq!(header.user_version, 0);
         assert_eq!(header.application_id, 0);
         assert!(tables(&conn).is_empty());
-    }
-
-    #[test]
-    fn usage_op_in_place_is_checked_without_the_write_lock() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("op.db");
-        let mut conn = Connection::open(&path).unwrap();
-        let mode: String = conn
-            .pragma_update_and_check(None, "journal_mode", "WAL", |row| row.get(0))
-            .unwrap();
-        assert!(mode.eq_ignore_ascii_case("wal"));
-        migrate(&mut conn, STEPS).unwrap();
-        make_usage_op(&mut conn, crate::SCHEMA_VERSION).unwrap();
-        let holder = Connection::open(&path).unwrap();
-        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
-        conn.busy_timeout(std::time::Duration::from_millis(50))
-            .unwrap();
-        make_usage_op(&mut conn, crate::SCHEMA_VERSION).unwrap();
-        holder.execute_batch("ROLLBACK").unwrap();
-        assert_eq!(
-            read_header(&conn).unwrap().user_version,
-            crate::SCHEMA_VERSION
-        );
     }
 }

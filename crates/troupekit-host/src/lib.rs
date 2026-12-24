@@ -43,6 +43,7 @@
 
 pub mod error;
 pub mod events;
+mod job_io;
 pub mod queue;
 pub mod runner;
 

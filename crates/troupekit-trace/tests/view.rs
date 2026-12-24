@@ -1,10 +1,14 @@
-use crate::support::lock;
+use crate::support::{lock, scratch_dir};
 use std::io::Cursor;
+use std::process::Command;
 use std::sync::Arc;
 use troupekit_trace::view::{
-    FieldValue, NodeKind, SpanTree, TermOptions, ViewLimits, read_jsonl, render_terminal,
+    FieldValue, NodeKind, SpanTree, TermOptions, ViewLimits, read_jsonl, render_html,
+    render_terminal,
 };
-use troupekit_trace::{MemorySink, Trace, TraceSet, Tracer, content, trace, trace_span};
+use troupekit_trace::{
+    Level, LogLevel, MemorySink, Trace, TraceSet, Tracer, content, trace, trace_span,
+};
 
 fn read(text: &str, limits: ViewLimits) -> SpanTree {
     read_jsonl(Cursor::new(text.as_bytes()), limits).unwrap()
@@ -351,4 +355,261 @@ fn timeline_labels_are_measured_in_columns() {
         rows[0].find('|').unwrap(),
         "\u{51e6}\u{7406}".len() + 20 + 1
     );
+}
+
+const PRE_LEVELS: &str = include_str!("data/pre_levels.jsonl");
+
+fn level_of(tree: &SpanTree, name: &str) -> Level {
+    let node = tree.nodes().iter().find(|n| n.name() == name);
+    node.unwrap_or_else(|| panic!("no node {name}")).level()
+}
+
+#[test]
+fn a_file_from_before_levels_reads_as_info_or_error() {
+    assert!(!PRE_LEVELS.contains("\"level\""));
+    let tree = read(PRE_LEVELS, ViewLimits::default());
+    assert_eq!(tree.bad_lines(), 0);
+    assert_eq!(tree.nodes().len(), 3);
+    assert_eq!(level_of(&tree, "agent.run"), Level::Info);
+    assert_eq!(level_of(&tree, "law.check"), Level::Info);
+    assert_eq!(level_of(&tree, "model.call"), Level::Error);
+    let out = render_terminal(&tree, &plain(60));
+    assert!(out.contains("\nagent.run [agents] ok "), "{out}");
+    assert!(out.contains("\n  ERROR model.call [models] err "), "{out}");
+}
+
+fn leveled() -> String {
+    let start = |span: u64, name: &str, level: &str| {
+        format!(
+            "{{\"v\":1,\"t\":\"start\",\"trace\":\"00000000000000ab\",\"span\":{span},\"parent\":0,\"cat\":\"tools\",\"name\":\"{name}\",\"level\":{level},\"ts_us\":{span}}}\n"
+        )
+    };
+    let end = |span: u64, ok: bool, level: &str| {
+        format!(
+            "{{\"v\":1,\"t\":\"end\",\"trace\":\"00000000000000ab\",\"span\":{span},\"ts_us\":9,\"dur_us\":1,\"ok\":{ok},\"level\":{level}}}\n"
+        )
+    };
+    [
+        start(1, "warned", "\"warn\""),
+        end(1, true, "\"warn\""),
+        start(2, "failed", "\"info\""),
+        end(2, false, "\"info\""),
+        start(3, "later", "\"fatal\""),
+        start(4, "number", "7"),
+        start(5, "quiet", "\"debug\""),
+        end(5, true, "\"loud\""),
+        start(6, "waiting", "\"warn\""),
+    ]
+    .concat()
+}
+
+#[test]
+fn levels_are_read_and_unknown_ones_are_not_bad_lines() {
+    let tree = read(&leveled(), ViewLimits::default());
+    assert_eq!(tree.bad_lines(), 0);
+    for (name, level) in [
+        ("warned", Level::Warn),
+        ("failed", Level::Error),
+        ("later", Level::Info),
+        ("number", Level::Info),
+        ("quiet", Level::Debug),
+        ("waiting", Level::Warn),
+    ] {
+        assert_eq!(level_of(&tree, name), level, "{name}");
+    }
+}
+
+#[test]
+fn warnings_and_errors_stand_out_without_color() {
+    let tree = read(&leveled(), ViewLimits::default());
+    let out = render_terminal(&tree, &plain(40));
+    assert!(out.contains("\nWARN warned [tools] ok "), "{out}");
+    assert!(out.contains("\nERROR failed [tools] err "), "{out}");
+    assert!(out.contains("\nquiet [tools] ok "), "{out}");
+    let bar = |name: &str| {
+        let row = out
+            .lines()
+            .find(|l| l.starts_with(name) && l.ends_with('|'));
+        row.unwrap().split('|').nth(1).unwrap().trim().to_owned()
+    };
+    for name in ["warned", "failed", "quiet"] {
+        assert!(!bar(name).is_empty(), "{name} has no bar: {out}");
+    }
+    assert!(bar("warned").chars().all(|c| c == '!'), "{out}");
+    assert!(bar("failed").chars().all(|c| c == 'x'), "{out}");
+    assert!(bar("quiet").chars().all(|c| c == '#'), "{out}");
+}
+
+#[test]
+fn html_carries_and_marks_levels() {
+    let page = render_html(&read(&leveled(), ViewLimits::default()));
+    assert!(page.contains("\"n\":\"warned\",\"lv\":\"warn\""), "data");
+    assert!(page.contains("\"n\":\"failed\",\"lv\":\"error\""), "data");
+    assert!(page.contains("function tag(node) {"));
+    assert!(page.contains("el(\"div\", \"bar\", tag(node) + node.n)"));
+    assert!(page.contains("[\"level\", node.lv]"));
+}
+
+#[test]
+fn the_log_files_own_header_is_not_a_session() {
+    let text = concat!(
+        "{\"v\":1,\"t\":\"header\",\"trace\":\"0000000000000000\",\"name\":\"troupekit-log\"}\n",
+        "{\"v\":1,\"t\":\"header\",\"trace\":\"00000000000000cd\",\"name\":\"demo\"}\n",
+    );
+    let tree = read(text, ViewLimits::default());
+    assert_eq!((tree.sessions(), tree.bad_lines()), (1, 0));
+    assert_eq!(tree.name(), Some("demo"));
+}
+
+fn event(parent: u64, name: &str, ts: u64) -> String {
+    format!(
+        "{{\"v\":1,\"t\":\"event\",\"trace\":\"00000000000000ab\",\"span\":0,\"parent\":{parent},\"cat\":\"agents\",\"name\":\"{name}\",\"ts_us\":{ts}}}\n"
+    )
+}
+
+/// Every node as `depth:name`, walked from the roots.
+fn shape(tree: &SpanTree) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut stack: Vec<(usize, usize)> = tree.roots().iter().rev().map(|&i| (i, 0)).collect();
+    while let Some((index, depth)) = stack.pop() {
+        let node = tree.node(index);
+        rows.push(format!("{depth}:{}", node.name()));
+        stack.extend(node.children().iter().rev().map(|&i| (i, depth + 1)));
+    }
+    rows
+}
+
+#[test]
+fn a_parent_read_later_takes_its_spans_and_events() {
+    let text = start(2, 1, "child", 20) + &event(1, "seen", 30) + &start(1, 0, "root", 10);
+    let tree = read(&text, ViewLimits::default());
+    assert_eq!(shape(&tree), ["0:root", "1:child", "1:seen"]);
+    let out = render_terminal(&tree, &plain(40));
+    assert!(
+        out.contains("\nroot [agents] open\n  child [agents] open\n  seen "),
+        "{out}"
+    );
+    let page = render_html(&tree);
+    assert!(page.contains("\"roots\":[2]"), "page roots");
+    assert!(page.contains("\"ch\":[0,1]"), "page children");
+}
+
+#[test]
+fn children_are_listed_by_start_time_wherever_they_stand() {
+    let text = event(1, "last", 40)
+        + &start(1, 0, "root", 10)
+        + &start(3, 1, "second", 30)
+        + &start(2, 1, "first", 20);
+    let tree = read(&text, ViewLimits::default());
+    assert_eq!(shape(&tree), ["0:root", "1:first", "1:second", "1:last"]);
+}
+
+#[test]
+fn a_parent_that_never_comes_leaves_the_child_a_root() {
+    let elsewhere = start(7, 0, "other", 1).replace("00000000000000ab", "00000000000000cd");
+    let text = start(2, 7, "orphan", 20) + &event(9, "stray", 30) + &elsewhere;
+    let tree = read(&text, ViewLimits::default());
+    assert_eq!(shape(&tree), ["0:orphan", "0:stray", "0:other"]);
+}
+
+#[test]
+fn spans_that_name_each_other_as_parent_do_not_loop() {
+    for (text, expected) in [
+        (start(1, 1, "own", 1), vec!["0:own"]),
+        (
+            start(1, 2, "a", 1) + &start(2, 1, "b", 2),
+            vec!["0:a", "1:b"],
+        ),
+        (
+            start(1, 3, "a", 1) + &start(2, 1, "b", 2) + &start(3, 2, "c", 3),
+            vec!["0:a", "1:b", "2:c"],
+        ),
+        (
+            start(4, 1, "tail", 4) + &start(1, 2, "a", 1) + &start(2, 1, "b", 2),
+            vec!["0:a", "1:b", "1:tail"],
+        ),
+    ] {
+        let tree = read(&text, ViewLimits::default());
+        assert_eq!(shape(&tree), expected, "{text}");
+        render_terminal(&tree, &plain(40));
+        render_html(&tree);
+    }
+}
+
+#[test]
+fn a_long_chain_read_backwards_is_one_tree() {
+    const LINKS: u64 = 100_000;
+    let text: String = (1..=LINKS)
+        .rev()
+        .map(|i| start(i, i - 1, "link", i))
+        .collect();
+    let tree = read(&text, ViewLimits::default());
+    assert_eq!(tree.roots(), [LINKS as usize - 1]);
+    assert_eq!(shape(&tree).len(), LINKS as usize);
+    assert!(render_terminal(&tree, &plain(40)).contains("... 98000 more"));
+    assert!(render_html(&tree).contains("\"roots\":[99999]"));
+}
+
+#[test]
+fn trace_ids_kept_for_late_parents_count_against_the_budget() {
+    let text: String = (1..=1_000u64)
+        .map(|i| {
+            let id = format!("{i:0>10000}");
+            start(1, 2, "s", i).replace("00000000000000ab", &id)
+        })
+        .collect();
+    let tree = read(&text, ViewLimits::default().with_bytes_max(100_000));
+    assert!(tree.bytes_limit_hit());
+    assert!(tree.nodes().len() < 20, "{}", tree.nodes().len());
+}
+
+const LOG_CASE: &str = "TROUPEKIT_TEST_VIEW_LOG";
+
+#[test]
+fn nested_failures_log_child() {
+    if std::env::var_os(LOG_CASE).is_none() {
+        return;
+    }
+    let tracer = Tracer::builder()
+        .name("nested")
+        .log(LogLevel::Error)
+        .build()
+        .unwrap();
+    tracer.enter(|| {
+        let mut run = trace_span!(Trace::Agents, "agent.run");
+        run.enter(|| {
+            let mut step = trace_span!(Trace::Agents, "agent.step");
+            step.fail("inner");
+        });
+        run.fail("outer");
+    });
+}
+
+#[test]
+fn a_log_of_nested_failures_shows_one_tree() {
+    let dir = scratch_dir("view-log");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "view::nested_failures_log_child"])
+        .env(LOG_CASE, "1")
+        .env("TROUPEKIT_LOG_DIR", &dir)
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let text: String = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    let tree = read(&text, ViewLimits::default());
+    assert_eq!(shape(&tree), ["0:agent.run", "1:agent.step"], "{text}");
+    let out = render_terminal(&tree, &plain(40));
+    assert!(out.contains("\nERROR agent.run [agents] err "), "{out}");
+    assert!(out.contains("\n  ERROR agent.step [agents] err "), "{out}");
+    let root = tree.roots()[0];
+    let page = render_html(&tree);
+    assert!(page.contains(&format!("\"roots\":[{root}]")), "page roots");
+    assert!(page.contains(&format!("\"ch\":[{}]", tree.node(root).children()[0])));
+    std::fs::remove_dir_all(dir).unwrap();
 }

@@ -1,13 +1,15 @@
+use super::link::Links;
 use super::parse::Json;
 use crate::category::Trace;
+use crate::level::Level;
 use crate::value::cut_to;
-use std::collections::HashMap;
 
 const KEY_BYTES_MAX: usize = 64;
 const NAME_BYTES_MAX: usize = 128;
 const TEXT_BYTES_MAX: usize = 16 * 1024;
 const FIELDS_PER_RECORD_MAX: usize = 32;
 const NODE_BYTES: u64 = 192;
+const LOG_FILE_TRACE: &str = "0000000000000000";
 const FIELD_BYTES: u64 = 48;
 
 /// A field value read back from a trace file.
@@ -51,6 +53,7 @@ pub enum NodeKind {
 pub struct Node {
     kind: NodeKind,
     category: Trace,
+    level: Level,
     name: String,
     span: u64,
     parent: u64,
@@ -72,6 +75,14 @@ impl Node {
     /// Returns the category.
     pub fn category(&self) -> Trace {
         self.category
+    }
+
+    /// Returns the level.
+    ///
+    /// A span that ended without success is [`Level::Error`]. A record with
+    /// no level, or with one this release does not know, is [`Level::Info`].
+    pub fn level(&self) -> Level {
+        self.level
     }
 
     /// Returns the span or event name.
@@ -164,7 +175,7 @@ pub struct SpanTree {
     unmatched_ends: u64,
     truncated: bool,
     footer: Option<(u64, u64)>,
-    index: HashMap<(String, u64), usize>,
+    links: Links,
 }
 
 impl SpanTree {
@@ -277,6 +288,9 @@ impl SpanTree {
             "header" => {
                 let name = rec.str("name")?;
                 let trace = rec.str("trace")?;
+                if trace == LOG_FILE_TRACE {
+                    return Ok(());
+                }
                 if self.trace_id.as_deref() != Some(cut_to(trace, NAME_BYTES_MAX)) {
                     self.sessions += 1;
                 }
@@ -303,19 +317,17 @@ impl SpanTree {
         let parent = rec.num("parent")?;
         let category: Trace = rec.str("cat")?.parse().map_err(|_| ())?;
         let start_us = rec.num("ts_us")?;
-        if kind == NodeKind::Span
-            && (span == 0 || self.index.contains_key(&(trace.to_owned(), span)))
-        {
+        if kind == NodeKind::Span && (span == 0 || self.links.span(trace, span).is_some()) {
             return Err(());
         }
         let name = rec.str("name")?;
-        let index = self.nodes.len();
         let name = self.cut(name, TEXT_BYTES_MAX);
         let fields = self.fields(rec);
         self.kept_bytes = self.kept_bytes.saturating_add(NODE_BYTES);
         self.nodes.push(Node {
             kind,
             category,
+            level: rec.level().unwrap_or_default(),
             name,
             span,
             parent,
@@ -327,28 +339,20 @@ impl SpanTree {
             fields,
             children: Vec::new(),
         });
-        match self
-            .index
-            .get(&(trace.to_owned(), parent))
-            .filter(|_| parent != 0)
-        {
-            Some(&up) => self.nodes[up].children.push(index),
-            None => self.roots.push(index),
-        }
-        if kind == NodeKind::Span {
-            self.index.insert((trace.to_owned(), span), index);
-        }
+        let id = (kind == NodeKind::Span).then_some(span);
+        let linked = self.links.add(trace, id, parent);
+        self.kept_bytes = self.kept_bytes.saturating_add(linked);
         self.counts[category.index()] += 1;
         self.widen(start_us);
         Ok(())
     }
 
     fn end(&mut self, rec: &Record<'_>) -> Result<(), ()> {
-        let key = (rec.str("trace")?.to_owned(), rec.num("span")?);
+        let (trace, span) = (rec.str("trace")?, rec.num("span")?);
         let end_us = rec.num("ts_us")?;
         let dur_us = rec.num("dur_us")?;
         let ok = rec.bool("ok")?;
-        let Some(&index) = self.index.get(&key) else {
+        let Some(index) = self.links.span(trace, span) else {
             self.unmatched_ends += 1;
             return Ok(());
         };
@@ -364,10 +368,37 @@ impl SpanTree {
         node.end_us = Some(end_us);
         node.dur_us = Some(dur_us);
         node.ok = Some(ok);
+        node.level = if ok {
+            rec.level().unwrap_or(node.level)
+        } else {
+            Level::Error
+        };
         node.err = err;
         node.fields.extend(fields);
         self.widen(end_us);
         Ok(())
+    }
+
+    /// Places every node under its parent or among the roots, children in
+    /// start order. Called once, after the last record.
+    pub(super) fn link(&mut self) {
+        for (index, up) in self.links.finish().into_iter().enumerate() {
+            match up {
+                Some(up) => self.nodes[up].children.push(index),
+                None => self.roots.push(index),
+            }
+        }
+        let starts: Vec<u64> = self.nodes.iter().map(|node| node.start_us).collect();
+        for node in &mut self.nodes {
+            node.children.sort_by_key(|&child| starts[child]);
+        }
+        let mut stack = self.roots.clone();
+        let mut placed = 0;
+        while let Some(index) = stack.pop() {
+            placed += 1;
+            stack.extend_from_slice(&self.nodes[index].children);
+        }
+        assert_eq!(placed, self.nodes.len(), "every node hangs from a root");
     }
 
     /// Copies `text` cut to `bytes_max` at a char boundary, counting the
@@ -428,6 +459,10 @@ impl Record<'_> {
             Some(Json::UInt(n)) => Ok(*n),
             _ => Err(()),
         }
+    }
+
+    fn level(&self) -> Option<Level> {
+        self.str("level").ok()?.parse().ok()
     }
 
     fn bool(&self, key: &str) -> Result<bool, ()> {

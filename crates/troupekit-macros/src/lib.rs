@@ -39,6 +39,7 @@ mod item;
 #[cfg(test)]
 mod lex;
 mod lit;
+mod schema;
 mod tokens;
 mod tool;
 
@@ -74,26 +75,25 @@ pub fn tool(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
 }
 
-/// Turns `fn calc() {}` into a fn returning a configured `Agent`.
-///
-/// The doc comment becomes the instructions and the fn name, `_` read as
-/// `-`, the agent name. Keys such as `model`, `tools = [add]` and `evals`
-/// map to the builder methods of the same name.
-///
-/// # Examples
-///
-/// ```text
-/// use troupekit::prelude::*;
-///
-/// /// Greet the user by name.
-/// #[agent(model = "openai/gpt-6-luna")]
-/// fn greeter() {}
-///
-/// async fn demo() -> Result<(), KitError> {
-///     println!("{}", greeter().run("I am Ada").await?);
-///     Ok(())
-/// }
-/// ```
+/// Derives `JsonSchema` for a struct with named fields: the tool argument
+/// schema models read, with doc comments as descriptions and
+/// `#[schema(length(..), range(..))]` bounds. Reads serde's
+/// `deny_unknown_fields` and `default`; `#[schema(crate = "..")]` sets the path.
+#[proc_macro_derive(JsonSchema, attributes(schema))]
+pub fn json_schema(item: TokenStream) -> TokenStream {
+    let mut source = tokens::Source::new();
+    let item = source.add(item);
+    match schema::parse_schema(&item) {
+        Ok(parsed) => tokens::emit(&schema::expand_schema(&parsed), &source),
+        Err(error) => tokens::emit_error(&error, &source),
+    }
+}
+
+/// Turns `fn calc() {}` into a fn returning a configured `Agent`: the doc
+/// comment becomes the instructions and the fn name, `_` read as `-`,
+/// the agent name. Keys such as `model`, `tools = [add]` and `evals`
+/// map to the builder methods of the same name; `cache = "off"`, `"local"`,
+/// `"provider"` or `"both"` calls `cache_mode` with that `CacheMode`.
 #[proc_macro_attribute]
 pub fn agent(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut source = tokens::Source::new();

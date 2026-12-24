@@ -74,6 +74,7 @@ pub fn encode(
             SchemaMode::Unsupported => {}
         }
     }
+    set_prompt_cache_key(&mut body, quirks, model, req);
     if stream {
         body["stream"] = json!(true);
         if quirks.stream_usage {
@@ -129,9 +130,21 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 #[derive(Debug, Default)]
 pub struct StreamDecoder {
     started: BTreeSet<u32>,
+    error_usage: Option<Delta>,
+    output_started: bool,
 }
 
 impl StreamDecoder {
+    /// Reports whether a chunk of this stream may have generated tokens.
+    pub(crate) fn output_started(&self) -> bool {
+        self.output_started
+    }
+
+    /// Takes the usage an error chunk reported, once.
+    pub(crate) fn take_error_usage(&mut self) -> Option<Delta> {
+        self.error_usage.take()
+    }
+
     /// Decodes one chunk's parsed `data`, reading the first choice only,
     /// and returns its deltas.
     ///
@@ -142,7 +155,11 @@ impl StreamDecoder {
     /// Returns the error an error chunk carries, or a [`ProviderError`] of
     /// kind `Decode` for a malformed chunk.
     pub fn event(&mut self, data: &Value) -> Result<Vec<Delta>, ProviderError> {
+        self.output_started |= !tokenless(data);
         if let Some(err) = data.get("error").filter(|e| !e.is_null()) {
+            let reported = usage(&data["usage"]);
+            self.output_started |= !data["usage"].is_null() && !super::usage_complete(&reported);
+            self.error_usage = Some(reported);
             return Err(error_object(err));
         }
         let mut out = Vec::new();
@@ -184,6 +201,53 @@ impl StreamDecoder {
     }
 }
 
+/// The few chunks that carry no generated tokens: no choices (a usage-only
+/// chunk), or choices whose delta holds only a role, an empty content or a
+/// null refusal, and whose `logprobs` and `content_filter_results` hold no
+/// value. Any other choice or delta field, such as `reasoning_content`, may
+/// carry output.
+fn tokenless(data: &Value) -> bool {
+    let Some(choices) = data.get("choices") else {
+        return true;
+    };
+    let Some(choices) = choices.as_array() else {
+        return false;
+    };
+    choices.iter().all(|choice| {
+        let known = choice.as_object().is_some_and(|o| {
+            o.keys().all(|k| {
+                matches!(
+                    k.as_str(),
+                    "index" | "delta" | "finish_reason" | "logprobs" | "content_filter_results"
+                )
+            })
+        });
+        let metadata = ["logprobs", "content_filter_results"]
+            .iter()
+            .all(|k| choice.get(k).is_none_or(super::blank));
+        let delta = match choice.get("delta") {
+            None => true,
+            Some(d) => d.as_object().is_some_and(|o| {
+                o.iter().all(|(k, v)| match k.as_str() {
+                    "role" => true,
+                    "content" => v.is_null() || v.as_str() == Some(""),
+                    "refusal" => v.is_null(),
+                    _ => false,
+                })
+            }),
+        };
+        known && metadata && delta
+    })
+}
+
+/// Returns the URL an image part is sent as: its own, or a data URL.
+pub(super) fn image_url(media_type: &str, source: &MediaSource) -> String {
+    match source {
+        MediaSource::Url { url } => url.clone(),
+        MediaSource::Base64 { data } => format!("data:{media_type};base64,{data}"),
+    }
+}
+
 fn user_content(m: &Message) -> Result<Value, ProviderError> {
     if m.parts
         .iter()
@@ -196,10 +260,7 @@ fn user_content(m: &Message) -> Result<Value, ProviderError> {
         items.push(match part {
             ContentPart::Text { text } => json!({"type": "text", "text": text}),
             ContentPart::Image { media_type, source } => {
-                let url = match source {
-                    MediaSource::Url { url } => url.clone(),
-                    MediaSource::Base64 { data } => format!("data:{media_type};base64,{data}"),
-                };
+                let url = image_url(media_type, source);
                 json!({"type": "image_url", "image_url": {"url": url}})
             }
             _ => {
@@ -241,12 +302,42 @@ fn assistant(m: &Message) -> Result<Value, ProviderError> {
     Ok(message)
 }
 
-fn arguments(raw: &Value) -> String {
+pub(crate) fn arguments(raw: &Value) -> String {
     match raw {
         Value::String(s) => s.clone(),
         Value::Null => String::new(),
         other => other.to_string(),
     }
+}
+
+/// Sets `prompt_cache_key` when the vendor takes one, the request lets the
+/// provider cache and it names a scope.
+pub(super) fn set_prompt_cache_key(
+    body: &mut Value,
+    quirks: &Quirks,
+    model: &str,
+    req: &CompletionRequest,
+) {
+    if let (true, true, Some(scope)) = (
+        quirks.prompt_cache_key,
+        req.cache.unwrap_or_default().uses_provider(),
+        req.cache_scope.as_deref(),
+    ) {
+        body["prompt_cache_key"] = json!(prompt_cache_key(scope, model));
+    }
+}
+
+/// The OpenAI `prompt_cache_key` for one agent and model: the 64-bit
+/// FNV-1a hash of the cache scope, a zero byte and the model id, as 16 hex
+/// digits. It holds no user text and no run id, so every run of the agent
+/// shares one cache routing key. Input: the scope and model. Output: the key.
+fn prompt_cache_key(scope: &str, model: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in scope.bytes().chain([0]).chain(model.bytes()) {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{hash:016x}")
 }
 
 /// The usage a whole reply `body` reports, read even when the body is an
@@ -256,10 +347,17 @@ pub(crate) fn body_usage(body: &Value) -> Delta {
     usage(&body["usage"])
 }
 
+/// Maps a Chat Completions `usage` object to a usage delta. The prompt
+/// count already includes cached tokens; `prompt_tokens_details` says how
+/// many were read from or written to the cache. Input: the `usage` JSON.
+/// Output: the delta, with `None` for counts the object does not carry.
 fn usage(u: &Value) -> Delta {
     Delta::Usage {
         input_tokens: u64_at(u, "/prompt_tokens"),
         output_tokens: u64_at(u, "/completion_tokens"),
+        cache_read_tokens: u64_at(u, "/prompt_tokens_details/cached_tokens"),
+        cache_write_tokens: u64_at(u, "/prompt_tokens_details/cache_write_tokens"),
+        cache_write_1h_tokens: None,
     }
 }
 
