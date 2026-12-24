@@ -305,7 +305,7 @@ pub(crate) async fn close_root<T>(
 
 /// Marks the root `span` of a run that ended with `error`, or without one.
 /// A run its caller dropped gets a `reason`, and counts as failed only
-/// when its last step or its saving did.
+/// when its last step or its saving did, or while it owes the ledger a cost.
 fn verdict(span: &mut Span, cancel: &Cancel, error: Option<&KitError>) {
     let code = error.map(KitError::code);
     let (failed, reason) = if cancel.is_abandoned() {
