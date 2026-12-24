@@ -1675,3 +1675,22 @@ async fn a_failed_key_insert_rolls_the_spend_hold_back() {
     let next = store.try_hold(&[("a", 100)], 100).await.unwrap();
     assert!(next.is_ok(), "{next:?}");
 }
+
+/// A call hold of the longest `hold_ms` still expires, also on a clock at
+/// the epoch, so no debt may be held under its id.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_call_hold_of_the_longest_hold_is_not_a_debt() {
+    let Some(url) = url("a_call_hold_of_the_longest_hold_is_not_a_debt") else {
+        return;
+    };
+    let store = builder(&url, &fresh_schema())
+        .clock(Arc::new(FixedClock::new(0)))
+        .hold_ms(i64::MAX as u64)
+        .open()
+        .await
+        .unwrap();
+    let id = store.try_hold(&[("user:1", 100)], 10).await.unwrap().unwrap();
+    let got = store.hold_debt_once(id, &["user:1"], 10).await;
+    assert!(got.is_err(), "a call hold passed as a debt: {got:?}");
+    assert_eq!(store.held("user:1").await.unwrap(), 10);
+}

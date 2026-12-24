@@ -1596,3 +1596,17 @@ async fn every_store_value_has_a_ledger_id_of_its_own() {
     assert_ne!(first.clone().instance_id(), id);
     assert_ne!(second.instance_id(), id);
 }
+
+/// A call hold of the longest `hold_ms` still expires, so no debt may be
+/// held under its id.
+#[tokio::test]
+async fn a_call_hold_of_the_longest_hold_is_not_a_debt() {
+    let t = temp();
+    let store = t.with(|b| b.hold_ms(i64::MAX as u64)).await;
+    let Hold::Held(id) = store.hold(&[("user:1", 100)], 10).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    let got = store.hold_debt_once(id, &["user:1"], 10).await;
+    assert!(got.is_err(), "a call hold passed as a debt: {got:?}");
+    assert_eq!(store.held("user:1").await.unwrap(), 10);
+}

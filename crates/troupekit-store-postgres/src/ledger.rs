@@ -349,7 +349,9 @@ impl PgStore {
         let expires_at_ms = now.checked_add(self.hold_ms()).ok_or_else(|| {
             CoreError::Store(format!("hold of {} ms overflows the clock", self.hold_ms()))
         })?;
+        let expires_at_ms = expires_at_ms.min(i64::MAX - 1);
         assert!(expires_at_ms > now, "a hold outlives its admission");
+        assert!(expires_at_ms < i64::MAX, "only a debt never expires");
         lock_keys(&tx, s, &keys).await?;
         let cutoff = now.saturating_sub(HOLD_RETENTION_MS);
         assert!(cutoff <= now);
