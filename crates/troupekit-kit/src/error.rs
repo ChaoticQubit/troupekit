@@ -104,10 +104,13 @@ pub enum KitError {
     /// `unconfirmed_debts` pairs each paid key whose debt hold got no
     /// answer with the id it was tried under, so the debt may or may not be
     /// held. Settle it in two steps, in this order. First repeat
-    /// `hold_debt_once(id, &[key], usage.cost_usd_micros)` until it answers
-    /// `Some(id)`. Then call `record_held(key, usage, id)`. On SQLite and
-    /// Postgres that call may be repeated for 30 days, as for `debt_holds`.
-    /// Once you have called it, do not go back to the first step.
+    /// `hold_debt_once(id, &[key], usage.cost_usd_micros)` only until it
+    /// answers without an error. Then call `record_held(key, usage, held)`
+    /// with the id `held` of its answer `Some(held)`: SQLite and Postgres
+    /// answer `id` itself, a ledger of your own may answer another one. On
+    /// SQLite and Postgres that call may be repeated for 30 days, as for
+    /// `debt_holds`. Once you have called it, do not go back to the first
+    /// step.
     ///
     /// A `record_held` sent before the first step has answered can count the
     /// cost twice when it is repeated. For a debt that never landed the store
@@ -116,8 +119,9 @@ pub enum KitError {
     /// still holds the amount, and the second records it again.
     ///
     /// `None` from the first step means the ledger keeps no durable holds.
-    /// Nothing is held there. By default its `record_held` records as
-    /// `record` does, so a repeat adds the cost again.
+    /// Nothing is held there, and the cost is still to be recorded: call
+    /// `record_held(key, usage, id)` once. By default it records as `record`
+    /// does there, so do not repeat it after a success.
     ///
     /// With an unconfirmed debt the room the build held at its start stays
     /// held until it expires (`hold_ms`, one hour by default), so the key can
