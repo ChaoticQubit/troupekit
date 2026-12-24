@@ -124,8 +124,8 @@ pub(crate) fn run_identity(
 }
 
 /// The run key, as the e2e suite reads it. Input: the raw `E2E_RUN_KEY`.
-/// Output: the key, or why it is refused: a non-UTF-8 or empty key would
-/// name a different ledger row than the suite's spend.
+/// Output: the key, or why it is refused: a non-UTF-8, empty or padded key
+/// would name a different ledger row than the suite's spend.
 pub(crate) fn run_key(raw: std::ffi::OsString) -> Result<String, String> {
     let key = raw
         .into_string()
@@ -133,12 +133,15 @@ pub(crate) fn run_key(raw: std::ffi::OsString) -> Result<String, String> {
     if key.is_empty() {
         return Err("E2E_RUN_KEY is empty".to_string());
     }
+    if key != key.trim() {
+        return Err("E2E_RUN_KEY must not start or end with whitespace".to_string());
+    }
     Ok(key)
 }
 
 /// The e2e ledger named by the environment. Input: the raw `E2E_SPEND_DB` and
 /// `E2E_RUN_KEY`. Output: None when neither is set, the path and key when both
-/// are valid, or why not: exactly one set, an empty or relative path, or a bad key.
+/// are valid, or why not: exactly one set, an empty, padded or relative path, or a bad key.
 pub(crate) fn env_target(
     path: Option<std::ffi::OsString>,
     key: Option<std::ffi::OsString>,
@@ -151,6 +154,10 @@ pub(crate) fn env_target(
     };
     if path.is_empty() {
         return Err("E2E_SPEND_DB is empty".to_string());
+    }
+    let text = path.to_string_lossy();
+    if text != text.trim() {
+        return Err("E2E_SPEND_DB must not start or end with whitespace".to_string());
     }
     if !std::path::Path::new(&path).is_absolute() {
         return Err(format!(
@@ -760,9 +767,11 @@ mod env_tests {
 
     #[test]
     fn both_variables_set_name_the_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
         assert_eq!(
-            env_target(os("/x/spend.db"), os("run-1")),
-            Ok(Some(("/x/spend.db".into(), "run-1".to_string())))
+            env_target(Some(path.clone().into()), os("run-1")),
+            Ok(Some((path, "run-1".to_string())))
         );
     }
 
@@ -789,10 +798,48 @@ mod env_tests {
     }
 
     #[test]
+    fn a_padded_run_key_is_refused_naming_the_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db").display().to_string();
+        for key in ["1-1 ", "1-1\n", " 1-1"] {
+            let why = env_target(os(&path), os(key)).unwrap_err();
+            assert!(
+                why.contains("E2E_RUN_KEY") && why.contains("whitespace"),
+                "{why}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_padded_path_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(b"/tmp/x\xff.db ".to_vec());
+        let why = env_target(Some(raw), os("run-1")).unwrap_err();
+        assert!(why.contains("whitespace"), "{why}");
+    }
+
+    #[test]
+    fn a_padded_path_is_refused_naming_the_variable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db").display().to_string();
+        for raw in [format!("{path} "), format!("{path}\n"), format!(" {path}")] {
+            let why = env_target(os(&raw), os("run-1")).unwrap_err();
+            assert!(
+                why.contains("E2E_SPEND_DB") && why.contains("whitespace"),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
     fn an_empty_path_is_refused_like_an_empty_key() {
         let why = env_target(os(""), os("run-1")).unwrap_err();
         assert!(why.contains("E2E_SPEND_DB is empty"), "{why}");
-        assert!(env_target(os("/x/spend.db"), os("")).is_err());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let why = env_target(Some(path.into()), os("")).unwrap_err();
+        assert!(why.contains("E2E_RUN_KEY is empty"), "{why}");
     }
 
     #[test]

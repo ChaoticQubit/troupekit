@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
@@ -110,6 +111,70 @@ pub fn spend_store(path: &std::path::Path) -> SqliteStoreBuilder {
     SqliteStore::builder(path).hold_ms(SPEND_HOLD_MS)
 }
 
+/// Returns the ledger path `E2E_SPEND_DB` names.
+///
+/// # Errors
+///
+/// The path is relative or padded, so it may name a second ledger.
+fn spend_path(raw: OsString) -> Result<PathBuf, String> {
+    let path = PathBuf::from(raw);
+    let text = path.to_string_lossy();
+    if !path.is_absolute() || text != text.trim() {
+        return Err(format!(
+            "{SPEND_DB} must be an absolute path with no surrounding whitespace, got {}",
+            path.display()
+        ));
+    }
+    Ok(path)
+}
+
+/// Returns the period key `E2E_RUN_KEY` names.
+///
+/// # Errors
+///
+/// The key is not UTF-8 or is padded, so it may name a second period.
+fn run_key(raw: OsString) -> Result<String, String> {
+    let key = raw
+        .into_string()
+        .map_err(|_| format!("{RUN_KEY} is not valid UTF-8"))?;
+    if key != key.trim() {
+        return Err(format!(
+            "{RUN_KEY} must not start or end with whitespace, got {key:?}"
+        ));
+    }
+    Ok(key)
+}
+
+#[test]
+fn a_padded_or_relative_spend_path_is_refused() {
+    let file = std::env::temp_dir().join("spend.db").display().to_string();
+    assert_eq!(spend_path(file.clone().into()), Ok(PathBuf::from(&file)));
+    for bad in [
+        format!("{file} "),
+        format!("{file}\n"),
+        format!(" {file}"),
+        "spend.db".to_string(),
+    ] {
+        assert!(spend_path(bad.clone().into()).is_err(), "{bad:?}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_padded_spend_path_that_is_not_utf8_is_refused() {
+    use std::os::unix::ffi::OsStringExt;
+    let raw = OsString::from_vec(b"/tmp/x\xff.db ".to_vec());
+    assert!(spend_path(raw).is_err());
+}
+
+#[test]
+fn a_padded_run_key_is_refused() {
+    assert_eq!(run_key("1-1".into()), Ok("1-1".to_string()));
+    for bad in ["1-1 ", "1-1\n", " 1-1"] {
+        assert!(run_key(bad.into()).is_err(), "{bad:?}");
+    }
+}
+
 /// The run-wide spend cap, enforced by the framework itself: one SQLite
 /// usage ledger file shared by every test and child process of a CI run,
 /// and a scope limit of 5 USD on that run's key plus 0.20 USD per agent
@@ -134,19 +199,14 @@ impl Spend {
 
     /// Opens the suite ledger and builds the limits. Output: the spend.
     async fn open_once() -> Spend {
-        let path = match std::env::var_os(SPEND_DB).map(PathBuf::from) {
-            Some(path) => {
-                assert!(
-                    path.is_absolute(),
-                    "{SPEND_DB} must be an absolute path, got {}",
-                    path.display()
-                );
-                path
-            }
+        let path = match std::env::var_os(SPEND_DB) {
+            Some(raw) => spend_path(raw).unwrap_or_else(|why| panic!("{why}")),
             None => std::env::temp_dir().join("troupekit-e2e-spend.db"),
         };
-        let key =
-            std::env::var(RUN_KEY).unwrap_or_else(|_| format!("local-{}", std::process::id()));
+        let key = match std::env::var_os(RUN_KEY) {
+            Some(raw) => run_key(raw).unwrap_or_else(|why| panic!("{why}")),
+            None => format!("local-{}", std::process::id()),
+        };
         let store = spend_store(&path)
             .open()
             .await
