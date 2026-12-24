@@ -310,8 +310,7 @@ fn verdict(span: &mut Span, cancel: &Cancel, error: Option<&KitError>) {
     let code = error.map(KitError::code);
     let (failed, reason) = if cancel.is_abandoned() {
         let reason = match code {
-            None => "cancelled",
-            Some("cancelled") => cancel.last_step().unwrap_or("cancelled"),
+            None | Some("cancelled") => cancel.last_step().unwrap_or("cancelled"),
             Some(code) => code,
         };
         (!matches!(reason, "cancelled" | "paused"), Some(reason))

@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
-use troupekit::{Agent, BuiltAgent, BuiltGraph, Graph, Storage};
+use troupekit::{Agent, BuiltAgent, BuiltGraph, Graph, Progress, Storage};
 use troupekit_agent::{AgentRun, InMemoryLedger, Limits, PeriodLimit, UsageLedger};
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
@@ -605,5 +605,93 @@ async fn a_dropped_run_that_paid_its_debt_is_not_logged_as_failed() {
         assert!(!owes(again.0, run_id, &kept).await, "{label}: paid");
         assert_eq!(end["ok"], true, "{label}: {end}");
         assert_eq!(end["fields"]["reason"], "cancelled", "{label}: {end}");
+    }
+}
+
+async fn started(host: Host, kept: Arc<Kept>, bank: Arc<Bank>) -> RunId {
+    let model = Gated::new(None);
+    let silent = Arc::new(RootEnd::default());
+    let bank = Some(bank);
+    match host {
+        Host::Pipe => {
+            let built = built_graph(model, silent, kept, bank).await;
+            built.start("hi").await.unwrap()
+        }
+        Host::Solo | Host::Lead => {
+            let built = built_agent(model, silent, kept, bank).await;
+            built.start("hi").await.unwrap()
+        }
+    }
+}
+
+async fn drop_at_first_poll<F: Future>(window: F) {
+    let mut window = std::pin::pin!(window);
+    tokio::select! {
+        biased;
+        _ = &mut window => panic!("the window ended at its first poll"),
+        () = std::future::ready(()) => {}
+    }
+}
+
+async fn dropped_window_end(
+    host: Host,
+    run_id: RunId,
+    budget: Duration,
+    kept: Arc<Kept>,
+    bank: Arc<Bank>,
+) -> Value {
+    let model = Gated::new(None);
+    let sink = Arc::new(RootEnd::default());
+    let bank = Some(bank);
+    match host {
+        Host::Pipe => {
+            let built = built_graph(model, sink.clone(), kept, bank).await;
+            drop_at_first_poll(built.resume_for(run_id, budget)).await;
+        }
+        Host::Solo | Host::Lead => {
+            let built = built_agent(model, sink.clone(), kept, bank).await;
+            drop_at_first_poll(built.resume_for(run_id, budget)).await;
+        }
+    }
+    one_end(&format!("{host:?}"), &sink).await
+}
+
+#[tokio::test]
+async fn a_dropped_short_window_of_an_owing_run_is_logged_as_failed() {
+    for host in [Host::Solo, Host::Pipe] {
+        let bank = Bank::new(true);
+        let (run_id, kept) = owing_run(host, &bank).await;
+        let end = dropped_window_end(host, run_id, Duration::ZERO, kept.clone(), bank).await;
+        assert!(owes(host, run_id, &kept).await, "{host:?}: owes");
+        assert_owing(&format!("{host:?}"), &end);
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_window_after_one_that_came_to_owe_is_logged_as_failed() {
+    let bank = Bank::new(true);
+    let kept = Arc::new(Kept::default());
+    let run_id = started(Host::Solo, kept.clone(), bank.clone()).await;
+    let model = Gated::new(None);
+    model.gate_open.store(true, Ordering::SeqCst);
+    let silent = Arc::new(RootEnd::default());
+    let built = built_agent(model, silent, kept.clone(), Some(bank.clone())).await;
+    let window = Duration::from_millis(200);
+    let first = built.resume_for(run_id, window).await.unwrap();
+    assert!(matches!(first, Progress::Pending { .. }), "{first:?}");
+    assert!(owes(Host::Solo, run_id, &kept).await, "owes");
+    let end = dropped_window_end(Host::Solo, run_id, window, kept, bank).await;
+    assert_owing("second window", &end);
+}
+
+#[tokio::test]
+async fn a_dropped_short_window_of_a_run_that_owes_nothing_is_not_logged_as_failed() {
+    for host in [Host::Solo, Host::Pipe] {
+        let bank = Bank::new(false);
+        let kept = Arc::new(Kept::default());
+        let run_id = started(host, kept.clone(), bank.clone()).await;
+        let end = dropped_window_end(host, run_id, Duration::ZERO, kept, bank).await;
+        assert_eq!(end["ok"], true, "{host:?}: {end}");
+        assert_eq!(end["fields"]["reason"], "cancelled", "{host:?}: {end}");
     }
 }
