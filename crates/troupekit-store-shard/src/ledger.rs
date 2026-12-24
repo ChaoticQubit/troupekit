@@ -37,9 +37,10 @@ type Wrappers = Mutex<HashMap<(LedgerId, String), Weak<TenantLedger>>>;
 /// turn with another. Over any other ledger the reservations are counted in
 /// this process, so `instance_id` forwards the inner id and two wrappers
 /// cannot pass a cap together. When the inner ledger then returns `None`,
-/// every paid call under a period cap is refused. A host's own scoping
-/// wrapper does the same: it forwards `keeps_holds`, returns an id it took
-/// from [`next_ledger_id`] when that is true, and else the inner id.
+/// work that can cost money under a period cap is refused, as
+/// [`UsageLedger::instance_id`] says. A host's own scoping wrapper does the
+/// same: it forwards `keeps_holds`, returns an id it took from
+/// [`next_ledger_id`] when that is true, and else the inner id.
 ///
 /// This keeps a tenant's ledger keys and holds out of other tenants' reach.
 /// It does not bind a tenant that writes its own checkpoints to its own

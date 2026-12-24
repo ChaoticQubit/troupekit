@@ -46,9 +46,11 @@ pub struct Limits {
     /// The cap on the run: a call is refused when the run's spend plus its
     /// estimate is above it.
     pub run: Option<u64>,
-    /// The period limit of the run's scope, such as a goal. A paid call under
-    /// a period limit needs a ledger that keeps holds or has an
-    /// [`instance_id`](UsageLedger::instance_id), else it is refused.
+    /// The period limit of the run's scope, such as a goal. A period limit
+    /// needs a ledger that keeps holds or has an
+    /// [`instance_id`](UsageLedger::instance_id). On any other ledger a paid
+    /// call is refused, and so are a tool that asks for held room, also one
+    /// that costs nothing, and the build of an agent with knowledge.
     pub scope: Option<PeriodLimit>,
     /// The period limit of the user. It asks of the ledger what `scope` does.
     pub user: Option<PeriodLimit>,
@@ -589,9 +591,9 @@ fn traced(span: &mut troupekit_trace::Span, result: Result<Option<&'static str>,
 /// time, so runs that share the ledger value cannot either, and
 /// admissions on other ledgers do not wait. The wait for the turn plus
 /// the ledger calls is bounded by the ledger's `admission_timeout`; past
-/// it the admission fails with a ledger error and reserves nothing. A paid
-/// call under a period limit on a ledger with neither holds nor an
-/// `instance_id` is also a ledger error. Keep
+/// it the admission fails with a ledger error and reserves nothing. An
+/// estimate above zero under a period limit on a ledger with neither holds
+/// nor an `instance_id` is also a ledger error. Keep
 /// the reservation until the call's cost is recorded, then `release` it.
 /// Returns the reservation, or the first crossed layer.
 pub(crate) async fn admit(
@@ -706,9 +708,10 @@ async fn admit_in_turn(
             }
             Hold::Unsupported if matches!(id, LedgerKey::Addr(_)) => {
                 return Err(CoreError::Store(
-                    "the usage ledger keeps no holds and has no id, so a capped call is \
-                     refused: implement UsageLedger::instance_id with next_ledger_id(), \
-                     or keep holds"
+                    "the usage ledger keeps no holds and has no id, so work that can cost \
+                     money under a period cap is refused: take one id from \
+                     next_ledger_id() when the ledger is built and always return it from \
+                     UsageLedger::instance_id, or keep holds"
                         .into(),
                 ));
             }

@@ -822,8 +822,10 @@ pub trait UsageLedger: Send + Sync {
     /// own, and a clone of any other returns the same one.
     ///
     /// With `None` and a [`hold`](UsageLedger::hold) that answers
-    /// [`Hold::Unsupported`], a paid call under a period spending cap is
-    /// refused as a ledger error before the model is called. A wrapper that
+    /// [`Hold::Unsupported`], work that can cost money under a period
+    /// spending cap is refused as a ledger error before it starts: a paid
+    /// call, a tool that asks for held room, or the build of an agent with
+    /// knowledge. A wrapper that
     /// forwards this id forwards [`keeps_holds`](UsageLedger::keeps_holds)
     /// too, or tenants over it wait for each other and the spend of a route
     /// can stay unwritten. Defaults to `None`.
@@ -863,8 +865,8 @@ pub trait UsageLedger: Send + Sync {
     /// once under each distinct key, in the same step. A call dropped before
     /// it returns, as past
     /// [`admission_timeout`](UsageLedger::admission_timeout), must leave no
-    /// hold behind. Default: [`Hold::Unsupported`], which refuses a paid call
-    /// under a period cap unless the ledger has an
+    /// hold behind. Default: [`Hold::Unsupported`], which refuses work
+    /// that can cost money under a period cap unless the ledger has an
     /// [`instance_id`](UsageLedger::instance_id).
     ///
     /// # Errors
