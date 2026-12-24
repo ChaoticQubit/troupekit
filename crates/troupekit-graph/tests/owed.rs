@@ -1585,3 +1585,192 @@ async fn a_paid_tool_node_is_refused_when_the_run_cap_is_spent() {
         "the second node ran at cap 0"
     );
 }
+
+const ROOM_CAP: u64 = 1_000;
+
+const TWO_NODES: &str = "name = 'w'\nstart = 'a'\n[state]\nx = 'string'\ny = 'string'\n[[nodes]]\nid = 'a'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'b'\nkind = 'tool'\ntool = 'u'\nwrites = 'y'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'b'\n[[edges]]\nfrom = 'b'\nto = 'e'\n";
+
+fn room_limits() -> Limits {
+    Limits {
+        user: Some(PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: ROOM_CAP,
+        }),
+        ..Limits::default()
+    }
+}
+
+type Told = Arc<std::sync::Mutex<Vec<Option<u64>>>>;
+
+/// A tool costing `price` that notes the cap it is told. One that honours
+/// the cap spends at most it and errors at a cap of 0, else it spends
+/// `price` whatever it is told.
+fn priced(name: &str, price: u64, honours: bool, told: Told) -> Arc<dyn troupekit_tools::Tool> {
+    FnTool::new(name, move |_, ctx| {
+        let cap = ctx.max_usd_micros;
+        told.lock().unwrap().push(cap);
+        async move {
+            if honours && cap == Some(0) {
+                return Ok(ToolOutput::error("no room"));
+            }
+            let cost_usd_micros = match cap {
+                Some(cap) if honours => price.min(cap),
+                _ => price,
+            };
+            Ok(ToolOutput::text("ok").with_usage(Usage {
+                cost_usd_micros,
+                ..Usage::default()
+            }))
+        }
+    })
+}
+
+struct HeldByAnother {
+    out: GraphOutcome,
+    told: Vec<Option<u64>>,
+    after_tool: u64,
+    held: u64,
+    settled: u64,
+}
+
+/// One paid tool node in a user period another run holds `held` of, which
+/// that run then spends in full.
+async fn node_beside_a_hold(held: u64, price: u64, honours: bool) -> HeldByAnother {
+    let ledger = Arc::new(InMemoryLedger::default());
+    let told = Told::default();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(priced("t", price, honours, told.clone()))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = room_limits();
+    let other = troupekit_agent::budget::hold_room(&limits, held, ledger.as_ref())
+        .await
+        .unwrap()
+        .expect("a period cap is set")
+        .expect("the period has room");
+    let flow = Workflow::parse("test/wf.toml", TOOL_FLOW).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    let out = drive(&mut run, &io).await;
+    let after_tool = ledger.period_total("user:u").await.unwrap();
+    let spend = Usage {
+        cost_usd_micros: other.amount(),
+        ..Usage::default()
+    };
+    ledger.record("user:u", spend).await.unwrap();
+    other.release(ledger.as_ref()).await.unwrap();
+    let told = told.lock().unwrap().clone();
+    HeldByAnother {
+        out,
+        told,
+        after_tool,
+        held,
+        settled: ledger.period_total("user:u").await.unwrap(),
+    }
+}
+
+/// Another run holding all of a user's period keeps it: a tool node whose
+/// tool honours its cap adds nothing beside that hold.
+#[tokio::test]
+async fn a_tool_node_beside_a_full_hold_adds_nothing_to_the_period() {
+    let r = node_beside_a_hold(ROOM_CAP, 700, true).await;
+    assert!(
+        r.after_tool + r.held <= ROOM_CAP,
+        "total {} and held {} pass the cap; told {:?}, {:?}",
+        r.after_tool,
+        r.held,
+        r.told,
+        r.out
+    );
+    assert_eq!(r.settled, ROOM_CAP);
+}
+
+/// A ledger that refuses a record of exactly `cost` while `on`.
+struct RefusesCost {
+    inner: InMemoryLedger,
+    cost: u64,
+    on: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl UsageLedger for RefusesCost {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        if self.on.load(Ordering::SeqCst) && usage.cost_usd_micros == self.cost {
+            return Err(CoreError::Store("database is locked".into()));
+        }
+        self.inner.record(key, usage).await
+    }
+}
+
+/// Node `a` spends the whole cap, then node `b` costs 700. With `owed`, the
+/// ledger refuses `a`'s record until after `b`'s step. Output: the outcome
+/// of `b`'s step, the caps `b` was told, and the total once nothing is owed.
+async fn second_node_after_a_full_spend(
+    owed: bool,
+    honours: bool,
+) -> (GraphOutcome, Vec<Option<u64>>, u64) {
+    let ledger = Arc::new(RefusesCost {
+        inner: InMemoryLedger::default(),
+        cost: ROOM_CAP,
+        on: owed.into(),
+    });
+    let told = Told::default();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(priced("t", ROOM_CAP, true, Told::default()))
+        .unwrap();
+    tools
+        .register(priced("u", 700, honours, told.clone()))
+        .unwrap();
+    let io = io(calls_then_answers(), tools, ledger.clone(), "");
+    let limits = room_limits();
+    let flow = Workflow::parse("test/wf.toml", TWO_NODES).unwrap();
+    let mut run = GraphRun::new(flow, Map::new(), limits.clone(), &io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    assert_eq!(run.owes(), owed);
+    let room = troupekit_agent::budget::period_room(&limits, ledger.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(room, Some(0), "`a`'s spend or its hold fills the cap");
+    let out = run.step(&io).await;
+    ledger.on.store(false, Ordering::SeqCst);
+    for _ in 0..10 {
+        if !run.owes() {
+            break;
+        }
+        run.step(&io).await;
+    }
+    assert!(!run.owes(), "the owed spend was never recorded: {out:?}");
+    let total = ledger.period_total("user:u").await.unwrap();
+    let told = told.lock().unwrap().clone();
+    (out, told, total)
+}
+
+#[tokio::test]
+async fn a_tool_node_after_a_recorded_full_spend_is_refused() {
+    let (out, told, total) = second_node_after_a_full_spend(false, false).await;
+    assert!(
+        matches!(&out, GraphOutcome::Waiting(PauseReason::Budget { limit }) if limit == "user"),
+        "{out:?}"
+    );
+    assert!(told.is_empty(), "the second tool ran at a spent cap");
+    assert_eq!(total, ROOM_CAP);
+}
+
+/// The room a node keeps held for its owed spend is not handed to the next
+/// node: a tool that honours its cap adds nothing to the period.
+#[tokio::test]
+async fn a_tool_node_after_an_owed_full_spend_adds_nothing_to_the_period() {
+    let (out, told, total) = second_node_after_a_full_spend(true, true).await;
+    assert_eq!(total, ROOM_CAP, "told {told:?}, {out:?}");
+}

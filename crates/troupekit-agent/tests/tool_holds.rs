@@ -466,3 +466,138 @@ async fn a_paid_tool_is_refused_when_the_run_cap_is_spent() {
     );
     assert_eq!(ran.load(Ordering::SeqCst), 0, "a paid tool ran at cap 0");
 }
+
+/// Another run holding all the room left in a user's period keeps it: a
+/// tool step whose tool honours its cap adds nothing beside that hold, with
+/// store holds and with holds kept in process.
+#[tokio::test]
+async fn a_tool_step_beside_a_full_hold_adds_nothing_to_the_period() {
+    let ledgers: [Arc<dyn UsageLedger>; 2] = [
+        Arc::new(HoldsLedger::default()),
+        Arc::new(InMemoryLedger::default()),
+    ];
+    for ledger in ledgers {
+        let r = tool_step_beside_a_full_hold(ledger, true).await;
+        assert!(
+            r.after_tool + r.held <= CAP,
+            "total {} and held {} pass the cap; told {:?}, {:?}",
+            r.after_tool,
+            r.held,
+            r.told,
+            r.out
+        );
+        assert_eq!(r.settled, CAP);
+    }
+}
+
+struct HeldByAnother {
+    out: StepOutcome,
+    told: Vec<Option<u64>>,
+    after_tool: u64,
+    held: u64,
+    settled: u64,
+}
+
+type Told = Arc<Mutex<Vec<Option<u64>>>>;
+
+/// A tool costing `price` that notes the cap it is told. One that honours
+/// the cap spends at most it and errors at a cap of 0, else it spends
+/// `price` whatever it is told. A `price` of `None` spends the whole cap.
+fn priced(price: Option<u64>, honours: bool, told: Told) -> Arc<dyn Tool> {
+    Arc::new(typed_tool("pay", "pays", move |_: Q, ctx: ToolContext| {
+        let cap = ctx.max_usd_micros;
+        told.lock().unwrap().push(cap);
+        async move {
+            if honours && cap == Some(0) {
+                return Ok(ToolOutput::error("no room"));
+            }
+            let price = price.or(cap).unwrap_or(0);
+            let cost_usd_micros = match cap {
+                Some(cap) if honours => price.min(cap),
+                _ => price,
+            };
+            Ok(ToolOutput::text("paid").with_usage(Usage {
+                cost_usd_micros,
+                ..Default::default()
+            }))
+        }
+    }))
+}
+
+/// The model asks for a tool costing 700, another run then holds all the
+/// room left, the tool step runs, and the other run spends what it held.
+async fn tool_step_beside_a_full_hold(
+    ledger: Arc<dyn UsageLedger>,
+    honours: bool,
+) -> HeldByAnother {
+    let mut s = setup(vec![calls(&[("c1", "pay")]), text("done")], PRICE);
+    s.io.ledger = ledger.clone();
+    let told = Told::default();
+    s.io.tools
+        .register(priced(Some(700), honours, told.clone()))
+        .unwrap();
+    let mut run = AgentRun::new(&persona("tools = ['pay']"), ask(), user_cap(), &s.io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let other = troupekit_agent::budget::hold_period_room(&user_cap(), ledger.as_ref())
+        .await
+        .unwrap()
+        .expect("a period cap is set");
+    let held = other.amount();
+    let before = ledger.period_total("user:u").await.unwrap();
+    assert_eq!(held, CAP - before, "the other run holds all that is left");
+    let out = run.step(&s.io).await;
+    let after_tool = ledger.period_total("user:u").await.unwrap();
+    let spend = Usage {
+        cost_usd_micros: held,
+        ..Default::default()
+    };
+    ledger.record("user:u", spend).await.unwrap();
+    other.release(ledger.as_ref()).await.unwrap();
+    let told = told.lock().unwrap().clone();
+    HeldByAnother {
+        out,
+        told,
+        after_tool,
+        held,
+        settled: ledger.period_total("user:u").await.unwrap(),
+    }
+}
+
+/// While a tool's spend is owed, the run starts no further tool: it retries
+/// the record first, and once that fills the cap it pauses.
+#[tokio::test]
+async fn a_run_starts_no_further_tool_while_a_tools_spend_is_owed() {
+    let mut s = setup(
+        vec![
+            calls(&[("c1", "pay")]),
+            calls(&[("c2", "pay")]),
+            text("done"),
+        ],
+        PRICE,
+    );
+    let ledger = Arc::new(HoldsLedger::default());
+    s.io.ledger = ledger.clone();
+    let told = Told::default();
+    s.io.tools
+        .register(priced(None, true, told.clone()))
+        .unwrap();
+    let mut run = AgentRun::new(&persona("tools = ['pay']"), ask(), user_cap(), &s.io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    ledger.refuse.store(true, Ordering::SeqCst);
+    assert_eq!(run.step(&s.io).await, StepOutcome::Continue);
+    let total = ledger.period_total("user:u").await.unwrap();
+    assert!(run.owes(), "the refused spend is owed");
+    assert!(total + ledger.held_now("user:u") <= CAP);
+    assert!(matches!(run.step(&s.io).await, StepOutcome::Retry { .. }));
+    assert_eq!(told.lock().unwrap().len(), 1, "a tool ran while one owed");
+    ledger.refuse.store(false, Ordering::SeqCst);
+    let out = step_to_end(&mut run, &s.io).await;
+    assert!(matches!(out, StepOutcome::Paused(_)), "{out:?}");
+    assert_eq!(told.lock().unwrap().len(), 1);
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), CAP);
+    assert_eq!(ledger.held_now("user:u"), 0);
+}
