@@ -789,6 +789,33 @@ pub fn next_ledger_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Returns a random hold id in `1..=i64::MAX` from the OS random source,
+/// so no caller can name the hold of another run by counting. A caller of
+/// [`UsageLedger::hold_debt_once`] draws one before its first try.
+///
+/// # Panics
+///
+/// Panics when the OS random source fails.
+///
+/// # Examples
+///
+/// ```
+/// use troupekit_core::store::random_hold_id;
+///
+/// let id = random_hold_id();
+/// assert!(id >= 1 && i64::try_from(id).is_ok());
+/// ```
+pub fn random_hold_id() -> u64 {
+    loop {
+        let mut bytes = [0u8; 8];
+        getrandom::fill(&mut bytes).expect("the OS random source works");
+        let id = u64::from_be_bytes(bytes) >> 1;
+        if id > 0 {
+            return id;
+        }
+    }
+}
+
 /// Spend totals per key for the current period, kept by the host (for
 /// example one row per goal and month). `period_total` returns millionths
 /// of a US dollar spent so far; `record` adds one call's usage. A record
@@ -990,6 +1017,32 @@ pub trait UsageLedger: Send + Sync {
     async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
         let _ = (keys, amount);
         Ok(None)
+    }
+
+    /// [`hold_debt`](Self::hold_debt) under `id`, at most once: the caller
+    /// draws `id` with [`random_hold_id`] before its first try and uses it
+    /// again for every repeat. A repeat with the same id, keys and amount
+    /// returns the same id and holds nothing more.
+    /// The default falls back to `hold_debt` and ignores `id`, so a repeat
+    /// holds again: a ledger whose write can commit and still return an
+    /// error must override it, or the retry of a write that landed holds
+    /// the debt twice.
+    /// Output: the id the debt is held under, or `None` for a ledger with
+    /// no durable holds.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the backend fails. A ledger that overrides
+    /// this also returns one for an id outside `1..=i64::MAX`, and for an
+    /// id taken by anything but a live debt with these keys and amount.
+    async fn hold_debt_once(
+        &self,
+        id: u64,
+        keys: &[&str],
+        amount: u64,
+    ) -> Result<Option<u64>, CoreError> {
+        let _ = id;
+        self.hold_debt(keys, amount).await
     }
 
     /// True only if `record_held` counts a key at most once per hold id

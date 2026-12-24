@@ -294,6 +294,22 @@ impl UsageLedger for TenantLedger {
         self.inner.hold_debt(keys, amount).await
     }
 
+    /// # Errors
+    ///
+    /// Returns an error for a key outside the scope, or when the inner
+    /// ledger fails or refuses `id`.
+    async fn hold_debt_once(
+        &self,
+        id: u64,
+        keys: &[&str],
+        amount: u64,
+    ) -> Result<Option<u64>, CoreError> {
+        for key in keys {
+            self.check(key)?;
+        }
+        self.inner.hold_debt_once(id, keys, amount).await
+    }
+
     fn records_held_once(&self) -> bool {
         self.inner.records_held_once()
     }

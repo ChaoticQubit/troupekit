@@ -15,7 +15,7 @@ use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::check_record_op;
+use troupekit_core::store::{check_record_op, random_hold_id};
 use troupekit_store_sqlite::{SqliteStore, SqliteVectors, VectorSettings};
 use troupekit_trace::{Trace, content, trace};
 
@@ -183,7 +183,8 @@ impl<'a> Recorder<'a> {
 }
 
 /// Holds each owed key's cost as a debt in `ledger`, each tried `retries`
-/// more times on the kit backoff. Output: each owed key with a cost and
+/// more times on the kit backoff under one id, so a hold whose answer was
+/// lost is not taken again. Output: each owed key with a cost and
 /// its debt hold id; fewer when the ledger keeps no durable holds or a
 /// debt could not be written.
 pub(crate) async fn hold_debts(
@@ -193,10 +194,11 @@ pub(crate) async fn hold_debts(
 ) -> Vec<(String, u64)> {
     let mut ids = Vec::with_capacity(owed.len());
     for (key, usage) in owed.iter().filter(|(_, u)| u.cost_usd_micros > 0) {
+        let id = random_hold_id();
         let mut attempt = 0;
         loop {
             match ledger
-                .hold_debt(&[key.as_str()], usage.cost_usd_micros)
+                .hold_debt_once(id, &[key.as_str()], usage.cost_usd_micros)
                 .await
             {
                 Ok(Some(id)) => {

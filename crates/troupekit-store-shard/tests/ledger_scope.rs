@@ -17,7 +17,7 @@ use troupekit_core::event::Usage;
 use troupekit_core::ids::RunId;
 use troupekit_core::inmem::{InMemBlobs, InMemCheckpoints, InMemMemory};
 use troupekit_core::message::{Message, Role};
-use troupekit_core::store::{CheckpointStore, Hold, JobQueue, JobState};
+use troupekit_core::store::{CheckpointStore, Hold, JobQueue, JobState, random_hold_id};
 use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{GraphIo, GraphRun, GraphStatus, SimpleGraphIo, Workflow};
 use troupekit_host::{InMemQueue, Runner, TickOptions, TickReport};
@@ -365,6 +365,27 @@ async fn d2_release_never_ends_a_debt_hold() {
     };
     acme.release(call).await.unwrap();
     assert_eq!(acme.held("acme:user-1").await.unwrap(), 700);
+}
+
+#[tokio::test]
+async fn a_tenant_repeats_its_debt_once_and_takes_no_other_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(SqliteStore::open(dir.path().join("l.db")).await.unwrap());
+    let acme = TenantLedger::for_tenant(ledger.clone(), "acme").unwrap();
+    let globex = TenantLedger::for_tenant(ledger.clone(), "globex").unwrap();
+    let id = random_hold_id();
+    for _ in 0..2 {
+        let got = acme.hold_debt_once(id, &["acme:day"], 700).await;
+        assert_eq!(got.unwrap(), Some(id));
+    }
+    assert_eq!(acme.held("acme:day").await.unwrap(), 700);
+    let outside = acme.hold_debt_once(random_hold_id(), &["globex:day"], 700);
+    assert!(outside.await.is_err());
+    let taken = globex.hold_debt_once(id, &["globex:day"], 700).await;
+    let text = taken.unwrap_err().to_string();
+    assert!(text.ends_with("the debt id is already taken"), "{text}");
+    assert_eq!(ledger.held("globex:day").await.unwrap(), 0);
+    assert_eq!(ledger.held("acme:day").await.unwrap(), 700);
 }
 
 fn agent_io(ledger: Arc<dyn UsageLedger>) -> SimpleIo {
