@@ -74,7 +74,7 @@ troupekit trace /path/printed/by/the/example.jsonl --html
 
 ## When to trace
 
-Tracing is off by default, and it costs a little time for every span it writes. Turn it on while you build and debug, and in production for the agents you need to explain later. `.trace(..)` takes a list of categories when the full trace is more than you need; [Tracing and budgets](../concepts/tracing.md) lists all eleven.
+The [log](../concepts/tracing.md#the-log) is on without any setting and says what ran and what failed; `troupekit logs` shows it. Tracing is off by default, and it costs a little time for every span it writes. Turn it on while you build and debug, and in production for the agents you need to explain later. `.trace(..)` takes a list of categories when the full trace is more than you need; [Tracing and budgets](../concepts/tracing.md) lists all eleven.
 
 That is the end of the intermediate level. You can now build an agent that uses tools, remembers people, searches your documents, runs inside a graph and leaves a record. The advanced lessons are about what happens when things go wrong: a process that dies mid-run, and spend that has to be capped across many runs.
 
