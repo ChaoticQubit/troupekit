@@ -939,3 +939,21 @@ async fn an_older_run_with_one_pin_keeps_the_key_of_every_failed_tool() {
         }
     }
 }
+#[tokio::test]
+async fn a_reloaded_retry_repeats_a_call_whose_untracked_value_was_never_set() {
+    let probe = probe(1);
+    let toml = format!(
+        "name = 'unset'\nstart = 's'\n{HIDDEN}[state]\nx = 'string?'\ns = 'string?'\na = 'string?'\n{}{}[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}",
+        step_toml("s", "seed", "", "s"),
+        step_toml("a", "read", "'x'", "a"),
+        edge("s", "a"),
+        edge("a", "e"),
+    );
+    let mut run = begun(&probe, &toml).await;
+    failure_text(run.step(&probe.io).await);
+    let mut run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    run.retry(None).unwrap();
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_eq!(probe.of("read").len(), 2);
+    assert_same_calls(&probe.of("read"), &Value::Null, "never set");
+}

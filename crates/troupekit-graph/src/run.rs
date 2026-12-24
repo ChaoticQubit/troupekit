@@ -148,8 +148,8 @@ impl Failure {
 }
 
 /// The step and branch index a failed tool call first ran with and the
-/// arguments it was called with, so a retry repeats that call. Arguments of
-/// a node that reads an untracked key are held in memory only.
+/// arguments it was called with, so a retry repeats that call. Arguments
+/// that hold an untracked value are held in memory only.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CallKey {
@@ -1395,8 +1395,7 @@ impl GraphRun {
     /// Keeps the key and arguments of the failed call of branch `index`, the
     /// first ones it has, so a retry repeats that call.
     fn pin(&mut self, index: usize, args: Map<String, Value>) {
-        let node = self.node(&self.branches[index].node);
-        let secret = node.reads.iter().any(|k| self.untracked(k));
+        let secret = args.iter().any(|(k, v)| self.untracked(k) && !v.is_null());
         let step = self.steps;
         let call = self.branches[index].call.get_or_insert(CallKey {
             step,
@@ -1426,7 +1425,7 @@ impl GraphRun {
     /// `append` or `last` key can see another order than without a failure.
     /// An untracked value written in the failed step is lost when the run is
     /// loaded from its store, and a tool call that was made with an untracked
-    /// value then fails for good.
+    /// value other than `null` then fails for good.
     ///
     /// # Errors
     ///
