@@ -1610,3 +1610,34 @@ async fn a_call_hold_of_the_longest_hold_is_not_a_debt() {
     assert!(got.is_err(), "a call hold passed as a debt: {got:?}");
     assert_eq!(store.held("user:1").await.unwrap(), 10);
 }
+
+/// Takes a call hold on a clock at `now_ms` and checks the error, then reads
+/// with an early clock that nothing was written.
+async fn hold_at_the_clock_end(now_ms: i64) {
+    let t = temp();
+    let clock = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(now_ms));
+    let store = t.with(|b| b.clock(clock).hold_ms(60_000)).await;
+    let got = store.hold(&[("user:1", 100)], 10).await;
+    let text = got.expect_err("a hold that cannot expire").to_string();
+    assert!(
+        text.contains("hold of 60000 ms overflows the clock"),
+        "{text}"
+    );
+    let early = std::sync::Arc::new(troupekit_core::clock::FixedClock::new(1_000));
+    let reader = t.with(|b| b.clock(early)).await;
+    assert_eq!(
+        reader.held("user:1").await.unwrap(),
+        0,
+        "a hold was written"
+    );
+}
+
+#[tokio::test]
+async fn a_hold_one_ms_before_the_clock_end_is_refused() {
+    hold_at_the_clock_end(i64::MAX - 1).await;
+}
+
+#[tokio::test]
+async fn a_hold_at_the_clock_end_is_refused() {
+    hold_at_the_clock_end(i64::MAX).await;
+}

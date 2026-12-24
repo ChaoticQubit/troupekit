@@ -1698,3 +1698,45 @@ async fn a_call_hold_of_the_longest_hold_is_not_a_debt() {
     assert!(got.is_err(), "a call hold passed as a debt: {got:?}");
     assert_eq!(store.held("user:1").await.unwrap(), 10);
 }
+
+/// Takes a call hold of 1 ms on a clock at `now_ms` and checks the error,
+/// then reads with an early clock that nothing was written.
+async fn hold_at_the_clock_end(case: &str, now_ms: i64) {
+    let Some(url) = url(case) else {
+        return;
+    };
+    let schema = fresh_schema();
+    let store = builder(&url, &schema)
+        .clock(Arc::new(FixedClock::new(now_ms)))
+        .hold_ms(1)
+        .open()
+        .await
+        .unwrap();
+    let got = store.try_hold(&[("user:1", 100)], 10).await;
+    let text = got.expect_err("a hold that cannot expire").to_string();
+    assert!(text.contains("hold of 1 ms overflows the clock"), "{text}");
+    let reader = builder(&url, &schema)
+        .clock(Arc::new(FixedClock::new(0)))
+        .open()
+        .await
+        .unwrap();
+    assert_eq!(
+        reader.held("user:1").await.unwrap(),
+        0,
+        "a hold was written"
+    );
+}
+
+#[tokio::test]
+async fn a_hold_one_ms_before_the_clock_end_is_refused() {
+    hold_at_the_clock_end(
+        "a_hold_one_ms_before_the_clock_end_is_refused",
+        i64::MAX - 1,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_hold_at_the_clock_end_is_refused() {
+    hold_at_the_clock_end("a_hold_at_the_clock_end_is_refused", i64::MAX).await;
+}
