@@ -1,15 +1,16 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
+use std::sync::{Arc, Mutex};
 use troupekit_agent::{
     AgentError, AgentIo, InMemoryLedger, Limits, MemorySource, PeriodLimit, Persona, PersonaLoader,
     SimpleIo,
 };
-use troupekit_core::error::{ProviderError, ProviderErrorKind};
+use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::inmem::InMemCheckpoints;
-use troupekit_core::store::{CheckpointStore, UsageLedger};
+use troupekit_core::store::{CheckpointStore, Hold, UsageLedger};
 use troupekit_graph::testing::{FnModel, FnTool};
 use troupekit_graph::{
     Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
@@ -326,4 +327,132 @@ async fn an_older_run_with_a_child_left_finished_applies_it() {
         panic!("the run finishes");
     };
     assert_eq!(state["b"], json!("kept"));
+}
+
+/// An in-memory ledger that keeps holds, fails its period total read while
+/// `reads_down`, and fails one hold after `holds_before_failure` others.
+#[derive(Default)]
+struct Cash {
+    inner: InMemoryLedger,
+    reads_down: AtomicBool,
+    holds_before_failure: Mutex<Option<usize>>,
+    taken: AtomicUsize,
+    live: Mutex<BTreeSet<u64>>,
+}
+
+impl Cash {
+    fn fail_the_hold_after(&self, others: usize) {
+        *self.holds_before_failure.lock().unwrap() = Some(others);
+    }
+
+    fn total(&self) -> u64 {
+        self.inner.usage(KEY).cost_usd_micros
+    }
+
+    fn assert_nothing_held(&self) {
+        assert!(self.live.lock().unwrap().is_empty());
+        let reserved = troupekit_agent::budget::reserved_in_process(self, KEY);
+        assert_eq!(reserved, 0);
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Cash {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
+    fn keeps_holds(&self) -> bool {
+        true
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        match self.reads_down.load(SeqCst) {
+            true => Err(CoreError::Store("read is down".into())),
+            false => self.inner.period_total(key).await,
+        }
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.inner.record(key, usage).await
+    }
+
+    async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        self.inner.record_once(key, usage, op).await
+    }
+
+    async fn hold(&self, _: &[(&str, u64)], _: u64) -> Result<Hold, CoreError> {
+        let mut left = self.holds_before_failure.lock().unwrap();
+        match *left {
+            Some(0) => {
+                *left = None;
+                return Err(CoreError::Store("hold is down".into()));
+            }
+            Some(n) => *left = Some(n - 1),
+            None => {}
+        }
+        let id = self.taken.fetch_add(1, SeqCst) as u64 + 1;
+        self.live.lock().unwrap().insert(id);
+        Ok(Hold::Held(id))
+    }
+
+    async fn held(&self, _: &str) -> Result<u64, CoreError> {
+        Ok(0)
+    }
+
+    async fn release(&self, id: u64) -> Result<(), CoreError> {
+        self.live.lock().unwrap().remove(&id);
+        Ok(())
+    }
+}
+
+fn assert_ledger_failure(out: &GraphOutcome, what: &str) {
+    let text = format!("usage ledger: store error: {what} is down");
+    assert!(
+        matches!(out, GraphOutcome::Failed(e) if e.ends_with(&text)),
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_child_hold_that_fails_is_retried_and_each_tool_pays_once() {
+    for (a, b) in [("payer", "pay"), ("pay", "payer")] {
+        let cash = Arc::new(Cash::default());
+        let rig = rig(cash.clone());
+        let mut run = forked(&rig, a, b).await;
+        cash.fail_the_hold_after(1);
+        assert_ledger_failure(&run.step(&rig.io).await, "hold");
+        assert_eq!(
+            rig.calls()[PAY],
+            2,
+            "{a} {b}: the sibling paid in that step"
+        );
+        assert_eq!((cash.total(), run.usage().cost_usd_micros), (1_400, 1_400));
+        cash.assert_nothing_held();
+        let mut restored = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+        assert!(run.retryable() && restored.retryable(), "{a} {b}");
+        restored.retry(None).unwrap();
+        assert_done(&finish(&mut restored, &rig).await);
+        assert_eq!(rig.calls()[PAY], 3, "{a} {b}");
+        assert_eq!(
+            (cash.total(), restored.usage().cost_usd_micros),
+            (2_100, 2_100)
+        );
+        cash.assert_nothing_held();
+    }
+}
+
+#[tokio::test]
+async fn a_step_that_fails_on_a_ledger_read_is_retried() {
+    let cash = Arc::new(Cash::default());
+    let rig = rig(cash.clone());
+    let mut run = forked(&rig, "pay", "payer").await;
+    cash.reads_down.store(true, SeqCst);
+    assert_ledger_failure(&run.step(&rig.io).await, "read");
+    cash.reads_down.store(false, SeqCst);
+    run.retry(None).unwrap();
+    assert_done(&finish(&mut run, &rig).await);
+    assert_eq!(rig.calls()[PAY], 3);
+    assert_eq!(cash.total(), 2_100);
+    cash.assert_nothing_held();
 }

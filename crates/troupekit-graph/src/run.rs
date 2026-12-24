@@ -94,7 +94,8 @@ impl Stop {
 }
 
 /// Why a run failed inside a step. `Tool`: a tool node's call failed on a
-/// store or network error; `Transient`: transient retries ran out; `Child`:
+/// store or network error; `Transient`: transient retries ran out, or the
+/// usage ledger failed a step without a store; `Child`:
 /// a subflow child failed retryably. These can be retried. `Host`: an agent
 /// node's host model failed in its own callback. `Final`: anything else.
 /// `Host` and `Final` are not retried.
@@ -215,16 +216,6 @@ fn first_failure(works: &[Work], branches: &[Branch]) -> Option<&'static str> {
             Work::Flow(outcome) => child.filter(|_| matches!(outcome, GraphOutcome::Failed(_))),
         }
     })
-}
-
-/// Ends a step without a store as failed with the text of `e`, so the run is
-/// saved as any failed run. A durable step returns `e`: its caller drops the
-/// run and reloads it.
-fn fail_unstored(e: GraphError, durable: bool) -> Result<GraphOutcome, GraphError> {
-    match durable {
-        true => Err(e),
-        false => Ok(GraphOutcome::Failed(e.to_string())),
-    }
 }
 
 /// Marks a `graph.step` span failed for `reason`.
@@ -1238,7 +1229,8 @@ impl GraphRun {
 
     /// Returns whether [`GraphRun::retry`] would continue the run: it was
     /// stopped, or it failed
-    /// on a tool's store or network error or ran out of transient retries.
+    /// on a tool's store or network error, ran out of transient retries, or
+    /// failed on the usage ledger in a step without a store.
     /// False for runs that run, wait, finished, or failed for good, and for
     /// a run with an agent node or a child flow, at any depth, that failed
     /// for good, whatever else failed beside it.
@@ -2323,8 +2315,8 @@ impl GraphRun {
     /// refusal there ends the step as `GraphOutcome::Failed`. So does an error
     /// of the usage ledger while the step reads the room under a period cap or
     /// holds it for a tool: it comes before that run's branches work, the run
-    /// keeps what it owes, and [`retry`](GraphRun::retry) does not continue
-    /// it.
+    /// keeps what it owes, its error names the usage ledger, and
+    /// [`retry`](GraphRun::retry) continues the run once the ledger answers.
     ///
     /// A step outside every scope also feeds the process log at
     /// [`LogLevel::for_process`](troupekit_trace::LogLevel::for_process),
@@ -3023,7 +3015,7 @@ impl GraphRun {
         let worked = self
             .work(io, &em, store, marks, &mut seen, &mut carried)
             .await;
-        let mut outcome = worked.or_else(|e| fail_unstored(e, store.is_some()))?;
+        let mut outcome = worked.or_else(|e| self.fail_unstored(e, store.is_some()))?;
         if let Some(store) = store {
             self.adopt_children(store).await?;
         }
@@ -3353,6 +3345,21 @@ impl GraphRun {
         self.child_ids(true, seen);
         self.why = Why(first_failure(&results, &self.branches));
         Ok(self.apply(io, results).await)
+    }
+
+    /// Ends a step on `e`: with a store, `e` itself. Without one the step
+    /// fails; a store error there is the usage ledger's, so it is named and
+    /// the failure is one `retry` continues.
+    fn fail_unstored(&mut self, e: GraphError, durable: bool) -> Result<GraphOutcome, GraphError> {
+        let error = match e {
+            e if durable => return Err(e),
+            GraphError::Store(e) => {
+                self.failure = Some(Failure::Transient);
+                format!("usage ledger: {e}")
+            }
+            e => e.to_string(),
+        };
+        Ok(GraphOutcome::Failed(error))
     }
 
     /// Moves the kept results of a step that ends before any branch runs to
