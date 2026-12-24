@@ -893,7 +893,7 @@ fn a_leaders_log_setting_holds_while_its_members_are_built() {
 
 #[test]
 fn a_member_follows_a_leader_without_a_log_setting_while_it_is_built() {
-    let ran = child_log("members:/on", None);
+    let ran = child_log("members:/off", None);
     let log = ran.log();
     for name in ["mid", "deep", "coworker"] {
         let built = log.contains(&format!("\"owner\":\"{name}\""));
