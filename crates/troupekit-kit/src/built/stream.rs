@@ -240,7 +240,6 @@ impl Held {
         queue: Arc<dyn JobQueue>,
         run_id: RunId,
         lease_ms: i64,
-        _io: Arc<dyn AgentIo>,
     ) -> Result<Option<Held>, CoreError> {
         let Some((lease, prior)) = queue.claim(run_id, lease_ms).await? else {
             return Ok(None);
@@ -292,12 +291,11 @@ pub(crate) async fn try_lease(
     queue: Option<&Arc<dyn JobQueue>>,
     run_id: RunId,
     lease_ms: i64,
-    io: Arc<dyn AgentIo>,
 ) -> Result<Option<Option<Held>>, KitError> {
     let Some(queue) = queue else {
         return Ok(Some(None));
     };
-    match Held::take(queue.clone(), run_id, lease_ms, io).await {
+    match Held::take(queue.clone(), run_id, lease_ms).await {
         Ok(held) => Ok(held.map(Some)),
         Err(e) => Err(KitError::config(
             owner,
@@ -314,9 +312,8 @@ pub(crate) async fn lease(
     queue: Option<&Arc<dyn JobQueue>>,
     run_id: RunId,
     lease_ms: i64,
-    io: Arc<dyn AgentIo>,
 ) -> Result<Option<Held>, KitError> {
-    if let Some(held) = try_lease(owner, queue, run_id, lease_ms, io).await? {
+    if let Some(held) = try_lease(owner, queue, run_id, lease_ms).await? {
         return Ok(held);
     }
     let queue = queue.expect("only a job queue refuses a lease");
@@ -976,7 +973,6 @@ impl<B: BaseIo> AgentIo for StreamIo<B> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    use troupekit_agent::SimpleIo;
     use troupekit_core::store::Lease;
     use troupekit_store_sqlite::SqliteStore;
 
@@ -1033,14 +1029,6 @@ mod tests {
             2,
             "a lost holder deleted data"
         );
-    }
-
-    struct FixedClock(i64);
-
-    impl Clock for FixedClock {
-        fn now_ms(&self) -> i64 {
-            self.0
-        }
     }
 
     /// A queue whose claim reports an expired lease it took over, and
@@ -1113,10 +1101,7 @@ mod tests {
             until_ms: 1_000,
             rescheduled: Mutex::new(None),
         });
-        let mut simple = SimpleIo::new(ToolRegistry::new());
-        simple.clock = Arc::new(FixedClock(9_000_000_000));
-        let io: Arc<dyn AgentIo> = Arc::new(simple);
-        let held = Held::take(queue.clone(), RunId::new(), 60_000, io)
+        let held = Held::take(queue.clone(), RunId::new(), 60_000)
             .await
             .unwrap()
             .unwrap();
