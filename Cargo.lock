@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-agent"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "serde",
@@ -2344,7 +2344,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-cli"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "tempfile",
  "tokio",
@@ -2355,7 +2355,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-context"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "serde",
@@ -2371,7 +2371,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-core"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "getrandom 0.4.3",
@@ -2397,7 +2397,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-ffi"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "tempfile",
  "tokio",
@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-ffi-core"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -2427,7 +2427,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-graph"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "serde",
@@ -2446,7 +2446,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-host"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -2462,7 +2462,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-index"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "thiserror",
  "troupekit-trace",
@@ -2470,7 +2470,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-kit"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "serde",
@@ -2494,7 +2494,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-local"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "serde",
@@ -2511,11 +2511,11 @@ dependencies = [
 
 [[package]]
 name = "troupekit-macros"
-version = "0.4.1"
+version = "0.4.7"
 
 [[package]]
 name = "troupekit-providers"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -2531,7 +2531,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-py"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "pyo3",
  "troupekit-ffi-core",
@@ -2553,7 +2553,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-store-postgres"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "deadpool-postgres",
@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-store-shard"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "serde_json",
@@ -2595,7 +2595,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-store-sqlite"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "getrandom 0.4.3",
@@ -2610,7 +2610,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-tools"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "async-trait",
  "reqwest",
@@ -2627,7 +2627,7 @@ dependencies = [
 
 [[package]]
 name = "troupekit-trace"
-version = "0.4.1"
+version = "0.4.7"
 dependencies = [
  "serde_json",
 ]

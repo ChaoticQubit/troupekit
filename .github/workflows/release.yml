@@ -42,6 +42,7 @@ jobs:
           [[ "${TAG#v}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-dryrun\.[0-9]+$ ]] || { echo "::error::version must look like 0.5.0-dryrun.1"; exit 1; }
       - name: tag object
         if: github.event_name == 'push'
+        shell: bash
         run: |
           git fetch --force origin "refs/tags/$TAG:refs/tags/$TAG"
           TAGOBJ=$(git rev-parse "$TAG")
@@ -51,7 +52,12 @@ jobs:
             echo "tag $TAG points at $COMMIT, not the pushed commit $GITHUB_SHA"
             exit 1
           fi
-          if ! git cat-file tag "$TAGOBJ" | grep -Fqx "tag $TAG"; then
+          if [ "$(git cat-file -t "$TAGOBJ")" != "tag" ]; then
+            echo "$TAG is not an annotated tag"
+            exit 1
+          fi
+          NAMED=$(git cat-file tag "$TAGOBJ" | sed -n '/^$/,$d;s/^tag //p')
+          if [ "$NAMED" != "$TAG" ]; then
             echo "tag object $TAGOBJ does not name $TAG"
             exit 1
           fi

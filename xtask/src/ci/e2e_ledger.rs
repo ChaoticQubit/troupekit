@@ -138,7 +138,7 @@ pub(crate) fn run_key(raw: std::ffi::OsString) -> Result<String, String> {
 
 /// The e2e ledger named by the environment. Input: the raw `E2E_SPEND_DB` and
 /// `E2E_RUN_KEY`. Output: None when neither is set, the path and key when both
-/// are valid, or why not: exactly one set, an empty path, or a bad key.
+/// are valid, or why not: exactly one set, an empty or relative path, or a bad key.
 pub(crate) fn env_target(
     path: Option<std::ffi::OsString>,
     key: Option<std::ffi::OsString>,
@@ -151,6 +151,12 @@ pub(crate) fn env_target(
     };
     if path.is_empty() {
         return Err("E2E_SPEND_DB is empty".to_string());
+    }
+    if !std::path::Path::new(&path).is_absolute() {
+        return Err(format!(
+            "E2E_SPEND_DB must be an absolute path, got {}",
+            path.to_string_lossy()
+        ));
     }
     Ok(Some((std::path::PathBuf::from(path), run_key(key)?)))
 }
@@ -360,6 +366,19 @@ mod tests {
         assert_eq!(total(&path, "other"), Ok(0));
     }
 
+    fn add_hold(db: &rusqlite::Connection, id: i64, amount: i64, expires: i64, key: &str) {
+        db.execute(
+            "insert into usage_hold (id, amount, expires_at_ms) values (?1, ?2, ?3)",
+            rusqlite::params![id, amount, expires],
+        )
+        .unwrap();
+        db.execute(
+            "insert into usage_hold_key (hold, ledger_key) values (?1, ?2)",
+            rusqlite::params![id, key],
+        )
+        .unwrap();
+    }
+
     #[test]
     fn total_counts_every_unreleased_hold_and_ignores_released_and_other_keys() {
         let dir = tempfile::tempdir().unwrap();
@@ -369,33 +388,45 @@ mod tests {
         db.execute("insert into usage_total values ('run-1', 0, 0, 1000)", [])
             .unwrap();
         let now = now_ms();
-        for (id, amount, expires, key) in [
-            (1, 300, now + 3_600_000, "run-1"),
-            (2, 70, now - 1_000, "run-1"),
-            (3, 5_000, now + 3_600_000, "run-2"),
-            (4, 20, now + 3_600_000, "run-1"),
-            (5, 9, -1, "run-1"),
-            (6, 11, i64::MAX, "run-1"),
-        ] {
-            db.execute(
-                "insert into usage_hold (id, amount, expires_at_ms) values (?1, ?2, ?3)",
-                rusqlite::params![id, amount, expires],
-            )
-            .unwrap();
-            db.execute(
-                "insert into usage_hold_key (hold, ledger_key) values (?1, ?2)",
-                rusqlite::params![id, key],
-            )
-            .unwrap();
-        }
+        add_hold(&db, 1, 300, now + 3_600_000, "run-1");
+        add_hold(&db, 2, 70, now - 1_000, "run-1");
+        add_hold(&db, 3, 5_000, now + 3_600_000, "run-2");
+        add_hold(&db, 4, 20, now + 3_600_000, "run-1");
+        add_hold(&db, 5, 4_000, -(now - 500), "run-1");
+        add_hold(&db, 6, 600, i64::MAX, "run-1");
         drop(db);
-        assert_eq!(total(&path, "run-1"), Ok(1_401));
+        assert_eq!(total(&path, "run-1"), Ok(1_990));
         assert_eq!(total(&path, "run-2"), Ok(5_000));
         assert_eq!(total(&path, "none"), Ok(0));
     }
 
     #[test]
-    fn a_live_hold_alone_counts_without_a_total_row() {
+    fn an_expired_unreleased_hold_counts_and_a_released_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
+        add_hold(&db, 1, 90, 1, "run-1");
+        add_hold(&db, 2, 40, -1, "run-1");
+        drop(db);
+        assert_eq!(total(&path, "run-1"), Ok(90));
+    }
+
+    #[test]
+    fn reserve_counts_an_expired_unreleased_hold_and_not_a_released_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spend.db");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(HOLD_SCHEMA).unwrap();
+        add_hold(&db, 1, 400_000, 1, "run-1");
+        add_hold(&db, 2, 300_000, -1, "run-1");
+        drop(db);
+        assert!(reserve(&path, "run-1", 200_000, 500_000).is_err());
+        assert_eq!(reserve(&path, "run-1", 100_000, 500_000), Ok(500_000));
+    }
+
+    #[test]
+    fn an_unreleased_hold_alone_counts_without_a_total_row() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("spend.db");
         let db = rusqlite::Connection::open(&path).unwrap();
@@ -741,6 +772,17 @@ mod env_tests {
             let why = env_target(path, key).unwrap_err();
             assert!(
                 why.contains("E2E_SPEND_DB") && why.contains("E2E_RUN_KEY"),
+                "{why}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_relative_path_is_refused_naming_the_variable() {
+        for raw in ["spend.db", "./spend.db", "../x/spend.db"] {
+            let why = env_target(os(raw), os("run-1")).unwrap_err();
+            assert!(
+                why.contains("E2E_SPEND_DB") && why.contains("absolute") && why.contains(raw),
                 "{why}"
             );
         }

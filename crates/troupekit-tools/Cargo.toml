@@ -12,7 +12,7 @@ categories = ["web-programming::http-client"]
 rust-version.workspace = true
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.1" }
+troupekit-trace = { path = "../troupekit-trace", version = "0.4.7" }
 troupekit-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -22,7 +22,7 @@ tokio = { workspace = true, features = ["net", "time"] }
 reqwest = { workspace = true, optional = true }
 url = "2"
 toml = "1"
-troupekit-macros = { path = "../troupekit-macros", version = "0.4.0" }
+troupekit-macros = { path = "../troupekit-macros", version = "0.4.7" }
 
 [features]
 default = ["reqwest"]

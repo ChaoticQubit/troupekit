@@ -736,6 +736,8 @@ jobs:
             target
           key: ${{ runner.os }}-full-${{ hashFiles('Cargo.lock') }}
           restore-keys: ${{ runner.os }}-full-
+      - name: dependency budget
+        run: cargo xtask dep-budget
       - name: full suite
         env:
           TROUPEKIT_E2E_RUNS: "100"

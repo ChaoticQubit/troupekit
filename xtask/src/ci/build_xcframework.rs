@@ -134,11 +134,7 @@ fn build(root: &Path, check: bool) -> Result<(), u8> {
         xcode.arg("-headers").arg("target/xcframework/headers");
     }
     run(xcode.args(["-output", OUT]))?;
-    let count = crate::walk::files(&root.join(OUT), &|_| false)
-        .unwrap_or_default()
-        .iter()
-        .filter(|p| p.file_name().is_some_and(|n| n == LIB))
-        .count();
+    let count = count_libraries(&root.join(OUT))?;
     if count != TARGETS.len() {
         return Err(fail(
             1,
@@ -147,4 +143,25 @@ fn build(root: &Path, check: bool) -> Result<(), u8> {
     }
     println!("{OUT}");
     Ok(())
+}
+
+/// Counts the static libraries under `dir`. Input: the xcframework
+/// folder. Output: the count, or exit code 1 when the folder cannot be read.
+fn count_libraries(dir: &Path) -> Result<usize, u8> {
+    let files = crate::walk::files(dir, &|_| false).map_err(|e| fail(1, &e))?;
+    Ok(files
+        .iter()
+        .filter(|p| p.file_name().is_some_and(|n| n == LIB))
+        .count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn count_libraries_fails_on_an_unreadable_folder() {
+        let missing = std::env::temp_dir().join("troupekit-278-no-such-xcframework-dir");
+        assert_eq!(count_libraries(&missing), Err(1));
+    }
 }
