@@ -336,7 +336,9 @@ impl Graph {
 
     /// Keeps agent or step node `id`'s output out of every checkpoint: the
     /// run reads it in this process only, so after `resume` it is null and
-    /// a step reading it must take `Option<String>`, or the build fails. Returns the builder.
+    /// a step reading it must take `Option<String>`, or the build fails. The
+    /// node cannot feed a map, which keeps its items in the checkpoint.
+    /// Returns the builder.
     pub fn untracked(mut self, id: impl Into<String>) -> Self {
         self.parts.push(Part::Untracked { id: id.into() });
         self
@@ -804,6 +806,15 @@ impl Graph {
                     ));
                 }
             };
+            if self
+                .parts
+                .iter()
+                .any(|p| matches!(p, Part::Untracked { id } if *id == feeder))
+            {
+                return Err(format!(
+                    "map `{id}` is fed by untracked node `{feeder}`; a map keeps its items in the checkpoint"
+                ));
+            }
             reads.insert(body.to_string(), vec![id.to_string()]);
             mapped.insert(
                 id.to_string(),

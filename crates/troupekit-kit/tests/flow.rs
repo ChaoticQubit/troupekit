@@ -500,6 +500,16 @@ async fn map_body_must_stand_alone() {
     assert!(err.to_string().contains("`ghost`"), "{err}");
 }
 
+#[tokio::test]
+async fn a_map_refuses_an_untracked_feeder() {
+    let err = mapper().untracked("split").build().await.unwrap_err();
+    let text = err.to_string();
+    assert!(
+        text.contains("map `each`") && text.contains("untracked node `split`"),
+        "{text}"
+    );
+}
+
 /// Adds a bang to the upper text.
 #[tool]
 fn add_bang(upper: String) -> String {
