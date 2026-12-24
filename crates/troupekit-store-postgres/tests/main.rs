@@ -1689,7 +1689,11 @@ async fn a_call_hold_of_the_longest_hold_is_not_a_debt() {
         .open()
         .await
         .unwrap();
-    let id = store.try_hold(&[("user:1", 100)], 10).await.unwrap().unwrap();
+    let id = store
+        .try_hold(&[("user:1", 100)], 10)
+        .await
+        .unwrap()
+        .unwrap();
     let got = store.hold_debt_once(id, &["user:1"], 10).await;
     assert!(got.is_err(), "a call hold passed as a debt: {got:?}");
     assert_eq!(store.held("user:1").await.unwrap(), 10);
