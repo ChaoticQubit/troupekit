@@ -182,18 +182,27 @@ impl<'a> Recorder<'a> {
     }
 }
 
+/// The debt holds of a build: each paid key with its debt hold id, split by
+/// whether the ledger answered the hold.
+#[derive(Debug, Default)]
+pub(crate) struct Debts {
+    pub(crate) held: Vec<(String, u64)>,
+    pub(crate) unconfirmed: Vec<(String, u64)>,
+}
+
 /// Holds each owed key's cost as a debt in `ledger`, each tried `retries`
 /// more times on the kit backoff under one id, so a hold whose answer was
-/// lost is not taken again. Output: each owed key with a cost and
-/// its debt hold id; fewer when the ledger keeps no durable holds or a
-/// debt could not be written.
+/// lost is not taken again. A key whose every try ended in an error is
+/// unconfirmed, with that id. Output: the debts; a key is in neither list
+/// when it has no cost or the ledger keeps no durable holds.
 pub(crate) async fn hold_debts(
     ledger: &dyn UsageLedger,
     owed: &[(String, Usage)],
     retries: u32,
-) -> Vec<(String, u64)> {
-    let mut ids = Vec::with_capacity(owed.len());
-    for (key, usage) in owed.iter().filter(|(_, u)| u.cost_usd_micros > 0) {
+) -> Debts {
+    let mut debts = Debts::default();
+    let paid = || owed.iter().filter(|(_, u)| u.cost_usd_micros > 0);
+    for (key, usage) in paid() {
         let id = random_hold_id();
         let mut attempt = 0;
         loop {
@@ -201,20 +210,27 @@ pub(crate) async fn hold_debts(
                 .hold_debt_once(id, &[key.as_str()], usage.cost_usd_micros)
                 .await
             {
-                Ok(Some(id)) => {
-                    ids.push((key.clone(), id));
+                Ok(Some(held)) => {
+                    debts.held.push((key.clone(), held));
                     break;
                 }
-                Ok(None) => return ids,
+                Ok(None) => return debts,
                 Err(_) if attempt < retries => {
                     tokio::time::sleep(crate::built::retry_delay(attempt, None)).await;
                     attempt += 1;
                 }
-                Err(_) => break,
+                Err(_) => {
+                    debts.unconfirmed.push((key.clone(), id));
+                    break;
+                }
             }
         }
     }
-    ids
+    assert!(
+        debts.held.len() + debts.unconfirmed.len() <= paid().count(),
+        "a paid key is listed at most once"
+    );
+    debts
 }
 
 const RELEASE_RETRIES: u32 = 1;

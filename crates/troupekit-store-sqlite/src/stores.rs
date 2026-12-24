@@ -1092,8 +1092,14 @@ fn take_hold(
 ) -> Result<Hold, CoreError> {
     let tx = immediate(conn)?;
     let now_ms = clock.now_ms();
-    let expires_at_ms = now_ms.saturating_add(hold_ms);
+    let expires_at_ms = now_ms.saturating_add(hold_ms).min(i64::MAX - 1);
+    if expires_at_ms <= now_ms {
+        return Err(CoreError::Store(format!(
+            "hold of {hold_ms} ms overflows the clock"
+        )));
+    }
     assert!(expires_at_ms > now_ms, "a hold outlives its admission");
+    assert!(expires_at_ms < i64::MAX, "only a debt never expires");
     drop_expired(&tx, now_ms)?;
     for (at, (key, max)) in caps.iter().enumerate() {
         let spent = read_usage(&tx, key)?.cost_usd_micros;
