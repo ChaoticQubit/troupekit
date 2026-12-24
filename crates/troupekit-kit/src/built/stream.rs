@@ -1,6 +1,6 @@
 use super::{BuiltAgent, Input, RunOutcome};
 use crate::error::KitError;
-use crate::trace::{close_root, in_trace, open_root};
+use crate::trace::{close_root, in_trace, open_root, take_root};
 use async_trait::async_trait;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -82,6 +82,8 @@ struct CancelState {
     set: AtomicBool,
     stop: StopFlag,
     changed: Notify,
+    abandoned: AtomicBool,
+    last_step: Mutex<Option<&'static str>>,
 }
 
 impl Cancel {
@@ -91,6 +93,40 @@ impl Cancel {
         self.0.set.store(true, Ordering::SeqCst);
         self.0.stop.set();
         self.0.changed.notify_waiters();
+    }
+
+    /// Stops the run as `set` does, for a caller that dropped it rather
+    /// than asked it to stop, so its trace can tell the two apart.
+    fn abandon(&self) {
+        self.0.abandoned.store(true, Ordering::SeqCst);
+        self.set();
+    }
+
+    /// Reports whether the caller dropped the run.
+    pub(crate) fn is_abandoned(&self) -> bool {
+        self.0.abandoned.load(Ordering::SeqCst)
+    }
+
+    /// Records where the run stands after a saved step, or before its
+    /// first: `owes` when it `owes` the ledger a cost, else `word`, the
+    /// trace word of a step that did not succeed. A stopped run returns
+    /// `Cancelled` whatever its last step did, so its trace reads this.
+    pub(crate) fn stepped(&self, owes: bool, word: Option<&'static str>) {
+        *self
+            .0
+            .last_step
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = if owes { Some("owes") } else { word };
+    }
+
+    /// Returns the word `stepped` kept last, `None` when the run owed
+    /// nothing and its last step succeeded or no step ran.
+    pub(crate) fn last_step(&self) -> Option<&'static str> {
+        *self
+            .0
+            .last_step
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Reports whether a stop was asked for: true once `set` was called.
@@ -522,7 +558,8 @@ pub(crate) async fn leased<T: Send + 'static>(
 /// Runs `work` on its own task and waits for it. Dropping the returned
 /// future sets `work`'s stop flag instead of dropping `work`, so a model
 /// call in flight finishes and is billed before the run ends Cancelled.
-/// The task holds `claim` until `work` ends, also after the caller drops.
+/// The task holds `claim` until `work` ends, also after the caller drops,
+/// and ends the caller's root span, if any, when `work` ends.
 /// Returns the result of `work`.
 pub(crate) async fn detached<T, F>(
     claim: Claim,
@@ -534,10 +571,15 @@ where
 {
     let run_id = claim.run_id;
     let cancel = Cancel::default();
-    let work = work(cancel.clone());
+    let work = Box::pin(work(cancel.clone()));
+    let root = take_root();
+    let stop = cancel.clone();
     let task = spawn_scoped(async move {
         let _claim = claim;
-        work.await
+        match root {
+            Some(root) => root.close(run_id, &stop, work).await,
+            None => work.await,
+        }
     });
     let _cancel = CancelOnDrop(&cancel);
     match task.await {
@@ -658,7 +700,7 @@ impl Drop for CancelOnDrop<'_> {
     /// Safe on a run that has already ended.
     /// Never blocks.
     fn drop(&mut self) {
-        self.0.set();
+        self.0.abandon();
     }
 }
 
@@ -667,7 +709,7 @@ impl<T> Drop for RunStream<T> {
     /// stops calling the model after the step in flight, which is billed;
     /// `finish` guards its own future the same way. A no-op once it ended.
     fn drop(&mut self) {
-        self.cancel.set();
+        self.cancel.abandon();
     }
 }
 
@@ -747,6 +789,7 @@ impl BuiltAgent {
         let agent = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
+        let stop_seen = cancel.clone();
         let task = in_trace(scope, async move {
             let _claim = claim;
             let lessor = agent.clone();
@@ -755,7 +798,7 @@ impl BuiltAgent {
                     agent.finish(&io, &mut run, store.as_ref(), &stop).await
                 }),
             );
-            close_root(span, work).await
+            close_root(span, &stop_seen, work).await
         });
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))

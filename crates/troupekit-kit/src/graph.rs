@@ -1407,6 +1407,7 @@ impl BuiltGraph {
             self.keep_held(run, keeper).await.map_err(in_run)?;
         }
         run.set_stop(cancel.stop());
+        cancel.stepped(run.owes(), None);
         let cap =
             2 * u64::from(inner.workflow.max_steps) + u64::from(inner.workflow.max_retries) + 8;
         for _ in 0..cap {
@@ -1427,6 +1428,7 @@ impl BuiltGraph {
                     return Err(in_run(e));
                 }
             };
+            cancel.stepped(run.owes(), step_word(&outcome));
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }
@@ -1582,6 +1584,16 @@ pub(crate) fn cap_failed(run: &GraphRun, cap: u64) -> KitError {
     KitError::Failed {
         run_id: run.run_id(),
         reason,
+    }
+}
+
+/// Returns the trace word of a graph step that did not succeed: `paused`
+/// or `failed`, a step to be retried included, else `None`.
+pub(crate) fn step_word(outcome: &GraphOutcome) -> Option<&'static str> {
+    match outcome {
+        GraphOutcome::Continue | GraphOutcome::Done(_) => None,
+        GraphOutcome::Waiting(_) => Some("paused"),
+        GraphOutcome::Failed(_) | GraphOutcome::RetryAt { .. } => Some("failed"),
     }
 }
 

@@ -155,6 +155,7 @@ impl BuiltGraph {
             GraphStatus::Queued | GraphStatus::Checkpointed
         );
         run.set_stop(cancel.stop());
+        cancel.stepped(run.owes(), None);
         let mut steps = 0u32;
         while steps < MAX_STEPS_PER_WINDOW && (settled || clock.now_ms() < deadline_ms) {
             if cancel.is_set() {
@@ -179,6 +180,7 @@ impl BuiltGraph {
                 }
             };
             steps += 1;
+            cancel.stepped(run.owes(), crate::graph::step_word(&outcome));
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }
@@ -301,6 +303,7 @@ impl BuiltGraph {
         let graph = self.clone();
         let cancel = Cancel::default();
         let stop = cancel.clone();
+        let stop_seen = cancel.clone();
         let task = in_trace(scope, async move {
             let _claim = claim;
             let lessor = graph.clone();
@@ -309,7 +312,7 @@ impl BuiltGraph {
                 io.store = io.store.map(|store| kept_store(store, keeper.clone()));
                 graph.finish(&io, &mut run, &stop, busy, keeper).await
             }));
-            close_root(span, work).await
+            close_root(span, &stop_seen, work).await
         });
         assert_eq!(queue.dropped(), 0);
         Ok(RunStream::spawn(run_id, queue, cancel, task))

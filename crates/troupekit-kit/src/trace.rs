@@ -1,10 +1,11 @@
 use crate::agent::Agent;
+use crate::built::Cancel;
 use crate::error::KitError;
 use crate::graph::{Graph, Node};
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use troupekit_core::ids::RunId;
 use troupekit_core::secret::Secret;
 use troupekit_trace::{
@@ -287,24 +288,83 @@ pub(crate) async fn in_trace<F: Future>(scope: Option<Tracer>, fut: F) -> F::Out
 }
 
 /// Runs `work` inside the open root `span`, whose run id is already
-/// recorded, marks a failed run and ends the span.
-/// Input: the span and the work. Output: the result of `work`.
+/// recorded, and ends the span as `verdict` says once `work` ended.
+/// Input: the span, the run's stop request and the work.
+/// Output: the result of `work`.
 pub(crate) async fn close_root<T>(
     mut span: Span,
+    cancel: &Cancel,
     work: impl Future<Output = Result<T, KitError>>,
 ) -> Result<T, KitError> {
     let result = span.instrument(work).await;
-    if result.is_err() {
+    verdict(&mut span, cancel, result.as_ref().err());
+    result
+}
+
+/// Marks the root `span` of a run that ended with `error`, or without one.
+/// A run its caller dropped gets a `reason`, and counts as failed only
+/// when its last step or its saving did, or while it owes the ledger a cost.
+fn verdict(span: &mut Span, cancel: &Cancel, error: Option<&KitError>) {
+    let code = error.map(KitError::code);
+    let (failed, reason) = if cancel.is_abandoned() {
+        let reason = match code {
+            None | Some("cancelled") => cancel.last_step().unwrap_or("cancelled"),
+            Some(code) => code,
+        };
+        (!matches!(reason, "cancelled" | "paused"), Some(reason))
+    } else {
+        (error.is_some(), None)
+    };
+    if failed {
         span.fail("run did not finish");
     } else {
         span.complete();
     }
-    result
+    if let Some(reason) = reason {
+        span.record("reason", reason);
+    }
+}
+
+/// The open root span of a run that is not streamed, offered by
+/// `root_span` to the task that does the run's work.
+pub(crate) struct Root {
+    span: Span,
+    has_run_id: bool,
+}
+
+type RootSlot = Arc<Mutex<Option<Root>>>;
+
+tokio::task_local! {
+    static ROOT: RootSlot;
+}
+
+/// Takes the root span offered to the current task, if any, so the caller
+/// of this ends it instead of `root_span`.
+pub(crate) fn take_root() -> Option<Root> {
+    let taken = ROOT.try_with(|slot| slot.lock().unwrap_or_else(PoisonError::into_inner).take());
+    taken.ok().flatten()
+}
+
+impl Root {
+    /// Records `run_id` unless the span has one, then ends the span as
+    /// `close_root` does. Output: the result of `work`.
+    pub(crate) async fn close<T>(
+        mut self,
+        run_id: RunId,
+        cancel: &Cancel,
+        work: impl Future<Output = Result<T, KitError>>,
+    ) -> Result<T, KitError> {
+        if !self.has_run_id {
+            self.span.record("run_id", run_id.to_string());
+        }
+        close_root(self.span, cancel, work).await
+    }
 }
 
 /// Runs `work` as one root span `span_name` in `tracing`, or without a span
 /// when tracing is off. `run_id` is known for a resume; otherwise it is read
-/// from the result. Returns the result of `work` unchanged.
+/// from the result. A `detached` call inside `work` takes the span over and
+/// ends it with its own task. Returns the result of `work` unchanged.
 pub(crate) async fn root_span<T>(
     tracing: &Tracing,
     cat: Trace,
@@ -315,6 +375,7 @@ pub(crate) async fn root_span<T>(
     id_of: impl Fn(&T) -> RunId,
 ) -> Result<T, KitError> {
     let Some(traced) = &tracing.traced else {
+        let work = ROOT.scope(RootSlot::default(), Box::pin(work));
         return match tracing.bare_scope() {
             Some(tracer) => tracer.in_scope(work).await,
             None => work.await,
@@ -327,7 +388,14 @@ pub(crate) async fn root_span<T>(
             span.record("run_id", id.to_string());
         }
         span.fail(DROPPED);
-        let result = span.instrument(work).await;
+        let work = Box::pin(span.instrument(work));
+        let has_run_id = run_id.is_some();
+        let slot = RootSlot::new(Mutex::new(Some(Root { span, has_run_id })));
+        let result = ROOT.scope(slot.clone(), work).await;
+        let left = slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let Some(Root { mut span, .. }) = left else {
+            return result;
+        };
         let found = match &result {
             Ok(value) => Some(id_of(value)),
             Err(err) => err.run_id(),
