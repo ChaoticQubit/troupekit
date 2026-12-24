@@ -44,9 +44,10 @@ fn init(py: Python<'_>, settings: records::RuntimeSettings) -> PyResult<()> {
 /// The folder is set once for the process, and nothing is created until the
 /// first record. It does not turn the log on.
 ///
-/// On iOS and Android nothing is written without a folder. On iOS, pass a
-/// folder inside the app's Application Support folder and exclude it from
-/// backup. On Android, pass a folder inside `context.noBackupFilesDir`.
+/// On iOS and Android nothing is written without a folder. On iOS, the app
+/// first creates a folder inside its Application Support folder, then
+/// excludes it from backup, then passes it here. On Android, pass a folder
+/// inside `context.noBackupFilesDir`.
 /// Keep the folder private to the app, because the log names tools, agents
 /// and models.
 ///
