@@ -364,8 +364,9 @@ impl TracerBuilder {
     /// blank that letter in everyone's records: it is removed only in its own
     /// tracer's scope and the scopes entered inside it. A span of an outer
     /// scope, entered again inside this tracer's scope, brings that outer
-    /// scope back: its records lose the outer scope's secrets and those the
-    /// outer trace has learned, and keep any other secret of this tracer.
+    /// scope back. Its records are cleaned of the outer scope's secrets and
+    /// of those the outer trace has learned. Any other secret of this tracer,
+    /// such as one under 8 bytes, stays readable in them.
     ///
     /// The outer trace remembers up to 64 groups for its whole life. A server
     /// that runs work for many users should enter one tracer per request and
