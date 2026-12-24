@@ -1299,7 +1299,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_ledger_instance_id_admits_and_keeps_its_panic_holds() {
-        for (n, id) in [Some(u64::MAX), Some(u64::MAX / 2), Some(3)]
+        for (n, id) in [Some(u64::MAX), Some(u64::MAX / 2), Some(next_ledger_id())]
             .into_iter()
             .enumerate()
         {
@@ -1513,6 +1513,19 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "no hold lives under an address")]
+    fn a_reservation_under_an_address_panics() {
+        let limits = Limits {
+            user: Some(PeriodLimit {
+                key: "user:address".into(),
+                max_usd_micros: 100,
+            }),
+            ..Limits::default()
+        };
+        let _reservation = reserve(&limits, LedgerKey::Addr(1), 1);
     }
 
     #[tokio::test]
