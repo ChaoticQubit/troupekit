@@ -10,7 +10,7 @@ use troupekit_agent::{
 use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::inmem::InMemCheckpoints;
-use troupekit_core::store::{CheckpointStore, Hold, UsageLedger};
+use troupekit_core::store::{Checkpoint, CheckpointStore, Hold, UsageLedger};
 use troupekit_graph::testing::{FnModel, FnTool};
 use troupekit_graph::{
     Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
@@ -956,4 +956,72 @@ async fn a_reloaded_retry_repeats_a_call_whose_untracked_value_was_never_set() {
     assert_done(&drive_on(&mut run, &probe).await);
     assert_eq!(probe.of("read").len(), 2);
     assert_same_calls(&probe.of("read"), &Value::Null, "never set");
+}
+/// A run failed at the tool node `a`, or at the body `w` of a map.
+async fn failed_at_a_tool(mapped: bool) -> Checkpoint {
+    let probe = probe(1);
+    let (toml, input) = if mapped {
+        let toml = format!(
+            "name = 'mapped'\nstart = 'm'\n[state]\nxs = 'list'\nx = 'string?'\ny = 'string?'\nout = 'list?'\n[[nodes]]\nid = 'm'\nkind = 'map'\nover = 'xs'\nitem = 'x'\nbody = 'w'\nwrites = 'out'\n{}[[nodes]]\nid = 'e'\nkind = 'end'\n{}",
+            step_toml("w", "read", "'x'", "y"),
+            edge("m", "e"),
+        );
+        (toml, json!({"xs": ["one"]}))
+    } else {
+        (args_flow(true, "", &setter()), json!({}))
+    };
+    let flow = Flow::parse("test/failed.toml", &toml).unwrap();
+    let input = input.as_object().unwrap().clone();
+    let mut run = GraphRun::start(flow, input, Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    while run.step(&probe.io).await == GraphOutcome::Continue {}
+    assert!(run.retryable());
+    run.checkpoint()
+}
+
+fn failed_branch(cp: &mut Checkpoint) -> &mut Value {
+    let branches = cp.state["branches"].as_array_mut().unwrap();
+    branches
+        .iter_mut()
+        .find(|b| b.get("call").is_some())
+        .unwrap()
+}
+
+fn assert_refused(cp: &Checkpoint, why: &str, what: &str) {
+    match GraphRun::from_checkpoint(cp) {
+        Err(GraphError::Checkpoint(error)) => assert!(error.contains(why), "{what}: {error}"),
+        other => panic!("{what}: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_checkpoint_with_arguments_its_node_does_not_read_is_refused() {
+    for mapped in [false, true] {
+        let cp = failed_at_a_tool(mapped).await;
+        GraphRun::from_checkpoint(&cp).unwrap();
+        for args in [
+            json!({"x": "v", "to": "other"}),
+            json!({}),
+            json!({"to": "v"}),
+        ] {
+            let mut edited = cp.clone();
+            failed_branch(&mut edited)["call"]["args"] = args.clone();
+            let what = format!("mapped {mapped}: {args}");
+            assert_refused(&edited, "other arguments than the node reads", &what);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_checkpoint_of_a_tool_failure_without_a_tool_branch_is_refused() {
+    for saved_failure in [true, false] {
+        let mut cp = failed_at_a_tool(false).await;
+        failed_branch(&mut cp)["at"] = json!({"at": "left"});
+        if !saved_failure {
+            cp.state.as_object_mut().unwrap().remove("failure").unwrap();
+        }
+        let what = format!("saved failure {saved_failure}");
+        assert_refused(&cp, "no branch is at a tool", &what);
+    }
 }

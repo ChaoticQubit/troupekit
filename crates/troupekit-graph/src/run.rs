@@ -1366,11 +1366,7 @@ impl GraphRun {
     /// its calls anew: both are left as they are.
     fn pin_older(&mut self) {
         let step = self.steps;
-        let tools: Vec<bool> = self
-            .branches
-            .iter()
-            .map(|b| b.at == At::Enter && matches!(self.node(&b.node).kind, NodeKind::Tool { .. }))
-            .collect();
+        let tools: Vec<bool> = self.branches.iter().map(|b| self.at_tool(b)).collect();
         assert!(
             tools.iter().any(|t| *t),
             "a tool failure leaves its branch at the tool"
@@ -1390,6 +1386,12 @@ impl GraphRun {
                 });
             }
         }
+    }
+
+    /// Reports whether `b` is at a tool node and has not left it, as the
+    /// branch of a failed tool call stays.
+    fn at_tool(&self, b: &Branch) -> bool {
+        b.at == At::Enter && matches!(self.node(&b.node).kind, NodeKind::Tool { .. })
     }
 
     /// Keeps the key and arguments of the failed call of branch `index`, the
@@ -1475,14 +1477,14 @@ impl GraphRun {
         let bad = |m: String| GraphError::Checkpoint(m);
         let mut run: GraphRun =
             serde_json::from_value(cp.state.clone()).map_err(|e| bad(e.to_string()))?;
-        check_restored(&run, cp)
-            .map_err(|why| bad(with_debt(why, run.debts().into_iter().map(|d| d.1))))?;
-        run.unread_kept = true;
         if let (GraphStatus::Failed { error }, None, None) =
             (&run.status, &run.stopped, run.failure)
         {
             run.failure = Some(Failure::of_error(error));
         }
+        check_restored(&run, cp)
+            .map_err(|why| bad(with_debt(why, run.debts().into_iter().map(|d| d.1))))?;
+        run.unread_kept = true;
         Ok(run)
     }
 
@@ -3973,7 +3975,7 @@ impl GraphRun {
     fn has_work(&self, b: &Branch) -> bool {
         match &b.at {
             At::Agent { run, .. } => run.owes() || b.budget_paused().is_none(),
-            At::Enter => matches!(self.node(&b.node).kind, NodeKind::Tool { .. }),
+            At::Enter => self.at_tool(b),
             At::Flow { run } => matches!(
                 run.status,
                 GraphStatus::Queued | GraphStatus::Checkpointed | GraphStatus::Done
@@ -5630,6 +5632,29 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
             }
             loaded_shape(child, depth + 1).map_err(|m| format!("node `{}`: {m}", b.node))?;
         }
+    }
+    loaded_calls(run)
+}
+
+/// Refuses what `retry` cannot repeat: a call kept with other arguments than
+/// its node reads, and a tool failure with no branch at a tool. Every branch
+/// of `run` sits at a node of its workflow.
+fn loaded_calls(run: &GraphRun) -> Result<(), String> {
+    for b in &run.branches {
+        let Some(args) = b.call.as_ref().and_then(|c| c.args.as_ref()) else {
+            continue;
+        };
+        let reads = &run.node(&b.node).reads;
+        if !args.keys().all(|k| reads.contains(k)) || !reads.iter().all(|k| args.contains_key(k)) {
+            return Err(format!(
+                "node `{}`: a kept call has other arguments than the node reads",
+                b.node
+            ));
+        }
+    }
+    let tool_failed = run.stopped.is_none() && run.failure == Some(Failure::Tool);
+    if tool_failed && !run.branches.iter().any(|b| run.at_tool(b)) {
+        return Err("a tool failed, but no branch is at a tool".into());
     }
     Ok(())
 }
