@@ -3,6 +3,7 @@ use super::decide::{BoundTarget, RoutePlan, decide};
 use super::policy::{NetworkMode, RoutePolicy};
 use super::signals::{DeviceState, NetworkProbe, PassiveProbe, RouteTags, Signals};
 use crate::catalog::Price;
+use crate::middleware::{OnDelta, one_try, spent_on, with_spent};
 use crate::model::{FailedCall, Model, RESEND_NOTE_BYTES};
 use crate::request::{CompletionRequest, CompletionResponse, Delta};
 use async_trait::async_trait;
@@ -1195,9 +1196,12 @@ impl RoutedModel {
         span
     }
 
-    async fn complete_routed(
+    /// Tries the planned targets in order, streamed into `on_delta` when
+    /// given, moving on only while no delta has reached it.
+    async fn routed(
         &self,
         req: &CompletionRequest,
+        mut on_delta: OnDelta<'_, '_>,
         stats: &mut RouteStats,
     ) -> Result<(CompletionResponse, Usage), FailedCall> {
         let plan = self.plan(req, stats).await?;
@@ -1214,64 +1218,8 @@ impl RoutedModel {
                     continue;
                 }
             };
-            let result = b.model.complete_split(req).await;
-            let result = self.settle(b, req, held, result).await;
-            match result {
-                Ok((reply, more)) => {
-                    stats.chosen = Some(target.id().to_owned());
-                    spent += more;
-                    return Ok((reply, spent));
-                }
-                Err(failed) => {
-                    spent += failed.usage;
-                    if !fallback {
-                        return Err(FailedCall {
-                            error: failed.error,
-                            usage: spent,
-                        });
-                    }
-                    last = Some((target, failed.error));
-                }
-            }
-        }
-        let error = last
-            .map(|(_, err)| err)
-            .or(refused)
-            .expect("a planned target either ran or was refused");
-        Err(FailedCall {
-            error,
-            usage: spent,
-        })
-    }
-
-    async fn stream_routed(
-        &self,
-        req: &CompletionRequest,
-        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
-        stats: &mut RouteStats,
-    ) -> Result<(CompletionResponse, Usage), FailedCall> {
-        let plan = self.plan(req, stats).await?;
-        let fallback = self.shared.policy.fallback().on_error();
-        let mut spent = Usage::default();
-        let mut last = None;
-        let mut refused = None;
-        for (at, target) in plan.targets().iter().enumerate() {
-            let b = self.bound(target);
-            let held = match self.starts(at, b, req, last.as_ref()).await {
-                Ok(held) => held,
-                Err(refusal) => {
-                    refused = Some(refusal);
-                    continue;
-                }
-            };
-            let mut emitted = false;
-            let result = b
-                .model
-                .stream_split(req, &mut |d: &Delta| {
-                    emitted = true;
-                    on_delta(d);
-                })
-                .await;
+            let sink = on_delta.as_deref_mut();
+            let (result, emitted) = one_try(b.model.as_ref(), req, sink).await;
             let result = self.settle(b, req, held, result).await;
             match result {
                 Ok((reply, more)) => {
@@ -1282,10 +1230,7 @@ impl RoutedModel {
                 Err(failed) => {
                     spent += failed.usage;
                     if emitted || !fallback {
-                        return Err(FailedCall {
-                            error: failed.error,
-                            usage: spent,
-                        });
+                        return Err(spent_on(failed.error, spent));
                     }
                     last = Some((target, failed.error));
                 }
@@ -1295,10 +1240,21 @@ impl RoutedModel {
             .map(|(_, err)| err)
             .or(refused)
             .expect("a planned target either ran or was refused");
-        Err(FailedCall {
-            error,
-            usage: spent,
-        })
+        Err(spent_on(error, spent))
+    }
+
+    /// Runs `routed` inside the `route.decide` span and records what it chose.
+    async fn traced(
+        &self,
+        req: &CompletionRequest,
+        on_delta: OnDelta<'_, '_>,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        let mut span = self.decide_span();
+        let mut stats = RouteStats::default();
+        let routed = self.routed(req, on_delta, &mut stats);
+        let result = span.instrument(routed).await;
+        stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
+        result
     }
 
     fn bound(&self, target: &BoundTarget) -> &Bound {
@@ -1567,10 +1523,9 @@ impl Model for RoutedModel {
         &self,
         req: &CompletionRequest,
     ) -> Result<CompletionResponse, FailedCall> {
-        self.complete_split(req).await.map(|(mut reply, spent)| {
-            reply.usage += spent;
-            reply
-        })
+        self.complete_split(req)
+            .await
+            .map(|(reply, spent)| with_spent(reply, spent))
     }
 
     async fn stream_billed(
@@ -1580,21 +1535,14 @@ impl Model for RoutedModel {
     ) -> Result<CompletionResponse, FailedCall> {
         self.stream_split(req, on_delta)
             .await
-            .map(|(mut reply, spent)| {
-                reply.usage += spent;
-                reply
-            })
+            .map(|(reply, spent)| with_spent(reply, spent))
     }
 
     async fn complete_split(
         &self,
         req: &CompletionRequest,
     ) -> Result<(CompletionResponse, Usage), FailedCall> {
-        let mut span = self.decide_span();
-        let mut stats = RouteStats::default();
-        let result = span.instrument(self.complete_routed(req, &mut stats)).await;
-        stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
-        result
+        self.traced(req, None).await
     }
 
     async fn stream_split(
@@ -1602,13 +1550,7 @@ impl Model for RoutedModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<(CompletionResponse, Usage), FailedCall> {
-        let mut span = self.decide_span();
-        let mut stats = RouteStats::default();
-        let result = span
-            .instrument(self.stream_routed(req, on_delta, &mut stats))
-            .await;
-        stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
-        result
+        self.traced(req, Some(on_delta)).await
     }
 }
 
