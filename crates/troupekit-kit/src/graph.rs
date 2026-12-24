@@ -1319,15 +1319,7 @@ impl BuiltGraph {
     /// process or host worker holds it or for a queue that cannot renew.
     pub(crate) async fn hold(&self, run_id: RunId) -> Result<Option<Held>, KitError> {
         let inner = &self.inner;
-        let io = inner.io.base.agent.clone();
-        lease(
-            &inner.owner,
-            inner.queue.as_ref(),
-            run_id,
-            inner.lease_ms,
-            io,
-        )
-        .await
+        lease(&inner.owner, inner.queue.as_ref(), run_id, inner.lease_ms).await
     }
 
     /// Leases run `run_id` as `hold` does and runs `work`, given the
@@ -1353,15 +1345,7 @@ impl BuiltGraph {
     /// is live.
     pub(crate) async fn try_hold(&self, run_id: RunId) -> Result<Option<Option<Held>>, KitError> {
         let inner = &self.inner;
-        let io = inner.io.base.agent.clone();
-        try_lease(
-            &inner.owner,
-            inner.queue.as_ref(),
-            run_id,
-            inner.lease_ms,
-            io,
-        )
-        .await
+        try_lease(&inner.owner, inner.queue.as_ref(), run_id, inner.lease_ms).await
     }
 
     /// Returns the validated workflow this graph runs: for a chain, built

@@ -255,16 +255,16 @@ impl BuiltAgent {
     /// without a queue, or `Config` while another holder has it.
     pub(crate) async fn lease(&self, run_id: RunId) -> Result<Option<Held>, KitError> {
         let inner = &self.inner;
-        let (owner, io) = (&inner.persona.name, inner.io.clone());
-        lease(owner, inner.queue.as_ref(), run_id, inner.lease_ms, io).await
+        let owner = &inner.persona.name;
+        lease(owner, inner.queue.as_ref(), run_id, inner.lease_ms).await
     }
 
     /// Leases run `run_id` as `lease` does. Output: `Some` lease, `Some(None)`
     /// without a queue, or `None` while another holder's lease is live.
     pub(crate) async fn try_lease(&self, run_id: RunId) -> Result<Option<Option<Held>>, KitError> {
         let inner = &self.inner;
-        let (owner, io) = (&inner.persona.name, inner.io.clone());
-        try_lease(owner, inner.queue.as_ref(), run_id, inner.lease_ms, io).await
+        let owner = &inner.persona.name;
+        try_lease(owner, inner.queue.as_ref(), run_id, inner.lease_ms).await
     }
 
     pub(crate) fn with_private(mut self, private: bool) -> Self {
