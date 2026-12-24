@@ -1030,6 +1030,12 @@ pub trait UsageLedger: Send + Sync {
     /// Output: the id the debt is held under, or `None` for a ledger with
     /// no durable holds.
     ///
+    /// The keys a repeat is compared with are those still on the debt, so
+    /// once `record_held` took a key off, a repeat that names it is refused
+    /// while the other keys stay held: a refusal does not mean that nothing
+    /// is held. SQLite and Postgres know an ended id for 30 days; after
+    /// their sweep a repeat of it holds the amount again.
+    ///
     /// # Errors
     ///
     /// Returns an error when the backend fails. A ledger that overrides
