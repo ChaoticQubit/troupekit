@@ -544,7 +544,7 @@ def child_log(tmp_path, kind, calls, variable=None, named_as=None):
 @pytest.mark.parametrize("kind", ["agent", "graph"])
 @pytest.mark.parametrize(
     ("calls", "run_logged"),
-    [("on", True), ("Info", True), ("Debug", True), ("Warn", False), ("Error", False)],
+    [("", True), ("on", True), ("Info", True), ("Debug", True), ("Warn", False), ("Error", False)],
 )
 def test_log_level_decides_what_is_written(tmp_path, kind, calls, run_logged):
     """The chosen level decides whether a successful run is logged.
@@ -563,10 +563,10 @@ def test_log_level_decides_what_is_written(tmp_path, kind, calls, run_logged):
 @pytest.mark.parametrize("kind", ["agent", "graph"])
 @pytest.mark.parametrize(
     ("calls", "variable"),
-    [("", None), ("off", None), ("Off", None), ("on,off", None), ("Debug", "off")],
+    [("off", None), ("Off", None), ("on,off", None), ("", "off"), ("Debug", "off")],
 )
 def test_logging_off_writes_nothing(tmp_path, kind, calls, variable):
-    """No call, a switch to off and `TROUPEKIT_LOG=off` all write nothing.
+    """A switch to off and `TROUPEKIT_LOG=off` both write nothing.
 
     Input: an agent or graph, its calls and the variable. Output: passes when
     the log folder holds no record.

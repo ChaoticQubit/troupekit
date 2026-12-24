@@ -1867,11 +1867,13 @@ async fn jobs_that_fail_or_are_lost_are_logged_without_their_error_text() {
 }
 
 #[tokio::test]
-async fn a_runner_with_the_log_unset_writes_no_log_folder() {
+async fn a_runner_with_the_log_unset_writes_its_log_at_info() {
     let Some(_) = log_child() else {
-        let name = "runner::a_runner_with_the_log_unset_writes_no_log_folder";
+        let name = "runner::a_runner_with_the_log_unset_writes_its_log_at_info";
         let dir = in_logging_child(name, None);
-        assert!(!dir.join("logs").exists());
+        let log = log_text(&dir);
+        assert!(log.contains("\"level\":\"info\""), "{log}");
+        assert!(!log.contains("\"level\":\"debug\""), "{log}");
         std::fs::remove_dir_all(dir).unwrap();
         return;
     };

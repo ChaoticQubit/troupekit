@@ -6,6 +6,7 @@ use crate::schema::compile_output;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use troupekit_core::ids::RunId;
 use troupekit_core::redact::{RedactConfig, Redactor};
 use troupekit_providers::CacheMode;
@@ -606,6 +607,20 @@ impl SavedTrace {
     }
 }
 
+/// Says once per process that a trace file was refused, without its path:
+/// every later step would repeat the same record.
+fn warn_refused_once() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if troupekit_trace::current().is_some() && !WARNED.swap(true, Ordering::Relaxed) {
+        troupekit_trace::trace!(
+            level: troupekit_trace::Level::Warn,
+            troupekit_trace::Trace::Agents,
+            "trace.refused",
+            reason = "the trace file cannot be opened"
+        );
+    }
+}
+
 /// Opens a tracer for a run that steps outside any trace scope: a JSONL
 /// file at the spec's `trace_file`, else [`default_trace_path`] named after
 /// `name` and `run_id`, appended to on every step. The file's header holds
@@ -627,7 +642,10 @@ pub fn open_trace(spec: &TraceSpec, name: &str, run_id: RunId) -> Result<Tracer,
         ""
     };
     let options = JsonlOptions::default().with_append(true);
-    let sink = JsonlSink::with_options(&path, options).map_err(|e| e.to_string())?;
+    let sink = JsonlSink::with_options(&path, options).map_err(|e| {
+        warn_refused_once();
+        e.to_string()
+    })?;
     Tracer::builder()
         .categories(spec.categories())
         .content(spec.content())

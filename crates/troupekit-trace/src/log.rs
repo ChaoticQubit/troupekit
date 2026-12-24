@@ -91,9 +91,9 @@ impl LogLevel {
     }
 
     /// The level of a run stepped outside any trace scope, whose code gave
-    /// none: [`LogLevel::from_env`], else [`LogLevel::Off`].
+    /// none: [`LogLevel::from_env`], else [`LogLevel::Info`].
     pub fn for_process() -> LogLevel {
-        LogLevel::from_env().unwrap_or(LogLevel::Off)
+        LogLevel::from_env().unwrap_or_default()
     }
 
     pub(crate) fn min(self) -> Option<Level> {
