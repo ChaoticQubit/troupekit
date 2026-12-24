@@ -1564,8 +1564,8 @@ async fn deaf_build(
     (ledger, clock, err)
 }
 
-/// Settles a lost debt as the error's docs say and checks that the cost is
-/// recorded once and that nothing stays held past the admission hold.
+/// Settles a lost debt in the two steps of the error's docs, the second sent
+/// twice, and checks that the cost is recorded once and the debt not held.
 async fn settle_one_unconfirmed(how: Unheard) {
     use troupekit_agent::UsageLedger;
     let spent = one_ingest().await;
@@ -1595,8 +1595,22 @@ async fn settle_one_unconfirmed(how: Unheard) {
         ROOM + landed,
         "the admission hold is kept beside the debt that landed"
     );
-    ledger.record_held(key, owed[0].1, *id).await.unwrap();
+    let usage = owed[0].1;
+    let (keys, cost) = ([key.as_str()], usage.cost_usd_micros);
+    let deaf = ledger.hold_debt_once(*id, &keys, cost).await;
+    assert!(deaf.is_err(), "the ledger answered while deaf: {deaf:?}");
+    let held = ledger.inner.hold_debt_once(*id, &keys, cost).await;
+    assert_eq!(held.unwrap(), Some(*id));
+    ledger.record_held(key, usage, *id).await.unwrap();
+    ledger.record_held(key, usage, *id).await.unwrap();
     assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+    assert_eq!(
+        ledger.held("user:u").await.unwrap(),
+        ROOM,
+        "the debt is ended and the admission hold stays"
+    );
+    let again = ledger.inner.hold_debt_once(*id, &keys, cost).await;
+    assert!(again.is_err(), "the first step passed after the second");
     clock.advance(HOLD_MS as i64 + 1);
     assert_eq!(
         ledger.held("user:u").await.unwrap(),

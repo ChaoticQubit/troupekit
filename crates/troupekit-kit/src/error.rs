@@ -103,16 +103,30 @@ pub enum KitError {
     ///
     /// `unconfirmed_debts` pairs each paid key whose debt hold got no
     /// answer with the id it was tried under, so the debt may or may not be
-    /// held. Settle it with one `record_held(key, usage, id)`, which on
-    /// SQLite and Postgres counts the cost once whether or not the debt
-    /// landed. Do not repeat that call after it succeeded: for a debt that
-    /// never landed the store keeps no row under `id`, so a second call
-    /// adds the cost again. After an error the call may or may not have
-    /// recorded the cost, and only for a debt that had landed does a repeat
-    /// add nothing.
+    /// held. Settle it in two steps, in this order. First repeat
+    /// `hold_debt_once(id, &[key], usage.cost_usd_micros)` until it answers
+    /// `Some(id)`. Then call `record_held(key, usage, id)`. On SQLite and
+    /// Postgres that call may be repeated for 30 days, as for `debt_holds`.
+    /// Once you have called it, do not go back to the first step.
+    ///
+    /// A `record_held` sent before the first step has answered can count the
+    /// cost twice when it is repeated. For a debt that never landed the store
+    /// keeps no row under `id`, so that call and the later one both add.
+    ///
+    /// `None` from the first step means the ledger keeps no durable holds.
+    /// Nothing is held there. By default its `record_held` records as
+    /// `record` does, so a repeat adds the cost again.
+    ///
+    /// With an unconfirmed debt the room the build held at its start stays
+    /// held until it expires (`hold_ms`, one hour by default), so the key can
+    /// refuse other work until then.
+    ///
+    /// When the ledger's answers were lost, a cost in `owed` may already be
+    /// recorded, and settling it then counts it twice.
     ///
     /// A key is in one of the two lists, or in neither when the ledger keeps
     /// no durable holds or the key's usage cost nothing.
+    #[non_exhaustive]
     #[error("the ingest spent {} that the ledger did not record ({} debt holds keep it counted{}): {source}", owed_text(.owed), .debt_holds.len(), unconfirmed_text(.unconfirmed_debts))]
     SpendNotRecorded {
         owed: Vec<(String, Usage)>,
