@@ -4634,3 +4634,170 @@ async fn a_bad_owed_op_is_refused_with_its_debt_named_and_owed_under_another() {
         );
     }
 }
+
+/// A ledger that keeps no holds and has the id it was built with, or none.
+struct Holdless {
+    inner: InMemoryLedger,
+    id: Option<u64>,
+}
+
+impl Holdless {
+    fn arc(id: Option<u64>) -> Arc<Holdless> {
+        Arc::new(Holdless {
+            inner: InMemoryLedger::default(),
+            id,
+        })
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Holdless {
+    fn instance_id(&self) -> Option<u64> {
+        self.id
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await
+    }
+}
+
+/// A ledger that keeps holds and has no id.
+#[derive(Default)]
+struct HoldsWithoutId(InMemoryLedger);
+
+#[async_trait]
+impl UsageLedger for HoldsWithoutId {
+    fn keeps_holds(&self) -> bool {
+        true
+    }
+
+    async fn hold(
+        &self,
+        _: &[(&str, u64)],
+        _: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        Ok(troupekit_core::store::Hold::Held(1))
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.0.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.0.record(key, usage).await
+    }
+}
+
+fn goal_cap() -> Limits {
+    Limits {
+        scope: Some(PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    }
+}
+
+/// Steps one run of one scripted reply on `ledger` under `limits`. Output:
+/// the outcome and the number of model calls.
+async fn one_reply_on(ledger: Arc<dyn UsageLedger>, limits: Limits) -> (StepOutcome, usize) {
+    let model = FakeModel::new(vec![text("hi")]);
+    let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model.clone(), PRICE);
+    io.ledger = ledger;
+    let mut run = AgentRun::new(&persona(""), ask(), limits, &io)
+        .await
+        .unwrap();
+    let out = step_to_end(&mut run, &io).await;
+    (out, model.seen().len())
+}
+
+#[tokio::test]
+async fn a_capped_call_on_a_ledger_without_holds_or_an_id_is_refused_before_the_model() {
+    let (out, calls) = one_reply_on(Holdless::arc(None), goal_cap()).await;
+    let StepOutcome::Retry { error, .. } = out else {
+        panic!("expected a ledger error, got {out:?}");
+    };
+    assert!(error.starts_with("usage ledger: "), "{error}");
+    assert!(error.contains("UsageLedger::instance_id"), "{error}");
+    assert!(error.contains("next_ledger_id()"), "{error}");
+    assert!(!error.contains("goal:1"), "{error}");
+    assert_eq!(calls, 0);
+
+    let tool = troupekit_agent::budget::hold_room(&goal_cap(), 10, &*Holdless::arc(None)).await;
+    assert!(tool.unwrap_err().to_string().contains("instance_id"));
+}
+
+#[tokio::test]
+async fn a_ledger_with_an_id_or_holds_or_no_period_cap_is_not_refused() {
+    let done = (StepOutcome::Done(json!("hi")), 1);
+    let id = troupekit_core::store::next_ledger_id();
+    assert_eq!(
+        one_reply_on(Holdless::arc(Some(id)), goal_cap()).await,
+        done
+    );
+    let uncapped = one_reply_on(Holdless::arc(None), Limits::default()).await;
+    assert_eq!(uncapped, done);
+    let flat = Limits {
+        run: Some(1_000_000),
+        ..Limits::default()
+    };
+    assert_eq!(one_reply_on(Holdless::arc(None), flat).await, done);
+    let held = one_reply_on(Arc::new(HoldsWithoutId::default()), goal_cap()).await;
+    assert_eq!(held, done);
+}
+
+#[tokio::test]
+async fn a_panicked_calls_hold_does_not_count_against_a_later_ledger() {
+    let first = Holdless::arc(Some(troupekit_core::store::next_ledger_id()));
+    let ledger: Arc<dyn UsageLedger> = first.clone();
+    let paid = tokio::spawn(async move {
+        let io_model = Arc::new(Panics);
+        let mut io = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", io_model, PRICE);
+        io.ledger = ledger;
+        let mut run = AgentRun::new(&persona(""), ask(), goal_cap(), &io)
+            .await
+            .unwrap();
+        step_to_end(&mut run, &io).await
+    })
+    .await;
+    assert!(paid.unwrap_err().is_panic());
+    assert!(troupekit_agent::budget::reserved_in_process(&*first, "goal:1") > 0);
+    drop(first);
+
+    let later = Holdless::arc(Some(troupekit_core::store::next_ledger_id()));
+    let kept = troupekit_agent::budget::reserved_in_process(&*later, "goal:1");
+    assert_eq!(kept, 0);
+}
+
+struct Panics;
+
+#[async_trait]
+impl Model for Panics {
+    fn id(&self) -> &str {
+        "fake/m"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Reply {
+        panic!("the model panics")
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Reply {
+        panic!("the model panics")
+    }
+}

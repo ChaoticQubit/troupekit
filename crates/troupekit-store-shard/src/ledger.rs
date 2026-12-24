@@ -36,12 +36,11 @@ type Wrappers = Mutex<HashMap<(LedgerId, String), Weak<TenantLedger>>>;
 /// `instance_id`, so no tenant shares a route's pool, locks or admission
 /// turn with another. Over any other ledger the reservations are counted in
 /// this process, so `instance_id` forwards the inner id and two wrappers
-/// cannot pass a cap together. An inner ledger that then returns `None`
-/// leaves callers on their address fallback, which is this wrapper's, so
-/// give every job of a tenant over one inner ledger the same wrapper, as
-/// `Sharded::tenant_ledgers` does for the whole process. A host's own
-/// scoping wrapper does the same: it forwards `keeps_holds`, returns an id
-/// it took from [`next_ledger_id`] when that is true, and else the inner id.
+/// cannot pass a cap together. When the inner ledger then returns `None`,
+/// work that can cost money under `Limits.scope` or `Limits.user` is refused,
+/// as [`UsageLedger::instance_id`] says. A host's own scoping wrapper does the
+/// same: it takes one id from [`next_ledger_id`] when it is built, forwards
+/// `keeps_holds`, and returns its own id when that is true, else the inner id.
 ///
 /// This keeps a tenant's ledger keys and holds out of other tenants' reach.
 /// It does not bind a tenant that writes its own checkpoints to its own
@@ -141,13 +140,10 @@ impl Sharded {
     /// Returns a function that maps a run id to the [`TenantLedger`] of the
     /// run's tenant over `inner`, for `Runner::ledger_for`. Every job of one
     /// tenant over one inner ledger gets the same ledger object, also across
-    /// functions this method returned, so over a ledger with no store holds
-    /// the in-process reservations of concurrent jobs of a tenant are
-    /// counted together. The returned function keeps every wrapper it hands
-    /// out for as long as it lives, so a hold an in-process ledger keeps
-    /// under the wrapper's address still counts for the tenant's next job;
-    /// two functions over one inner ledger share one wrapper while either
-    /// lives. The future resolves to [`CoreError::NotFound`] for a run with
+    /// functions this method returned, so they share admission turns and
+    /// route pools. The returned function keeps every wrapper it hands out
+    /// for as long as it lives, and two functions over one inner ledger
+    /// share one wrapper while either lives. The future resolves to [`CoreError::NotFound`] for a run with
     /// no tenant, so a job that belongs to nobody is failed instead of
     /// stepped on the shared ledger, and to the store's error when the
     /// lookup fails.

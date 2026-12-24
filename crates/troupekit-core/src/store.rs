@@ -821,13 +821,22 @@ pub trait UsageLedger: Send + Sync {
     /// a clone of a ledger whose store keeps the holds takes an id of its
     /// own, and a clone of any other returns the same one.
     ///
-    /// With `None` they are stored under the ledger's address, which a later
-    /// ledger can reuse: that ledger then counts the hold as its own,
-    /// refusing calls that fit its caps, and a graph tool can run without
-    /// taking a store hold. A wrapper that
-    /// forwards this id forwards [`keeps_holds`](UsageLedger::keeps_holds)
-    /// too, or tenants over it wait for each other and the spend of a route
-    /// can stay unwritten. Defaults to `None`.
+    /// With `None` and a [`hold`](UsageLedger::hold) that answers
+    /// [`Hold::Unsupported`], work that can cost money under `Limits.scope`
+    /// or `Limits.user` is refused as a ledger error before it starts: a paid
+    /// call, a tool that asks for held room, also one that costs nothing, or
+    /// the build of an agent with knowledge. Under a route's
+    /// `cloud_usd_per_day` such a ledger is not refused: the route still stops
+    /// at its cap, but counts only the calls in flight on this ledger value.
+    ///
+    /// Holds kept in this process count per id. When ledgers of different ids
+    /// or several processes write the same totals, only a store that keeps the
+    /// holds stops them from passing a cap together.
+    ///
+    /// A wrapper that forwards this id forwards
+    /// [`keeps_holds`](UsageLedger::keeps_holds) too, or tenants over it wait
+    /// for each other and the spend of a route can stay unwritten. Defaults to
+    /// `None`.
     fn instance_id(&self) -> Option<u64> {
         None
     }
@@ -864,7 +873,9 @@ pub trait UsageLedger: Send + Sync {
     /// once under each distinct key, in the same step. A call dropped before
     /// it returns, as past
     /// [`admission_timeout`](UsageLedger::admission_timeout), must leave no
-    /// hold behind. Default: [`Hold::Unsupported`].
+    /// hold behind. Default: [`Hold::Unsupported`], which refuses work
+    /// that can cost money under `Limits.scope` or `Limits.user` unless the
+    /// ledger has an [`instance_id`](UsageLedger::instance_id).
     ///
     /// # Errors
     ///

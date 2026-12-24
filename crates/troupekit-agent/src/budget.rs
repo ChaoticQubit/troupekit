@@ -46,9 +46,13 @@ pub struct Limits {
     /// The cap on the run: a call is refused when the run's spend plus its
     /// estimate is above it.
     pub run: Option<u64>,
-    /// The period limit of the run's scope, such as a goal.
+    /// The period limit of the run's scope, such as a goal. A period limit
+    /// needs a ledger that keeps holds or has an
+    /// [`instance_id`](UsageLedger::instance_id). On any other ledger a paid
+    /// call is refused, and so are a tool that asks for held room, also one
+    /// that costs nothing, and the build of an agent with knowledge.
     pub scope: Option<PeriodLimit>,
-    /// The period limit of the user.
+    /// The period limit of the user. It asks of the ledger what `scope` does.
     pub user: Option<PeriodLimit>,
 }
 
@@ -336,7 +340,7 @@ impl Drop for Turn {
         }
     }
 }
-static RESERVED: Mutex<BTreeMap<(LedgerKey, String), u64>> = Mutex::new(BTreeMap::new());
+static RESERVED: Mutex<BTreeMap<(u64, String), u64>> = Mutex::new(BTreeMap::new());
 
 /// The cost estimate of one admitted call, held against the scope and
 /// user totals of its ledger from admission until the call's cost is
@@ -345,12 +349,12 @@ static RESERVED: Mutex<BTreeMap<(LedgerKey, String), u64>> = Mutex::new(BTreeMap
 /// A ledger that keeps holds (`UsageLedger::hold`) holds it in the store,
 /// where other ledger values and other processes see it; `release` ends
 /// that hold, and one dropped without `release` lasts until the store
-/// expires it. Any other ledger is held in this process, by ledger value,
-/// and dropping releases it.
+/// expires it. Any other ledger is held in this process, by its
+/// `instance_id`, and dropping releases it.
 #[must_use = "dropping the reservation releases it before the call is recorded"]
 #[derive(Debug)]
 pub(crate) struct Reservation {
-    slots: Vec<(LedgerKey, String)>,
+    slots: Vec<(u64, String)>,
     amount: u64,
     stored: Option<u64>,
 }
@@ -451,16 +455,16 @@ impl Drop for Reservation {
     }
 }
 
-/// The table identity of a ledger: its own `instance_id`, or its address
-/// when it has none. The two never share a space, so no `u64` id can meet
-/// an address.
+/// The identity of a ledger for admission turns: its own `instance_id`, or
+/// its address when it has none. Reservations are kept by id alone, so none
+/// outlives its ledger under an address a later one can reuse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum LedgerKey {
     Instance(u64),
     Addr(usize),
 }
 
-/// Returns the table identity of `ledger`: its `instance_id` when it has
+/// Returns the turn identity of `ledger`: its `instance_id` when it has
 /// one, else its address, stable while any run holds it.
 fn ledger_id(ledger: &dyn UsageLedger) -> LedgerKey {
     match ledger.instance_id() {
@@ -471,7 +475,7 @@ fn ledger_id(ledger: &dyn UsageLedger) -> LedgerKey {
 
 /// Returns the sum of the in-flight reservations on `key` of the ledger
 /// `id`.
-fn reserved(id: LedgerKey, key: &str) -> u64 {
+fn reserved(id: u64, key: &str) -> u64 {
     RESERVED
         .lock()
         .unwrap_or_else(|p| p.into_inner())
@@ -482,9 +486,10 @@ fn reserved(id: LedgerKey, key: &str) -> u64 {
 
 /// Returns the in-process reservations on `key` of `ledger`: the
 /// estimates of calls admitted in this process whose cost is not recorded
-/// yet, for a ledger that keeps no holds of its own. Read only.
+/// yet, for a ledger that keeps no holds of its own. Zero for a ledger
+/// without an `instance_id`. Read only.
 pub fn reserved_in_process(ledger: &dyn UsageLedger, key: &str) -> u64 {
-    reserved(ledger_id(ledger), key)
+    ledger.instance_id().map_or(0, |id| reserved(id, key))
 }
 
 /// Checks a call costing up to `estimate` against every layer of `limits`,
@@ -518,7 +523,7 @@ pub async fn check(
             limits,
             ledger,
             id,
-            crossed(limits, price, run_spent, estimate, ledger, id),
+            crossed(limits, price, run_spent, estimate, ledger),
         ))
         .await;
     traced(&mut span, result.as_ref().copied());
@@ -586,7 +591,9 @@ fn traced(span: &mut troupekit_trace::Span, result: Result<Option<&'static str>,
 /// time, so runs that share the ledger value cannot either, and
 /// admissions on other ledgers do not wait. The wait for the turn plus
 /// the ledger calls is bounded by the ledger's `admission_timeout`; past
-/// it the admission fails with a ledger error and reserves nothing. Keep
+/// it the admission fails with a ledger error and reserves nothing. An
+/// estimate above zero under a period limit on a ledger with neither holds
+/// nor an `instance_id` is also a ledger error. Keep
 /// the reservation until the call's cost is recorded, then `release` it.
 /// Returns the reservation, or the first crossed layer.
 pub(crate) async fn admit(
@@ -691,7 +698,7 @@ async fn admit_in_turn(
                 if spent.is_ok_and(|s| s.saturating_add(estimate) > l.max_usd_micros) {
                     return Ok(Err(name));
                 }
-                let layer = period_crossed(limits, estimate, ledger, id).await;
+                let layer = period_crossed(limits, estimate, ledger).await;
                 return Ok(Err(layer.ok().flatten().unwrap_or(held_name)));
             }
             Hold::Unsupported if ledger.keeps_holds() => {
@@ -699,10 +706,21 @@ async fn admit_in_turn(
                     "the usage ledger says it keeps holds and kept none".into(),
                 ));
             }
+            Hold::Unsupported if matches!(id, LedgerKey::Addr(_)) => {
+                return Err(CoreError::Store(
+                    "the usage ledger keeps no holds and has no id, so work that can cost \
+                     money under a period cap is refused: take one id from \
+                     next_ledger_id() when the ledger is built, always return it from \
+                     UsageLedger::instance_id, and share that one ledger between all runs; \
+                     keep holds instead when several ledgers or processes write the same \
+                     totals"
+                        .into(),
+                ));
+            }
             Hold::Unsupported => {}
         }
     }
-    Ok(match period_crossed(limits, estimate, ledger, id).await? {
+    Ok(match period_crossed(limits, estimate, ledger).await? {
         Some(layer) => Err(layer),
         None => Ok(reserve(limits, id, estimate)),
     })
@@ -723,20 +741,20 @@ async fn within<T>(limit: Duration, work: impl Future<Output = T>) -> Option<T> 
 /// Adds `estimate` under each distinct period key of `limits` for the
 /// ledger `id`. A zero estimate holds nothing and takes no slot, so its
 /// release never looks for a key another release already removed.
-/// Returns the reservation that gives it back.
+/// Returns the reservation that gives it back. Panics if asked to keep an
+/// amount under an address.
 fn reserve(limits: &Limits, id: LedgerKey, estimate: u64) -> Reservation {
-    if estimate == 0 {
-        return Reservation {
-            slots: Vec::new(),
-            amount: 0,
-            stored: None,
-        };
-    }
-    let mut slots: Vec<(LedgerKey, String)> = [&limits.scope, &limits.user]
+    let mut periods = [&limits.scope, &limits.user]
         .into_iter()
         .flatten()
-        .map(|l| (id, l.key.clone()))
-        .collect();
+        .filter(|_| estimate > 0);
+    let mut slots: Vec<(u64, String)> = match id {
+        LedgerKey::Instance(id) => periods.map(|l| (id, l.key.clone())).collect(),
+        LedgerKey::Addr(_) => {
+            assert!(periods.next().is_none(), "no hold lives under an address");
+            Vec::new()
+        }
+    };
     slots.dedup();
     let mut table = RESERVED.lock().unwrap_or_else(|p| p.into_inner());
     for slot in &slots {
@@ -758,12 +776,11 @@ async fn crossed(
     run_spent: u64,
     estimate: u64,
     ledger: &dyn UsageLedger,
-    id: LedgerKey,
 ) -> Result<Option<&'static str>, CoreError> {
     if let Some(layer) = flat_crossed(limits, price, run_spent, estimate) {
         return Ok(Some(layer));
     }
-    period_crossed(limits, estimate, ledger, id).await
+    period_crossed(limits, estimate, ledger).await
 }
 
 /// The first crossed layer that needs no ledger: `unverified_price`,
@@ -804,7 +821,6 @@ async fn period_crossed(
     limits: &Limits,
     estimate: u64,
     ledger: &dyn UsageLedger,
-    id: LedgerKey,
 ) -> Result<Option<&'static str>, CoreError> {
     let mut first_held = None;
     for (name, held_name, limit) in [
@@ -812,7 +828,7 @@ async fn period_crossed(
         ("user", "user_held", &limits.user),
     ] {
         if let Some(l) = limit {
-            let held = reserved(id, &l.key).checked_add(ledger.held(&l.key).await?);
+            let held = reserved_in_process(ledger, &l.key).checked_add(ledger.held(&l.key).await?);
             let spent = ledger.period_total(&l.key).await?;
             let over = held
                 .and_then(|h| h.checked_add(estimate))
@@ -842,10 +858,10 @@ pub async fn period_room(
     limits: &Limits,
     ledger: &dyn UsageLedger,
 ) -> Result<Option<u64>, CoreError> {
-    let id = ledger_id(ledger);
     let mut room: Option<u64> = None;
     for cap in [&limits.scope, &limits.user].into_iter().flatten() {
-        let held = reserved(id, &cap.key).saturating_add(ledger.held(&cap.key).await?);
+        let here = reserved_in_process(ledger, &cap.key);
+        let held = here.saturating_add(ledger.held(&cap.key).await?);
         let used = ledger.period_total(&cap.key).await?.saturating_add(held);
         let left = cap.max_usd_micros.saturating_sub(used);
         room = Some(room.map_or(left, |r| r.min(left)));
@@ -1020,7 +1036,7 @@ pub(crate) async fn settling(held: &[Reservation]) -> Option<Turn> {
         slots.all(|(at, _)| at == id),
         "a run's kept holds share the ledger they were admitted on"
     );
-    Some(Turn::take(*id).await)
+    Some(Turn::take(LedgerKey::Instance(*id)).await)
 }
 
 /// Returns the scope and user keys of `limits`, in that order, once per
@@ -1054,6 +1070,10 @@ mod tests {
 
     #[async_trait]
     impl UsageLedger for YieldingLedger {
+        fn instance_id(&self) -> Option<u64> {
+            self.inner.instance_id()
+        }
+
         async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
             let total = self.inner.period_total(key).await?;
             self.read.notify_one();
@@ -1186,10 +1206,14 @@ mod tests {
 
     /// A ledger whose reads never return, as a remote store that stopped
     /// answering, with a short admission timeout.
-    struct HungLedger;
+    struct HungLedger(u64);
 
     #[async_trait]
     impl UsageLedger for HungLedger {
+        fn instance_id(&self) -> Option<u64> {
+            Some(self.0)
+        }
+
         async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
             std::future::pending().await
         }
@@ -1205,7 +1229,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_hung_ledger_fails_its_admissions_and_frees_the_turn() {
-        let ledger = HungLedger;
+        let ledger = HungLedger(next_ledger_id());
         let limits = capped("goal:hung", 150);
         let (holder, waiter) = tokio::time::timeout(Duration::from_secs(5), async {
             tokio::join!(
@@ -1220,7 +1244,7 @@ mod tests {
             let err = admitted.expect_err("a hung ledger read admitted a call");
             assert!(matches!(err, CoreError::Store(_)), "{err:?}");
         }
-        assert_eq!(reserved(id, "goal:hung"), 0);
+        assert_eq!(reserved_in_process(&ledger, "goal:hung"), 0);
         assert!(
             !TURNS.lock().unwrap().contains_key(&id),
             "a timed-out admission kept the ledger's lock"
@@ -1229,7 +1253,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_zero_amount_hold_on_a_hung_ledger_times_out() {
-        let ledger = HungLedger;
+        let ledger = HungLedger(next_ledger_id());
         let held = tokio::time::timeout(
             Duration::from_secs(5),
             hold_room(&capped("goal:hung0", 150), 0, &ledger),
@@ -1280,7 +1304,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_ledger_instance_id_admits_and_keeps_its_panic_holds() {
-        for (n, id) in [Some(u64::MAX), Some(u64::MAX / 2), Some(3), None]
+        for (n, id) in [Some(u64::MAX), Some(u64::MAX / 2), Some(next_ledger_id())]
             .into_iter()
             .enumerate()
         {
@@ -1299,7 +1323,7 @@ mod tests {
                 panic!("the step panicked after the paid call");
             }));
             assert!(unwound.is_err());
-            assert_eq!(reserved(ledger_id(&ledger), &key), 100);
+            assert_eq!(reserved_in_process(&ledger, &key), 100);
             assert_eq!(
                 check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
                 Some("scope_held")
@@ -1327,7 +1351,7 @@ mod tests {
             panic!("the step panicked after the paid call");
         }));
         assert!(unwound.is_err());
-        assert_eq!(reserved(ledger_id(&ledger), "goal:panic"), 100);
+        assert_eq!(reserved_in_process(&ledger, "goal:panic"), 100);
         assert_eq!(
             check(&limits, &PRICE, 0, 100, &ledger).await.unwrap(),
             Some("scope_held")
@@ -1354,28 +1378,8 @@ mod tests {
             let next = Box::new(InMemoryLedger::default());
             let id = ledger_id(&*next);
             assert!(seen.insert(id), "a ledger id is never reused");
-            assert_eq!(reserved(id, "goal:reuse"), 0);
+            assert_eq!(reserved_in_process(&*next, "goal:reuse"), 0);
         }
-    }
-
-    #[tokio::test]
-    async fn a_reservation_left_at_a_stores_address_is_not_counted_by_the_store() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = troupekit_store_sqlite::SqliteStore::open(dir.path().join("reuse.db"))
-            .await
-            .unwrap();
-        let store = Box::new(store);
-        let key = "goal:store-reuse";
-        let stale = (
-            LedgerKey::Addr(std::ptr::from_ref(&*store).addr()),
-            key.to_string(),
-        );
-        RESERVED.lock().unwrap().insert(stale.clone(), 100);
-        let counted = reserved(ledger_id(&*store), key);
-        let refused = check(&capped(key, 150), &PRICE, 0, 100, &*store).await;
-        RESERVED.lock().unwrap().remove(&stale);
-        assert_eq!(counted, 0);
-        assert_eq!(refused.unwrap(), None);
     }
 
     #[tokio::test]
@@ -1386,9 +1390,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(reserved(ledger_id(&ledger), "goal:calm"), 100);
+        assert_eq!(reserved_in_process(&ledger, "goal:calm"), 100);
         drop(held);
-        assert_eq!(reserved(ledger_id(&ledger), "goal:calm"), 0);
+        assert_eq!(reserved_in_process(&ledger, "goal:calm"), 0);
     }
 
     #[tokio::test]
@@ -1404,7 +1408,7 @@ mod tests {
             Some("scope_held")
         );
         drop(first);
-        assert_eq!(reserved(ledger_id(&ledger), "goal:max"), 0);
+        assert_eq!(reserved_in_process(&ledger, "goal:max"), 0);
     }
 
     #[tokio::test]
@@ -1432,8 +1436,8 @@ mod tests {
         next: u64,
     }
 
-    /// One handle on a `HoldStore`. Two handles are two ledger values, so
-    /// the in-process table, keyed by ledger address, never joins them.
+    /// One handle on a `HoldStore`. Two handles are two ledger values with
+    /// no id, so only the store's holds join them.
     #[derive(Clone, Default)]
     struct StoreHandle(Arc<Mutex<HoldStore>>);
 
@@ -1498,6 +1502,10 @@ mod tests {
 
     #[async_trait]
     impl UsageLedger for ParkingLedger {
+        fn instance_id(&self) -> Option<u64> {
+            self.inner.instance_id()
+        }
+
         async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
             self.inner.period_total(key).await
         }
@@ -1510,6 +1518,19 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "no hold lives under an address")]
+    fn a_reservation_under_an_address_panics() {
+        let limits = Limits {
+            user: Some(PeriodLimit {
+                key: "user:address".into(),
+                max_usd_micros: 100,
+            }),
+            ..Limits::default()
+        };
+        let _reservation = reserve(&limits, LedgerKey::Addr(1), 1);
     }
 
     #[tokio::test]
@@ -1575,7 +1596,7 @@ mod tests {
         assert!(next.is_ok(), "the settled call left room: {next:?}");
         drop(next);
         assert_eq!(ledger.inner.usage("goal:settle").cost_usd_micros, 40);
-        assert_eq!(reserved(ledger_id(&ledger), "goal:settle"), 0);
+        assert_eq!(reserved_in_process(&ledger, "goal:settle"), 0);
     }
 
     #[tokio::test]
@@ -2052,7 +2073,7 @@ mod tests {
         .await
         .unwrap();
         drop(held);
-        assert_eq!(reserved(ledger_id(&ledger), "goal:cap"), 0);
+        assert_eq!(reserved_in_process(&ledger, "goal:cap"), 0);
         let next = admit(&limits, &PRICE, 0, 100, &ledger).await.unwrap();
         assert!(next.is_ok(), "the recorded cost left room: {next:?}");
     }
@@ -2067,7 +2088,7 @@ mod tests {
             }),
             ..Limits::default()
         };
-        let id = ledger_id(&ledger);
+        let id = ledger.instance_id().unwrap();
         let free = admit(&limits, &Price::FREE, 0, 0, &ledger)
             .await
             .unwrap()
@@ -2220,8 +2241,9 @@ mod tests {
             }),
             ..Limits::default()
         };
-        let id = LedgerKey::Instance(0x5911_7001);
-        let mut r = reserve(&limits, id, 7);
+        let id = 0x5911_7001;
+        let key = LedgerKey::Instance(id);
+        let mut r = reserve(&limits, key, 7);
         assert_eq!(reserved(id, "split:scope"), 7);
         assert_eq!(reserved(id, "split:user"), 7);
         let part = r.split_off(&["split:user".into()]).unwrap();
@@ -2241,7 +2263,7 @@ mod tests {
         );
         drop(taken);
         assert_eq!(reserved(id, "split:user"), 0);
-        let mut r = reserve(&limits, id, 5);
+        let mut r = reserve(&limits, key, 5);
         let part = r.split_off(&["split:scope".into()]).unwrap();
         drop(Arc::new(HandedRoom::new(vec![part])));
         assert_eq!(

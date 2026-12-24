@@ -800,6 +800,10 @@ mod tests {
 
     #[async_trait]
     impl UsageLedger for DownLedger {
+        fn instance_id(&self) -> Option<u64> {
+            self.0.instance_id()
+        }
+
         async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
             self.0.period_total(key).await
         }

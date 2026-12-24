@@ -983,6 +983,50 @@ async fn budget_pause_becomes_waiting_budget_and_raise_resumes() {
     assert_eq!(f.model.calls(), 1);
 }
 
+/// A ledger that keeps no holds and has no id.
+#[derive(Default)]
+struct NoIdNoHolds(troupekit_agent::InMemoryLedger);
+
+#[async_trait]
+impl troupekit_agent::UsageLedger for NoIdNoHolds {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.0.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: troupekit_core::event::Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.0.record(key, usage).await
+    }
+}
+
+#[tokio::test]
+async fn a_capped_graph_call_on_a_ledger_without_holds_or_an_id_is_refused() {
+    let model = FnModel::new("fake/m", |_| text_reply("ok", 10));
+    let model = Arc::new(model);
+    let mut agent = SimpleIo::new(ToolRegistry::new()).with_model("fake/m", model.clone(), PRICE);
+    agent.ledger = Arc::new(NoIdNoHolds::default());
+    let writer = MemorySource::new("test", [persona("writer", "")]);
+    let io = SimpleGraphIo::new(Arc::new(agent), PersonaLoader::new(vec![Arc::new(writer)]));
+    let text = "name = 'one'\nstart = 'a'\n[state]\nx = 'string'\n[[nodes]]\nid = 'a'\nkind = 'agent'\npersona = 'writer'\nprompt = 'One.'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'a'\nto = 'e'\n";
+    let limits = Limits {
+        scope: Some(troupekit_agent::PeriodLimit {
+            key: "goal:1".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    };
+    let mut run = GraphRun::new(wf(text), Map::new(), limits, &io)
+        .await
+        .unwrap();
+    let out = drive(&mut run, &io).await;
+    let shown = format!("{out:?}");
+    assert!(shown.contains("instance_id"), "{shown}");
+    assert_eq!(model.calls(), 0);
+}
+
 #[tokio::test]
 async fn graph_run_budget_spans_nodes() {
     let model = FnModel::new("fake/m", |_| text_reply("ok", 200_000));
