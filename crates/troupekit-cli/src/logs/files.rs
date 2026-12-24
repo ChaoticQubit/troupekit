@@ -10,6 +10,7 @@ use super::text::{Lines, clean, time, trace_of};
 const DAY_US: u64 = 86_400 * 1_000_000;
 const TRACE_SCAN_BYTES_MAX: u64 = 16 << 20;
 const NO_TRACE: &str = "0000000000000000";
+const SKIPS_NAMED_MAX: usize = 10;
 
 /// The order of two log files: time stamp, process id, part number.
 pub(super) type Key = (String, u64, u64);
@@ -73,33 +74,114 @@ pub(super) fn several_traces(file: &mut File) -> io::Result<bool> {
     Ok(several)
 }
 
+/// What a folder lists: the logs to read and, sorted by path, the files named
+/// like a log that are left out although they should be told about.
+pub(super) struct Listing {
+    pub(super) found: Vec<Found>,
+    pub(super) skipped: Vec<Skipped>,
+}
+
+/// A file that is left out, and why.
+#[derive(Debug)]
+pub(super) struct Skipped {
+    pub(super) path: PathBuf,
+    why: Why,
+}
+
+#[derive(Debug)]
+enum Why {
+    Linked,
+    Unread(io::Error),
+}
+
+impl Skipped {
+    /// The stderr line naming the file, its path escaped as [`reading`] does.
+    fn line(&self) -> String {
+        let path = clean(&self.path.display().to_string(), usize::MAX);
+        match &self.why {
+            Why::Linked => {
+                format!("troupekit: skipping {path}: it has more than one hard link")
+            }
+            Why::Unread(e) => format!("troupekit: skipping {path}: {e}"),
+        }
+    }
+}
+
+/// What one command has said about skipped files: at most
+/// [`SKIPS_NAMED_MAX`] names, then the count of the rest, once.
+#[derive(Default)]
+pub(super) struct Told {
+    named: Vec<PathBuf>,
+    counted: bool,
+}
+
+impl Told {
+    /// Returns the lines to write for the `skipped` files of one listing.
+    pub(super) fn lines(&mut self, skipped: &[Skipped]) -> Vec<String> {
+        let mut lines = Vec::new();
+        let mut rest = 0_usize;
+        for file in skipped {
+            if self.named.contains(&file.path) {
+                continue;
+            }
+            if self.named.len() < SKIPS_NAMED_MAX {
+                lines.push(file.line());
+                self.named.push(file.path.clone());
+            } else {
+                rest += 1;
+            }
+        }
+        if rest > 0 && !self.counted {
+            let files = if rest == 1 { "file" } else { "files" };
+            lines.push(format!("troupekit: skipping {rest} more {files}"));
+            self.counted = true;
+        }
+        assert!(self.named.len() <= SKIPS_NAMED_MAX);
+        lines
+    }
+}
+
 /// The regular files of `dir` that are named like a log and pass `keep`.
-/// Skips symbolic links, names stamped more than a day ahead of the clock and,
-/// on Unix, files with more than one hard link.
-pub(super) fn log_files(dir: &Path, keep: impl Fn(&Key) -> bool) -> io::Result<Vec<Found>> {
+/// Leaves out symbolic links and names stamped more than a day ahead of the
+/// clock. Lists as skipped the files whose metadata cannot be read and, on
+/// Unix, those with more than one hard link.
+pub(super) fn log_files(dir: &Path, keep: impl Fn(&Key) -> bool) -> io::Result<Listing> {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let latest = latest_stamp(now.map_or(0, |since| since.as_micros() as u64));
-    let mut files = Vec::new();
+    let (mut found, mut skipped) = (Vec::new(), Vec::new());
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let key = entry.file_name().to_str().and_then(key_of);
         let Some(key) = key.filter(|key| keep(key) && key.0[..latest.len()] <= *latest) else {
             continue;
         };
-        let metadata = match entry.metadata() {
-            Ok(metadata) => metadata,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            Err(e) => return Err(e),
-        };
-        if metadata.is_file() && single_link(&metadata) {
-            files.push(Found {
+        match judge(entry.metadata()) {
+            Ok(Some(metadata)) => found.push(Found {
                 key,
                 path: entry.path(),
                 identity: Identity::of(&metadata),
-            });
+            }),
+            Ok(None) => {}
+            Err(why) => skipped.push(Skipped {
+                path: entry.path(),
+                why,
+            }),
         }
     }
-    Ok(files)
+    skipped.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(Listing { found, skipped })
+}
+
+/// Says what to do with a listed entry: read it, pass over it in silence when
+/// it is gone or is no regular file, or skip it and say why.
+fn judge(metadata: io::Result<Metadata>) -> Result<Option<Metadata>, Why> {
+    match metadata {
+        Ok(metadata) if !metadata.is_file() => Ok(None),
+        Ok(metadata) if !single_link(&metadata) => Err(Why::Linked),
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Why::Unread(e)),
+    }
 }
 
 /// The latest date and time, as `YYYYMMDDTHHMMSS`, that a name may be
@@ -325,10 +407,63 @@ mod tests {
         let wanted = log_files(tmp.path(), |_| true);
         let unwanted = log_files(tmp.path(), |_| false);
         mode(0o700).unwrap();
-        assert!(unwanted.unwrap().is_empty());
+        let unwanted = unwanted.unwrap();
+        assert!(unwanted.found.is_empty() && unwanted.skipped.is_empty());
         if current_user().unwrap() != 0 {
-            assert!(wanted.is_err(), "the folder lets no file be looked at");
+            let wanted = wanted.unwrap();
+            assert!(wanted.found.is_empty());
+            assert_eq!(wanted.skipped.len(), 1, "the file cannot be looked at");
         }
+    }
+
+    #[test]
+    fn an_entry_that_is_gone_is_silent_and_one_that_cannot_be_read_is_skipped() {
+        let failed = |kind| judge(Err(io::Error::from(kind)));
+        assert!(matches!(failed(io::ErrorKind::NotFound), Ok(None)));
+        let denied = failed(io::ErrorKind::PermissionDenied);
+        assert!(
+            matches!(&denied, Err(Why::Unread(e)) if e.kind() == io::ErrorKind::PermissionDenied),
+            "{denied:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_or_a_link_named_like_a_log_is_silent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = |part| format!("troupekit-20260101T000000.000000Z-7-{part}.jsonl");
+        std::fs::create_dir(tmp.path().join(name(0))).unwrap();
+        std::os::unix::fs::symlink("nowhere", tmp.path().join(name(1))).unwrap();
+        let listing = log_files(tmp.path(), |_| true).unwrap();
+        assert!(listing.found.is_empty() && listing.skipped.is_empty());
+    }
+
+    fn linked(part: u32) -> Skipped {
+        Skipped {
+            path: format!("{part:02}").into(),
+            why: Why::Linked,
+        }
+    }
+
+    #[test]
+    fn a_skipped_file_is_named_once_and_the_rest_are_counted_once() {
+        let mut told = Told::default();
+        assert_eq!(told.lines(&[linked(0)]).len(), 1);
+        assert!(told.lines(&[linked(0)]).is_empty());
+        let many: Vec<Skipped> = (0..1000).map(linked).collect();
+        let lines = told.lines(&many);
+        assert_eq!(lines.len(), SKIPS_NAMED_MAX);
+        assert_eq!(lines[9], "troupekit: skipping 990 more files");
+        assert!(told.lines(&many).is_empty());
+        assert!(told.lines(&[linked(2000)]).is_empty());
+        assert_eq!(told.named.len(), SKIPS_NAMED_MAX);
+    }
+
+    #[test]
+    fn one_file_over_the_limit_is_counted_as_one() {
+        let many: Vec<Skipped> = (0..11).map(linked).collect();
+        let lines = Told::default().lines(&many);
+        assert_eq!(lines.last().unwrap(), "troupekit: skipping 1 more file");
     }
 
     #[cfg(unix)]

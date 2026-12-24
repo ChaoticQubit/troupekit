@@ -10,7 +10,7 @@ use std::time::Duration;
 use crate::args::LogsArgs;
 
 use files::{
-    Found, Identity, Key, admit, cannot, current_user, follows, key_of, log_files, newest,
+    Found, Identity, Key, Told, admit, cannot, current_user, follows, key_of, log_files, newest,
     open_regular, reading, several_traces, successors,
 };
 use text::{Lines, Printer, REASON_CHARS_MAX, clean};
@@ -30,20 +30,22 @@ pub fn run(call: &LogsArgs) -> Result<(), String> {
     });
     let place = named.unwrap_or_else(|| PathBuf::from("logs"));
     let me = current_user().map_err(|e| format!("cannot tell the current user: {e}"))?;
+    let mut told = Told::default();
     let Opened {
         dir,
         path,
         key,
         mut file,
         other,
-    } = find(&place, call.path.is_some(), me)?;
+    } = find(&place, call.path.is_some(), me, &mut told)?;
     announce(&path, other);
     let several =
         several_traces(&mut file).map_err(|e| format!("cannot read {}: {e}", shown_path(&path)))?;
     let mut printer = Printer::new(call.level, several);
     let mut out = BufWriter::new(io::stdout().lock());
     let result = if call.follow {
-        follow(&dir, (file, path, key), other, &mut printer, &mut out)
+        let open = (file, path, key);
+        follow(&dir, open, other, &mut told, &mut printer, &mut out)
     } else {
         print_once(file, &mut printer, &mut out).map_err(cannot("show", &path))
     };
@@ -65,7 +67,7 @@ struct Opened {
 
 /// Opens the file `place` names, or the newest log in it. Only a file the
 /// user named may have a name of another shape.
-fn find(place: &Path, by_user: bool, me: u32) -> Result<Opened, String> {
+fn find(place: &Path, by_user: bool, me: u32, told: &mut Told) -> Result<Opened, String> {
     if by_user && place.is_file() {
         let parent = place.parent().filter(|p| !p.as_os_str().is_empty());
         let (file, metadata) = open_regular(place)
@@ -81,7 +83,7 @@ fn find(place: &Path, by_user: bool, me: u32) -> Result<Opened, String> {
             other,
         });
     }
-    let list = || log_files(place, |_| true);
+    let list = || listed(place, |_| true, told);
     match open_newest(list, place, me, by_user).map_err(|e| e.to_string())? {
         Some((found, file)) => Ok(Opened {
             dir: place.to_path_buf(),
@@ -96,6 +98,15 @@ fn find(place: &Path, by_user: bool, me: u32) -> Result<Opened, String> {
             shown_path(place)
         )),
     }
+}
+
+/// Lists the logs of `dir` and names on stderr the skipped files not yet told.
+fn listed(dir: &Path, keep: impl Fn(&Key) -> bool, told: &mut Told) -> io::Result<Vec<Found>> {
+    let listing = log_files(dir, keep)?;
+    for line in told.lines(&listing.skipped) {
+        let _ = writeln!(io::stderr(), "{line}");
+    }
+    Ok(listing.found)
 }
 
 /// Opens the newest file `list` finds in `place`, listing again when that
@@ -159,6 +170,7 @@ fn follow(
     dir: &Path,
     (mut file, mut path, mut key): (File, PathBuf, Option<Key>),
     other: Option<u32>,
+    told: &mut Told,
     printer: &mut Printer,
     out: &mut impl Write,
 ) -> io::Result<()> {
@@ -167,7 +179,7 @@ fn follow(
     loop {
         let owner = Identity::of(&file.metadata().map_err(cannot("read", &path))?).owner;
         let listed = match &key {
-            Some(key) if waiting.is_empty() => log_files(dir, |next| follows(next, key))
+            Some(key) if waiting.is_empty() => listed(dir, |next| follows(next, key), told)
                 .map(|files| waiting = successors(files.into_iter(), key, owner)),
             _ => Ok(()),
         };
@@ -280,7 +292,7 @@ mod tests {
         std::fs::write(&log, "").unwrap();
         let mut listings = 0;
         let list = || {
-            let files = log_files(tmp.path(), |_| true);
+            let files = log_files(tmp.path(), |_| true).map(|listing| listing.found);
             listings += 1;
             if listings == 1 {
                 swap_for_a_link(&log, outside.path());
@@ -301,7 +313,7 @@ mod tests {
             .path()
             .join("troupekit-20260101T000000.000000Z-7-1.jsonl");
         std::fs::write(&log, "").unwrap();
-        let mut waiting: VecDeque<Found> = log_files(tmp.path(), |_| true).unwrap().into();
+        let mut waiting: VecDeque<Found> = log_files(tmp.path(), |_| true).unwrap().found.into();
         let key = key_of("troupekit-20260101T000000.000000Z-7-0.jsonl").unwrap();
         swap_for_a_link(&log, outside.path());
         assert!(open_next(&mut waiting, Some(&key)).unwrap().is_none());
@@ -317,7 +329,7 @@ mod tests {
         let mut listings = 0;
         let list = || {
             listings += 1;
-            let mut files = log_files(tmp.path(), |_| true)?;
+            let mut files = log_files(tmp.path(), |_| true)?.found;
             files[0].path = other.path().to_path_buf();
             Ok(files)
         };
@@ -339,13 +351,15 @@ mod tests {
             return;
         }
         let other = owner + 1;
-        let refused = find(tmp.path(), false, other).err().unwrap();
+        let refused = find(tmp.path(), false, other, &mut Told::default())
+            .err()
+            .unwrap();
         assert!(
             refused.contains(&format!("owned by user {owner};")),
             "{refused}"
         );
         for named in [tmp.path(), &log] {
-            let opened = find(named, true, other).unwrap();
+            let opened = find(named, true, other, &mut Told::default()).unwrap();
             assert_eq!(opened.other, Some(owner), "{named:?}");
         }
     }

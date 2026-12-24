@@ -712,3 +712,136 @@ fn logs_skips_a_file_with_a_second_hard_link_when_searching() {
         "{stdout}"
     );
 }
+
+fn skip_of(path: &Path, why: &str) -> String {
+    format!("troupekit: skipping {}: {why}\n", path.display())
+}
+
+#[cfg(unix)]
+const LINKED: &str = "it has more than one hard link";
+
+/// Makes a log named `name` in `dir` that has a second hard link.
+#[cfg(unix)]
+fn linked(dir: &Path, name: &str) -> PathBuf {
+    let other = write(dir, &format!("other-{name}"), &[event(1, "info", "linked")]);
+    let path = dir.join(name);
+    std::fs::hard_link(other, &path).unwrap();
+    path
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_names_a_hard_linked_log_it_skips_and_reads_the_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let kept = write(tmp.path(), OLD, &[event(1, "info", "kept")]);
+    let skipped = linked(tmp.path(), NEW);
+    let out = run(&[path_str(tmp.path())]);
+    assert!(out_of(&out).ends_with("tools kept\n"));
+    let wanted = skip_of(&skipped, LINKED) + &reading(&kept);
+    assert_eq!(text(&out.stderr), wanted);
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_keeps_the_line_of_a_skipped_file_on_one_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("a\nb\u{1b}[31m");
+    std::fs::create_dir(&dir).unwrap();
+    let skipped = linked(&dir, NEW);
+    let out = run(&[path_str(&dir)]);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert_eq!(err.lines().count(), 2, "{err}");
+    let shown = path_str(&skipped)
+        .replace('\n', "\\n")
+        .replace('\u{1b}', "\\u{1b}");
+    assert!(
+        err.starts_with(&skip_of(Path::new(&shown), LINKED)),
+        "{err}"
+    );
+    assert!(
+        err.lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("troupekit: no log in ")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_names_at_most_ten_skipped_files_and_counts_the_rest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let names: Vec<String> = (10..22)
+        .map(|day| format!("troupekit-202601{day}T000000.000000Z-7-0.jsonl"))
+        .collect();
+    let skipped: Vec<PathBuf> = names.iter().map(|name| linked(tmp.path(), name)).collect();
+    let err = text(&run(&[path_str(tmp.path())]).stderr);
+    let mut wanted: String = skipped[..10].iter().map(|p| skip_of(p, LINKED)).collect();
+    wanted.push_str("troupekit: skipping 2 more files\n");
+    assert!(err.starts_with(&wanted), "{err}");
+    assert_eq!(err.lines().count(), 12, "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_follow_names_a_skipped_file_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let first = write(tmp.path(), &part(1), &[event(1, "info", "one")]);
+    let skipped = linked(tmp.path(), &part(2));
+    let mut follower = Follower::new(tmp.path());
+    assert!(follower.next().ends_with("tools one"));
+    for name in ["two", "three"] {
+        std::thread::sleep(Duration::from_millis(600));
+        append(&first, &format!("{}\n", event(1, "info", name)));
+        assert!(follower.next().ends_with(name));
+    }
+    follower.child.kill().unwrap();
+    let mut err = String::new();
+    let stderr = follower.child.stderr.take().unwrap();
+    { stderr }.read_to_string(&mut err).unwrap();
+    assert_eq!(err, skip_of(&skipped, LINKED) + &reading(&first));
+}
+
+#[cfg(unix)]
+#[test]
+fn logs_names_the_files_it_cannot_look_at_before_it_finds_no_log() {
+    if !permissions_apply() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let file = write(tmp.path(), NEW, &[event(1, "info", "one")]);
+    mode(tmp.path(), 0o400);
+    let out = run(&[path_str(tmp.path())]);
+    mode(tmp.path(), 0o700);
+    let err = text(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    let skip = skip_of(&file, "Permission denied (os error 13)");
+    assert!(err.starts_with(&skip), "{err}");
+    assert_eq!(err.lines().count(), 2, "{err}");
+    assert!(
+        err.lines()
+            .nth(1)
+            .unwrap()
+            .starts_with("troupekit: no log in ")
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn logs_skips_a_log_whose_metadata_is_denied_and_reads_the_other() {
+    if !permissions_apply() {
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let kept = write(tmp.path(), OLD, &[event(1, "info", "kept")]);
+    let denied = write(tmp.path(), NEW, &[event(1, "info", "denied")]);
+    let acl = Command::new("chmod")
+        .args(["+a", "everyone deny readattr"])
+        .arg(&denied)
+        .status();
+    assert!(acl.unwrap().success());
+    let out = run(&[path_str(tmp.path())]);
+    assert!(out_of(&out).ends_with("tools kept\n"));
+    let wanted = skip_of(&denied, "Permission denied (os error 13)") + &reading(&kept);
+    assert_eq!(text(&out.stderr), wanted);
+}
