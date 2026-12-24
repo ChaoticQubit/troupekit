@@ -411,6 +411,11 @@ impl Agent {
     /// run fail: a log that cannot start is left off with one warning. It
     /// has no [`trace_path`](crate::BuiltAgent::trace_path).
     ///
+    /// A write past a process file size limit, such as `ulimit -f`, can end
+    /// the program; `TROUPEKIT_LOG=off` avoids that. A log folder the log
+    /// makes keeps itself out of git, one that already exists does not. A web
+    /// server run by the same user on the working folder also serves `./logs`.
+    ///
     /// [Tool members](Self::agent_tool) and [delegates](Self::delegates)
     /// follow their leader: its setting, or its lack of one, also holds while
     /// they are built, and a member's own setting has no effect.
@@ -539,6 +544,9 @@ impl Graph {
     /// [`trace_content`](Self::trace_content), and never makes `build` or a
     /// run fail: a log that cannot start is left off with one warning. It
     /// has no [`trace_path`](crate::BuiltGraph::trace_path).
+    ///
+    /// [`Agent::log_level`](crate::Agent::log_level) says what a file size
+    /// limit, git and a web server do with the log.
     ///
     /// The graph's setting covers its agent nodes and subgraphs; `build`
     /// refuses a log setting on a node's agent or on a subgraph.

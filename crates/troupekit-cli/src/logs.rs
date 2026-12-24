@@ -91,7 +91,8 @@ fn find(place: &Path, by_user: bool, me: u32) -> Result<Opened, String> {
             file,
         }),
         None => Err(format!(
-            "no log in {}; turn logging on with .logging(true) or TROUPEKIT_LOG=info",
+            "no log in {}; a program logs to ./logs where it runs or to TROUPEKIT_LOG_DIR, \
+             and TROUPEKIT_LOG=off turns that off",
             shown_path(place)
         )),
     }
