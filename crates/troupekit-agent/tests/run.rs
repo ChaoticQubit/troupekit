@@ -792,6 +792,10 @@ struct ParkingLedger {
 
 #[async_trait]
 impl UsageLedger for ParkingLedger {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -902,6 +906,10 @@ impl CutBill {
 
 #[async_trait]
 impl UsageLedger for CutBill {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -2246,6 +2254,11 @@ pub(crate) struct FailingLedger;
 
 #[async_trait]
 impl UsageLedger for FailingLedger {
+    fn instance_id(&self) -> Option<u64> {
+        static ID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        Some(*ID.get_or_init(troupekit_core::store::next_ledger_id))
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         Err(troupekit_core::error::CoreError::Store(format!(
             "no row for {key}"
@@ -3030,6 +3043,10 @@ pub(crate) struct DownLedger {
 
 #[async_trait]
 impl UsageLedger for DownLedger {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -3160,6 +3177,10 @@ impl OpLedger {
 
 #[async_trait]
 impl UsageLedger for OpLedger {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -3402,6 +3423,10 @@ struct ParkedRecord {
 
 #[async_trait]
 impl UsageLedger for ParkedRecord {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
