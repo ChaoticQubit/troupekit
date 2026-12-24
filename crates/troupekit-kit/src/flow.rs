@@ -620,7 +620,7 @@ impl Graph {
                 Part::Defer { id } | Part::Untracked { id } => {
                     if !nodes.contains(&id.as_str()) || bodies.contains(id.as_str()) {
                         return Err(format!(
-                            "`{id}` is not an agent or step node; defer and untracked take one"
+                            "`{id}` is not an agent or step node; defer takes one of them, untracked a step node"
                         ));
                     }
                 }
@@ -871,7 +871,7 @@ impl Graph {
             };
             if !matches!(self.node(id), Node::Step(_)) {
                 return Err(format!(
-                    "untracked node `{id}` is not a step; the checkpoint keeps the answer of every other node"
+                    "untracked node `{id}` is not a step; the checkpoint keeps the answer of an agent, goto or subgraph node"
                 ));
             }
             if sinks.contains(&id.as_str()) {

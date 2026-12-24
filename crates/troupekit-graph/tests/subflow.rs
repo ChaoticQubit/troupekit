@@ -180,6 +180,28 @@ async fn subflow_cycle_is_refused_at_start() {
     assert!(gates.calls("c1").is_empty());
 }
 
+#[tokio::test]
+async fn a_child_that_returns_an_untracked_key_is_refused_at_start() {
+    let gates = GatedTool::new();
+    let child = CHILD
+        .replace("start = 'c1'\n", "start = 'c1'\nuntracked = ['summary']\n")
+        .replace(
+            "kind = 'agent'\npersona = 'writer'",
+            "kind = 'tool'\ntool = 'c2'",
+        );
+    let io = io(
+        &gates,
+        model(),
+        &[("parent", parent("polish")), ("polish", child)],
+    );
+    let err = start("parent", &io).await.unwrap_err();
+    assert!(
+        matches!(&err, GraphError::Setup(m) if m.contains("flow `polish`") && m.contains("untracked key `summary`")),
+        "{err}"
+    );
+    assert!(gates.calls("c1").is_empty());
+}
+
 /// A child flow that waits at human node `h` for an approval.
 const ASKS: &str = "name = 'asks'\nstart = 'h'\n[state]\ntopic = 'string'\nsummary = 'string?'\napproved = 'bool'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'approved'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'e'\n";
 

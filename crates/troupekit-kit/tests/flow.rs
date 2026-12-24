@@ -533,8 +533,25 @@ async fn a_map_refuses_an_untracked_feeder() {
 
 #[tokio::test]
 async fn untracked_takes_a_step_that_is_not_the_last() {
-    let text = untracked_refusal(mapper().untracked("glue")).await;
-    assert!(text.contains("step `glue` ends the graph"), "{text}");
+    let two_ends = Graph::new("routed")
+        .step("clean", trim_input)
+        .goto("route", router(), ["long_path", "short_path"])
+        .step("long_path", long_path)
+        .step("short_path", short_path)
+        .edge("clean", "route");
+    for (graph, last) in [
+        (mapper(), "glue"),
+        (two_ends.clone(), "long_path"),
+        (two_ends, "short_path"),
+    ] {
+        let text = untracked_refusal(graph.untracked(last)).await;
+        assert!(
+            text.contains(&format!("step `{last}` ends the graph")),
+            "{text}"
+        );
+    }
+    let text = untracked_refusal(mapper().untracked("each")).await;
+    assert!(text.contains("untracked a step node"), "{text}");
     let nested = Graph::new("outer")
         .subgraph("inner", mapper())
         .step("last", last_inner)

@@ -5421,9 +5421,9 @@ fn check_children<'a>(
 
 /// Checks one child flow `name`, already loaded, that a flow node returning
 /// `returns` runs from the flow at the end of `path`: no cycle through
-/// `path`, at most `MAX_SUBFLOW_DEPTH` levels, a kind this engine runs, the
-/// return key, runnable nodes, then every flow below it. Output: the first
-/// problem.
+/// `path`, at most `MAX_SUBFLOW_DEPTH` levels, a kind this engine runs, a
+/// return key that is tracked, runnable nodes, then every flow below it.
+/// Output: the first problem.
 async fn check_child(
     child: &Flow,
     name: &str,
@@ -5454,6 +5454,11 @@ async fn check_child(
     if !child.workflow().state.contains_key(returns) {
         return Err(format!(
             "flow `{name}` has no state key `{returns}` to return"
+        ));
+    }
+    if child.untracked().iter().any(|k| k == returns) {
+        return Err(format!(
+            "flow `{name}` cannot return untracked key `{returns}`: its answer is read from the checkpoint"
         ));
     }
     check_nodes(child.workflow(), Some(child), io)
