@@ -566,7 +566,11 @@ async fn untracked_takes_a_step_that_is_not_the_last() {
         .untracked("inner");
     for graph in [nested, routed] {
         let text = untracked_refusal(graph).await;
-        assert!(text.contains("node `inner` is not a step"), "{text}");
+        assert!(
+            text.contains("node `inner` is not a step")
+                && text.contains("agent, goto or subgraph node"),
+            "{text}"
+        );
     }
 }
 
