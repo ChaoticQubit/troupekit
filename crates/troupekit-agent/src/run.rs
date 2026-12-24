@@ -1812,6 +1812,10 @@ impl AgentRun {
 
     /// Traces this run with `spec` from its next step on; the spec is kept
     /// in the checkpoint, so a resumed run keeps it.
+    ///
+    /// The checkpoint keeps the trace file only when it is a relative `.jsonl`
+    /// path of `[A-Za-z0-9_./-]`, at most 200 bytes and without `..`; any
+    /// other file is used in this process and left out of the checkpoint.
     pub fn set_trace(&mut self, spec: TraceSpec) {
         self.trace = Some(SavedTrace::from_spec(&spec));
         assert_eq!(self.trace(), Some(spec));
