@@ -556,6 +556,39 @@ async fn merge_from_a_map_and_a_sibling_in_one_step_refuses_a_shared_field() {
     assert!(e.contains("both write `a` in one step"), "{e}");
 }
 
+async fn null_map(reload: bool) -> (GraphOutcome, Option<Value>) {
+    let gates = GatedTool::new();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(gates.tool_per_item("w", "x", |_| ToolOutput::text("null")))
+        .unwrap();
+    let io = SimpleGraphIo::new(Arc::new(SimpleIo::new(tools)), PersonaLoader::new(vec![]));
+    let text = map_flow("concurrency = 1", None)
+        .replace("y = 'string'", "y = 'string?'")
+        .replace("out = 'list'", "out = 'list<string?>'");
+    let mut run = map_run(&text, map_input(&["a", "b"], None), &io).await;
+    for gate in ["w/a", "w/b"] {
+        gates.open(gate);
+    }
+    for _ in 0..40 {
+        let out = run.step(&io).await;
+        if out != GraphOutcome::Continue {
+            return (out, run.state().get("out").cloned());
+        }
+        if reload {
+            run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+        }
+    }
+    panic!("run did not settle in 40 steps");
+}
+
+#[tokio::test]
+async fn a_null_map_result_survives_a_reload() {
+    let whole = null_map(false).await;
+    assert_eq!(whole.1, Some(json!([null, null])), "{:?}", whole.0);
+    assert_eq!(null_map(true).await, whole);
+}
+
 #[tokio::test]
 async fn map_item_that_breaks_the_item_type_fails_the_run() {
     let gates = GatedTool::new();
