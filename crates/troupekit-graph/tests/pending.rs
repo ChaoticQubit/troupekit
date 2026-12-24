@@ -1535,6 +1535,10 @@ impl Downable {
 
 #[async_trait]
 impl troupekit_core::store::UsageLedger for Downable {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }
@@ -2787,6 +2791,10 @@ fn take_refusal(left: &AtomicUsize) -> bool {
 
 #[async_trait]
 impl troupekit_core::store::UsageLedger for RoomTaker {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }
@@ -3003,6 +3011,10 @@ impl RefusesAt {
 
 #[async_trait]
 impl troupekit_core::store::UsageLedger for RefusesAt {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }

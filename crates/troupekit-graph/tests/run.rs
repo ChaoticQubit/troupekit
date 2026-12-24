@@ -1787,6 +1787,10 @@ struct Downable {
 
 #[async_trait]
 impl troupekit_core::store::UsageLedger for Downable {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }

@@ -114,6 +114,10 @@ impl Ledger {
 
 #[async_trait]
 impl UsageLedger for Ledger {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     fn records_held_once(&self) -> bool {
         self.store_holds
     }

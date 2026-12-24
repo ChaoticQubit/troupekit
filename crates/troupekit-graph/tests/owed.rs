@@ -58,6 +58,10 @@ impl FailsOnce {
 
 #[async_trait]
 impl UsageLedger for FailsOnce {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }
@@ -1249,6 +1253,10 @@ impl LandsThenFails {
 
 #[async_trait]
 impl UsageLedger for LandsThenFails {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }
@@ -1385,6 +1393,10 @@ impl LosesThenRefuses {
 
 #[async_trait]
 impl UsageLedger for LosesThenRefuses {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }
