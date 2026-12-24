@@ -112,6 +112,13 @@ pub enum KitError {
     /// `debt_holds`. Once you have called it, do not go back to the first
     /// step.
     ///
+    /// Repeating the first step is safe on a ledger that holds at most once
+    /// under one id, as SQLite and Postgres do. A ledger of your own that
+    /// keeps the default `hold_debt_once` ignores `id`. If its `hold_debt`
+    /// can hold and still return an error, each try may leave one more debt
+    /// that nobody can name: implement `hold_debt_once` there. Keep the id
+    /// it answered, since a repeat after an answer holds again.
+    ///
     /// A `record_held` sent before the first step has answered can count the
     /// cost twice when it is repeated. For a debt that never landed the store
     /// keeps no row under `id`, so that call and the later one both add.
