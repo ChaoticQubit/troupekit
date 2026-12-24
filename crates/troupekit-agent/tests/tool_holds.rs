@@ -601,3 +601,52 @@ async fn a_run_starts_no_further_tool_while_a_tools_spend_is_owed() {
     assert_eq!(ledger.period_total("user:u").await.unwrap(), CAP);
     assert_eq!(ledger.held_now("user:u"), 0);
 }
+
+fn user_cap_below_tight_call_and_run() -> Limits {
+    Limits {
+        call: Some(1),
+        run: Some(1),
+        ..user_cap()
+    }
+}
+
+#[tokio::test]
+async fn a_hold_outside_a_call_ignores_the_call_and_run_caps() {
+    let ledger = InMemoryLedger::default();
+    let limits = user_cap_below_tight_call_and_run();
+    let held = troupekit_agent::budget::hold_room(&limits, 100, &ledger)
+        .await
+        .unwrap()
+        .expect("a period cap is set")
+        .expect("only the period caps bound this hold");
+    assert_eq!(held.amount(), 100);
+    held.release(&ledger).await.unwrap();
+    let all = troupekit_agent::budget::hold_period_room(&limits, &ledger)
+        .await
+        .unwrap()
+        .expect("a period cap is set");
+    assert_eq!(all.amount(), CAP);
+    all.release(&ledger).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_tool_hold_above_the_call_cap_is_still_admitted() {
+    let mut s = setup(vec![calls(&[("c1", "pay")]), text("done")], PRICE);
+    let pay = typed_tool("pay", "spends 1000", |_: Q, ctx: ToolContext| async move {
+        assert!(ctx.max_usd_micros.is_some_and(|max| max > 100_000));
+        Ok(ToolOutput::text("paid").with_usage(Usage {
+            cost_usd_micros: 1_000,
+            ..Default::default()
+        }))
+    });
+    s.io.tools.register(Arc::new(pay)).unwrap();
+    let limits = Limits {
+        call: Some(100_000),
+        ..user_cap()
+    };
+    let mut run = AgentRun::new(&persona("tools = ['pay']"), ask(), limits, &s.io)
+        .await
+        .unwrap();
+    let out = run_to_end(&mut run, &s.io).await;
+    assert!(matches!(out, StepOutcome::Done(_)), "{out:?}");
+}
