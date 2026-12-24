@@ -484,11 +484,25 @@ impl BuiltAgent {
         keeper: Option<LeaseKeeper>,
         cancel: &Cancel,
     ) -> Result<String, KitError> {
-        let name = self.inner.persona.name.as_str();
         if let Some(team) = &self.inner.team {
             let io = team.kept_io(keeper);
             return team.resume(&io, self, store, run_id, cancel).await;
         }
+        let mut run = self.restore(store, run_id).await?;
+        let io = self.inner.io.as_ref();
+        let outcome = self.finish(io, &mut run, store, cancel).await?;
+        Ok(outcome.text)
+    }
+
+    /// Restores run `run_id` from its latest checkpoint in `store` under the
+    /// stricter of its saved and current limits. Output: the run, or
+    /// `Config` for an unknown run or another agent's run.
+    async fn restore(
+        &self,
+        store: &dyn CheckpointStore,
+        run_id: RunId,
+    ) -> Result<AgentRun, KitError> {
+        let name = self.inner.persona.name.as_str();
         let Some(checkpoint) = store.latest(run_id).await? else {
             return Err(KitError::config(
                 name,
@@ -511,9 +525,28 @@ impl BuiltAgent {
             .clone()
             .with_budget(&self.inner.persona.budget);
         run.tighten(&current);
-        let io = self.inner.io.as_ref();
-        let outcome = self.finish(io, &mut run, store, cancel).await?;
-        Ok(outcome.text)
+        Ok(run)
+    }
+
+    /// Records what `run` owes past the retry cap, then reads how it ended,
+    /// naming it `run_id`. Output: the output of a done run, `None` for a run
+    /// to step or one that still owes, or the error of a failed or paused one.
+    async fn ended(
+        &self,
+        run: &mut AgentRun,
+        run_id: RunId,
+        store: &dyn CheckpointStore,
+    ) -> Result<Option<Value>, KitError> {
+        self.settle_exhausted(run, store).await?;
+        if run.owes() {
+            return Ok(None);
+        }
+        match run.state().clone() {
+            RunState::Done { output } => Ok(Some(output)),
+            RunState::Failed { error } => Err(KitError::failed(run_id, error, run.host_failed())),
+            RunState::Paused { reason, .. } => Err(KitError::Paused { run_id, reason }),
+            _ => Ok(None),
+        }
     }
 
     /// Returns the validated persona this agent runs, built from the
@@ -654,24 +687,9 @@ impl BuiltAgent {
         store: &dyn CheckpointStore,
         cancel: &Cancel,
     ) -> Result<RunOutcome, KitError> {
-        self.settle_exhausted(run, store).await?;
-        let settled = if run.owes() {
-            None
-        } else {
-            Some(run.state().clone())
-        };
-        match settled {
-            Some(RunState::Done { output }) => return Ok(self.outcome(run, output)),
-            Some(RunState::Failed { error }) => {
-                return Err(KitError::failed(run.run_id(), error, run.host_failed()));
-            }
-            Some(RunState::Paused { reason, .. }) => {
-                return Err(KitError::Paused {
-                    run_id: run.run_id(),
-                    reason,
-                });
-            }
-            _ => {}
+        let run_id = run.run_id();
+        if let Some(output) = self.ended(run, run_id, store).await? {
+            return Ok(self.outcome(run, output));
         }
         self.refuse_exhausted(run)?;
         cancel.stepped(run.owes(), None);

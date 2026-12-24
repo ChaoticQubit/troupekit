@@ -5,7 +5,7 @@ use super::{
 use crate::error::KitError;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use troupekit_agent::{AgentIo, AgentRun, RunState, StepOutcome};
+use troupekit_agent::{AgentIo, AgentRun, StepOutcome};
 use troupekit_core::ids::RunId;
 use troupekit_core::store::CheckpointStore;
 
@@ -114,48 +114,11 @@ impl BuiltAgent {
         deadline: Option<Instant>,
         cancel: &Cancel,
     ) -> Result<Progress, KitError> {
-        let Some(checkpoint) = store.latest(run_id).await? else {
-            return Err(KitError::config(
-                &self.inner.persona.name,
-                format!("no checkpoint for run {run_id}"),
+        let mut run = self.restore(store.as_ref(), run_id).await?;
+        if let Some(output) = self.ended(&mut run, run_id, store.as_ref()).await? {
+            return Ok(Progress::Done(
+                outcome(&run, output, &self.inner.member_tools).text,
             ));
-        };
-        let mut run = AgentRun::from_checkpoint(&checkpoint)?;
-        let name = self.inner.persona.name.as_str();
-        if run.persona() != name {
-            return Err(KitError::config(
-                name,
-                format!(
-                    "run {run_id} was started by agent `{}`; resume it with that agent",
-                    run.persona()
-                ),
-            ));
-        }
-        let current = self
-            .inner
-            .limits
-            .clone()
-            .with_budget(&self.inner.persona.budget);
-        run.tighten(&current);
-        self.settle_exhausted(&mut run, store.as_ref()).await?;
-        let settled = if run.owes() {
-            None
-        } else {
-            Some(run.state().clone())
-        };
-        match settled {
-            Some(RunState::Done { output }) => {
-                return Ok(Progress::Done(
-                    outcome(&run, output, &self.inner.member_tools).text,
-                ));
-            }
-            Some(RunState::Failed { error }) => {
-                return Err(KitError::failed(run_id, error, run.host_failed()));
-            }
-            Some(RunState::Paused { reason, .. }) => {
-                return Err(KitError::Paused { run_id, reason });
-            }
-            _ => {}
         }
         self.refuse_exhausted(&run)?;
         self.window(run, store, deadline, cancel).await
