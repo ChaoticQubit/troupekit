@@ -916,6 +916,18 @@ mod untracked {
     }
 
     #[tokio::test]
+    async fn untracked_key_written_by_a_flow_node_is_refused_at_start() {
+        let gates = GatedTool::new();
+        let io = io(&gates);
+        let text = "name = 'l'\nstart = 'sub'\nuntracked = ['token']\n[state]\ntoken = 'string?'\n[[nodes]]\nid = 'sub'\nkind = 'flow'\nflow = 'login'\nreturns = 'token'\nwrites = 'token'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'sub'\nto = 'e'\n";
+        let err = start(text, &io).await.unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Setup(m) if m.contains("flow node `sub`") && m.contains("untracked key `token`")),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn untracked_key_read_by_an_agent_is_refused_at_start() {
         let gates = GatedTool::new();
         let io = io(&gates);
@@ -938,18 +950,6 @@ mod untracked {
         let err = start(text, &io).await.unwrap_err();
         assert!(
             matches!(&err, GraphError::Setup(m) if m.contains("agent node `login`") && m.contains("untracked key `token`")),
-            "{err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn untracked_key_written_by_a_flow_node_is_refused_at_start() {
-        let gates = GatedTool::new();
-        let io = io(&gates);
-        let text = "name = 'l'\nstart = 'sub'\nuntracked = ['token']\n[state]\ntoken = 'string?'\n[[nodes]]\nid = 'sub'\nkind = 'flow'\nflow = 'login'\nreturns = 'token'\nwrites = 'token'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'sub'\nto = 'e'\n";
-        let err = start(text, &io).await.unwrap_err();
-        assert!(
-            matches!(&err, GraphError::Setup(m) if m.contains("flow node `sub`") && m.contains("untracked key `token`")),
             "{err}"
         );
     }
