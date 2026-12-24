@@ -1346,6 +1346,54 @@ async fn a_spend_hold_writes_one_row_for_each_distinct_key() {
     assert_eq!(rows(&conn, "usage_hold"), 4);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_debt_id_taken_at_once_by_many_callers_holds_one_debt() {
+    let t = temp();
+    let stores = [Arc::new(t.open().await), Arc::new(t.open().await)];
+    let id = random_hold_id();
+    let repeats: Vec<_> = (0..8)
+        .map(|n| {
+            let store = stores[n % 2].clone();
+            tokio::spawn(async move { store.hold_debt_once(id, &["a", "b"], 7).await })
+        })
+        .collect();
+    for repeat in repeats {
+        assert_eq!(repeat.await.unwrap().unwrap(), Some(id));
+    }
+    for key in ["a", "b"] {
+        assert_eq!(stores[0].held(key).await.unwrap(), 7);
+    }
+    let id = random_hold_id();
+    let rivals: Vec<_> = (0..8)
+        .map(|n| {
+            let store = stores[n % 2].clone();
+            let key = format!("rival:{n}");
+            tokio::spawn(async move { store.hold_debt_once(id, &[key.as_str()], 7).await })
+        })
+        .collect();
+    let mut won = 0;
+    for rival in rivals {
+        won += usize::from(rival.await.unwrap().is_ok());
+    }
+    assert_eq!(won, 1, "one caller takes the id");
+    let mut held = 0;
+    for n in 0..8 {
+        held += stores[0].held(&format!("rival:{n}")).await.unwrap();
+    }
+    assert_eq!(held, 7);
+}
+
+#[tokio::test]
+async fn a_debt_id_outside_1_to_i64_max_holds_nothing() {
+    let t = temp();
+    let store = t.open().await;
+    for id in [0, u64::MAX, 1 << 63] {
+        let got = store.hold_debt_once(id, &["a"], 7).await;
+        assert!(matches!(got, Err(CoreError::Store(_))), "{id}: {got:?}");
+    }
+    assert_eq!(store.held("a").await.unwrap(), 0);
+}
+
 #[tokio::test]
 async fn a_failed_key_insert_rolls_the_spend_hold_back() {
     let t = temp();

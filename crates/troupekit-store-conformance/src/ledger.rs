@@ -6,7 +6,7 @@ use crate::{Cap, Case, CaseFuture, HOLD_MS, Opened, ensure, ok, slot};
 use std::sync::Arc;
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
-use troupekit_core::store::{Hold, UsageLedger};
+use troupekit_core::store::{Hold, UsageLedger, random_hold_id};
 
 /// How long an ended hold's row stays before an admission sweeps it, in
 /// milliseconds: 30 days, the retention every hold-keeping store uses.
@@ -345,8 +345,71 @@ fn release_within_debt(opened: &dyn Opened) -> CaseFuture<'_> {
             ok(l.held("t7:goal").await, "held")? == 0,
             "the debt still counts after it was recorded"
         );
-        Ok(())
+        debt_held_once(l.as_ref()).await
     })
+}
+
+/// A debt repeated under one id is held once, and an id taken by anything
+/// else is refused and changes nothing.
+async fn debt_held_once(l: &dyn UsageLedger) -> Result<(), String> {
+    let id = random_hold_id();
+    let keys = ["t9:goal", "t9:user"];
+    for keys in [keys, ["t9:user", "t9:goal"]] {
+        let got = ok(l.hold_debt_once(id, &keys, 70).await, "hold_debt_once")?;
+        ensure!(got == Some(id), "hold_debt_once returned {got:?}, not {id}");
+    }
+    let call = match ok(l.hold(&[("t9:goal", 1_000)], 5).await, "hold")? {
+        Hold::Held(call) => call,
+        other => return Err(format!("hold returned {other:?}")),
+    };
+    let more = ["t9:goal", "t9:user", "t9:other"];
+    for (what, id, keys, amount) in [
+        ("another amount", id, &keys[..], 71),
+        ("other keys", id, &["t9:goal", "t9:other"][..], 70),
+        ("fewer keys", id, &keys[..1], 70),
+        ("more keys", id, &more[..], 70),
+        ("a call hold's id", call, &keys[..1], 5),
+    ] {
+        let got = l.hold_debt_once(id, keys, amount).await;
+        ensure!(got.is_err(), "{what} was accepted: {got:?}");
+    }
+    for (key, held) in [("t9:goal", 75), ("t9:user", 70), ("t9:other", 0)] {
+        let got = ok(l.held(key).await, "held")?;
+        ensure!(got == held, "{key} holds {got}, not {held}");
+    }
+    ok(l.release(call).await, "release")?;
+    for key in keys {
+        ok(l.record_held(key, spend(70), id).await, "record_held")?;
+    }
+    ended_debt_refused(l, id, &keys).await
+}
+
+/// The id of an ended debt is refused and holds nothing: one recorded on
+/// every key, and one `release` ended. A wrapper whose `release` leaves a
+/// debt live must hold nothing more on a repeat.
+async fn ended_debt_refused(
+    l: &dyn UsageLedger,
+    recorded: u64,
+    keys: &[&str],
+) -> Result<(), String> {
+    let got = l.hold_debt_once(recorded, keys, 70).await;
+    ensure!(got.is_err(), "a recorded debt's id was accepted: {got:?}");
+    let released = random_hold_id();
+    ok(l.hold_debt_once(released, keys, 70).await, "hold_debt_once")?;
+    ok(l.release(released).await, "release")?;
+    let left = ok(l.held(keys[0]).await, "held")?;
+    let got = l.hold_debt_once(released, keys, 70).await;
+    ensure!(
+        got.is_err() == (left == 0),
+        "a repeat of a released debt that left {left} held returned {got:?}"
+    );
+    for key in keys {
+        let held = ok(l.held(key).await, "held")?;
+        ensure!(held == left, "{key} holds {held}, not {left}");
+        let spent = total(l, key).await?;
+        ensure!(spent == 70, "{key} records {spent}, not 70");
+    }
+    Ok(())
 }
 
 /// Eight holds taken in a row must carry distinct ids that are not all

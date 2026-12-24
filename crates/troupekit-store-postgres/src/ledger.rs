@@ -4,7 +4,7 @@ use async_trait::async_trait;
 use tokio_postgres::{IsolationLevel, Transaction};
 use troupekit_core::error::CoreError;
 use troupekit_core::event::Usage;
-use troupekit_core::store::{Hold, UsageLedger};
+use troupekit_core::store::{Hold, UsageLedger, random_hold_id};
 
 /// How many expired holds one `try_hold` deletes at most. It deletes them
 /// after taking its key locks and skips rows another transaction holds, so
@@ -102,19 +102,6 @@ async fn end_keyless_hold(
 /// How many random ids `insert_hold` tries before it gives up.
 const HOLD_ID_TRIES: usize = 8;
 
-/// Returns a random hold id in `1..=i64::MAX`. Panics when the OS random
-/// source fails.
-fn random_hold_id() -> i64 {
-    loop {
-        let mut bytes = [0u8; 8];
-        getrandom::fill(&mut bytes).expect("the OS random source works");
-        let id = i64::try_from(u64::from_be_bytes(bytes) >> 1).expect("63 bits fit i64");
-        if id > 0 {
-            return id;
-        }
-    }
-}
-
 /// Inserts a hold row under a random id and one key row for each of `keys`,
 /// which come sorted and hold no repeats, and returns the id. The id is random so no caller
 /// can name the hold of another run by counting. The identity column is
@@ -134,7 +121,10 @@ async fn insert_hold(
         keys.windows(2).all(|w| w[0] < w[1]),
         "a hold names each key once, in order"
     );
-    insert_hold_with(tx, s, amount, expires_at_ms, keys, random_hold_id).await
+    insert_hold_with(tx, s, amount, expires_at_ms, keys, || {
+        i64::try_from(random_hold_id()).expect("a hold id fits i64")
+    })
+    .await
 }
 
 /// [`insert_hold`] with the ids drawn from `next_id`.
@@ -146,34 +136,85 @@ async fn insert_hold_with(
     keys: &[&str],
     mut next_id: impl FnMut() -> i64 + Send,
 ) -> Result<i64, CoreError> {
-    let sql = format!(
-        "INSERT INTO {s}.usage_hold (id, amount, expires_at_ms) OVERRIDING SYSTEM VALUE \
-         VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING RETURNING id"
-    );
     for _ in 0..HOLD_ID_TRIES {
         let id = next_id();
-        let rows = tx
-            .query_typed(
-                &sql,
-                &[(&id, INT8), (&amount, INT8), (&expires_at_ms, INT8)],
-            )
-            .await
-            .map_err(pg)?;
-        if !rows.is_empty() {
-            for key in keys {
-                tx.execute_typed(
-                    &format!("INSERT INTO {s}.usage_hold_key (hold, ledger_key) VALUES ($1, $2)"),
-                    &[(&id, INT8), (key, TEXT)],
-                )
-                .await
-                .map_err(pg)?;
-            }
+        if insert_hold_as(tx, s, id, amount, expires_at_ms, keys).await? {
             return Ok(id);
         }
     }
     Err(CoreError::Store(
         "no free hold id after repeated draws".into(),
     ))
+}
+
+/// Inserts a hold row under `id` and one key row for each of `keys`. The
+/// insert waits for a transaction that is writing the same id.
+/// Output: false, with nothing written, when `id` is taken.
+async fn insert_hold_as(
+    tx: &Transaction<'_>,
+    s: &str,
+    id: i64,
+    amount: i64,
+    expires_at_ms: i64,
+    keys: &[&str],
+) -> Result<bool, CoreError> {
+    let sql = format!(
+        "INSERT INTO {s}.usage_hold (id, amount, expires_at_ms) OVERRIDING SYSTEM VALUE \
+         VALUES ($1, $2, $3) ON CONFLICT (id) DO NOTHING RETURNING id"
+    );
+    let rows = tx
+        .query_typed(
+            &sql,
+            &[(&id, INT8), (&amount, INT8), (&expires_at_ms, INT8)],
+        )
+        .await
+        .map_err(pg)?;
+    if rows.is_empty() {
+        return Ok(false);
+    }
+    for key in keys {
+        tx.execute_typed(
+            &format!("INSERT INTO {s}.usage_hold_key (hold, ledger_key) VALUES ($1, $2)"),
+            &[(&id, INT8), (key, TEXT)],
+        )
+        .await
+        .map_err(pg)?;
+    }
+    Ok(true)
+}
+
+/// Output: true when hold `id` is a debt still held (expiry `i64::MAX`) of
+/// `amount` under exactly `keys`, which come in lock order.
+async fn is_live_debt(
+    tx: &Transaction<'_>,
+    s: &str,
+    id: i64,
+    amount: i64,
+    keys: &[&str],
+) -> Result<bool, CoreError> {
+    let row = tx
+        .query_typed(
+            &format!(
+                "SELECT 1 FROM {s}.usage_hold \
+                 WHERE id = $1 AND amount = $2 AND expires_at_ms = $3"
+            ),
+            &[(&id, INT8), (&amount, INT8), (&i64::MAX, INT8)],
+        )
+        .await
+        .map_err(pg)?;
+    if row.is_empty() {
+        return Ok(false);
+    }
+    let rows = tx
+        .query_typed(
+            &format!("SELECT ledger_key FROM {s}.usage_hold_key WHERE hold = $1"),
+            &[(&id, INT8)],
+        )
+        .await
+        .map_err(pg)?;
+    let mut held: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+    held.sort_unstable();
+    Ok(held == keys)
 }
 
 /// Returns `keys` sorted by byte and without repeats: the one order every
@@ -609,10 +650,24 @@ impl UsageLedger for PgStore {
     /// Writes the debt as a hold row that expires at `i64::MAX`, so the
     /// expiry sweep never deletes it and every host counts it.
     async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        self.hold_debt_once(random_hold_id(), keys, amount).await
+    }
+
+    /// [`hold_debt`](Self::hold_debt) under `id`, in one transaction.
+    async fn hold_debt_once(
+        &self,
+        id: u64,
+        keys: &[&str],
+        amount: u64,
+    ) -> Result<Option<u64>, CoreError> {
         if amount == 0 {
             return Err(CoreError::Store("a debt amount must be above zero".into()));
         }
         let amount_sql = to_sql_int("debt amount", amount)?;
+        let row_id = i64::try_from(id)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| CoreError::Store("a debt id must be from 1 to i64::MAX".into()))?;
         let s = self.schema();
         let keys = lock_order(keys.iter().copied());
         let mut client = self.client().await?;
@@ -620,9 +675,12 @@ impl UsageLedger for PgStore {
             .begin(&mut client, IsolationLevel::ReadCommitted, false)
             .await?;
         lock_keys(&tx, s, &keys).await?;
-        let id = insert_hold(&tx, s, amount_sql, i64::MAX, &keys).await?;
-        tx.commit().await.map_err(pg)?;
-        Ok(Some(from_sql_int("hold id", id)?))
+        if insert_hold_as(&tx, s, row_id, amount_sql, i64::MAX, &keys).await? {
+            tx.commit().await.map_err(pg)?;
+        } else if !is_live_debt(&tx, s, row_id, amount_sql, &keys).await? {
+            return Err(CoreError::Store("the debt id is already taken".into()));
+        }
+        Ok(Some(id))
     }
 }
 

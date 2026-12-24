@@ -1305,6 +1305,60 @@ async fn a_settle_racing_record_held_on_one_hold_counts_it_once() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_debt_id_taken_at_once_by_many_callers_holds_one_debt() {
+    let Some(url) = url("a_debt_id_taken_at_once_by_many_callers_holds_one_debt") else {
+        return;
+    };
+    let schema = fresh_schema();
+    let store = Arc::new(builder(&url, &schema).open().await.unwrap());
+    for round in 0..10 {
+        let id = random_hold_id();
+        let (a, b) = (format!("a{round}"), format!("b{round}"));
+        let repeats: Vec<_> = (0..8)
+            .map(|n| {
+                let store = store.clone();
+                let keys = if n % 2 == 0 {
+                    [a.clone(), b.clone()]
+                } else {
+                    [b.clone(), a.clone()]
+                };
+                tokio::spawn(async move {
+                    let keys = [keys[0].as_str(), keys[1].as_str()];
+                    store.hold_debt_once(id, &keys, 7).await
+                })
+            })
+            .collect();
+        for repeat in repeats {
+            assert_eq!(repeat.await.unwrap().unwrap(), Some(id));
+        }
+        assert_eq!(store.held(&a).await.unwrap(), 7);
+        assert_eq!(store.held(&b).await.unwrap(), 7);
+    }
+    let id = random_hold_id();
+    let rivals: Vec<_> = (0..8)
+        .map(|n| {
+            let store = store.clone();
+            let key = format!("rival:{n}");
+            tokio::spawn(async move { store.hold_debt_once(id, &["shared", &key], 7).await })
+        })
+        .collect();
+    let mut won = 0;
+    for rival in rivals {
+        match rival.await.unwrap() {
+            Ok(got) => won += usize::from(got == Some(id)),
+            Err(e) => assert!(e.to_string().contains("already taken"), "{e}"),
+        }
+    }
+    assert_eq!(won, 1, "one caller takes the id");
+    assert_eq!(store.held("shared").await.unwrap(), 7);
+    for id in [0, u64::MAX, 1 << 63] {
+        let got = store.hold_debt_once(id, &["bad"], 7).await;
+        assert!(matches!(got, Err(CoreError::Store(_))), "{id}: {got:?}");
+    }
+    assert_eq!(store.held("bad").await.unwrap(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_debt_hold_expires_once_its_last_key_is_recorded() {
     let Some(url) = url("a_debt_hold_expires_once_its_last_key_is_recorded") else {
         return;

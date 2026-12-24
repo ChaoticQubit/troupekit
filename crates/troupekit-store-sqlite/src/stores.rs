@@ -8,6 +8,7 @@ use troupekit_core::ids::RunId;
 use troupekit_core::message::Message;
 use troupekit_core::store::{
     BlobStore, BranchWrite, Checkpoint, CheckpointStore, ForkLink, Hold, MemoryLog, UsageLedger,
+    random_hold_id,
 };
 use troupekit_trace::{Level, Trace, content, trace, trace_span};
 
@@ -971,23 +972,40 @@ impl UsageLedger for SqliteStore {
     /// Writes the debt as a hold row that expires at `i64::MAX`, so the
     /// expiry sweep never drops it and every process counts it.
     async fn hold_debt(&self, keys: &[&str], amount: u64) -> Result<Option<u64>, CoreError> {
+        self.hold_debt_once(random_hold_id(), keys, amount).await
+    }
+
+    /// [`hold_debt`](Self::hold_debt) under `id`, in one transaction.
+    async fn hold_debt_once(
+        &self,
+        id: u64,
+        keys: &[&str],
+        amount: u64,
+    ) -> Result<Option<u64>, CoreError> {
         if amount == 0 {
             return Err(CoreError::Store("a debt amount must be above zero".into()));
         }
         let held_amount = to_sql_int("debt amount", amount)?;
+        let row_id = i64::try_from(id)
+            .ok()
+            .filter(|id| *id > 0)
+            .ok_or_else(|| CoreError::Store("a debt id must be from 1 to i64::MAX".into()))?;
         let mut keys: Vec<String> = keys.iter().map(|k| (*k).to_owned()).collect();
         keys.sort_unstable();
         keys.dedup();
         let clock = std::sync::Arc::clone(&self.inner.clock);
         self.call(move |conn| {
             let tx = immediate(conn)?;
-            let id = insert_hold(&tx, held_amount, i64::MAX, &keys)?;
-            let now_ms = clock.now_ms();
-            for key in &keys {
-                assert!(read_held(&tx, key, now_ms)? >= amount, "the debt counts");
+            if insert_hold_as(&tx, row_id, held_amount, i64::MAX, &keys)? {
+                let now_ms = clock.now_ms();
+                for key in &keys {
+                    assert!(read_held(&tx, key, now_ms)? >= amount, "the debt counts");
+                }
+                tx.commit().map_err(db)?;
+            } else if !is_live_debt(&tx, row_id, held_amount, &keys)? {
+                return Err(CoreError::Store("the debt id is already taken".into()));
             }
-            tx.commit().map_err(db)?;
-            Ok(Some(from_sql_int("hold id", id)?))
+            Ok(Some(id))
         })
         .await
     }
@@ -1103,19 +1121,6 @@ fn take_hold(
 /// How many random ids `insert_hold` tries before it gives up.
 const HOLD_ID_TRIES: usize = 8;
 
-/// Returns a random hold id in `1..=i64::MAX`. Panics when the OS random
-/// source fails.
-fn random_hold_id() -> i64 {
-    loop {
-        let mut bytes = [0u8; 8];
-        getrandom::fill(&mut bytes).expect("the OS random source works");
-        let id = i64::try_from(u64::from_be_bytes(bytes) >> 1).expect("63 bits fit i64");
-        if id > 0 {
-            return id;
-        }
-    }
-}
-
 /// Inserts a hold row under a random id and one key row for each of `keys`,
 /// which come sorted and hold no repeats, and returns the id. The id is random so no caller
 /// can name the hold of another run by counting. An id already taken is
@@ -1133,7 +1138,9 @@ fn insert_hold(
         keys.windows(2).all(|w| w[0].as_ref() < w[1].as_ref()),
         "a hold names each key once, in order"
     );
-    insert_hold_with(tx, amount, expires_at_ms, keys, random_hold_id)
+    insert_hold_with(tx, amount, expires_at_ms, keys, || {
+        i64::try_from(random_hold_id()).expect("a hold id fits i64")
+    })
 }
 
 /// [`insert_hold`] with the ids drawn from `next_id`.
@@ -1146,27 +1153,72 @@ fn insert_hold_with(
 ) -> Result<i64, CoreError> {
     for _ in 0..HOLD_ID_TRIES {
         let id = next_id();
-        let added = tx
-            .execute(
-                "INSERT INTO usage_hold (id, amount, expires_at_ms) VALUES (?1, ?2, ?3) \
-                 ON CONFLICT (id) DO NOTHING",
-                params![id, amount, expires_at_ms],
-            )
-            .map_err(db)?;
-        if added == 1 {
-            for key in keys {
-                tx.execute(
-                    "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
-                    params![id, key.as_ref()],
-                )
-                .map_err(db)?;
-            }
+        if insert_hold_as(tx, id, amount, expires_at_ms, keys)? {
             return Ok(id);
         }
     }
     Err(CoreError::Store(
         "no free hold id after repeated draws".into(),
     ))
+}
+
+/// Inserts a hold row under `id` and one key row for each of `keys`.
+/// Output: false, with nothing written, when `id` is taken.
+fn insert_hold_as(
+    tx: &Transaction<'_>,
+    id: i64,
+    amount: i64,
+    expires_at_ms: i64,
+    keys: &[impl AsRef<str>],
+) -> Result<bool, CoreError> {
+    let added = tx
+        .execute(
+            "INSERT INTO usage_hold (id, amount, expires_at_ms) VALUES (?1, ?2, ?3) \
+             ON CONFLICT (id) DO NOTHING",
+            params![id, amount, expires_at_ms],
+        )
+        .map_err(db)?;
+    if added != 1 {
+        return Ok(false);
+    }
+    for key in keys {
+        tx.execute(
+            "INSERT INTO usage_hold_key (hold, ledger_key) VALUES (?1, ?2)",
+            params![id, key.as_ref()],
+        )
+        .map_err(db)?;
+    }
+    Ok(true)
+}
+
+/// Output: true when hold `id` is a debt still held (expiry `i64::MAX`) of
+/// `amount` under exactly `keys`, which come sorted and hold no repeats.
+fn is_live_debt(
+    conn: &Connection,
+    id: i64,
+    amount: i64,
+    keys: &[String],
+) -> Result<bool, CoreError> {
+    let same_row: bool = conn
+        .query_row(
+            "SELECT EXISTS (SELECT 1 FROM usage_hold \
+             WHERE id = ?1 AND amount = ?2 AND expires_at_ms = ?3)",
+            params![id, amount, i64::MAX],
+            |row| row.get(0),
+        )
+        .map_err(db)?;
+    if !same_row {
+        return Ok(false);
+    }
+    let mut stmt = conn
+        .prepare("SELECT ledger_key FROM usage_hold_key WHERE hold = ?1")
+        .map_err(db)?;
+    let rows = stmt
+        .query_map(params![id], |row| row.get::<_, String>(0))
+        .map_err(db)?;
+    let mut held: Vec<String> = rows.collect::<Result<_, _>>().map_err(db)?;
+    held.sort_unstable();
+    Ok(held == keys)
 }
 
 /// Returns the keys hold `id` still holds, empty when the hold is unknown,
