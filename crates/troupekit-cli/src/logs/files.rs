@@ -108,14 +108,22 @@ impl Skipped {
 }
 
 /// What one command has said about skipped files: at most
-/// [`SKIPS_NAMED_MAX`] names, then the count of the rest, once.
+/// [`SKIPS_NAMED_MAX`] names, then the count of the rest each time it grows.
 #[derive(Default)]
 pub(super) struct Told {
     named: Vec<PathBuf>,
-    counted: bool,
+    earlier: usize,
+    counted: usize,
 }
 
 impl Told {
+    /// Allows [`SKIPS_NAMED_MAX`] further names and a new count, for the files
+    /// a followed log may go on in. Names already told stay told.
+    pub(super) fn renew(&mut self) {
+        self.earlier = self.named.len();
+        self.counted = 0;
+    }
+
     /// Returns the lines to write for the `skipped` files of one listing.
     pub(super) fn lines(&mut self, skipped: &[Skipped]) -> Vec<String> {
         let mut lines = Vec::new();
@@ -124,19 +132,19 @@ impl Told {
             if self.named.contains(&file.path) {
                 continue;
             }
-            if self.named.len() < SKIPS_NAMED_MAX {
+            if self.named.len() - self.earlier < SKIPS_NAMED_MAX {
                 lines.push(file.line());
                 self.named.push(file.path.clone());
             } else {
                 rest += 1;
             }
         }
-        if rest > 0 && !self.counted {
+        if rest > self.counted {
             let files = if rest == 1 { "file" } else { "files" };
             lines.push(format!("troupekit: skipping {rest} more {files}"));
-            self.counted = true;
+            self.counted = rest;
         }
-        assert!(self.named.len() <= SKIPS_NAMED_MAX);
+        assert!(self.named.len() - self.earlier <= SKIPS_NAMED_MAX);
         lines
     }
 }
@@ -457,6 +465,29 @@ mod tests {
         assert!(told.lines(&many).is_empty());
         assert!(told.lines(&[linked(2000)]).is_empty());
         assert_eq!(told.named.len(), SKIPS_NAMED_MAX);
+    }
+
+    #[test]
+    fn a_growing_rest_is_counted_again() {
+        let mut told = Told::default();
+        let mut many: Vec<Skipped> = (0..12).map(linked).collect();
+        assert_eq!(told.lines(&many)[10], "troupekit: skipping 2 more files");
+        many.push(linked(12));
+        assert_eq!(told.lines(&many), ["troupekit: skipping 3 more files"]);
+        assert!(told.lines(&many).is_empty());
+    }
+
+    #[test]
+    fn a_renewed_allowance_names_only_new_files() {
+        let mut told = Told::default();
+        let many: Vec<Skipped> = (0..12).map(linked).collect();
+        told.lines(&many);
+        told.renew();
+        assert_eq!(told.lines(&many[..10]).len(), 0);
+        assert_eq!(told.lines(&[linked(20)]), [linked(20).line()]);
+        let later: Vec<Skipped> = (21..41).map(linked).collect();
+        assert_eq!(told.lines(&later).len(), SKIPS_NAMED_MAX);
+        assert_eq!(told.named.len(), 2 * SKIPS_NAMED_MAX);
     }
 
     #[test]

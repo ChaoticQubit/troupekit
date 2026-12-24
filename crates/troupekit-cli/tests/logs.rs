@@ -784,6 +784,30 @@ fn logs_names_at_most_ten_skipped_files_and_counts_the_rest() {
 
 #[cfg(unix)]
 #[test]
+fn logs_follow_names_a_part_skipped_after_many_old_logs() {
+    let tmp = tempfile::tempdir().unwrap();
+    for day in 10..21 {
+        let name = format!("troupekit-202501{day}T000000.000000Z-9-0.jsonl");
+        linked(tmp.path(), &name);
+    }
+    let first = write(tmp.path(), &part(1), &[event(1, "info", "one")]);
+    let mut follower = Follower::new(tmp.path());
+    assert!(follower.next().ends_with("tools one"));
+    let skipped = linked(tmp.path(), &part(2));
+    std::thread::sleep(Duration::from_millis(600));
+    append(&first, &format!("{}\n", event(1, "info", "two")));
+    assert!(follower.next().ends_with("two"));
+    std::thread::sleep(Duration::from_millis(600));
+    follower.child.kill().unwrap();
+    let mut err = String::new();
+    let stderr = follower.child.stderr.take().unwrap();
+    { stderr }.read_to_string(&mut err).unwrap();
+    assert!(err.contains("skipping 1 more file\n"), "{err}");
+    assert!(err.ends_with(&skip_of(&skipped, LINKED)), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
 fn logs_follow_names_a_skipped_file_once() {
     let tmp = tempfile::tempdir().unwrap();
     let first = write(tmp.path(), &part(1), &[event(1, "info", "one")]);

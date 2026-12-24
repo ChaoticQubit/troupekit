@@ -45,6 +45,7 @@ pub fn run(call: &LogsArgs) -> Result<(), String> {
     let mut out = BufWriter::new(io::stdout().lock());
     let result = if call.follow {
         let open = (file, path, key);
+        told.renew();
         follow(&dir, open, other, &mut told, &mut printer, &mut out)
     } else {
         print_once(file, &mut printer, &mut out).map_err(cannot("show", &path))
