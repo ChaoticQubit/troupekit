@@ -334,11 +334,11 @@ impl Graph {
         self
     }
 
-    /// Keeps agent or step node `id`'s output out of every checkpoint: the
+    /// Keeps the output of step node `id` out of every checkpoint: the
     /// run reads it in this process only, so after `resume` it is null and
     /// a step reading it must take `Option<String>`, or the build fails. The
-    /// node cannot feed a map, which keeps its items in the checkpoint.
-    /// Returns the builder.
+    /// build also fails when the node is not a step, ends the graph or feeds
+    /// a map, which keeps its items in the checkpoint. Returns the builder.
     pub fn untracked(mut self, id: impl Into<String>) -> Self {
         self.parts.push(Part::Untracked { id: id.into() });
         self
@@ -806,15 +806,6 @@ impl Graph {
                     ));
                 }
             };
-            if self
-                .parts
-                .iter()
-                .any(|p| matches!(p, Part::Untracked { id } if *id == feeder))
-            {
-                return Err(format!(
-                    "map `{id}` is fed by untracked node `{feeder}`; a map keeps its items in the checkpoint"
-                ));
-            }
             reads.insert(body.to_string(), vec![id.to_string()]);
             mapped.insert(
                 id.to_string(),
@@ -824,6 +815,7 @@ impl Graph {
                 },
             );
         }
+        self.check_untracked(&sinks, &mapped)?;
         let steps: Vec<String> = order
             .iter()
             .filter(|id| reads.contains_key(*id))
@@ -863,6 +855,37 @@ impl Graph {
             edges,
             lasts,
         })
+    }
+
+    /// Refuses an untracked node whose output is kept anyway or that nobody
+    /// could read: one that is not a step, one of the last nodes `sinks`,
+    /// or the feeder of a map in `maps`.
+    fn check_untracked(
+        &self,
+        sinks: &[&str],
+        maps: &BTreeMap<String, Mapped>,
+    ) -> Result<(), String> {
+        for part in &self.parts {
+            let Part::Untracked { id } = part else {
+                continue;
+            };
+            if !matches!(self.node(id), Node::Step(_)) {
+                return Err(format!(
+                    "untracked node `{id}` is not a step; the checkpoint keeps the answer of every other node"
+                ));
+            }
+            if sinks.contains(&id.as_str()) {
+                return Err(format!(
+                    "untracked step `{id}` ends the graph, so its output is the answer; put a step after it"
+                ));
+            }
+            if let Some((map, _)) = maps.iter().find(|(_, m)| m.feeder == *id) {
+                return Err(format!(
+                    "map `{map}` is fed by untracked step `{id}`, and a map keeps its items in the checkpoint; put a step between them that passes on what may be kept"
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Serializes the graph with parts as flow TOML and parses it, so the

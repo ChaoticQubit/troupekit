@@ -5861,6 +5861,13 @@ fn untracked_misuse(flow: &Flow) -> Option<String> {
                 n.id
             ));
         }
+        if matches!(kind, Some(FlowKind::Flow { .. })) && n.writes.as_deref().is_some_and(secret) {
+            return Some(format!(
+                "flow node `{}` cannot write untracked key `{}`: its answer is checkpointed",
+                n.id,
+                n.writes.as_deref().unwrap_or_default()
+            ));
+        }
         if let Some(FlowKind::Agent { sets, .. }) = kind
             && let Some(k) = n.writes.iter().chain(sets.values()).find(|k| secret(k))
         {
