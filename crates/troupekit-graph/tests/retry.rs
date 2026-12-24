@@ -633,14 +633,15 @@ async fn a_retried_tool_keeps_its_arguments_with_a_store() {
         let mut run = GraphRun::restore(&store, run.run_id()).await.unwrap();
         run.retry(None).unwrap();
         store.save(run.checkpoint()).await.unwrap();
+        let mut last = GraphOutcome::Continue;
         for _ in 0..5 {
-            let out = run.step_durable(&probe.io, &store).await.unwrap();
+            last = run.step_durable(&probe.io, &store).await.unwrap();
             store.save(run.checkpoint()).await.unwrap();
-            if out != GraphOutcome::Continue {
-                assert_done(&out);
+            if last != GraphOutcome::Continue {
                 break;
             }
         }
+        assert_done(&last);
         assert_same_calls(&probe.of("read"), &json!("first-value"), "store");
     }
 }
