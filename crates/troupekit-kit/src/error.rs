@@ -112,6 +112,8 @@ pub enum KitError {
     /// A `record_held` sent before the first step has answered can count the
     /// cost twice when it is repeated. For a debt that never landed the store
     /// keeps no row under `id`, so that call and the later one both add.
+    /// The two steps do not undo such a call: for that debt the first step
+    /// still holds the amount, and the second records it again.
     ///
     /// `None` from the first step means the ledger keeps no durable holds.
     /// Nothing is held there. By default its `record_held` records as
