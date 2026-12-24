@@ -426,8 +426,18 @@ struct Item {
     index: usize,
     key: String,
     value: Value,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     result: Option<Value>,
+}
+
+/// Reads a saved field as present, so a saved `null` stays a value and only a
+/// missing field is `None`.
+fn present<'de, D: serde::Deserializer<'de>>(from: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(from).map(Some)
 }
 
 impl Branch {
@@ -5847,13 +5857,22 @@ fn untracked_misuse(flow: &Flow) -> Option<String> {
                 n.id
             ));
         }
-        if let Some(FlowKind::Map { over, .. }) = kind
-            && (secret(over) || n.writes.as_deref().is_some_and(secret))
-        {
-            return Some(format!(
-                "map node `{}` cannot run over or write an untracked key",
-                n.id
-            ));
+        if let Some(FlowKind::Map { over, body, .. }) = kind {
+            if secret(over) || n.writes.as_deref().is_some_and(secret) {
+                return Some(format!(
+                    "map node `{}` cannot run over or write an untracked key",
+                    n.id
+                ));
+            }
+            let body = flow.workflow().nodes.iter().find(|b| b.id == *body);
+            if let Some(b) = body
+                && let Some(k) = b.writes.as_deref().filter(|k| secret(k))
+            {
+                return Some(format!(
+                    "map body `{}` cannot write untracked key `{k}`: its result is kept in the checkpoint",
+                    b.id
+                ));
+            }
         }
         if matches!(kind, Some(FlowKind::Human { .. })) && n.writes.as_deref().is_some_and(secret) {
             return Some(format!(

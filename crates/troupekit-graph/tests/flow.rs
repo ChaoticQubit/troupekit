@@ -943,6 +943,18 @@ mod untracked {
     }
 
     #[tokio::test]
+    async fn untracked_key_written_by_a_map_body_is_refused_at_start() {
+        let gates = GatedTool::new();
+        let io = io(&gates);
+        let text = "name = 'l'\nstart = 'm'\nuntracked = ['token']\n[state]\nxs = 'list?'\nx = 'string?'\ntoken = 'string?'\nout = 'list?'\n[[nodes]]\nid = 'm'\nkind = 'map'\nover = 'xs'\nitem = 'x'\nbody = 'w'\nwrites = 'out'\n[[nodes]]\nid = 'w'\nkind = 'tool'\ntool = 'u'\nreads = ['x']\nwrites = 'token'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'm'\nto = 'e'\n";
+        let err = start(text, &io).await.unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Setup(m) if m.contains("map body `w`") && m.contains("untracked key `token`")),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
     async fn untracked_key_written_or_set_by_an_agent_is_refused_at_start() {
         let gates = GatedTool::new();
         let io = io(&gates);
