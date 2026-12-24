@@ -1570,8 +1570,7 @@ async fn settle_one_unconfirmed(how: Unheard) {
     use troupekit_agent::UsageLedger;
     let spent = one_ingest().await;
     let dir = tempfile::tempdir().unwrap();
-    let (ledger, clock, err) =
-        deaf_build(dir.path(), &["user:u"], Some(how), user_cap(ROOM)).await;
+    let (ledger, clock, err) = deaf_build(dir.path(), &["user:u"], Some(how), user_cap(ROOM)).await;
     let message = err.to_string();
     assert!(
         message.contains("(0 debt holds keep it counted, 1 unconfirmed)"),
@@ -1599,7 +1598,11 @@ async fn settle_one_unconfirmed(how: Unheard) {
     ledger.record_held(key, owed[0].1, *id).await.unwrap();
     assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
     clock.advance(HOLD_MS as i64 + 1);
-    assert_eq!(ledger.held("user:u").await.unwrap(), 0, "nothing stays held");
+    assert_eq!(
+        ledger.held("user:u").await.unwrap(),
+        0,
+        "nothing stays held"
+    );
 }
 
 #[tokio::test]

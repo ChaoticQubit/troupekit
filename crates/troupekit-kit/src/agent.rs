@@ -625,8 +625,7 @@ impl Agent {
                     !owed.owed.is_empty(),
                     "an unrecorded key comes with its error"
                 );
-                let debts =
-                    crate::memory::hold_debts(ledger.as_ref(), &owed.owed, retries).await;
+                let debts = crate::memory::hold_debts(ledger.as_ref(), &owed.owed, retries).await;
                 let paid = owed
                     .owed
                     .iter()
