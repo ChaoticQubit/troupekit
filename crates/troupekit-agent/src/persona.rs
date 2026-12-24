@@ -499,7 +499,7 @@ pub fn trace_keys(
     };
     let mut spec = TraceSpec::parse_value(names).map_err(|e| ("trace", e.to_string()))?;
     if let Some(path) = file {
-        if !valid_relative_path(path) || !path.ends_with(".jsonl") {
+        if !valid_trace_file(path) {
             return Err((
                 "trace_file",
                 format!(
@@ -524,17 +524,34 @@ pub fn trace_keys(
 pub struct SavedTrace {
     categories: Vec<String>,
     content: bool,
-    #[serde(serialize_with = "persisted_file")]
+    #[serde(
+        default,
+        serialize_with = "persisted_file",
+        deserialize_with = "loaded_file"
+    )]
     file: Option<String>,
 }
 
-/// Writes the trace file of a checkpoint: only a path `valid_relative_path`
-/// accepts, so a path set in code outside the working folder is never
-/// stored.
+/// Whether a trace file may be kept in a persona file or a checkpoint: a
+/// path [`valid_relative_path`] accepts that ends in `.jsonl`.
+fn valid_trace_file(path: &str) -> bool {
+    valid_relative_path(path) && path.ends_with(".jsonl")
+}
+
+/// Writes the trace file of a checkpoint: only a relative `.jsonl` path
+/// without `..`, so no other path set in code is stored.
 fn persisted_file<S: serde::Serializer>(file: &Option<String>, out: S) -> Result<S::Ok, S::Error> {
     file.as_deref()
-        .filter(|path| valid_relative_path(path))
+        .filter(|path| valid_trace_file(path))
         .serialize(out)
+}
+
+/// Reads the trace file of a checkpoint. A safe relative path with another
+/// ending is left out. An unsafe path is kept for
+/// [`SavedTrace::check_loaded`] to refuse.
+fn loaded_file<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let file = Option::<String>::deserialize(input)?;
+    Ok(file.filter(|path| !valid_relative_path(path) || valid_trace_file(path)))
 }
 
 impl SavedTrace {
@@ -573,8 +590,8 @@ impl SavedTrace {
     }
 
     /// Rebuilds the spec. The file path is kept as set: a path from TOML
-    /// was checked by [`trace_keys`], one set in code may be absolute and is
-    /// kept in memory only.
+    /// was checked by [`trace_keys`], one set in code may be absolute or have
+    /// another ending and is then kept in memory only.
     ///
     /// # Errors
     ///
@@ -1037,5 +1054,66 @@ actions = "list<{name, minutes: int}>"
             let err = trace_spec("p.toml", &traced(&keys)).unwrap_err();
             assert_eq!(err.field, "trace_file", "{path}");
         }
+    }
+
+    #[test]
+    fn saved_trace_stores_only_a_jsonl_file() {
+        for (file, stored) in [
+            ("a/b.jsonl", Some("a/b.jsonl")),
+            ("notes.txt", None),
+            ("a/b.toml", None),
+            ("x.jsonl.sh", None),
+        ] {
+            let spec = TraceSpec::default().with_file(file);
+            let saved = SavedTrace::from_spec(&spec);
+            assert_eq!(saved.spec().unwrap(), spec);
+            let json = serde_json::to_value(&saved).unwrap();
+            assert_eq!(json["file"], serde_json::json!(stored), "{file}");
+        }
+    }
+
+    fn loaded_trace(file: &str) -> SavedTrace {
+        let saved = SavedTrace::from_spec(&TraceSpec::default());
+        let mut json = serde_json::to_value(&saved).unwrap();
+        json["file"] = serde_json::json!(file);
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn saved_trace_loads_without_a_file_of_another_ending() {
+        for (file, kept) in [
+            ("a/b.jsonl", Some("a/b.jsonl")),
+            ("notes.txt", None),
+            ("a/b.toml", None),
+            ("x.jsonl.sh", None),
+        ] {
+            let saved = loaded_trace(file);
+            assert_eq!(saved.check_loaded(), Ok(()), "{file}");
+            assert_eq!(saved.spec().unwrap().file(), kept, "{file}");
+        }
+    }
+
+    #[test]
+    fn saved_trace_with_an_unsafe_file_is_refused() {
+        for file in [
+            "../x.jsonl",
+            "../notes.txt",
+            "/tmp/x.jsonl",
+            "/tmp/notes.txt",
+        ] {
+            assert_eq!(
+                loaded_trace(file).check_loaded(),
+                Err("the trace file must be a relative path without `..`".into()),
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_trace_without_a_file_key_loads() {
+        let saved = SavedTrace::from_spec(&TraceSpec::default());
+        let mut json = serde_json::to_value(&saved).unwrap();
+        json.as_object_mut().unwrap().remove("file").unwrap();
+        assert_eq!(serde_json::from_value::<SavedTrace>(json).unwrap(), saved);
     }
 }
