@@ -1251,7 +1251,7 @@ impl RoutedModel {
     ) -> Result<(CompletionResponse, Usage), FailedCall> {
         let mut span = self.decide_span();
         let mut stats = RouteStats::default();
-        let routed = self.routed(req, on_delta, &mut stats);
+        let routed = Box::pin(self.routed(req, on_delta, &mut stats));
         let result = span.instrument(routed).await;
         stats.finish(&mut span, result.as_ref().err().map(|f| &f.error));
         result

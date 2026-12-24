@@ -2034,10 +2034,10 @@ async fn last_failure_emits_no_fallback() {
         assert_eq!(fallbacks[0]["fields"]["from"], "cloud");
         let decided: Vec<_> = records
             .iter()
-            .filter(|r| r["name"] == "route.decide")
+            .filter(|r| r["t"] == "end")
             .map(|r| r["fields"].clone())
             .collect();
-        assert!(!decided.is_empty(), "the route opens its span");
+        assert_eq!(decided.len(), 1, "the route closes its one span");
         spans.push(decided);
     }
     assert_eq!(spans[0], spans[1], "a stream records the same span fields");

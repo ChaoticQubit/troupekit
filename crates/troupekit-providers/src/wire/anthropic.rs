@@ -144,7 +144,7 @@ pub fn decode_body(body: &Value) -> Result<Vec<Delta>, ProviderError> {
 /// input, output, cache read, cache write total, 5-minute and 1-hour
 /// counts, so a later event never lowers a count and a field it omits keeps
 /// its earlier value. The emitted write split follows the billing rule of
-/// [`write_split`] applied to those maxima, so once a split is known an
+/// `write_split` applied to those maxima, so once a split is known an
 /// earlier all-1-hour guess no longer applies and the 5-minute and 1-hour
 /// parts may move between each other while the write total never drops.
 /// Make one per reply.
@@ -199,7 +199,7 @@ impl StreamDecoder {
     /// into the running maxima. Anthropic reports the uncached prompt, cache
     /// reads and cache writes apart; the delta's input is their sum and the
     /// two cache counts say how much of it each cache part was. The write
-    /// split follows [`write_split`]: once a `cache_creation` object is seen,
+    /// split follows `write_split`: once a `cache_creation` object is seen,
     /// every write token not labelled 5-minute is a 1-hour write; until
     /// then, all writes are 1-hour. Counts no object has carried are `None`.
     fn usage(&mut self, u: &Value) -> Delta {
