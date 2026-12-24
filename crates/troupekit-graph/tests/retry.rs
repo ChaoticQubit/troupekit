@@ -63,6 +63,7 @@ impl GraphIo for Io {
 struct Rig {
     io: Io,
     calls: [Arc<AtomicUsize>; 4],
+    flaky_keys: Arc<Mutex<Vec<String>>>,
 }
 
 impl Rig {
@@ -84,6 +85,7 @@ fn paid() -> ToolOutput {
 }
 
 fn rig(ledger: Arc<dyn UsageLedger>) -> Rig {
+    let flaky_keys: Arc<Mutex<Vec<String>>> = Default::default();
     let calls: [Arc<AtomicUsize>; 4] = Default::default();
     let mut tools = ToolRegistry::new();
     for (at, name) in [
@@ -93,8 +95,12 @@ fn rig(ledger: Arc<dyn UsageLedger>) -> Rig {
         (BAD, "bad"),
     ] {
         let count = calls[at].clone();
+        let keys = flaky_keys.clone();
         tools
-            .register(FnTool::new(name, move |_, _| {
+            .register(FnTool::new(name, move |_, ctx| {
+                if at == FLAKY {
+                    keys.lock().unwrap().extend(ctx.idempotency_key.clone());
+                }
                 let first = count.fetch_add(1, SeqCst) == 0;
                 async move {
                     match at {
@@ -118,6 +124,7 @@ fn rig(ledger: Arc<dyn UsageLedger>) -> Rig {
     Rig {
         io: Io(SimpleGraphIo::new(Arc::new(agent), personas)),
         calls,
+        flaky_keys,
     }
 }
 
@@ -338,6 +345,16 @@ struct Cash {
     holds_before_failure: Mutex<Option<usize>>,
     taken: AtomicUsize,
     live: Mutex<BTreeSet<u64>>,
+    records_down: AtomicBool,
+}
+
+impl Cash {
+    fn record_up(&self) -> Result<(), CoreError> {
+        match self.records_down.load(SeqCst) {
+            true => Err(CoreError::Store("record is down".into())),
+            false => Ok(()),
+        }
+    }
 }
 
 impl Cash {
@@ -374,10 +391,12 @@ impl UsageLedger for Cash {
     }
 
     async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        self.record_up()?;
         self.inner.record(key, usage).await
     }
 
     async fn record_once(&self, key: &str, usage: Usage, op: &str) -> Result<(), CoreError> {
+        self.record_up()?;
         self.inner.record_once(key, usage, op).await
     }
 
@@ -455,4 +474,349 @@ async fn a_step_that_fails_on_a_ledger_read_is_retried() {
     assert_eq!(rig.calls()[PAY], 3);
     assert_eq!(cash.total(), 2_100);
     cash.assert_nothing_held();
+}
+
+type Seen = Arc<Mutex<Vec<(&'static str, String, Value)>>>;
+
+/// Records every call of its tools. `read` echoes its arguments in its
+/// error and fails its first `fails` calls.
+struct Probe {
+    io: Io,
+    seen: Seen,
+}
+
+impl Probe {
+    fn of(&self, tool: &str) -> Vec<(String, Value)> {
+        let seen = self.seen.lock().unwrap();
+        let of_tool = seen.iter().filter(|(name, ..)| *name == tool);
+        of_tool.map(|(_, k, a)| (k.clone(), a.clone())).collect()
+    }
+}
+
+fn probe(fails: usize) -> Probe {
+    let seen: Seen = Default::default();
+    let mut tools = ToolRegistry::new();
+    for name in ["seed", "set", "read", "see", "again", "shake"] {
+        let log = seen.clone();
+        tools
+            .register(FnTool::new(name, move |args, ctx| {
+                let mut log = log.lock().unwrap();
+                let before = log.iter().filter(|(n, ..)| *n == name).count();
+                let key = ctx.idempotency_key.clone().unwrap();
+                log.push((name, key, args.clone()));
+                let out = match name {
+                    "seed" => Ok(ToolOutput::text("first-value")),
+                    "set" => Ok(ToolOutput::text("later-value")),
+                    "read" if before < fails => Err(ToolError::Failed(format!("busy {args}"))),
+                    "shake" if before == 0 => Err(ToolError::Failed("busy".into())),
+                    "again" => Ok(ToolOutput::text(if before == 0 { "true" } else { "false" })),
+                    _ => Ok(ToolOutput::text("ran")),
+                };
+                async move { out }
+            }))
+            .unwrap();
+    }
+    let personas = PersonaLoader::new(vec![]);
+    let agent = Arc::new(SimpleIo::new(tools));
+    Probe {
+        io: Io(SimpleGraphIo::new(agent, personas)),
+        seen,
+    }
+}
+
+fn step_toml(id: &str, tool: &str, reads: &str, writes: &str) -> String {
+    format!(
+        "[[nodes]]\nid = '{id}'\nkind = 'tool'\ntool = '{tool}'\nreads = [{reads}]\nwrites = '{writes}'\n"
+    )
+}
+
+fn edge(from: &str, to: &str) -> String {
+    format!("[[edges]]\nfrom = '{from}'\nto = '{to}'\n")
+}
+
+/// A fan-out of the flaky `read` of `x` (node `a`) and node `b`, which
+/// overwrites `x`, then `see`, which reads `x` after the join.
+fn args_flow(reader_first: bool, head: &str, b: &str) -> String {
+    let (first, second) = if reader_first { ("a", "b") } else { ("b", "a") };
+    let nodes = [
+        step_toml("s", "seed", "", "x"),
+        step_toml("a", "read", "'x'", "a"),
+        b.to_string(),
+        "[[nodes]]\nid = 'j'\nkind = 'join'\n".to_string(),
+        step_toml("c", "see", "'x'", "c"),
+        "[[nodes]]\nid = 'e'\nkind = 'end'\n".to_string(),
+    ];
+    let edges = [
+        edge("s", first),
+        edge("s", second),
+        edge("a", "j"),
+        edge("b", "j"),
+        edge("j", "c"),
+        edge("c", "e"),
+    ];
+    format!(
+        "name = 'args'\nstart = 's'\n{head}[state]\nx = 'string?'\na = 'string?'\nc = 'string?'\nneed = 'string'\n{}{}",
+        nodes.concat(),
+        edges.concat()
+    )
+}
+
+fn setter() -> String {
+    step_toml("b", "set", "", "x")
+}
+
+async fn begun(probe: &Probe, toml: &str) -> GraphRun {
+    let flow = Flow::parse("test/args.toml", toml).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    assert_eq!(run.step(&probe.io).await, GraphOutcome::Continue);
+    run
+}
+
+fn failure_text(out: GraphOutcome) -> String {
+    match out {
+        GraphOutcome::Failed(error) => error,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn assert_same_calls(calls: &[(String, Value)], x: &Value, what: &str) {
+    assert!(calls.len() > 1, "{what}: {calls:?}");
+    for (key, args) in calls {
+        assert_eq!((key, args), (&calls[0].0, &json!({ "x": x })), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn a_retried_tool_keeps_its_arguments_when_a_sibling_writes_what_it_reads() {
+    for reader_first in [true, false] {
+        for reload in [false, true] {
+            let probe = probe(1);
+            let mut run = begun(&probe, &args_flow(reader_first, "", &setter())).await;
+            failure_text(run.step(&probe.io).await);
+            if reload {
+                run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+            }
+            run.retry(None).unwrap();
+            if reload {
+                run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+            }
+            assert_done(&drive_on(&mut run, &probe).await);
+            let what = format!("reader first {reader_first}, reload {reload}");
+            assert_same_calls(&probe.of("read"), &json!("first-value"), &what);
+            assert_eq!(probe.of("see")[0].1, json!({"x": "later-value"}), "{what}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retried_tool_keeps_its_arguments_with_a_store() {
+    for reader_first in [true, false] {
+        let probe = probe(1);
+        let store = InMemCheckpoints::with_history();
+        let flow = Flow::parse("test/args.toml", &args_flow(reader_first, "", &setter())).unwrap();
+        let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &probe.io)
+            .await
+            .unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        for _ in 0..2 {
+            run.step_durable(&probe.io, &store).await.unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+        }
+        let mut run = GraphRun::restore(&store, run.run_id()).await.unwrap();
+        run.retry(None).unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        for _ in 0..5 {
+            let out = run.step_durable(&probe.io, &store).await.unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+            if out != GraphOutcome::Continue {
+                assert_done(&out);
+                break;
+            }
+        }
+        assert_same_calls(&probe.of("read"), &json!("first-value"), "store");
+    }
+}
+
+async fn drive_on(run: &mut GraphRun, probe: &Probe) -> GraphOutcome {
+    loop {
+        match run.step(&probe.io).await {
+            GraphOutcome::Continue => {}
+            out => return out,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_retried_tool_keeps_its_first_arguments_after_a_state_edit() {
+    let probe = probe(1);
+    let mut run = begun(&probe, &args_flow(true, "", &setter())).await;
+    failure_text(run.step(&probe.io).await);
+    run.retry(None).unwrap();
+    run.update_state("x", json!("edited"), None).unwrap();
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_same_calls(&probe.of("read"), &json!("first-value"), "edit");
+    assert_eq!(probe.of("see")[0].1, json!({"x": "edited"}));
+}
+
+const LOOP: &str =
+    "name = 'loop'\nstart = 'a'\n[state]\nx = 'string?'\na = 'string?'\nagain = 'bool'\n";
+
+#[tokio::test]
+async fn two_retries_keep_the_first_call_and_a_later_visit_starts_fresh() {
+    let probe = probe(2);
+    let toml = format!(
+        "{LOOP}{}{}{}[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'flag(again)'\n[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}{}{}when = 'true'\n{}when = 'false'\n",
+        step_toml("a", "read", "'x'", "a"),
+        step_toml("b", "set", "", "x"),
+        step_toml("c", "again", "", "again"),
+        edge("a", "b"),
+        edge("b", "c"),
+        edge("c", "r"),
+        edge("r", "a"),
+        edge("r", "e"),
+    );
+    let flow = Flow::parse("test/loop.toml", &toml).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        failure_text(run.step(&probe.io).await);
+        run.retry(None).unwrap();
+    }
+    assert_done(&drive_on(&mut run, &probe).await);
+    let calls = probe.of("read");
+    assert_eq!(calls.len(), 4, "{calls:?}");
+    assert_same_calls(&calls[..3], &Value::Null, "first visit");
+    assert_ne!(calls[3].0, calls[0].0);
+    assert_eq!(calls[3].1, json!({"x": "later-value"}));
+}
+
+#[tokio::test]
+async fn a_tool_keeps_its_key_when_a_child_fails_retryably_beside_it() {
+    for (a, b) in [("read", "shaky"), ("shaky", "read")] {
+        let probe = probe(1);
+        let body = |id: &str, kind: &str| match kind {
+            "read" => step_toml(id, "read", "", id),
+            flow => format!(
+                "[[nodes]]\nid = '{id}'\nkind = 'flow'\nflow = '{flow}'\nreads = ['topic']\nreturns = 'summary'\nwrites = '{id}'\n"
+            ),
+        };
+        let toml = format!(
+            "name = 'beside'\nstart = 's'\n[state]\ntopic = 'string?'\ns = 'string?'\na = 'string?'\nb = 'string?'\n{}{}{}[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}{}{}{}",
+            step_toml("s", "seed", "", "s"),
+            body("a", a),
+            body("b", b),
+            edge("s", "a"),
+            edge("s", "b"),
+            edge("a", "j"),
+            edge("b", "j"),
+            edge("j", "e"),
+        );
+        let mut run = begun(&probe, &toml).await;
+        failure_text(run.step(&probe.io).await);
+        run.retry(None).unwrap();
+        assert_done(&drive_on(&mut run, &probe).await);
+        let calls = probe.of("read");
+        assert_eq!(calls.len(), 2, "{a} {b}");
+        assert_eq!(calls[0].0, calls[1].0, "{a} {b}");
+    }
+}
+
+#[tokio::test]
+async fn a_tool_keeps_its_key_when_the_failed_run_settles_its_debt_first() {
+    let cash = Arc::new(Cash::default());
+    let rig = rig(cash.clone());
+    let mut run = forked(&rig, "flaky", "pay").await;
+    cash.records_down.store(true, SeqCst);
+    assert!(matches!(run.step(&rig.io).await, GraphOutcome::Failed(_)));
+    cash.records_down.store(false, SeqCst);
+    assert!(run.owes(), "the refused spend is owed");
+    let failed_at = run.checkpoint().step;
+    run.step(&rig.io).await;
+    assert!(run.checkpoint().step > failed_at, "settling takes a step");
+    run.retry(None).unwrap();
+    assert_done(&finish(&mut run, &rig).await);
+    let keys = rig.flaky_keys.lock().unwrap().clone();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1]);
+}
+
+const HIDDEN: &str = "untracked = ['x']\n";
+
+#[tokio::test]
+async fn a_retry_in_one_process_reuses_untracked_arguments_it_never_saves() {
+    for reader_first in [true, false] {
+        let probe = probe(2);
+        let mut run = begun(&probe, &args_flow(reader_first, HIDDEN, &setter())).await;
+        for _ in 0..2 {
+            let error = failure_text(run.step(&probe.io).await);
+            assert!(!error.contains("first-value"), "{error}");
+            let saved = run.checkpoint().state.to_string();
+            assert!(!saved.contains("first-value"), "{saved}");
+            run.retry(None).unwrap();
+        }
+        assert_done(&drive_on(&mut run, &probe).await);
+        assert_eq!(probe.of("read").len(), 3);
+        assert_same_calls(&probe.of("read"), &json!("first-value"), "hidden");
+    }
+}
+
+#[tokio::test]
+async fn a_reloaded_retry_that_lost_an_untracked_value_fails_for_good() {
+    for reader_first in [true, false] {
+        let probe = probe(1);
+        let mut run = begun(&probe, &args_flow(reader_first, HIDDEN, &setter())).await;
+        failure_text(run.step(&probe.io).await);
+        let mut run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+        run.retry(None).unwrap();
+        let error = failure_text(drive_on(&mut run, &probe).await);
+        assert!(error.starts_with("node `a`: "), "{error}");
+        assert!(error.contains("untracked value"), "{error}");
+        assert!(!run.retryable());
+        assert_eq!(probe.of("read").len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_fork_of_a_failed_run_calls_anew() {
+    let probe = probe(1);
+    let mut run = begun(&probe, &args_flow(true, HIDDEN, &setter())).await;
+    failure_text(run.step(&probe.io).await);
+    let mut cp = run.checkpoint();
+    for branch in cp.state["branches"].as_array_mut().unwrap() {
+        branch.as_object_mut().unwrap().remove("call");
+    }
+    let mut fork = GraphRun::fork(&cp).unwrap();
+    fork.retry(None).unwrap();
+    assert_done(&drive_on(&mut fork, &probe).await);
+    let calls = probe.of("read");
+    assert_ne!(calls[0].0, calls[1].0);
+}
+
+#[tokio::test]
+async fn an_older_checkpoint_keeps_the_key_with_or_without_a_saved_pin() {
+    for pinned in [true, false] {
+        let probe = probe(1);
+        let mut run = begun(&probe, &args_flow(true, "", &setter())).await;
+        failure_text(run.step(&probe.io).await);
+        let mut cp = run.checkpoint();
+        for branch in cp.state["branches"].as_array_mut().unwrap() {
+            let branch = branch.as_object_mut().unwrap();
+            match branch.get_mut("call") {
+                Some(call) if pinned => {
+                    call.as_object_mut().unwrap().remove("args");
+                }
+                _ => {
+                    branch.remove("call");
+                }
+            }
+        }
+        let mut run = GraphRun::from_checkpoint(&cp).unwrap();
+        run.retry(None).unwrap();
+        assert_done(&drive_on(&mut run, &probe).await);
+        let calls = probe.of("read");
+        assert_eq!(calls[0].0, calls[1].0, "pinned {pinned}");
+    }
 }

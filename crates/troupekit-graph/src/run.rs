@@ -147,13 +147,59 @@ impl Failure {
     }
 }
 
-/// The step and branch index a tool call first ran with, kept on a branch
-/// a retry re-runs so the call keeps its idempotency key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The step and branch index a failed tool call first ran with and the
+/// arguments it was called with, so a retry repeats that call. Arguments of
+/// a node that reads an untracked key are held in memory only.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CallKey {
     step: u64,
     index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    args: Option<Map<String, Value>>,
+    #[serde(skip)]
+    held: Held,
+}
+
+/// Arguments that are never saved or printed and take no part in comparing
+/// runs.
+#[derive(Clone, Default)]
+struct Held(Option<Map<String, Value>>);
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "held" } else { "none" })
+    }
+}
+
+impl PartialEq for Held {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// What a tool node's call is made with: its reads now, the arguments it
+/// was first called with, or none, as an untracked value was lost.
+#[derive(Clone, Copy)]
+enum CallArgs<'a> {
+    Read,
+    Pinned(&'a Map<String, Value>),
+    Lost,
+}
+
+impl<'a> CallArgs<'a> {
+    /// Returns what the call of a branch pinned as `call` is made with,
+    /// `secret` when its node reads an untracked key.
+    fn of(call: Option<&'a CallKey>, secret: bool) -> CallArgs<'a> {
+        let Some(call) = call else {
+            return CallArgs::Read;
+        };
+        match call.args.as_ref().or(call.held.0.as_ref()) {
+            Some(args) => CallArgs::Pinned(args),
+            None if secret => CallArgs::Lost,
+            None => CallArgs::Read,
+        }
+    }
 }
 
 /// A tool node call that failed: the message, and whether the error kind
@@ -162,6 +208,7 @@ struct ToolFailure {
     message: String,
     transient: bool,
     reason: &'static str,
+    args: Option<Map<String, Value>>,
 }
 
 /// What a tool node's call returns: the output or failure, the spend, the
@@ -1290,11 +1337,71 @@ impl GraphRun {
         Some((failure.unwrap_or(rest), error))
     }
 
+    /// Pins the tool branches of a failed run that an older version saved
+    /// without a pin: this version pins a call where it fails. A fork, still
+    /// at step 0, makes its calls anew.
+    fn pin_older(&mut self) {
+        let step = self.steps;
+        let tools: Vec<bool> = self
+            .branches
+            .iter()
+            .map(|b| b.at == At::Enter && matches!(self.node(&b.node).kind, NodeKind::Tool { .. }))
+            .collect();
+        assert!(
+            tools.iter().any(|t| *t),
+            "a tool failure leaves its branch at the tool"
+        );
+        let mut at_tools = self.branches.iter().zip(&tools);
+        if step == 0 || at_tools.any(|(b, tool)| *tool && b.call.is_some()) {
+            return;
+        }
+        for (index, (b, tool)) in self.branches.iter_mut().zip(tools).enumerate() {
+            if tool {
+                b.call = Some(CallKey {
+                    step,
+                    index,
+                    args: None,
+                    held: Held::default(),
+                });
+            }
+        }
+    }
+
+    /// Keeps the key and arguments of the failed call of branch `index`, the
+    /// first ones it has, so a retry repeats that call.
+    fn pin(&mut self, index: usize, args: Map<String, Value>) {
+        let node = self.node(&self.branches[index].node);
+        let secret = node.reads.iter().any(|k| self.untracked(k));
+        let step = self.steps;
+        let call = self.branches[index].call.get_or_insert(CallKey {
+            step,
+            index,
+            args: None,
+            held: Held::default(),
+        });
+        if call.args.is_none() && call.held.0.is_none() {
+            match secret {
+                true => call.held.0 = Some(args),
+                false => call.args = Some(args),
+            }
+        }
+        assert!(
+            call.args.is_some() || call.held.0.is_some(),
+            "a failed call keeps its arguments"
+        );
+    }
+
     /// Continues a stopped or retryably failed run where it stopped, with
     /// active time back at zero and `time_limit_ms` as its new limit, and
-    /// queues it. A failed tool call re-runs with its first idempotency key,
-    /// and every failed child flow is retried with its parent. A branch that
-    /// finished in the failed step is not run again.
+    /// queues it. A failed tool call re-runs with its first idempotency key
+    /// and the arguments it was first called with, even when a key it reads
+    /// has changed since, and every failed child flow is retried with its
+    /// parent. A branch that finished in the failed step is not run again.
+    /// Its writes are reduced before those of the retried branches, so an
+    /// `append` or `last` key can see another order than without a failure.
+    /// An untracked value written in the failed step is lost when the run is
+    /// loaded from its store, and a tool call that was made with an untracked
+    /// value then fails for good.
     ///
     /// # Errors
     ///
@@ -1318,23 +1425,7 @@ impl GraphRun {
             }
         }
         if self.stopped.is_none() && self.failure == Some(Failure::Tool) {
-            let step = self.steps;
-            let tools: Vec<bool> = self
-                .branches
-                .iter()
-                .map(|b| {
-                    b.at == At::Enter && matches!(self.node(&b.node).kind, NodeKind::Tool { .. })
-                })
-                .collect();
-            assert!(
-                tools.iter().any(|t| *t),
-                "a tool failure leaves its branch at the tool"
-            );
-            for (index, (b, tool)) in self.branches.iter_mut().zip(tools).enumerate() {
-                if tool {
-                    b.call.get_or_insert(CallKey { step, index });
-                }
-            }
+            self.pin_older();
         }
         self.stopped = None;
         self.failure = None;
@@ -1748,7 +1839,8 @@ impl GraphRun {
     /// Writes `value` to `key` between steps as node `as_node` would (its
     /// reducer applies): steps + 1, status queued; recovered branch results
     /// stay pending and are applied as kept, even when they read the old
-    /// value. Refuses a finished run, a bad key or node, a key an answered
+    /// value. A tool call kept for a retry runs with the arguments it was
+    /// first called with; later nodes see the edit. Refuses a finished run, a bad key or node, a key an answered
     /// approval saw or depends on, and a key a pending kept result writes.
     /// Load the run with `GraphRun::restore` so kept results are known.
     /// Returns `Resume` on a refusal.
@@ -3674,13 +3766,18 @@ impl GraphRun {
         first
     }
 
-    async fn apply(&mut self, io: &dyn GraphIo, results: Vec<Work>) -> GraphOutcome {
+    async fn apply(&mut self, io: &dyn GraphIo, mut results: Vec<Work>) -> GraphOutcome {
         let mut retry: Option<(String, Option<u64>)> = None;
         let mut child_retry: Option<(i64, String)> = None;
         let mut reduced: Vec<Reduced> = Vec::new();
-        for w in &results {
-            if let Work::Tool(_, spent) = w {
+        for (index, w) in results.iter_mut().enumerate() {
+            if let Work::Tool(result, spent) = w {
                 self.usage += *spent;
+                if let Err(failure) = result
+                    && let Some(args) = failure.args.take()
+                {
+                    self.pin(index, args);
+                }
             }
         }
         for (i, w) in failures_last(results) {
@@ -3770,6 +3867,7 @@ impl GraphRun {
                 }
                 Work::Tool(Ok(output), _) => {
                     self.branches[i].at = At::Left;
+                    self.branches[i].call = None;
                     if let Err(e) = self.write(&node, i, output, &mut reduced) {
                         return GraphOutcome::Failed(e);
                     }
@@ -4494,8 +4592,10 @@ impl GraphRun {
                             (Work::Agent(outcome), finished)
                         }
                         (At::Enter, NodeKind::Tool { tool }) => {
-                            let key = b.call.unwrap_or(CallKey { step, index: i });
-                            let ctx = ToolContext::for_call(run_id, key.step, key.index)
+                            let (at, index) =
+                                b.call.as_ref().map_or((step, i), |c| (c.step, c.index));
+                            let secret = node.reads.iter().any(|k| untracked.contains(k));
+                            let ctx = ToolContext::for_call(run_id, at, index)
                                 .with_max_usd_micros(tool_cap)
                                 .with_max_run_usd_micros(run_cap)
                                 .with_ledger(ledger, ledger_keys.clone())
@@ -4506,6 +4606,7 @@ impl GraphRun {
                                 node,
                                 tool,
                                 item: b.item.as_deref(),
+                                args: CallArgs::of(b.call.as_ref(), secret),
                             };
                             let held = hold.take();
                             let call = call_tool(
@@ -4674,7 +4775,13 @@ impl GraphRun {
     /// echoes one never reaches a checkpoint. Returns the scrubbed text.
     fn scrub(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for v in self.scratch.values().filter(|v| !v.is_null()) {
+        let held = self
+            .branches
+            .iter()
+            .filter_map(|b| b.call.as_ref()?.held.0.as_ref())
+            .flat_map(|args| args.iter().filter(|(k, _)| self.untracked(k)))
+            .map(|(_, v)| v);
+        for v in self.scratch.values().chain(held).filter(|v| !v.is_null()) {
             let json = v.to_string();
             for form in [v.as_str(), Some(json.as_str())].into_iter().flatten() {
                 if !form.is_empty() {
@@ -5868,6 +5975,7 @@ struct ToolNode<'a> {
     node: &'a Node,
     tool: &'a str,
     item: Option<&'a Item>,
+    args: CallArgs<'a>,
 }
 
 /// Calls `target`'s tool on its node's reads with `ctx`, capped at the
@@ -5884,15 +5992,28 @@ async fn call_tool(
     ctx: ToolContext,
     hold: Option<u64>,
 ) -> ToolRun {
-    let ToolNode { node, tool, item } = target;
+    let ToolNode {
+        node,
+        tool,
+        item,
+        args: pinned,
+    } = target;
     let idem = ctx.idempotency_key.clone();
-    let args = match reads(workflow, state, &node.reads, item) {
+    let args = match pinned {
+        CallArgs::Read => reads(workflow, state, &node.reads, item),
+        CallArgs::Pinned(args) => Ok(args.clone()),
+        CallArgs::Lost => Err("an untracked value it reads was lost, \
+                               so its call cannot be repeated"
+            .to_string()),
+    };
+    let args = match args {
         Ok(args) => args,
         Err(message) => {
             let failure = ToolFailure {
                 message,
                 transient: false,
                 reason: "missing_input",
+                args: None,
             };
             return (Err(failure), Usage::default(), Vec::new(), None);
         }
@@ -5915,6 +6036,7 @@ async fn call_tool(
         node = node_value(&node.id),
         args = content(serde_json::to_string(&args).expect("tool arguments serialize")),
     );
+    let sent = args.clone();
     let call = io.agent().tools().call(tool, Value::Object(args), &ctx);
     let result = span.instrument(call).await;
     end_tool_span(span, &result);
@@ -5974,11 +6096,13 @@ async fn call_tool(
             message: format!("tool `{tool}` failed: {}", out.content),
             transient: false,
             reason: "tool_error",
+            args: Some(sent),
         }),
         Err(e) => Err(ToolFailure {
             reason: e.code(),
             message: format!("tool `{tool}`: {e}"),
             transient: matches!(e, ToolError::Failed(_) | ToolError::Http(_)),
+            args: Some(sent),
         }),
     };
     (result, spent, refused, room)

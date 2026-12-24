@@ -27,6 +27,8 @@ pub enum JoinMode {
 /// How writes of several branches to one state key combine within one
 /// step, always applied in ascending branch index. Written under
 /// `[reducers]` as `append`, `extend`, `merge`, `sum`, `min`, `max`, `last`.
+/// A [retried](crate::GraphRun::retry) step reduces the branches that had
+/// finished before those it runs again.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
