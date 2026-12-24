@@ -198,6 +198,7 @@ impl BuiltAgent {
                 return Err(self.lost(&run, e.into()).await);
             }
             steps += 1;
+            cancel.stepped(crate::built::step_word(&step));
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }

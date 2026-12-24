@@ -717,6 +717,7 @@ impl TeamFlow {
                     return Err(KitError::in_run(run_id, e));
                 }
             };
+            cancel.stepped(crate::graph::step_word(&outcome));
             if cancel.is_set() {
                 return cancelled();
             }

@@ -298,6 +298,7 @@ async fn streamed_agent_run_writes_its_spans() {
         .find(|r| r["t"] == "end" && r["span"] == run["span"])
         .expect("the run span ends");
     assert_eq!(end["fields"]["run_id"], outcome.run_id().to_string());
+    assert_eq!(end["ok"], true, "{end}");
     assert!(names(&records, "start").contains(&"model.call".to_owned()));
 }
 
@@ -340,7 +341,13 @@ async fn streamed_graph_run_writes_its_spans() {
     drop(stream);
     drop(built);
     let records = records(&sink.lines());
-    assert_eq!(root(&records, "graph.run")["parent"], 0);
+    let run = root(&records, "graph.run");
+    assert_eq!(run["parent"], 0);
+    let end = records
+        .iter()
+        .find(|r| r["t"] == "end" && r["span"] == run["span"])
+        .expect("the run span ends");
+    assert_eq!(end["ok"], true, "{end}");
     let starts = names(&records, "start");
     assert!(starts.contains(&"graph.step".to_owned()));
     assert!(starts.contains(&"model.call".to_owned()));

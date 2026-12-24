@@ -817,12 +817,23 @@ async fn drive_until(
         }
         let outcome = run.step(io).await;
         store.save(run.checkpoint()).await?;
+        cancel.stepped(step_word(&outcome));
         if cancel.is_set() {
             return Ok(None);
         }
         if outcome != StepOutcome::Continue {
             return Ok(Some(outcome));
         }
+    }
+}
+
+/// Returns the trace word of an agent step that did not succeed: `paused`
+/// or `failed`, a step to be retried included, else `None`.
+pub(crate) fn step_word(outcome: &StepOutcome) -> Option<&'static str> {
+    match outcome {
+        StepOutcome::Continue | StepOutcome::Done(_) => None,
+        StepOutcome::Paused(_) => Some("paused"),
+        StepOutcome::Failed(_) | StepOutcome::Retry { .. } => Some("failed"),
     }
 }
 
