@@ -85,6 +85,10 @@ pub use value::{Value, content};
 /// on in the current scope. Keys are identifiers; values are anything that
 /// converts into [`Value`].
 ///
+/// A point at or above the level of the process log also goes there with its
+/// plain fields, and that log is on by default for the agents and graphs of
+/// `troupekit`. It withholds [`content`](fn@crate::content): wrap user text.
+///
 /// # Examples
 ///
 /// ```
@@ -118,6 +122,9 @@ macro_rules! trace {
 /// [`Level::Error`]. Field expressions and the level run only when the
 /// category is on in the current scope; otherwise the macro returns a
 /// disabled [`Span`].
+///
+/// Plain fields reach the process log as those of [`trace!`] do: wrap user
+/// text in [`content`](fn@crate::content).
 ///
 /// # Examples
 ///

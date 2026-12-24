@@ -992,7 +992,11 @@ fn a_long_line_of_a_record_is_cut_and_a_notice_is_not() {
         .lines()
         .find(|l| l.contains("TROUPEKIT_LOG"))
         .unwrap();
-    assert!(notice.contains(&word) && notice.ends_with("using the default"));
+    assert!(notice.contains(&word), "{notice}");
+    assert!(
+        notice.ends_with("; ignored, and the log stays on unless the code turns it off"),
+        "{notice}"
+    );
     let line = stderr
         .lines()
         .find(|l| l.contains(" warn tool.retry: "))

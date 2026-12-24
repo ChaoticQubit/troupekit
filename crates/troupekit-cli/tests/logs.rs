@@ -173,7 +173,10 @@ fn logs_without_a_log_says_where_it_looked() {
         assert_eq!(err.lines().count(), 1, "{err}");
         assert!(err.contains(path_str(&folder)), "{err}");
         assert!(
-            err.contains(".logging(true)") && err.contains("TROUPEKIT_LOG=info"),
+            err.ends_with(
+                "; a program logs to ./logs where it runs or to TROUPEKIT_LOG_DIR, \
+                 and TROUPEKIT_LOG=off turns that off\n"
+            ),
             "{err}"
         );
     }

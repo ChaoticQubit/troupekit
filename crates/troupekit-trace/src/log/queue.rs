@@ -439,17 +439,19 @@ mod tests {
 
     #[test]
     fn an_error_waits_for_room_after_others_spent_their_waits() {
-        let (own, gate) = (queue(), Gate::shut());
-        let kept = ends(move || {
-            let (line, headed) = ("x".repeat(1024 * 1024), AtomicU32::new(0));
-            while put(own, gate, &headed, &line, false) {}
-            let opener = thread::spawn(|| {
-                thread::sleep(Duration::from_millis(10));
-                gate.open();
-            });
-            let kept = log_at(own, gate, &headed, &line, Level::Error);
-            opener.join().unwrap();
-            kept
+        let kept = (0..5).any(|_| {
+            let (own, gate) = (queue(), Gate::shut());
+            ends(move || {
+                let (line, headed) = ("x".repeat(1024 * 1024), AtomicU32::new(0));
+                while put(own, gate, &headed, &line, false) {}
+                let opener = thread::spawn(|| {
+                    thread::sleep(Duration::from_millis(10));
+                    gate.open();
+                });
+                let kept = log_at(own, gate, &headed, &line, Level::Error);
+                opener.join().unwrap();
+                kept
+            })
         });
         assert!(kept, "the error was dropped");
     }

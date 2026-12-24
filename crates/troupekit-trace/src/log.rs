@@ -83,7 +83,7 @@ impl LogLevel {
         if level.is_none() && !WARNED.swap(true, Ordering::Relaxed) {
             say_once(&format!(
                 "troupekit: TROUPEKIT_LOG is `{}`, not off, error, warn, info or debug; \
-                 using the default",
+                 ignored, and the log stays on unless the code turns it off",
                 escape(&text)
             ));
         }
