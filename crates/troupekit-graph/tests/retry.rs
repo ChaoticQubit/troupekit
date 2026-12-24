@@ -53,6 +53,8 @@ impl GraphIo for Io {
             "shaky" => single(name, "shake"),
             "payer" => single(name, "pay"),
             "asks" => single(name, "ask"),
+            "hosted" => single(name, "agent"),
+            "nest" => single(name, "hosted"),
             _ => return Err(GraphError::Setup(format!("no flow `{name}`"))),
         };
         Flow::parse(&format!("test/{name}.toml"), &text)
@@ -85,6 +87,10 @@ fn paid() -> ToolOutput {
 }
 
 fn rig(ledger: Arc<dyn UsageLedger>) -> Rig {
+    rig_with(ledger, ProviderErrorKind::Auth)
+}
+
+fn rig_with(ledger: Arc<dyn UsageLedger>, model_error: ProviderErrorKind) -> Rig {
     let flaky_keys: Arc<Mutex<Vec<String>>> = Default::default();
     let calls: [Arc<AtomicUsize>; 4] = Default::default();
     let mut tools = ToolRegistry::new();
@@ -112,8 +118,8 @@ fn rig(ledger: Arc<dyn UsageLedger>) -> Rig {
             }))
             .unwrap();
     }
-    let model = Arc::new(FnModel::new("fake/m", |_| {
-        Err(ProviderError::new(ProviderErrorKind::Auth, "bad key"))
+    let model = Arc::new(FnModel::new("fake/m", move |_| {
+        Err(ProviderError::new(model_error, "bad key"))
     }));
     let mut agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
     agent.ledger = ledger;
@@ -863,4 +869,17 @@ async fn an_older_checkpoint_keeps_the_key_with_or_without_a_saved_pin() {
         let calls = probe.of("read");
         assert_eq!(calls[0].0, calls[1].0, "pinned {pinned}");
     }
+}
+
+#[tokio::test]
+async fn a_nested_host_failure_of_an_older_run_stays_a_host_failure() {
+    let rig = rig_with(Arc::new(InMemoryLedger::default()), ProviderErrorKind::Host);
+    let mut run = queued_by_an_older_retry(&rig, "payer", "nest").await;
+    let mut cp = run.checkpoint();
+    let child: &mut Value = &mut cp.state["branches"][1]["at"]["run"];
+    child["status"] = json!({"status": "queued"});
+    child.as_object_mut().unwrap().remove("failure");
+    run = GraphRun::from_checkpoint(&cp).unwrap();
+    failure_text(run.step(&rig.io).await);
+    assert!(run.host_failed());
 }

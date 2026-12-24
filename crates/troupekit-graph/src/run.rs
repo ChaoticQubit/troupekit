@@ -1343,7 +1343,10 @@ impl GraphRun {
                         let host = run.host_failed().then_some(Failure::Host);
                         (host, error.clone())
                     }
-                    _ if run.failed_for_good() => (None, run.failed_branch()?.1),
+                    _ if run.failed_for_good() => {
+                        let (inner, error) = run.failed_branch()?;
+                        ((inner == Failure::Host).then_some(inner), error)
+                    }
                     _ => return None,
                 };
                 Some((host, format!("node `{}`: subflow: {error}", b.node)))
