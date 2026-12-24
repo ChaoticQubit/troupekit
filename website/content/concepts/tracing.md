@@ -9,7 +9,7 @@ An agent that answers wrongly, or spends more than you expected, is hard to debu
 
 ## The log
 
-Every program that uses troupekit keeps a log, without any setting. It answers the first question after something went wrong: what ran, and what failed.
+Every program that runs a troupekit agent or graph keeps a log, without any setting. It answers the first question after something went wrong: what ran, and what failed.
 
 The log is a set of JSONL files in the folder `logs`, in the folder your program runs in. Warnings and errors also go to stderr. Read the newest log with the command line tool:
 
@@ -29,15 +29,15 @@ It records names, run ids, model and tool hosts, token counts, costs and the rea
 | `info`, the default | each run, step, model call and tool call |
 | `debug` | details such as each checkpoint that is saved or loaded |
 
-Set the level with the variable `TROUPEKIT_LOG`, or in code with `.log_level(LogLevel::Warn)`. To turn the log off, set `TROUPEKIT_LOG=off`, which wins over the code, or call `.logging(false)`. Otherwise the code wins over the variable.
+Set the level with the variable `TROUPEKIT_LOG`, or in code with `.log_level(LogLevel::Warn)`. To turn the log off for the whole program, set `TROUPEKIT_LOG=off`, which wins over the code. To turn it off for one agent or graph, call `.logging(false)` on it. Otherwise the code wins over the variable.
 
 `TROUPEKIT_LOG_DIR` names another folder. Three things to know about the folder:
 
 - A `logs` folder that the log creates keeps itself out of git. One that already exists does not, so add it to your `.gitignore`.
 - If a web server serves the folder your program runs in, it serves `logs` too. Name a folder outside it.
-- On iOS and Android nothing is written until the app names a folder with `setLogDir`.
+- On iOS and Android nothing is written unless the app names a folder with `setLogDir` before it builds its first agent or graph.
 
-A file holds at most 16 MiB, and the oldest files are deleted to keep the folder near 128 MiB. A log that cannot be written never stops a run.
+A file holds at most 16 MiB, and the oldest files are deleted to keep the folder near 128 MiB. A log that cannot be written does not stop a run, with one exception: under a process file size limit, such as `ulimit -f`, a write past the limit can end the program. `TROUPEKIT_LOG=off` avoids that.
 
 ## Turn tracing on
 
