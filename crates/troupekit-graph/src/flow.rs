@@ -21,6 +21,9 @@ pub const GRAPH_FORMAT_FLOW: u32 = 2;
 pub enum JoinMode {
     #[default]
     All,
+    /// The join takes the first branch to arrive. A branch that fails for
+    /// good ends the run all the same, whether or not another branch is
+    /// retryable.
     Any,
 }
 

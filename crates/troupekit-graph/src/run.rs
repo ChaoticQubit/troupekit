@@ -231,26 +231,45 @@ impl PartialEq for Why {
     }
 }
 
-/// Returns the results with their branch indexes, those that failed after
-/// all others, each group in branch order, so a step applies every finished
-/// branch before the first failure ends it.
-fn failures_last(results: Vec<Work>) -> Vec<(usize, Work)> {
+/// How a branch's work ended, in the order a step applies it, so a failure
+/// for good ends the step before one a retry continues.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    Finished,
+    Final,
+    Retryable,
+}
+
+fn end_of(work: &Work, branch: &Branch) -> End {
+    let retryable = match work {
+        Work::Tool(Err(f), _) => f.transient,
+        Work::Agent(StepOutcome::Failed(_)) => false,
+        Work::Flow(GraphOutcome::Failed(_)) => {
+            matches!(&branch.at, At::Flow { run } if !run.host_failed() && run.retryable())
+        }
+        _ => return End::Finished,
+    };
+    match retryable {
+        true => End::Retryable,
+        false => End::Final,
+    }
+}
+
+/// Returns the results with their branch indexes, finished ones first, then
+/// those failed for good, then those failed retryably, each group in branch
+/// order, so a step applies every finished branch before a failure ends it.
+fn failures_last(results: Vec<Work>, branches: &[Branch]) -> Vec<(usize, Work)> {
     let mut out: Vec<(usize, Work)> = results.into_iter().enumerate().collect();
-    out.sort_by_key(|(_, work)| {
-        matches!(
-            work,
-            Work::Tool(Err(_), _)
-                | Work::Agent(StepOutcome::Failed(_))
-                | Work::Flow(GraphOutcome::Failed(_))
-        )
-    });
+    out.sort_by_key(|(i, work)| end_of(work, &branches[*i]));
     out
 }
 
-/// Returns why the first branch of `works` that failed did so, `None` when
-/// no branch failed.
+/// Returns why the branch whose failure ends the step failed, in the order
+/// of `failures_last`, `None` when no branch failed.
 fn first_failure(works: &[Work], branches: &[Branch]) -> Option<&'static str> {
-    works.iter().zip(branches).find_map(|(work, b)| {
+    let mut order: Vec<(&Work, &Branch)> = works.iter().zip(branches).collect();
+    order.sort_by_key(|(work, b)| end_of(work, b));
+    order.into_iter().find_map(|(work, b)| {
         let child = match &b.at {
             At::Agent { run, .. } => Some(run.failure_code()),
             At::Flow { run } => Some(run.failure_code()),
@@ -1278,9 +1297,10 @@ impl GraphRun {
     /// stopped, or it failed
     /// on a tool's store or network error, ran out of transient retries, or
     /// failed on the usage ledger in a step without a store.
-    /// False for runs that run, wait, finished, or failed for good, and for
-    /// a run with an agent node or a child flow, at any depth, that failed
-    /// for good, whatever else failed beside it.
+    /// False for runs that run, wait, finished, or failed for good. A branch
+    /// that failed for good fails the whole run for good, whatever failed
+    /// beside it: a tool error a later call would repeat, or an agent node or
+    /// a child flow, at any depth.
     pub fn retryable(&self) -> bool {
         !self.failed_for_good()
             && (self.stopped.is_some()
@@ -3780,7 +3800,7 @@ impl GraphRun {
                 }
             }
         }
-        for (i, w) in failures_last(results) {
+        for (i, w) in failures_last(results, &self.branches) {
             let node = self.node(&self.branches[i].node).clone();
             match w {
                 Work::Idle

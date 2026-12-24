@@ -743,6 +743,50 @@ async fn a_tool_keeps_its_key_when_the_failed_run_settles_its_debt_first() {
     assert_eq!(keys[0], keys[1]);
 }
 
+#[tokio::test]
+async fn a_tool_failed_for_good_wins_over_a_retryable_one() {
+    for (a, b, dead) in [("flaky", "bad", "b"), ("bad", "flaky", "a")] {
+        let rig = rig(Arc::new(InMemoryLedger::default()));
+        let mut run = forked(&rig, a, b).await;
+        let error = failure_text(run.step(&rig.io).await);
+        assert!(error.starts_with(&format!("node `{dead}`: ")), "{error}");
+        assert_refuses_retry(&mut run);
+        assert_eq!(rig.calls()[BAD], 1, "{a} {b}");
+    }
+}
+
+#[tokio::test]
+async fn an_any_join_ends_on_a_dead_branch_with_or_without_a_flaky_sibling() {
+    let mut ends = Vec::new();
+    for sibling in ["pay", "flaky"] {
+        let rig = rig(Arc::new(InMemoryLedger::default()));
+        let toml = fan(sibling, "bad").replace("kind = 'join'", "kind = 'join'\nmode = 'any'");
+        let flow = Flow::parse("test/any.toml", &toml).unwrap();
+        let mut input = Map::new();
+        input.insert("topic".into(), json!("rust"));
+        let mut run = GraphRun::start(flow, input, Limits::default(), &rig.io)
+            .await
+            .unwrap();
+        assert_eq!(run.step(&rig.io).await, GraphOutcome::Continue);
+        ends.push((failure_text(run.step(&rig.io).await), run.retryable()));
+    }
+    assert_eq!(ends[0], ends[1]);
+    assert!(!ends[0].1);
+}
+
+#[tokio::test]
+async fn the_failure_code_and_the_error_name_the_same_branch() {
+    for reader_first in [true, false] {
+        let probe = probe(1);
+        let missing = step_toml("b", "set", "'need'", "c");
+        let mut run = begun(&probe, &args_flow(reader_first, "", &missing)).await;
+        let error = failure_text(run.step(&probe.io).await);
+        assert!(error.starts_with("node `b`: "), "{error}");
+        assert_eq!(run.failure_code(), "missing_input");
+        assert!(!run.retryable());
+    }
+}
+
 const HIDDEN: &str = "untracked = ['x']\n";
 
 #[tokio::test]
