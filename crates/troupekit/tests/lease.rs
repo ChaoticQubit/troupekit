@@ -98,6 +98,10 @@ impl Shaky {
 
 #[async_trait]
 impl UsageLedger for Shaky {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
         self.inner.period_total(key).await
     }
