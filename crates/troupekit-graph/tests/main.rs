@@ -9,6 +9,7 @@ mod parallel;
 mod patterns;
 mod pending;
 mod restored;
+mod retry;
 mod routing;
 mod run;
 mod settle;

@@ -21,12 +21,17 @@ pub const GRAPH_FORMAT_FLOW: u32 = 2;
 pub enum JoinMode {
     #[default]
     All,
+    /// The join takes the first branch to arrive. A branch that fails for
+    /// good ends the run all the same, whether or not another branch is
+    /// retryable.
     Any,
 }
 
 /// How writes of several branches to one state key combine within one
 /// step, always applied in ascending branch index. Written under
 /// `[reducers]` as `append`, `extend`, `merge`, `sum`, `min`, `max`, `last`.
+/// A [retried](crate::GraphRun::retry) step reduces the branches that had
+/// finished before those it runs again.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

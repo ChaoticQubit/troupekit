@@ -94,7 +94,8 @@ impl Stop {
 }
 
 /// Why a run failed inside a step. `Tool`: a tool node's call failed on a
-/// store or network error; `Transient`: transient retries ran out; `Child`:
+/// store or network error; `Transient`: transient retries ran out, or the
+/// usage ledger failed a step without a store; `Child`:
 /// a subflow child failed retryably. These can be retried. `Host`: an agent
 /// node's host model failed in its own callback. `Final`: anything else.
 /// `Host` and `Final` are not retried.
@@ -146,13 +147,62 @@ impl Failure {
     }
 }
 
-/// The step and branch index a tool call first ran with, kept on a branch
-/// a retry re-runs so the call keeps its idempotency key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// The step and branch index a failed tool call first ran with and the
+/// arguments it was called with, so a retry repeats that call. Arguments
+/// that hold an untracked value are held in memory only, and `unsaved` says
+/// that the checkpoint does not have them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CallKey {
     step: u64,
     index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    args: Option<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unsaved: bool,
+    #[serde(skip)]
+    held: Held,
+}
+
+/// Arguments that are never saved or printed and take no part in comparing
+/// runs.
+#[derive(Clone, Default)]
+struct Held(Option<Map<String, Value>>);
+
+impl std::fmt::Debug for Held {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() { "held" } else { "none" })
+    }
+}
+
+impl PartialEq for Held {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+/// What a tool node's call is made with: its reads now, the arguments it
+/// was first called with, or none, as they were not saved and are no longer
+/// held.
+#[derive(Clone, Copy)]
+enum CallArgs<'a> {
+    Read,
+    Pinned(&'a Map<String, Value>),
+    Lost,
+}
+
+impl<'a> CallArgs<'a> {
+    /// Returns what the call of a branch pinned as `call` is made with.
+    fn of(call: Option<&'a CallKey>) -> CallArgs<'a> {
+        let Some(call) = call else {
+            return CallArgs::Read;
+        };
+        match call.args.as_ref().or(call.held.0.as_ref()) {
+            Some(args) => CallArgs::Pinned(args),
+            None if call.unsaved => CallArgs::Lost,
+            None => CallArgs::Read,
+        }
+    }
 }
 
 /// A tool node call that failed: the message, and whether the error kind
@@ -161,6 +211,7 @@ struct ToolFailure {
     message: String,
     transient: bool,
     reason: &'static str,
+    args: Option<Map<String, Value>>,
 }
 
 /// What a tool node's call returns: the output or failure, the spend, the
@@ -183,10 +234,45 @@ impl PartialEq for Why {
     }
 }
 
-/// Returns why the first branch of `works` that failed did so, `None` when
-/// no branch failed.
+/// How a branch's work ended, in the order a step applies it, so a failure
+/// for good ends the step before one a retry continues.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum End {
+    Finished,
+    Final,
+    Retryable,
+}
+
+fn end_of(work: &Work, branch: &Branch) -> End {
+    let retryable = match work {
+        Work::Tool(Err(f), _) => f.transient,
+        Work::Agent(StepOutcome::Failed(_)) => false,
+        Work::Flow(GraphOutcome::Failed(_)) => {
+            matches!(&branch.at, At::Flow { run } if !run.host_failed() && run.retryable())
+        }
+        _ => return End::Finished,
+    };
+    match retryable {
+        true => End::Retryable,
+        false => End::Final,
+    }
+}
+
+/// Returns the results with their branch indexes, finished ones first, then
+/// those failed for good, then those failed retryably, each group in branch
+/// order, so a step applies every finished branch before a failure ends it.
+fn failures_last(results: Vec<Work>, branches: &[Branch]) -> Vec<(usize, Work)> {
+    let mut out: Vec<(usize, Work)> = results.into_iter().enumerate().collect();
+    out.sort_by_key(|(i, work)| end_of(work, &branches[*i]));
+    out
+}
+
+/// Returns why the branch whose failure ends the step failed, in the order
+/// of `failures_last`, `None` when no branch failed.
 fn first_failure(works: &[Work], branches: &[Branch]) -> Option<&'static str> {
-    works.iter().zip(branches).find_map(|(work, b)| {
+    let mut order: Vec<(&Work, &Branch)> = works.iter().zip(branches).collect();
+    order.sort_by_key(|(work, b)| end_of(work, b));
+    order.into_iter().find_map(|(work, b)| {
         let child = match &b.at {
             At::Agent { run, .. } => Some(run.failure_code()),
             At::Flow { run } => Some(run.failure_code()),
@@ -199,16 +285,6 @@ fn first_failure(works: &[Work], branches: &[Branch]) -> Option<&'static str> {
             Work::Flow(outcome) => child.filter(|_| matches!(outcome, GraphOutcome::Failed(_))),
         }
     })
-}
-
-/// Ends a step without a store as failed with the text of `e`, so the run is
-/// saved as any failed run. A durable step returns `e`: its caller drops the
-/// run and reloads it.
-fn fail_unstored(e: GraphError, durable: bool) -> Result<GraphOutcome, GraphError> {
-    match durable {
-        true => Err(e),
-        false => Ok(GraphOutcome::Failed(e.to_string())),
-    }
 }
 
 /// Marks a `graph.step` span failed for `reason`.
@@ -1222,21 +1298,150 @@ impl GraphRun {
 
     /// Returns whether [`GraphRun::retry`] would continue the run: it was
     /// stopped, or it failed
-    /// on a tool's store or network error or ran out of transient retries.
-    /// False for runs that run, wait, finished, or failed for good.
+    /// on a tool's store or network error, ran out of transient retries, or
+    /// failed on the usage ledger in a step without a store.
+    /// False for runs that run, wait, finished, or failed for good. A branch
+    /// that failed for good fails the whole run for good, whatever failed
+    /// beside it: a tool error a later call would repeat, or an agent node or
+    /// a child flow, at any depth.
     pub fn retryable(&self) -> bool {
-        self.stopped.is_some()
-            || matches!(self.failure, Some(Failure::Tool | Failure::Transient))
-            || (self.failure == Some(Failure::Child)
-                && self
-                    .branches
-                    .iter()
-                    .any(|b| matches!(&b.at, At::Flow { run } if run.retryable())))
+        !self.failed_for_good()
+            && (self.stopped.is_some()
+                || matches!(self.failure, Some(Failure::Tool | Failure::Transient))
+                || (self.failure == Some(Failure::Child)
+                    && self
+                        .branches
+                        .iter()
+                        .any(|b| matches!(&b.at, At::Flow { run } if run.retryable()))))
+    }
+
+    /// Reports whether a branch holds an agent run that failed, or a child
+    /// flow that failed and takes no retry, at any depth.
+    fn failed_for_good(&self) -> bool {
+        self.branches.iter().any(|b| match &b.at {
+            At::Agent { run, .. } => matches!(run.state(), RunState::Failed { .. }),
+            At::Flow { run } => {
+                let failed = matches!(run.status, GraphStatus::Failed { .. });
+                (failed && !run.retryable()) || run.failed_for_good()
+            }
+            At::Enter | At::Human { .. } | At::Joined | At::Left => false,
+        })
+    }
+
+    /// Returns how a step fails a run that starts it with a failed branch, as
+    /// a `retry` of an earlier version left one: the failure and its error.
+    /// No step of this version leaves a run that runs with such a branch.
+    fn failed_branch(&self) -> Option<(Failure, String)> {
+        let (failure, error) = self.branches.iter().find_map(|b| match &b.at {
+            At::Agent { run, .. } => match run.state() {
+                RunState::Failed { error } => {
+                    let host = run.host_failed().then_some(Failure::Host);
+                    Some((host, format!("node `{}`: {error}", b.node)))
+                }
+                _ => None,
+            },
+            At::Flow { run } => {
+                let (host, error) = match &run.status {
+                    GraphStatus::Failed { error } => {
+                        let host = run.host_failed().then_some(Failure::Host);
+                        (host, error.clone())
+                    }
+                    _ if run.failed_for_good() => {
+                        let (inner, error) = run.failed_branch()?;
+                        ((inner == Failure::Host).then_some(inner), error)
+                    }
+                    _ => return None,
+                };
+                Some((host, format!("node `{}`: subflow: {error}", b.node)))
+            }
+            At::Enter | At::Human { .. } | At::Joined | At::Left => None,
+        })?;
+        let rest = match self.failed_for_good() {
+            true => Failure::Final,
+            false => Failure::Child,
+        };
+        Some((failure.unwrap_or(rest), error))
+    }
+
+    /// Pins the tool branches without a pin in a failed run that an older
+    /// version saved, and keeps the pins it has. This version pins a call
+    /// where it fails, with its arguments or the mark that they were not
+    /// saved, and a fork, still at step 0, makes its calls anew: both are left
+    /// as they are.
+    fn pin_older(&mut self) {
+        let step = self.steps;
+        let tools: Vec<bool> = self.branches.iter().map(|b| self.at_tool(b)).collect();
+        assert!(
+            tools.iter().any(|t| *t),
+            "a tool failure leaves its branch at the tool"
+        );
+        let with_args = |c: &CallKey| c.args.is_some() || c.held.0.is_some() || c.unsaved;
+        let pinned_here = |b: &Branch| b.call.as_ref().is_some_and(with_args);
+        if step == 0 || self.branches.iter().any(pinned_here) {
+            return;
+        }
+        for (index, (b, tool)) in self.branches.iter_mut().zip(tools).enumerate() {
+            if tool {
+                b.call.get_or_insert(CallKey {
+                    step,
+                    index,
+                    args: None,
+                    unsaved: false,
+                    held: Held::default(),
+                });
+            }
+        }
+    }
+
+    /// Reports whether `b` is at a tool node and has not left it, as the
+    /// branch of a failed tool call stays.
+    fn at_tool(&self, b: &Branch) -> bool {
+        b.at == At::Enter && matches!(self.node(&b.node).kind, NodeKind::Tool { .. })
+    }
+
+    /// Keeps the key and arguments of the failed call of branch `index`, the
+    /// first ones it has, so a retry repeats that call. The item of a map body
+    /// is saved with its branch, so it may be saved here under an untracked key
+    /// too.
+    fn pin(&mut self, index: usize, args: Map<String, Value>) {
+        let item = self.branches[index].item.as_ref().map(|it| &it.key);
+        let secret = args
+            .iter()
+            .any(|(k, v)| self.untracked(k) && Some(k) != item && !v.is_null());
+        let step = self.steps;
+        let call = self.branches[index].call.get_or_insert(CallKey {
+            step,
+            index,
+            args: None,
+            unsaved: false,
+            held: Held::default(),
+        });
+        if call.args.is_none() && call.held.0.is_none() && !call.unsaved {
+            match secret {
+                true => {
+                    call.unsaved = true;
+                    call.held.0 = Some(args);
+                }
+                false => call.args = Some(args),
+            }
+        }
+        assert!(
+            call.args.is_some() || call.unsaved,
+            "a failed call saves its arguments or that it did not"
+        );
     }
 
     /// Continues a stopped or retryably failed run where it stopped, with
     /// active time back at zero and `time_limit_ms` as its new limit, and
-    /// queues it. A failed tool call re-runs with its first idempotency key.
+    /// queues it. A failed tool call re-runs with its first idempotency key
+    /// and the arguments it was first called with, even when a key it reads
+    /// has changed since, and every failed child flow is retried with its
+    /// parent. A branch that finished in the failed step is not run again.
+    /// Its writes are reduced before those of the retried branches, so an
+    /// `append` or `last` key can see another order than without a failure.
+    /// An untracked value written in the failed step is lost when the run is
+    /// loaded from its store, and a tool call that was made with an untracked
+    /// value other than `null` then fails for good.
     ///
     /// # Errors
     ///
@@ -1252,33 +1457,15 @@ impl GraphRun {
             matches!(self.status, GraphStatus::Failed { .. }),
             "a retryable run is failed"
         );
-        if self.stopped.is_none() && self.failure == Some(Failure::Child) {
-            for b in &mut self.branches {
-                if let At::Flow { run } = &mut b.at
-                    && run.retryable()
-                {
-                    run.retry(time_limit_ms)?;
-                }
+        for b in &mut self.branches {
+            if let At::Flow { run } = &mut b.at
+                && run.retryable()
+            {
+                run.retry(time_limit_ms)?;
             }
         }
         if self.stopped.is_none() && self.failure == Some(Failure::Tool) {
-            let step = self.steps;
-            let tools: Vec<bool> = self
-                .branches
-                .iter()
-                .map(|b| {
-                    b.at == At::Enter && matches!(self.node(&b.node).kind, NodeKind::Tool { .. })
-                })
-                .collect();
-            assert!(
-                tools.iter().any(|t| *t),
-                "a tool failure leaves its branch at the tool"
-            );
-            for (index, (b, tool)) in self.branches.iter_mut().zip(tools).enumerate() {
-                if tool {
-                    b.call.get_or_insert(CallKey { step, index });
-                }
-            }
+            self.pin_older();
         }
         self.stopped = None;
         self.failure = None;
@@ -1304,14 +1491,14 @@ impl GraphRun {
         let bad = |m: String| GraphError::Checkpoint(m);
         let mut run: GraphRun =
             serde_json::from_value(cp.state.clone()).map_err(|e| bad(e.to_string()))?;
-        check_restored(&run, cp)
-            .map_err(|why| bad(with_debt(why, run.debts().into_iter().map(|d| d.1))))?;
-        run.unread_kept = true;
         if let (GraphStatus::Failed { error }, None, None) =
             (&run.status, &run.stopped, run.failure)
         {
             run.failure = Some(Failure::of_error(error));
         }
+        check_restored(&run, cp)
+            .map_err(|why| bad(with_debt(why, run.debts().into_iter().map(|d| d.1))))?;
+        run.unread_kept = true;
         Ok(run)
     }
 
@@ -1692,7 +1879,8 @@ impl GraphRun {
     /// Writes `value` to `key` between steps as node `as_node` would (its
     /// reducer applies): steps + 1, status queued; recovered branch results
     /// stay pending and are applied as kept, even when they read the old
-    /// value. Refuses a finished run, a bad key or node, a key an answered
+    /// value. A tool call kept for a retry runs with the arguments it was
+    /// first called with; later nodes see the edit. Refuses a finished run, a bad key or node, a key an answered
     /// approval saw or depends on, and a key a pending kept result writes.
     /// Load the run with `GraphRun::restore` so kept results are known.
     /// Returns `Resume` on a refusal.
@@ -2259,8 +2447,8 @@ impl GraphRun {
     /// refusal there ends the step as `GraphOutcome::Failed`. So does an error
     /// of the usage ledger while the step reads the room under a period cap or
     /// holds it for a tool: it comes before that run's branches work, the run
-    /// keeps what it owes, and [`retry`](GraphRun::retry) does not continue
-    /// it.
+    /// keeps what it owes, its error names the usage ledger, and
+    /// [`retry`](GraphRun::retry) continues the run once the ledger answers.
     ///
     /// A step outside every scope also feeds the process log at
     /// [`LogLevel::for_process`](troupekit_trace::LogLevel::for_process),
@@ -2959,7 +3147,7 @@ impl GraphRun {
         let worked = self
             .work(io, &em, store, marks, &mut seen, &mut carried)
             .await;
-        let mut outcome = worked.or_else(|e| fail_unstored(e, store.is_some()))?;
+        let mut outcome = worked.or_else(|e| self.fail_unstored(e, store.is_some()))?;
         if let Some(store) = store {
             self.adopt_children(store).await?;
         }
@@ -3230,6 +3418,11 @@ impl GraphRun {
         if !held {
             return Ok(GraphOutcome::Failed(self.step_check_error()));
         }
+        if let Some((failure, error)) = self.failed_branch() {
+            self.failure = Some(failure);
+            self.keep_marks(marks, carried);
+            return Ok(GraphOutcome::Failed(error));
+        }
         let had: BTreeSet<RunId> = self
             .branches
             .iter()
@@ -3273,15 +3466,7 @@ impl GraphRun {
         let holds = match self.hold_tools(io, &done, period).await? {
             Ok(holds) => holds,
             Err(reason) => {
-                if let Some(m) = carry.filter(|_| !done.is_empty()) {
-                    assert_eq!(m.step, self.steps, "the marks are this step's");
-                    self.recovered.clone_from(&m.origins);
-                    self.marks = Some(Marks {
-                        step: m.step + 1,
-                        ..m
-                    });
-                    *carried = true;
-                }
+                self.keep_marks(carry.filter(|_| !done.is_empty()), carried);
                 return Ok(GraphOutcome::Waiting(reason));
             }
         };
@@ -3292,6 +3477,35 @@ impl GraphRun {
         self.child_ids(true, seen);
         self.why = Why(first_failure(&results, &self.branches));
         Ok(self.apply(io, results).await)
+    }
+
+    /// Ends a step on `e`: with a store, `e` itself. Without one the step
+    /// fails; a store error there is the usage ledger's, so it is named and
+    /// the failure is one `retry` continues.
+    fn fail_unstored(&mut self, e: GraphError, durable: bool) -> Result<GraphOutcome, GraphError> {
+        let error = match e {
+            e if durable => return Err(e),
+            GraphError::Store(e) => {
+                self.failure = Some(Failure::Transient);
+                format!("usage ledger: {e}")
+            }
+            e => e.to_string(),
+        };
+        Ok(GraphOutcome::Failed(error))
+    }
+
+    /// Moves the kept results of a step that ends before any branch runs to
+    /// the next step, with their origins, and sets `carried`.
+    fn keep_marks(&mut self, marks: Option<Marks>, carried: &mut bool) {
+        if let Some(m) = marks.filter(|m| !m.done.is_empty()) {
+            assert_eq!(m.step, self.steps, "the marks are this step's");
+            self.recovered.clone_from(&m.origins);
+            self.marks = Some(Marks {
+                step: m.step + 1,
+                ..m
+            });
+            *carried = true;
+        }
     }
 
     /// Matches each kept write of the step to its live branch and checks it
@@ -3592,16 +3806,21 @@ impl GraphRun {
         first
     }
 
-    async fn apply(&mut self, io: &dyn GraphIo, results: Vec<Work>) -> GraphOutcome {
+    async fn apply(&mut self, io: &dyn GraphIo, mut results: Vec<Work>) -> GraphOutcome {
         let mut retry: Option<(String, Option<u64>)> = None;
         let mut child_retry: Option<(i64, String)> = None;
         let mut reduced: Vec<Reduced> = Vec::new();
-        for w in &results {
-            if let Work::Tool(_, spent) = w {
+        for (index, w) in results.iter_mut().enumerate() {
+            if let Work::Tool(result, spent) = w {
                 self.usage += *spent;
+                if let Err(failure) = result
+                    && let Some(args) = failure.args.take()
+                {
+                    self.pin(index, args);
+                }
             }
         }
-        for (i, w) in results.into_iter().enumerate() {
+        for (i, w) in failures_last(results, &self.branches) {
             let node = self.node(&self.branches[i].node).clone();
             match w {
                 Work::Idle
@@ -3688,6 +3907,7 @@ impl GraphRun {
                 }
                 Work::Tool(Ok(output), _) => {
                     self.branches[i].at = At::Left;
+                    self.branches[i].call = None;
                     if let Err(e) = self.write(&node, i, output, &mut reduced) {
                         return GraphOutcome::Failed(e);
                     }
@@ -3769,10 +3989,11 @@ impl GraphRun {
     fn has_work(&self, b: &Branch) -> bool {
         match &b.at {
             At::Agent { run, .. } => run.owes() || b.budget_paused().is_none(),
-            At::Enter => matches!(self.node(&b.node).kind, NodeKind::Tool { .. }),
-            At::Flow { run } => {
-                matches!(run.status, GraphStatus::Queued | GraphStatus::Checkpointed)
-            }
+            At::Enter => self.at_tool(b),
+            At::Flow { run } => matches!(
+                run.status,
+                GraphStatus::Queued | GraphStatus::Checkpointed | GraphStatus::Done
+            ),
             At::Human { .. } | At::Joined | At::Left => false,
         }
     }
@@ -4411,8 +4632,9 @@ impl GraphRun {
                             (Work::Agent(outcome), finished)
                         }
                         (At::Enter, NodeKind::Tool { tool }) => {
-                            let key = b.call.unwrap_or(CallKey { step, index: i });
-                            let ctx = ToolContext::for_call(run_id, key.step, key.index)
+                            let (at, index) =
+                                b.call.as_ref().map_or((step, i), |c| (c.step, c.index));
+                            let ctx = ToolContext::for_call(run_id, at, index)
                                 .with_max_usd_micros(tool_cap)
                                 .with_max_run_usd_micros(run_cap)
                                 .with_ledger(ledger, ledger_keys.clone())
@@ -4423,6 +4645,7 @@ impl GraphRun {
                                 node,
                                 tool,
                                 item: b.item.as_deref(),
+                                args: CallArgs::of(b.call.as_ref()),
                             };
                             let held = hold.take();
                             let call = call_tool(
@@ -4591,7 +4814,13 @@ impl GraphRun {
     /// echoes one never reaches a checkpoint. Returns the scrubbed text.
     fn scrub(&self, text: &str) -> String {
         let mut out = text.to_string();
-        for v in self.scratch.values().filter(|v| !v.is_null()) {
+        let held = self
+            .branches
+            .iter()
+            .filter_map(|b| b.call.as_ref()?.held.0.as_ref())
+            .flat_map(|args| args.iter().filter(|(k, _)| self.untracked(k)))
+            .map(|(_, v)| v);
+        for v in self.scratch.values().chain(held).filter(|v| !v.is_null()) {
             let json = v.to_string();
             for form in [v.as_str(), Some(json.as_str())].into_iter().flatten() {
                 if !form.is_empty() {
@@ -5417,6 +5646,29 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
             loaded_shape(child, depth + 1).map_err(|m| format!("node `{}`: {m}", b.node))?;
         }
     }
+    loaded_calls(run)
+}
+
+/// Refuses what `retry` cannot repeat: a call kept with other arguments than
+/// its node reads, and a tool failure with no branch at a tool. Every branch
+/// of `run` sits at a node of its workflow.
+fn loaded_calls(run: &GraphRun) -> Result<(), String> {
+    for b in &run.branches {
+        let Some(args) = b.call.as_ref().and_then(|c| c.args.as_ref()) else {
+            continue;
+        };
+        let reads = &run.node(&b.node).reads;
+        if !args.keys().all(|k| reads.contains(k)) || !reads.iter().all(|k| args.contains_key(k)) {
+            return Err(format!(
+                "node `{}`: a kept call has other arguments than the node reads",
+                b.node
+            ));
+        }
+    }
+    let tool_failed = run.stopped.is_none() && run.failure == Some(Failure::Tool);
+    if tool_failed && !run.branches.iter().any(|b| run.at_tool(b)) {
+        return Err("a tool failed, but no branch is at a tool".into());
+    }
     Ok(())
 }
 
@@ -5785,6 +6037,7 @@ struct ToolNode<'a> {
     node: &'a Node,
     tool: &'a str,
     item: Option<&'a Item>,
+    args: CallArgs<'a>,
 }
 
 /// Calls `target`'s tool on its node's reads with `ctx`, capped at the
@@ -5801,15 +6054,28 @@ async fn call_tool(
     ctx: ToolContext,
     hold: Option<u64>,
 ) -> ToolRun {
-    let ToolNode { node, tool, item } = target;
+    let ToolNode {
+        node,
+        tool,
+        item,
+        args: pinned,
+    } = target;
     let idem = ctx.idempotency_key.clone();
-    let args = match reads(workflow, state, &node.reads, item) {
+    let args = match pinned {
+        CallArgs::Read => reads(workflow, state, &node.reads, item),
+        CallArgs::Pinned(args) => Ok(args.clone()),
+        CallArgs::Lost => Err("an untracked value it reads was lost, \
+                               so its call cannot be repeated"
+            .to_string()),
+    };
+    let args = match args {
         Ok(args) => args,
         Err(message) => {
             let failure = ToolFailure {
                 message,
                 transient: false,
                 reason: "missing_input",
+                args: None,
             };
             return (Err(failure), Usage::default(), Vec::new(), None);
         }
@@ -5832,6 +6098,7 @@ async fn call_tool(
         node = node_value(&node.id),
         args = content(serde_json::to_string(&args).expect("tool arguments serialize")),
     );
+    let sent = args.clone();
     let call = io.agent().tools().call(tool, Value::Object(args), &ctx);
     let result = span.instrument(call).await;
     end_tool_span(span, &result);
@@ -5891,11 +6158,13 @@ async fn call_tool(
             message: format!("tool `{tool}` failed: {}", out.content),
             transient: false,
             reason: "tool_error",
+            args: Some(sent),
         }),
         Err(e) => Err(ToolFailure {
             reason: e.code(),
             message: format!("tool `{tool}`: {e}"),
             transient: matches!(e, ToolError::Failed(_) | ToolError::Http(_)),
+            args: Some(sent),
         }),
     };
     (result, spent, refused, room)

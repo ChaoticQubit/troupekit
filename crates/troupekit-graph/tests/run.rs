@@ -2613,11 +2613,12 @@ fn assert_failed_with(out: &GraphOutcome, what: &str) {
     let GraphOutcome::Failed(error) = out else {
         panic!("not a failed step: {out:?}");
     };
-    assert!(error.contains(&format!("{what} is down")), "{error}");
+    let text = format!("usage ledger: store error: {what} is down");
+    assert_eq!(error, &text);
 }
 
 #[tokio::test]
-async fn a_step_without_a_store_fails_with_the_error_of_a_ledger_that_is_down() {
+async fn a_step_without_a_store_on_a_ledger_that_is_down_fails_and_can_be_retried() {
     for what in ["hold", "the period total"] {
         let ledger = Arc::new(Outage::default());
         let switch = match what {
@@ -2633,11 +2634,15 @@ async fn a_step_without_a_store_fails_with_the_error_of_a_ledger_that_is_down() 
         assert_failed_with(&out, what);
         assert!(matches!(run.status(), GraphStatus::Failed { .. }));
         assert_eq!((ran.load(Ordering::SeqCst), model.calls()), (0, 0));
-        assert!(!run.ran_work() && !run.retryable() && !run.owes());
+        assert!(!run.ran_work() && run.retryable() && !run.owes());
         let restored = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
         assert_eq!(restored.status(), run.status());
         switch.store(false, Ordering::SeqCst);
         assert_eq!(run.step(&io).await, out, "a failed run takes no step");
+        run.retry(None).unwrap();
+        let again = run.step(&io).await;
+        assert!(matches!(again, GraphOutcome::Done(_)), "{again:?}");
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
     }
 }
 
