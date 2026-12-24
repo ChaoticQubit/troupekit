@@ -245,8 +245,9 @@ impl AgentBuilder {
     }
 
     /// Turns the process-wide log on at the `Info` level, or off. The same
-    /// as `log_level`; the last call of either wins. The log is off by
-    /// default for now. `log_level` says what it holds and where it goes.
+    /// as `log_level`; the last call of either wins. Without a call the
+    /// log is on at `Info`; `log_level` says what `TROUPEKIT_LOG` changes, what
+    /// the log holds and where it goes.
     ///
     /// A graph does not read this setting of a node's agent; set it on the
     /// graph.
@@ -263,15 +264,16 @@ impl AgentBuilder {
     /// `trace_content` on, and keys are removed. Warnings and errors also go
     /// to stderr.
     ///
-    /// It is one log per process, in `./logs` or the folder named by
-    /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
-    /// code says; otherwise the code wins over the variable. Without a call,
-    /// a level in `TROUPEKIT_LOG` turns it on, and without either it is off,
-    /// the default for now. A log that cannot be written never fails `build`
-    /// or a run.
+    /// It is one log per process, in the folder named by
+    /// `TROUPEKIT_LOG_DIR`, else by `set_log_dir`, else `./logs`.
+    /// `TROUPEKIT_LOG=off` turns it off whatever the code says; otherwise the
+    /// code, `Off` included, wins over the variable. Without a call, the
+    /// variable sets the level, and with neither the log is on at `Info`. A
+    /// log that cannot be written never fails `build` or a run.
     ///
-    /// On a phone the working folder cannot be written, so set
-    /// `TROUPEKIT_LOG_DIR` to a folder of the app before the first agent is
+    /// A phone app has no default folder, so nothing is written there unless
+    /// `TROUPEKIT_LOG_DIR` names one or the app calls `set_log_dir`
+    /// (`setLogDir` in Swift and Kotlin) before the first agent or graph is
     /// built.
     pub fn log_level(&self, level: LogLevel) -> Arc<Self> {
         Self::wrap(self.0.log_level(level.into()))
