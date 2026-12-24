@@ -821,10 +821,9 @@ pub trait UsageLedger: Send + Sync {
     /// a clone of a ledger whose store keeps the holds takes an id of its
     /// own, and a clone of any other returns the same one.
     ///
-    /// With `None` they are stored under the ledger's address, which a later
-    /// ledger can reuse: that ledger then counts the hold as its own,
-    /// refusing calls that fit its caps, and a graph tool can run without
-    /// taking a store hold. A wrapper that
+    /// With `None` and a [`hold`](UsageLedger::hold) that answers
+    /// [`Hold::Unsupported`], a paid call under a period spending cap is
+    /// refused as a ledger error before the model is called. A wrapper that
     /// forwards this id forwards [`keeps_holds`](UsageLedger::keeps_holds)
     /// too, or tenants over it wait for each other and the spend of a route
     /// can stay unwritten. Defaults to `None`.
@@ -864,7 +863,9 @@ pub trait UsageLedger: Send + Sync {
     /// once under each distinct key, in the same step. A call dropped before
     /// it returns, as past
     /// [`admission_timeout`](UsageLedger::admission_timeout), must leave no
-    /// hold behind. Default: [`Hold::Unsupported`].
+    /// hold behind. Default: [`Hold::Unsupported`], which refuses a paid call
+    /// under a period cap unless the ledger has an
+    /// [`instance_id`](UsageLedger::instance_id).
     ///
     /// # Errors
     ///
