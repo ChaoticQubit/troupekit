@@ -123,8 +123,10 @@ macro_rules! trace {
 /// category is on in the current scope; otherwise the macro returns a
 /// disabled [`Span`].
 ///
-/// Plain fields reach the process log as those of [`trace!`] do: wrap user
-/// text in [`content`](fn@crate::content).
+/// Plain fields reach the process log as those of [`trace!`] do, and a span
+/// that fails is logged with all its fields whatever its level: wrap user
+/// text in [`content`](fn@crate::content). The message of [`Span::fail`] is
+/// always plain, in the log and on stderr: keep user text out of it.
 ///
 /// # Examples
 ///
