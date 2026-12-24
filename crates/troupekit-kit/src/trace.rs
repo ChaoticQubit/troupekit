@@ -12,8 +12,6 @@ use troupekit_trace::{
     TracerBuilder, default_trace_path, trace, trace_span,
 };
 
-const DEFAULT_LOG_LEVEL: LogLevel = LogLevel::Off;
-
 #[derive(Clone, Default)]
 pub(crate) struct TraceConfig {
     categories: TraceSet,
@@ -190,7 +188,7 @@ impl TraceConfig {
         secrets: &[Secret],
     ) -> Result<Option<Traced>, KitError> {
         let categories = (!self.categories.is_empty()).then_some(self.categories);
-        let level = self.log_level(LogLevel::from_env(), DEFAULT_LOG_LEVEL);
+        let level = self.log_level(LogLevel::from_env(), LogLevel::default());
         let log = (level != LogLevel::Off).then_some(level);
         if categories.is_none() && log.is_none() {
             return Ok(None);
@@ -399,7 +397,8 @@ impl Agent {
     /// The log is one per process: JSON lines in `./logs`, or the folder in
     /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
     /// code says; otherwise the code wins over the variable. Without a call,
-    /// a level in the variable turns it on, and without either it is off.
+    /// the variable sets the level, and without either it is
+    /// [`LogLevel::Info`].
     /// Off in the code also holds while a run steps: it starts no log of its
     /// own. Inside a trace scope that is already there, that scope decides.
     /// Turning [`tracing`](Self::tracing) off, or an empty
@@ -527,7 +526,8 @@ impl Graph {
     /// The log is one per process: JSON lines in `./logs`, or the folder in
     /// `TROUPEKIT_LOG_DIR`. `TROUPEKIT_LOG=off` turns it off whatever the
     /// code says; otherwise the code wins over the variable. Without a call,
-    /// a level in the variable turns it on, and without either it is off.
+    /// the variable sets the level, and without either it is
+    /// [`LogLevel::Info`].
     /// Off in the code also holds while a run steps: it starts no log of its
     /// own. Inside a trace scope that is already there, that scope decides.
     /// Turning [`tracing`](Self::tracing) off, or an empty

@@ -3839,19 +3839,48 @@ async fn the_log_leaves_the_trace_file_as_it_is() {
 }
 
 #[tokio::test]
-async fn an_unset_log_level_makes_no_logs_folder() {
+async fn an_unset_log_level_logs_at_info_in_the_default_folder() {
     let Some(_) = child_dir() else {
         let dir = tempfile::tempdir().unwrap();
         passed(child(
-            "run::an_unset_log_level_makes_no_logs_folder",
+            "run::an_unset_log_level_logs_at_info_in_the_default_folder",
             dir.path(),
         ));
-        assert!(!dir.path().join("logs").exists());
+        let log = log_text(&dir.path().join("logs"));
+        assert!(log.contains("\"level\":\"info\""), "{log}");
+        assert!(!log.contains("\"level\":\"debug\""), "{log}");
         return;
     };
     let s = tool_then_text();
     let mut run = echo_run(&s.io).await;
     step_to_end(&mut run, &s.io).await;
+}
+
+#[tokio::test]
+async fn a_refused_trace_file_is_warned_of_in_the_log_without_its_path() {
+    let Some(dir) = child_dir() else {
+        let name = "run::a_refused_trace_file_is_warned_of_in_the_log_without_its_path";
+        let dir = tempfile::tempdir().unwrap();
+        let log = log_at(name, dir.path(), "info");
+        let refused: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("trace.refused"))
+            .collect();
+        assert_eq!(refused.len(), 1, "{log}");
+        let record: Value = serde_json::from_str(refused[0]).unwrap();
+        assert_eq!(record["level"], "warn", "{log}");
+        assert!(!refused[0].contains("planted-blocker"), "{log}");
+        return;
+    };
+    std::fs::write(dir.join("planted-blocker"), "").unwrap();
+    let file = dir.join("planted-blocker").join("trace.jsonl");
+    let s = setup(vec![text("done")], PRICE);
+    let mut run = echo_run(&s.io).await;
+    run.set_trace(troupekit_trace::TraceSpec::default().with_file(file.to_str().unwrap()));
+    assert_eq!(
+        step_to_end(&mut run, &s.io).await,
+        StepOutcome::Done(json!("done"))
+    );
 }
 
 #[tokio::test]

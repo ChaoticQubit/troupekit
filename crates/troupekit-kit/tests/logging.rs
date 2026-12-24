@@ -563,10 +563,10 @@ fn child() {
 #[test]
 fn code_and_variable_decide_whether_the_log_is_on() {
     let rows: &[(&str, Option<&str>, bool)] = &[
-        ("", None, false),
+        ("", None, true),
         ("", Some("info"), true),
         ("", Some("off"), false),
-        ("", Some("loud"), false),
+        ("", Some("loud"), true),
         ("on", None, true),
         ("on", Some("off"), false),
         ("on", Some("loud"), true),
@@ -582,7 +582,7 @@ fn code_and_variable_decide_whether_the_log_is_on() {
         ("off,on", None, true),
         ("error,on", None, true),
         ("on,error", None, false),
-        ("untraced", None, false),
+        ("untraced", None, true),
         ("untraced", Some("info"), true),
         ("untraced,on", None, true),
     ];
@@ -595,6 +595,20 @@ fn code_and_variable_decide_whether_the_log_is_on() {
                 *logged,
                 "{kind} [{ops}] env {env:?}: {text}"
             );
+        }
+    }
+}
+
+#[test]
+fn a_run_with_no_setting_logs_at_info_and_off_leaves_no_file() {
+    for kind in ["agent", "graph"] {
+        let records = child_log(&format!("{kind}:"), None).records();
+        assert!(records.iter().any(|r| r["level"] == "info"), "{records:?}");
+        assert!(records.iter().all(|r| r["level"] != "debug"), "{records:?}");
+        for (ops, env) in [("", Some("off")), ("off", None), ("level-off", None)] {
+            let ran = child_log(&format!("{kind}:{ops}"), env);
+            let files = ran.log_files().len();
+            assert_eq!(files, 0, "{kind} [{ops}] env {env:?}");
         }
     }
 }
@@ -619,13 +633,10 @@ fn error_level_logs_a_failed_run() {
 
 #[test]
 fn an_unwritable_log_folder_never_fails_build_or_run() {
-    for case in ["agent:on", "graph:on"] {
+    for case in ["agent:", "graph:", "agent:on", "graph:on"] {
         let ran = child_run(case, None, "blocker/log");
-        assert!(
-            ran.stderr.contains("log file unavailable"),
-            "{case}: {}",
-            ran.stderr
-        );
+        let notes = ran.stderr.matches("log file unavailable").count();
+        assert_eq!(notes, 1, "{case}: {}", ran.stderr);
     }
 }
 
@@ -760,11 +771,16 @@ fn an_agent_with_its_own_trace_file_keeps_it_inside_a_logging_graph() {
         .map(|r| r["trace"].clone())
         .unwrap();
     assert_ne!(file_id, graph_trace);
+    let alone = records
+        .iter()
+        .find(|r| r["t"] == "header" && r["name"] == "inner")
+        .map(|r| r["trace"].clone())
+        .unwrap();
     assert!(
         records
             .iter()
             .filter(|r| r.get("cat").is_some())
-            .all(|r| r["trace"] == graph_trace),
+            .all(|r| r["trace"] == graph_trace || r["trace"] == alone),
         "{records:?}"
     );
     assert!(!ran.log().contains(PROMPT), "prompt leaked into the log");
@@ -881,7 +897,7 @@ fn a_member_follows_a_leader_without_a_log_setting_while_it_is_built() {
     let log = ran.log();
     for name in ["mid", "deep", "coworker"] {
         let built = log.contains(&format!("\"owner\":\"{name}\""));
-        assert!(!built, "{name}: {log}");
+        assert!(built, "{name}: {log}");
     }
 }
 
