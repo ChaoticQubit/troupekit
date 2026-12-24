@@ -500,6 +500,86 @@ async fn map_body_must_stand_alone() {
     assert!(err.to_string().contains("`ghost`"), "{err}");
 }
 
+async fn untracked_refusal(graph: Graph) -> String {
+    graph.build().await.unwrap_err().to_string()
+}
+
+#[tokio::test]
+async fn a_map_refuses_an_untracked_feeder() {
+    let gated = Graph::new("mapper")
+        .step("clean", trim_input)
+        .step("split", words)
+        .step("shout", shout_word)
+        .step("glue", join_words)
+        .map("each", "shout")
+        .approval("check", "Go on?")
+        .edge("clean", "split")
+        .edge("split", "check")
+        .edge("check", "each")
+        .edge("each", "glue")
+        .untracked("split");
+    let nested = Graph::new("outer")
+        .step("first", trim_input)
+        .subgraph("inner", mapper().untracked("split"))
+        .edge("first", "inner");
+    for graph in [mapper().untracked("split"), gated, nested] {
+        let text = untracked_refusal(graph).await;
+        assert!(
+            text.contains("map `each`") && text.contains("untracked step `split`"),
+            "{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn untracked_takes_a_step_that_is_not_the_last() {
+    let two_ends = Graph::new("routed")
+        .step("clean", trim_input)
+        .goto("route", router(), ["long_path", "short_path"])
+        .step("long_path", long_path)
+        .step("short_path", short_path)
+        .edge("clean", "route");
+    for (graph, last) in [
+        (mapper(), "glue"),
+        (two_ends.clone(), "long_path"),
+        (two_ends, "short_path"),
+    ] {
+        let text = untracked_refusal(graph.untracked(last)).await;
+        assert!(
+            text.contains(&format!("step `{last}` ends the graph")),
+            "{text}"
+        );
+    }
+    let text = untracked_refusal(mapper().untracked("each")).await;
+    assert!(text.contains("untracked a step node"), "{text}");
+    let nested = Graph::new("outer")
+        .subgraph("inner", mapper())
+        .step("last", last_inner)
+        .edge("inner", "last")
+        .untracked("inner");
+    let routed = Graph::new("routed")
+        .step("clean", trim_input)
+        .goto("inner", router(), ["long_path", "short_path"])
+        .step("long_path", long_path)
+        .step("short_path", short_path)
+        .edge("clean", "inner")
+        .untracked("inner");
+    for graph in [nested, routed] {
+        let text = untracked_refusal(graph).await;
+        assert!(
+            text.contains("node `inner` is not a step")
+                && text.contains("agent, goto or subgraph node"),
+            "{text}"
+        );
+    }
+}
+
+/// Passes on the answer of the inner graph.
+#[tool]
+fn last_inner(inner: Option<String>) -> String {
+    inner.unwrap_or_default()
+}
+
 /// Adds a bang to the upper text.
 #[tool]
 fn add_bang(upper: String) -> String {

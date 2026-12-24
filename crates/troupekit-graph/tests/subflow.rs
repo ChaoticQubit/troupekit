@@ -180,6 +180,37 @@ async fn subflow_cycle_is_refused_at_start() {
     assert!(gates.calls("c1").is_empty());
 }
 
+#[tokio::test]
+async fn a_child_that_returns_an_untracked_key_is_refused_at_start() {
+    let gates = GatedTool::new();
+    let child = CHILD
+        .replace("start = 'c1'\n", "start = 'c1'\nuntracked = ['summary']\n")
+        .replace(
+            "kind = 'agent'\npersona = 'writer'",
+            "kind = 'tool'\ntool = 'c2'",
+        );
+    let io = io(
+        &gates,
+        model(),
+        &[
+            ("parent", parent("polish")),
+            (
+                "outer",
+                nests("outer", "parent").replace("returns = 'summary'", "returns = 'y'"),
+            ),
+            ("polish", child),
+        ],
+    );
+    for root in ["parent", "outer"] {
+        let err = start(root, &io).await.unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Setup(m) if m.contains("flow `polish`") && m.contains("untracked key `summary`")),
+            "{root}: {err}"
+        );
+    }
+    assert!(gates.calls("c1").is_empty());
+}
+
 /// A child flow that waits at human node `h` for an approval.
 const ASKS: &str = "name = 'asks'\nstart = 'h'\n[state]\ntopic = 'string'\nsummary = 'string?'\napproved = 'bool'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nwrites = 'approved'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'h'\nto = 'e'\n";
 
@@ -247,6 +278,49 @@ async fn an_unknown_human_node_is_refused_with_a_child_waiting() {
         matches!(run.resume("nope", json!(true)), Err(GraphError::Resume(m)) if m.contains("no branch waits")),
     );
     assert_eq!(run.pending_human().len(), 1);
+}
+
+/// A saved run inside a child that returns an untracked key is refused at
+/// load, before it pays for an answer that is lost.
+#[tokio::test]
+async fn a_run_inside_a_child_that_returns_an_untracked_key_is_refused_at_load() {
+    let gates = GatedTool::new();
+    let asks = ASKS
+        .replace("start = 'h'\n", "start = 'h'\nuntracked = ['note']\n")
+        .replace(
+            "approved = 'bool'\n",
+            "approved = 'bool'\nnote = 'string?'\n",
+        );
+    let io = io(
+        &gates,
+        model(),
+        &[
+            ("parent", parent("asks")),
+            ("outer", nests("outer", "mid")),
+            ("mid", nests("mid", "asks")),
+            ("asks", asks),
+        ],
+    );
+    for (root, depth) in [("parent", 1), ("outer", 2)] {
+        let mut run = start(root, &io).await.unwrap();
+        assert!(matches!(
+            drive(&mut run, &io).await,
+            GraphOutcome::Waiting(_)
+        ));
+        let mut cp = run.checkpoint();
+        assert!(GraphRun::from_checkpoint(&cp).is_ok(), "{root}");
+        let mut child = &mut cp.state;
+        for _ in 0..depth {
+            child = &mut child["branches"][0]["at"]["run"];
+        }
+        assert_eq!(child["flow"]["untracked"], json!(["note"]), "{root}");
+        child["flow"]["untracked"] = json!(["summary"]);
+        let err = GraphRun::from_checkpoint(&cp).unwrap_err();
+        assert!(
+            matches!(&err, GraphError::Checkpoint(m) if m.contains("flow `asks`") && m.contains("untracked key `summary`")),
+            "{root}: {err}"
+        );
+    }
 }
 
 /// A checkpoint whose paused human branch names a node that is not human

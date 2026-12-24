@@ -5431,9 +5431,9 @@ fn check_children<'a>(
 
 /// Checks one child flow `name`, already loaded, that a flow node returning
 /// `returns` runs from the flow at the end of `path`: no cycle through
-/// `path`, at most `MAX_SUBFLOW_DEPTH` levels, a kind this engine runs, the
-/// return key, runnable nodes, then every flow below it. Output: the first
-/// problem.
+/// `path`, at most `MAX_SUBFLOW_DEPTH` levels, a kind this engine runs, a
+/// return key that is tracked, runnable nodes, then every flow below it.
+/// Output: the first problem.
 async fn check_child(
     child: &Flow,
     name: &str,
@@ -5466,6 +5466,9 @@ async fn check_child(
             "flow `{name}` has no state key `{returns}` to return"
         ));
     }
+    if child.untracked().iter().any(|k| k == returns) {
+        return Err(lost_answer(name, returns));
+    }
     check_nodes(child.workflow(), Some(child), io)
         .await
         .map_err(|(id, m)| format!("flow `{name}`, node `{id}`: {m}"))?;
@@ -5476,6 +5479,13 @@ async fn check_child(
         GraphError::Setup(m) => m,
         other => other.to_string(),
     })
+}
+
+/// Says why flow `name` cannot return its untracked key `returns`.
+fn lost_answer(name: &str, returns: &str) -> String {
+    format!(
+        "flow `{name}` cannot return untracked key `{returns}`: its answer is read from the checkpoint"
+    )
 }
 
 /// Refuses a parsed run of `cp` with another format or header, a running
@@ -5641,22 +5651,36 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
             }
         }
         if let At::Flow { run: child } = &b.at {
-            let Some(key) = child.key.as_deref() else {
-                return Err(format!(
-                    "node `{}`: child run {} of run {} has no derivation key",
-                    b.node, child.run_id, run.run_id
-                ));
-            };
-            if RunId::derived(run.run_id, key) != child.run_id {
-                return Err(format!(
-                    "node `{}`: key `{key}` does not derive child run {} of run {}",
-                    b.node, child.run_id, run.run_id
-                ));
-            }
-            loaded_shape(child, depth + 1).map_err(|m| format!("node `{}`: {m}", b.node))?;
+            loaded_child(run, b, child, depth)?;
         }
     }
     loaded_calls(run)
+}
+
+/// Checks the child run `child` that branch `b` of `run` holds: its id
+/// derives from its key, its answer is a tracked key, and its own graph
+/// loads. `depth` is the subflow level of `run`. Returns the first problem.
+fn loaded_child(run: &GraphRun, b: &Branch, child: &GraphRun, depth: usize) -> Result<(), String> {
+    let Some(key) = child.key.as_deref() else {
+        return Err(format!(
+            "node `{}`: child run {} of run {} has no derivation key",
+            b.node, child.run_id, run.run_id
+        ));
+    };
+    if RunId::derived(run.run_id, key) != child.run_id {
+        return Err(format!(
+            "node `{}`: key `{key}` does not derive child run {} of run {}",
+            b.node, child.run_id, run.run_id
+        ));
+    }
+    if let Some(FlowKind::Flow { returns, .. }) = run.flow_kind(&b.node)
+        && child.untracked(returns)
+    {
+        let lost = lost_answer(&child.workflow.name, returns);
+        return Err(format!("node `{}`: {lost}", b.node));
+    }
+    loaded_shape(child, depth + 1).map_err(|m| format!("node `{}`: {m}", b.node))?;
+    Ok(())
 }
 
 /// Refuses what `retry` cannot repeat: a call kept with other arguments than
@@ -5878,6 +5902,13 @@ fn untracked_misuse(flow: &Flow) -> Option<String> {
             return Some(format!(
                 "human node `{}` cannot write untracked key: its answer is checkpointed",
                 n.id
+            ));
+        }
+        if matches!(kind, Some(FlowKind::Flow { .. })) && n.writes.as_deref().is_some_and(secret) {
+            return Some(format!(
+                "flow node `{}` cannot write untracked key `{}`: its answer is checkpointed",
+                n.id,
+                n.writes.as_deref().unwrap_or_default()
             ));
         }
         if let Some(FlowKind::Agent { sets, .. }) = kind
