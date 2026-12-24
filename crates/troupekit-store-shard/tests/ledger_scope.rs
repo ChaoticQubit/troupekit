@@ -554,10 +554,14 @@ async fn the_wrapper_over_sqlite_passes_the_ledger_suite() {
 }
 
 #[derive(Default)]
-struct NoHold(std::sync::Mutex<u64>);
+struct NoHold(std::sync::Mutex<u64>, std::sync::OnceLock<u64>);
 
 #[async_trait]
 impl UsageLedger for NoHold {
+    fn instance_id(&self) -> Option<u64> {
+        Some(*self.1.get_or_init(troupekit_core::store::next_ledger_id))
+    }
+
     async fn period_total(&self, _key: &str) -> Result<u64, CoreError> {
         Ok(*self.0.lock().unwrap())
     }
@@ -1035,10 +1039,8 @@ async fn queue_plan(sharded: &Sharded, io: &dyn GraphIo) -> RunId {
     id
 }
 
-/// The panic keeps its hold for the life of the process, under the address
-/// of the tenant wrapper, since [`NoHold`] has no instance id. The runner,
-/// which keeps that wrapper, is never freed, so no ledger of a later test
-/// can get the address and count the hold.
+/// The panic keeps its hold for the life of the process, under the id of
+/// [`NoHold`], which the tenant wrapper forwards.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn t3_a_kept_hold_still_counts_after_the_tenant_has_no_running_job() {
     let clock = Arc::new(FixedClock::new(1_000_000));
@@ -1574,6 +1576,10 @@ async fn a_ledger_that_says_it_keeps_holds_and_keeps_none_admits_nothing() {
 
     #[async_trait]
     impl UsageLedger for Claims {
+        fn instance_id(&self) -> Option<u64> {
+            self.0.instance_id()
+        }
+
         fn keeps_holds(&self) -> bool {
             true
         }
