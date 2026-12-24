@@ -1199,3 +1199,31 @@ fn delegation_two_members_deep_fits_a_2_mib_stack_with_the_log_on() {
     };
     on_2_mib(delegate_two_members_deep);
 }
+
+#[tokio::test]
+async fn member_run_cap_is_the_lowest_of_the_settings_and_the_caller() {
+    const ROOMY: u64 = 1_000_000;
+    let table = [
+        (None, ROOMY, Some(ROOMY), true),
+        (None, 1, Some(ROOMY), false),
+        (None, ROOMY, Some(1), false),
+        (Some(1), ROOMY, Some(ROOMY), false),
+        (None, 1, None, false),
+        (Some(1), ROOMY, None, false),
+        (None, ROOMY, None, true),
+    ];
+    for (own, max, caller, runs) in table {
+        let s = setup(vec![text("ok")], PRICE);
+        let settings = DelegateSettings::default()
+            .with_limits(Limits {
+                run: own,
+                ..Limits::default()
+            })
+            .with_max_run_usd_micros(max);
+        let tool = helper(Arc::new(s.io), settings);
+        let (_, ctx) = ctx();
+        let ctx = ctx.with_max_run_usd_micros(caller);
+        let out = tool.call(json!({"task": "Go"}), &ctx).await.unwrap();
+        assert_eq!(!out.is_error, runs, "{own:?} {max} {caller:?}: {out:?}");
+    }
+}

@@ -822,21 +822,19 @@ impl Runner {
             let _ = self.queue.retry(lease, self.now() + STORE_RETRY_MS).await;
             return e.into();
         }
-        if let Some(run) = owing {
-            let owed_tries = tries - PAID_STORE_FAILURES_MAX + 1;
-            if owed_tries < OWED_TRIES_MAX {
-                let wait = owed_retry_ms(owed_tries);
-                let _ = self.queue.retry(lease, self.now() + wait).await;
-                return e.into();
+        let base = format!("{e} ({tries} paid tries in a row could not be saved)");
+        let error = match owing {
+            Some(run) => {
+                let owed_tries = tries - PAID_STORE_FAILURES_MAX + 1;
+                if owed_tries < OWED_TRIES_MAX {
+                    let wait = owed_retry_ms(owed_tries);
+                    let _ = self.queue.retry(lease, self.now() + wait).await;
+                    return e.into();
+                }
+                owed_error(run, owed_tries, Some(&base))
             }
-            let base = format!("{e} ({tries} paid tries in a row could not be saved)");
-            let error = owed_error(run, owed_tries, Some(&base));
-            return match self.fail_job(lease, &error, PAID_FIXED_TEXT).await {
-                Ok(()) => e.into(),
-                Err(failed) => failed.into(),
-            };
-        }
-        let error = format!("{e} ({tries} paid tries in a row could not be saved)");
+            None => base,
+        };
         match self.fail_job(lease, &error, PAID_FIXED_TEXT).await {
             Ok(()) => e.into(),
             Err(failed) => failed.into(),

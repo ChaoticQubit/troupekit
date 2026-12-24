@@ -4801,3 +4801,36 @@ impl Model for Panics {
         panic!("the model panics")
     }
 }
+
+#[test]
+fn two_optional_caps_combine_to_the_lower_and_none_is_no_cap() {
+    let table = [
+        (None, None, None),
+        (Some(3), None, Some(3)),
+        (None, Some(4), Some(4)),
+        (Some(3), Some(4), Some(3)),
+        (Some(4), Some(3), Some(3)),
+        (Some(0), None, Some(0)),
+    ];
+    for (mine, theirs, want) in table {
+        let both = |cap| Limits {
+            call: cap,
+            run: cap,
+            ..Limits::default()
+        };
+        assert_eq!(
+            both(mine).stricter(&both(theirs)),
+            both(want),
+            "{mine:?} {theirs:?}"
+        );
+        let budget = troupekit_agent::Budget {
+            call_usd_micros: theirs,
+            run_usd_micros: theirs,
+        };
+        assert_eq!(
+            both(mine).with_budget(&budget),
+            both(want),
+            "{mine:?} {theirs:?}"
+        );
+    }
+}

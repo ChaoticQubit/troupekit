@@ -56,16 +56,21 @@ pub struct Limits {
     pub user: Option<PeriodLimit>,
 }
 
+/// Returns the lower of two optional caps. `None` is no cap, never zero,
+/// so it gives way to the other side.
+pub(crate) fn lower(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (x, y) => x.or(y),
+    }
+}
+
 impl Limits {
     /// Applies a persona `budget` on top: each of `call` and `run` becomes
     /// the stricter of the two, so neither side can loosen the other.
     pub fn with_budget(mut self, budget: &Budget) -> Self {
-        let stricter = |a: Option<u64>, b: Option<u64>| match (a, b) {
-            (Some(x), Some(y)) => Some(x.min(y)),
-            (x, y) => x.or(y),
-        };
-        self.call = stricter(self.call, budget.call_usd_micros);
-        self.run = stricter(self.run, budget.run_usd_micros);
+        self.call = lower(self.call, budget.call_usd_micros);
+        self.run = lower(self.run, budget.run_usd_micros);
         self
     }
 
@@ -75,10 +80,6 @@ impl Limits {
     /// current ledger (for example a new day): a replacement, not a
     /// tightening. Returns the combined limits.
     pub fn stricter(self, other: &Limits) -> Limits {
-        let lower = |a: Option<u64>, b: Option<u64>| match (a, b) {
-            (Some(x), Some(y)) => Some(x.min(y)),
-            (x, y) => x.or(y),
-        };
         let period = |a: Option<PeriodLimit>, b: &Option<PeriodLimit>| match (a, b) {
             (Some(x), Some(y)) if x.key == y.key => Some(PeriodLimit {
                 key: x.key,
@@ -92,6 +93,16 @@ impl Limits {
             run: lower(self.run, other.run),
             scope: period(self.scope, &other.scope),
             user: period(self.user, &other.user),
+        }
+    }
+
+    /// Returns the scope and user caps alone, for a hold that no call or
+    /// run cap bounds.
+    pub(crate) fn periods(&self) -> Limits {
+        Limits {
+            scope: self.scope.clone(),
+            user: self.user.clone(),
+            ..Limits::default()
         }
     }
 
@@ -912,11 +923,7 @@ pub async fn hold_period_room(
         return Ok(None);
     };
     let room = room.min(i64::MAX as u64);
-    let periods = Limits {
-        scope: limits.scope.clone(),
-        user: limits.user.clone(),
-        ..Limits::default()
-    };
+    let periods = limits.periods();
     let held = match admit(&periods, &Price::FREE, 0, room, ledger).await? {
         Ok(reservation) => reservation,
         Err(_) => reserve(&periods, ledger_id(ledger), 0),
@@ -973,11 +980,7 @@ pub async fn hold_room(
     if limits.scope.is_none() && limits.user.is_none() {
         return Ok(None);
     }
-    let periods = Limits {
-        scope: limits.scope.clone(),
-        user: limits.user.clone(),
-        ..Limits::default()
-    };
+    let periods = limits.periods();
     if amount == 0 {
         return Ok(spent_layer(&periods, ledger).await?.map(Err));
     }

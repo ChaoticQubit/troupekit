@@ -720,44 +720,53 @@ async fn an_owing_done_graph_fails_at_the_bound_with_a_fresh_runner_per_tick() {
 /// `PAID_STORE_FAILURES_MAX`, each worker starting fresh, naming the debt.
 #[tokio::test]
 async fn an_owing_graph_whose_saves_keep_failing_fails_naming_the_debt_after_a_day() {
-    let ledger = Arc::new(Downable::default());
-    ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
-    let (tools, _) = saving_tools(false);
-    let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
-    let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
-    let input = [("goal".to_string(), json!("g"))].into_iter().collect();
-    let run = troupekit_graph::GraphRun::new(wf, input, owing_limits(), s.io.as_ref())
-        .await
-        .unwrap();
-    let id = run.run_id();
-    let runner = s.runner();
-    runner.enqueue(&run).await.unwrap();
-    for _ in 0..10 {
-        if s.saved(id).await.owes() {
-            break;
+    for refuse_first in [0, 1] {
+        let ledger = Arc::new(Downable::default());
+        ledger.down.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (tools, _) = saving_tools(false);
+        let s = common::stack_with_ledger(planner_model(), tools, ledger.clone());
+        let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+        let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+        let run = troupekit_graph::GraphRun::new(wf, input, owing_limits(), s.io.as_ref())
+            .await
+            .unwrap();
+        let id = run.run_id();
+        let runner = s.runner();
+        runner.enqueue(&run).await.unwrap();
+        for _ in 0..10 {
+            if s.saved(id).await.owes() {
+                break;
+            }
+            runner.tick(TickOptions::default()).await.unwrap();
+            s.clock.advance(600_000);
         }
-        runner.tick(TickOptions::default()).await.unwrap();
-        s.clock.advance(600_000);
+        let owing = s.saved(id).await;
+        assert!(owing.owes(), "the refused cost is owed");
+        let store = Arc::new(FailingSaves(s.checkpoints.clone()));
+        let queue = refusing(&s, refuse_first, false);
+        let error = tick_until_failed(&s, id, || {
+            Arc::new(troupekit_host::Runner::new(
+                queue.clone(),
+                store.clone(),
+                s.io.clone(),
+            ))
+        })
+        .await;
+        let prefix = format!(
+            "{}; run {id} still owes after 295 owing steps: user-1 ",
+            unsaved_after(299)
+        );
+        let texts = queue.texts.lock().unwrap().clone();
+        assert!(texts[0].starts_with(&prefix), "{texts:?}");
+        assert!(texts[0].ends_with(" micro-USD"), "{texts:?}");
+        assert_eq!(texts.len(), refuse_first + 1, "{texts:?}");
+        let want = match refuse_first {
+            0 => &texts[0],
+            _ => "paid tries in a row could not be saved",
+        };
+        assert_eq!(error, want);
+        assert!(s.saved(id).await.owes(), "the debt stays in the run");
     }
-    let owing = s.saved(id).await;
-    assert!(owing.owes(), "the refused cost is owed");
-    let store = Arc::new(FailingSaves(s.checkpoints.clone()));
-    let error = tick_until_failed(&s, id, || {
-        Arc::new(troupekit_host::Runner::new(
-            s.queue.clone(),
-            store.clone(),
-            s.io.clone(),
-        ))
-    })
-    .await;
-    assert!(
-        error.contains("paid tries in a row could not be saved"),
-        "{error}"
-    );
-    assert!(error.contains(&id.to_string()), "{error}");
-    assert!(error.contains("user-1 "), "{error}");
-    assert!(error.contains(" micro-USD"), "{error}");
-    assert!(s.saved(id).await.owes(), "the debt stays in the run");
 }
 
 /// A plain run that owes nothing and whose saves keep failing fails its
@@ -775,16 +784,76 @@ async fn a_linear_graph_whose_saves_fail_fails_after_five_paid_tries() {
     let id = run.run_id();
     s.runner().enqueue(&run).await.unwrap();
     let store = Arc::new(FailingSaves(s.checkpoints.clone()));
+    let queue = refusing(&s, 0, false);
+    let mut reported = Vec::new();
     for _ in 0..20 {
-        let fresh = troupekit_host::Runner::new(s.queue.clone(), store.clone(), s.io.clone());
-        fresh.tick(TickOptions::default()).await.unwrap();
+        let fresh = troupekit_host::Runner::new(queue.clone(), store.clone(), s.io.clone());
+        reported.extend(fresh.tick(TickOptions::default()).await.unwrap().errors);
         s.clock.advance(1_000);
     }
+    let want = unsaved_after(5);
     assert!(
-        matches!(s.queue.job(id), Some(JobState::Failed { error }) if error.contains("5 paid tries")),
+        matches!(s.queue.job(id), Some(JobState::Failed { error }) if *error == want),
         "{:?}",
         s.queue.job(id)
     );
+    assert_eq!(*queue.texts.lock().unwrap(), [want]);
+    assert_eq!(reported, vec![disk_full(); 5]);
+}
+
+fn disk_full() -> String {
+    troupekit_core::error::CoreError::Store("disk full".into()).to_string()
+}
+
+/// The text a job fails with when `tries` paid tries could not be saved.
+fn unsaved_after(tries: u32) -> String {
+    format!(
+        "{} ({tries} paid tries in a row could not be saved)",
+        disk_full()
+    )
+}
+
+/// A paid run whose saves keep failing and whose queue refuses the failure
+/// text once fails with the fixed text; refusing both reports both texts.
+#[tokio::test]
+async fn a_refused_paid_failure_text_falls_back_to_the_fixed_text() {
+    for refuse_all in [false, true] {
+        let (tools, _) = saving_tools(false);
+        let s = stack(planner_model(), tools);
+        let wf = troupekit_graph::Workflow::parse("test/wf.toml", LINEAR).unwrap();
+        let input = [("goal".to_string(), json!("g"))].into_iter().collect();
+        let run = troupekit_graph::GraphRun::new(wf, input, Default::default(), s.io.as_ref())
+            .await
+            .unwrap();
+        let id = run.run_id();
+        s.runner().enqueue(&run).await.unwrap();
+        let store = Arc::new(FailingSaves(s.checkpoints.clone()));
+        let queue = refusing(&s, 1, refuse_all);
+        let runner = troupekit_host::Runner::new(queue.clone(), store, s.io.clone());
+        let mut reported = Vec::new();
+        for _ in 0..5 {
+            reported.extend(runner.tick(TickOptions::default()).await.unwrap().errors);
+            s.clock.advance(1_000);
+        }
+        let fixed = "paid tries in a row could not be saved";
+        assert_eq!(
+            *queue.texts.lock().unwrap(),
+            [unsaved_after(5), fixed.to_string()]
+        );
+        let last = reported.last().expect("the fifth try reports");
+        if refuse_all {
+            assert!(last.contains(&unsaved_after(5)), "{last}");
+            assert!(last.contains("the job could not be failed"), "{last}");
+            assert!(last.contains("nor with the fixed text"), "{last}");
+        } else {
+            assert_eq!(*last, disk_full());
+            assert!(
+                matches!(s.queue.job(id), Some(JobState::Failed { error }) if error == fixed),
+                "{:?}",
+                s.queue.job(id)
+            );
+        }
+    }
 }
 
 /// A failed graph that owes a cost the ledger keeps refusing is picked up
