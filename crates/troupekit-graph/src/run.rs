@@ -183,6 +183,22 @@ impl PartialEq for Why {
     }
 }
 
+/// Returns the results with their branch indexes, those that failed after
+/// all others, each group in branch order, so a step applies every finished
+/// branch before the first failure ends it.
+fn failures_last(results: Vec<Work>) -> Vec<(usize, Work)> {
+    let mut out: Vec<(usize, Work)> = results.into_iter().enumerate().collect();
+    out.sort_by_key(|(_, work)| {
+        matches!(
+            work,
+            Work::Tool(Err(_), _)
+                | Work::Agent(StepOutcome::Failed(_))
+                | Work::Flow(GraphOutcome::Failed(_))
+        )
+    });
+    out
+}
+
 /// Returns why the first branch of `works` that failed did so, `None` when
 /// no branch failed.
 fn first_failure(works: &[Work], branches: &[Branch]) -> Option<&'static str> {
@@ -1223,20 +1239,70 @@ impl GraphRun {
     /// Returns whether [`GraphRun::retry`] would continue the run: it was
     /// stopped, or it failed
     /// on a tool's store or network error or ran out of transient retries.
-    /// False for runs that run, wait, finished, or failed for good.
+    /// False for runs that run, wait, finished, or failed for good, and for
+    /// a run with an agent node or a child flow, at any depth, that failed
+    /// for good, whatever else failed beside it.
     pub fn retryable(&self) -> bool {
-        self.stopped.is_some()
-            || matches!(self.failure, Some(Failure::Tool | Failure::Transient))
-            || (self.failure == Some(Failure::Child)
-                && self
-                    .branches
-                    .iter()
-                    .any(|b| matches!(&b.at, At::Flow { run } if run.retryable())))
+        !self.failed_for_good()
+            && (self.stopped.is_some()
+                || matches!(self.failure, Some(Failure::Tool | Failure::Transient))
+                || (self.failure == Some(Failure::Child)
+                    && self
+                        .branches
+                        .iter()
+                        .any(|b| matches!(&b.at, At::Flow { run } if run.retryable()))))
+    }
+
+    /// Reports whether a branch holds an agent run that failed, or a child
+    /// flow that failed and takes no retry, at any depth.
+    fn failed_for_good(&self) -> bool {
+        self.branches.iter().any(|b| match &b.at {
+            At::Agent { run, .. } => matches!(run.state(), RunState::Failed { .. }),
+            At::Flow { run } => {
+                let failed = matches!(run.status, GraphStatus::Failed { .. });
+                (failed && !run.retryable()) || run.failed_for_good()
+            }
+            At::Enter | At::Human { .. } | At::Joined | At::Left => false,
+        })
+    }
+
+    /// Returns how a step fails a run that starts it with a failed branch, as
+    /// a `retry` of an earlier version left one: the failure and its error.
+    /// No step of this version leaves a run that runs with such a branch.
+    fn failed_branch(&self) -> Option<(Failure, String)> {
+        let (failure, error) = self.branches.iter().find_map(|b| match &b.at {
+            At::Agent { run, .. } => match run.state() {
+                RunState::Failed { error } => {
+                    let host = run.host_failed().then_some(Failure::Host);
+                    Some((host, format!("node `{}`: {error}", b.node)))
+                }
+                _ => None,
+            },
+            At::Flow { run } => {
+                let (host, error) = match &run.status {
+                    GraphStatus::Failed { error } => {
+                        let host = run.host_failed().then_some(Failure::Host);
+                        (host, error.clone())
+                    }
+                    _ if run.failed_for_good() => (None, run.failed_branch()?.1),
+                    _ => return None,
+                };
+                Some((host, format!("node `{}`: subflow: {error}", b.node)))
+            }
+            At::Enter | At::Human { .. } | At::Joined | At::Left => None,
+        })?;
+        let rest = match self.failed_for_good() {
+            true => Failure::Final,
+            false => Failure::Child,
+        };
+        Some((failure.unwrap_or(rest), error))
     }
 
     /// Continues a stopped or retryably failed run where it stopped, with
     /// active time back at zero and `time_limit_ms` as its new limit, and
-    /// queues it. A failed tool call re-runs with its first idempotency key.
+    /// queues it. A failed tool call re-runs with its first idempotency key,
+    /// and every failed child flow is retried with its parent. A branch that
+    /// finished in the failed step is not run again.
     ///
     /// # Errors
     ///
@@ -1252,13 +1318,11 @@ impl GraphRun {
             matches!(self.status, GraphStatus::Failed { .. }),
             "a retryable run is failed"
         );
-        if self.stopped.is_none() && self.failure == Some(Failure::Child) {
-            for b in &mut self.branches {
-                if let At::Flow { run } = &mut b.at
-                    && run.retryable()
-                {
-                    run.retry(time_limit_ms)?;
-                }
+        for b in &mut self.branches {
+            if let At::Flow { run } = &mut b.at
+                && run.retryable()
+            {
+                run.retry(time_limit_ms)?;
             }
         }
         if self.stopped.is_none() && self.failure == Some(Failure::Tool) {
@@ -3230,6 +3294,11 @@ impl GraphRun {
         if !held {
             return Ok(GraphOutcome::Failed(self.step_check_error()));
         }
+        if let Some((failure, error)) = self.failed_branch() {
+            self.failure = Some(failure);
+            self.keep_marks(marks, carried);
+            return Ok(GraphOutcome::Failed(error));
+        }
         let had: BTreeSet<RunId> = self
             .branches
             .iter()
@@ -3273,15 +3342,7 @@ impl GraphRun {
         let holds = match self.hold_tools(io, &done, period).await? {
             Ok(holds) => holds,
             Err(reason) => {
-                if let Some(m) = carry.filter(|_| !done.is_empty()) {
-                    assert_eq!(m.step, self.steps, "the marks are this step's");
-                    self.recovered.clone_from(&m.origins);
-                    self.marks = Some(Marks {
-                        step: m.step + 1,
-                        ..m
-                    });
-                    *carried = true;
-                }
+                self.keep_marks(carry.filter(|_| !done.is_empty()), carried);
                 return Ok(GraphOutcome::Waiting(reason));
             }
         };
@@ -3292,6 +3353,20 @@ impl GraphRun {
         self.child_ids(true, seen);
         self.why = Why(first_failure(&results, &self.branches));
         Ok(self.apply(io, results).await)
+    }
+
+    /// Moves the kept results of a step that ends before any branch runs to
+    /// the next step, with their origins, and sets `carried`.
+    fn keep_marks(&mut self, marks: Option<Marks>, carried: &mut bool) {
+        if let Some(m) = marks.filter(|m| !m.done.is_empty()) {
+            assert_eq!(m.step, self.steps, "the marks are this step's");
+            self.recovered.clone_from(&m.origins);
+            self.marks = Some(Marks {
+                step: m.step + 1,
+                ..m
+            });
+            *carried = true;
+        }
     }
 
     /// Matches each kept write of the step to its live branch and checks it
@@ -3601,7 +3676,7 @@ impl GraphRun {
                 self.usage += *spent;
             }
         }
-        for (i, w) in results.into_iter().enumerate() {
+        for (i, w) in failures_last(results) {
             let node = self.node(&self.branches[i].node).clone();
             match w {
                 Work::Idle
@@ -3770,9 +3845,10 @@ impl GraphRun {
         match &b.at {
             At::Agent { run, .. } => run.owes() || b.budget_paused().is_none(),
             At::Enter => matches!(self.node(&b.node).kind, NodeKind::Tool { .. }),
-            At::Flow { run } => {
-                matches!(run.status, GraphStatus::Queued | GraphStatus::Checkpointed)
-            }
+            At::Flow { run } => matches!(
+                run.status,
+                GraphStatus::Queued | GraphStatus::Checkpointed | GraphStatus::Done
+            ),
             At::Human { .. } | At::Joined | At::Left => false,
         }
     }
