@@ -1,15 +1,17 @@
 use async_trait::async_trait;
 use serde_json::{Map, Value, json};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use troupekit_agent::{Limits, MemorySource, PersonaLoader, SimpleIo, VecSink};
+use troupekit_agent::{
+    InMemoryLedger, Limits, MemorySource, PeriodLimit, PersonaLoader, SimpleIo, VecSink,
+};
 use troupekit_core::clock::FixedClock;
-use troupekit_core::error::{ProviderError, ProviderErrorKind};
-use troupekit_core::event::{EventBody, PauseReason};
+use troupekit_core::error::{CoreError, ProviderError, ProviderErrorKind};
+use troupekit_core::event::{EventBody, PauseReason, Usage};
 use troupekit_core::inmem::InMemCheckpoints;
 use troupekit_core::message::{ContentPart, Message, Role};
-use troupekit_core::store::CheckpointStore;
+use troupekit_core::store::{CheckpointStore, Hold, UsageLedger};
 use troupekit_graph::testing::{FnModel, FnTool, text_reply};
 use troupekit_graph::{
     Ask, Conditions, GraphError, GraphOutcome, GraphRun, GraphStatus, SimpleGraphIo, Stop, Workflow,
@@ -2467,4 +2469,159 @@ async fn the_log_withholds_an_odd_persona_name_of_a_restored_child_run() {
     f.clock.advance(1_000);
     let out = drive(&mut run, &f.io).await;
     assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+}
+
+/// A ledger whose `hold`, period total read or `record` fails with a store
+/// error while its switch is on; the rest reaches the in-memory totals.
+#[derive(Default)]
+pub(crate) struct Outage {
+    pub(crate) inner: InMemoryLedger,
+    pub(crate) holds: AtomicBool,
+    pub(crate) totals: AtomicBool,
+    pub(crate) records: AtomicBool,
+}
+
+fn up(down: &AtomicBool, what: &str) -> Result<(), CoreError> {
+    match down.load(Ordering::SeqCst) {
+        true => Err(CoreError::Store(format!("{what} is down"))),
+        false => Ok(()),
+    }
+}
+
+#[async_trait]
+impl UsageLedger for Outage {
+    fn instance_id(&self) -> Option<u64> {
+        self.inner.instance_id()
+    }
+
+    async fn period_total(&self, key: &str) -> Result<u64, CoreError> {
+        up(&self.totals, "the period total")?;
+        self.inner.period_total(key).await
+    }
+
+    async fn record(&self, key: &str, usage: Usage) -> Result<(), CoreError> {
+        up(&self.records, "record")?;
+        self.inner.record(key, usage).await
+    }
+
+    async fn hold(&self, _: &[(&str, u64)], _: u64) -> Result<Hold, CoreError> {
+        up(&self.holds, "hold")?;
+        Ok(Hold::Unsupported)
+    }
+}
+
+pub(crate) fn user_capped() -> Limits {
+    Limits {
+        user: Some(PeriodLimit {
+            key: "user:u".into(),
+            max_usd_micros: 1_000_000,
+        }),
+        ..Limits::default()
+    }
+}
+
+const HELD_TOOL: &str = "name = 'w'\nstart = 't'\n[state]\nx = 'string?'\n[[nodes]]\nid = 't'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 't'\nto = 'e'\n";
+
+const TWO_HELD_TOOLS: &str = "name = 'w'\nstart = 's'\n[state]\nx = 'string?'\ny = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 't'\nwrites = 'x'\n[[nodes]]\nid = 't'\nkind = 'tool'\ntool = 't'\nwrites = 'y'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 't'\n[[edges]]\nfrom = 't'\nto = 'e'\n";
+
+async fn outage_run(
+    flow: &str,
+    ledger: Arc<Outage>,
+    model: Arc<FnModel>,
+    tool_calls: Arc<AtomicUsize>,
+    run_cap: Option<u64>,
+) -> (GraphRun, SimpleGraphIo) {
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("t", move |_, _| {
+            tool_calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                let spend = Usage {
+                    cost_usd_micros: 700,
+                    ..Usage::default()
+                };
+                Ok(ToolOutput::text("ran").with_usage(spend))
+            }
+        }))
+        .unwrap();
+    let mut agent = SimpleIo::new(tools).with_model("fake/m", model, PRICE);
+    agent.ledger = ledger;
+    let writer = "name = 'writer'\ndisplay_name = 'W'\nrole = 'Writes.'\ngoal = 'Done.'\ninstructions = 'Do it.'\nmodel = 'fake/m'\n";
+    let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+        "test",
+        [("writer.toml".to_string(), writer.to_string())],
+    ))]);
+    let io = SimpleGraphIo::new(Arc::new(agent), personas);
+    let flow = Workflow::parse("test/w.toml", flow).unwrap();
+    let limits = Limits {
+        run: run_cap,
+        ..user_capped()
+    };
+    let run = GraphRun::new(flow, Map::new(), limits, &io).await.unwrap();
+    (run, io)
+}
+
+fn assert_failed_with(out: &GraphOutcome, what: &str) {
+    let GraphOutcome::Failed(error) = out else {
+        panic!("not a failed step: {out:?}");
+    };
+    assert!(error.contains(&format!("{what} is down")), "{error}");
+}
+
+#[tokio::test]
+async fn a_step_without_a_store_fails_with_the_error_of_a_ledger_that_is_down() {
+    for what in ["hold", "the period total"] {
+        let ledger = Arc::new(Outage::default());
+        let switch = match what {
+            "hold" => &ledger.holds,
+            _ => &ledger.totals,
+        };
+        switch.store(true, Ordering::SeqCst);
+        let model = Arc::new(FnModel::new("fake/m", |_| text_reply("done", 10)));
+        let ran = Arc::new(AtomicUsize::new(0));
+        let (mut run, io) =
+            outage_run(HELD_TOOL, ledger.clone(), model.clone(), ran.clone(), None).await;
+        let out = run.step(&io).await;
+        assert_failed_with(&out, what);
+        assert!(matches!(run.status(), GraphStatus::Failed { .. }));
+        assert_eq!((ran.load(Ordering::SeqCst), model.calls()), (0, 0));
+        assert!(!run.ran_work() && !run.retryable() && !run.owes());
+        let restored = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+        assert_eq!(restored.status(), run.status());
+        switch.store(false, Ordering::SeqCst);
+        assert_eq!(run.step(&io).await, out, "a failed run takes no step");
+    }
+}
+
+#[tokio::test]
+async fn a_step_without_a_store_runs_the_held_tool_on_a_working_ledger() {
+    let model = Arc::new(FnModel::new("fake/m", |_| text_reply("done", 10)));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let ledger = Arc::new(Outage::default());
+    let (mut run, io) = outage_run(HELD_TOOL, ledger, model, ran.clone(), None).await;
+    let out = run.step(&io).await;
+    assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_step_that_fails_on_a_hold_keeps_the_cost_the_run_owes() {
+    let ledger = Arc::new(Outage::default());
+    ledger.records.store(true, Ordering::SeqCst);
+    let model = Arc::new(FnModel::new("fake/m", |_| text_reply("done", 10)));
+    let ran = Arc::new(AtomicUsize::new(0));
+    let cap = Some(10_000);
+    let (mut run, io) = outage_run(TWO_HELD_TOOLS, ledger.clone(), model, ran.clone(), cap).await;
+    assert_eq!(run.step(&io).await, GraphOutcome::Continue);
+    assert!(run.owes(), "the refused record is owed");
+    ledger.holds.store(true, Ordering::SeqCst);
+    assert_failed_with(&run.step(&io).await, "hold");
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert!(run.owes());
+    let mut restored = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert!(restored.owes(), "the checkpoint holds the debt");
+    ledger.records.store(false, Ordering::SeqCst);
+    restored.step(&io).await;
+    assert!(!restored.owes());
+    assert_eq!(ledger.inner.usage("user:u").cost_usd_micros, 700);
 }
