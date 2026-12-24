@@ -843,6 +843,111 @@ impl Model for FailsBilled {
     }
 }
 
+struct CutAfterDelta(&'static str);
+
+#[async_trait]
+impl Model for CutAfterDelta {
+    fn id(&self) -> &str {
+        self.0
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("the route asks for the billed call")
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("the route asks for the billed call")
+    }
+
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        let mut failed = cut_after_usage();
+        failed.error.message = "cut whole".into();
+        Err(failed)
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        on_delta(&Delta::ToolCallArgs {
+            index: 0,
+            json: "{".into(),
+        });
+        let mut failed = cut_after_usage();
+        failed.error.message = "cut mid-stream".into();
+        Err(failed)
+    }
+}
+
+fn two_cuts() -> Usage {
+    Usage {
+        input_tokens: 20,
+        output_tokens: 20,
+        cost_usd_micros: 30,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn a_routed_stream_stops_at_a_delta_and_bills_every_target() {
+    let ledger = Arc::new(RecordingLedger::default());
+    let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+    let local: Arc<dyn Model> = Arc::new(CutAfterDelta("local"));
+    let model = billed_pair("", local, cloud, ledger.clone());
+    let mut seen = 0;
+    let failed = model
+        .stream_billed(&req(), &mut |_: &Delta| seen += 1)
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.message, "cut mid-stream");
+    assert_eq!(failed.usage, two_cuts());
+    assert_eq!((seen, ledger.costs()), (1, vec![30]));
+
+    let ledger = Arc::new(RecordingLedger::default());
+    let (local, local_calls) = scripted("local", vec![]);
+    let cloud: Arc<dyn Model> = Arc::new(CutAfterDelta("cloud"));
+    let model = billed_pair("", local, cloud, ledger.clone());
+    let failed = model
+        .stream_billed(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(failed.error.message, "cut mid-stream");
+    assert_eq!(failed.usage.cost_usd_micros, 30);
+    assert_eq!(ledger.costs(), [30]);
+    assert_eq!(local_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_routed_call_that_fails_everywhere_bills_every_target() {
+    for (stream, message) in [(false, "cut whole"), (true, "cut after usage")] {
+        let ledger = Arc::new(RecordingLedger::default());
+        let cloud: Arc<dyn Model> = Arc::new(FailsBilled("cloud"));
+        let local: Arc<dyn Model> = if stream {
+            Arc::new(FailsBilled("local"))
+        } else {
+            Arc::new(CutAfterDelta("local"))
+        };
+        let model = billed_pair("", local, cloud, ledger.clone());
+        let failed = if stream {
+            model.stream_billed(&req(), &mut |_: &Delta| {}).await
+        } else {
+            model.complete_billed(&req()).await
+        }
+        .unwrap_err();
+        assert_eq!(failed.error.message, message);
+        assert_eq!(failed.usage, two_cuts(), "stream {stream}");
+        assert_eq!(ledger.costs(), [30], "stream {stream}");
+    }
+}
+
 /// A spend ledger that keeps every write; reads return the costs so far.
 #[derive(Default)]
 struct RecordingLedger(Mutex<Vec<Usage>>);
@@ -1553,25 +1658,32 @@ async fn a_failed_remote_call_frees_its_ledger_hold_for_the_fallback() {
          [budget]\ncloud_usd_per_day = 1.0\n",
     )
     .unwrap();
-    let ledger = Arc::new(HoldingLedger::default());
-    let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
-    let (spare, spare_calls) = scripted("spare", vec![Step::Reply(0)]);
-    let bound_600k = price(0, 37_500_000_000);
-    let model = RoutedModel::builder(policy)
-        .remote("cloud", cloud, bound_600k)
-        .remote("spare", spare, bound_600k)
-        .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
-        .ledger(ledger.clone())
-        .build()
-        .unwrap();
-    assert_eq!(text(&model.complete(&req()).await.unwrap()), "spare");
-    assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        spare_calls.load(Ordering::SeqCst),
-        1,
-        "the failed call's hold was gone"
-    );
-    assert!(ledger.holds.lock().unwrap().is_empty());
+    for stream in [false, true] {
+        let ledger = Arc::new(HoldingLedger::default());
+        let (cloud, cloud_calls) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+        let (spare, spare_calls) = scripted("spare", vec![Step::Reply(0)]);
+        let bound_600k = price(0, 37_500_000_000);
+        let model = RoutedModel::builder(policy.clone())
+            .remote("cloud", cloud, bound_600k)
+            .remote("spare", spare, bound_600k)
+            .clock(Arc::new(FixedClock::new(1_800_000_000_000)))
+            .ledger(ledger.clone())
+            .build()
+            .unwrap();
+        let reply = if stream {
+            model.stream(&req(), &mut |_: &Delta| {}).await
+        } else {
+            model.complete(&req()).await
+        };
+        assert_eq!(text(&reply.unwrap()), "spare");
+        assert_eq!(cloud_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            spare_calls.load(Ordering::SeqCst),
+            1,
+            "the failed call's hold was gone"
+        );
+        assert!(ledger.holds.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1898,19 +2010,37 @@ async fn remote_fallback_rechecks_the_cap() {
 
 #[tokio::test]
 async fn last_failure_emits_no_fallback() {
-    let (local, _) = scripted("local", vec![Step::Fail(ProviderErrorKind::Server)]);
-    let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
-    let model = routed(pair_policy(""), local, cloud);
-    let sink = Arc::new(troupekit_trace::MemorySink::default());
-    let tracer = tracer_into(&sink);
-    assert!(tracer.in_scope(model.complete(&req())).await.is_err());
-    drop(tracer);
-    let fallbacks: Vec<_> = traced_records(&sink)
-        .into_iter()
-        .filter(|r| r["t"] == "event" && r["name"] == "route.fallback")
-        .collect();
-    assert_eq!(fallbacks.len(), 1, "only the attempt that followed");
-    assert_eq!(fallbacks[0]["fields"]["from"], "cloud");
+    let mut spans = Vec::new();
+    for stream in [false, true] {
+        let (local, _) = scripted("local", vec![Step::Fail(ProviderErrorKind::Server)]);
+        let (cloud, _) = scripted("cloud", vec![Step::Fail(ProviderErrorKind::Server)]);
+        let model = routed(pair_policy(""), local, cloud);
+        let sink = Arc::new(troupekit_trace::MemorySink::default());
+        let tracer = tracer_into(&sink);
+        let failed = if stream {
+            let mut ignore = |_: &Delta| {};
+            tracer.in_scope(model.stream(&req(), &mut ignore)).await
+        } else {
+            tracer.in_scope(model.complete(&req())).await
+        };
+        assert!(failed.is_err());
+        drop(tracer);
+        let records = traced_records(&sink);
+        let fallbacks: Vec<_> = records
+            .iter()
+            .filter(|r| r["t"] == "event" && r["name"] == "route.fallback")
+            .collect();
+        assert_eq!(fallbacks.len(), 1, "only the attempt that followed");
+        assert_eq!(fallbacks[0]["fields"]["from"], "cloud");
+        let decided: Vec<_> = records
+            .iter()
+            .filter(|r| r["t"] == "end")
+            .map(|r| r["fields"].clone())
+            .collect();
+        assert_eq!(decided.len(), 1, "the route closes its one span");
+        spans.push(decided);
+    }
+    assert_eq!(spans[0], spans[1], "a stream records the same span fields");
 }
 
 #[tokio::test]
