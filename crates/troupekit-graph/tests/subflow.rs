@@ -2,17 +2,18 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use troupekit_agent::{
     AgentError, AgentIo, Limits, MemorySource, Persona, PersonaLoader, SimpleIo,
 };
-use troupekit_graph::testing::{FnModel, GatedTool, text_reply};
+use troupekit_graph::testing::{FnModel, FnTool, GatedTool, text_reply};
 use troupekit_graph::{
     ChildStep, Conditions, Flow, GraphError, GraphIo, GraphOutcome, GraphRun, SimpleGraphIo,
 };
 use troupekit_providers::Price;
 use troupekit_tools::{ToolOutput, ToolRegistry};
 
-use crate::run::{child_dir, in_child_at};
+use crate::run::{Outage, child_dir, in_child_at, user_capped};
 
 const PRICE: Price = Price {
     input_usd_micros_per_mtok: 1_000_000,
@@ -1028,4 +1029,52 @@ async fn the_log_withholds_an_odd_node_id_and_name_of_a_restored_child_flow() {
     run.resume("PLANTED node", json!(true)).unwrap();
     let out = drive(&mut run, &io).await;
     assert!(matches!(out, GraphOutcome::Done(_)), "{out:?}");
+}
+
+#[tokio::test]
+async fn a_child_step_that_fails_on_a_hold_keeps_what_its_sibling_paid() {
+    let flow = "name = 'both'\nstart = 's'\n[state]\ntopic = 'string'\na = 'string?'\nb = 'string?'\n[[nodes]]\nid = 's'\nkind = 'tool'\ntool = 'c1'\n[[nodes]]\nid = 'w'\nkind = 'agent'\npersona = 'writer'\nprompt = 'Write.'\nwrites = 'a'\n[[nodes]]\nid = 'f'\nkind = 'flow'\nflow = 'held'\nreads = ['topic']\nreturns = 'summary'\nwrites = 'b'\n[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 's'\nto = 'w'\n[[edges]]\nfrom = 's'\nto = 'f'\n[[edges]]\nfrom = 'w'\nto = 'j'\n[[edges]]\nfrom = 'f'\nto = 'j'\n[[edges]]\nfrom = 'j'\nto = 'e'\n";
+    let held = "name = 'held'\nstart = 'c2'\n[state]\ntopic = 'string'\nsummary = 'string?'\n[[nodes]]\nid = 'c2'\nkind = 'tool'\ntool = 'c2'\nwrites = 'summary'\n[[nodes]]\nid = 'e'\nkind = 'end'\n[[edges]]\nfrom = 'c2'\nto = 'e'\n";
+    for records_down in [false, true] {
+        let ledger = Arc::new(Outage::default());
+        ledger.records.store(records_down, Ordering::SeqCst);
+        let outage = ledger.clone();
+        let model = Arc::new(FnModel::new("fake/m", move |_| {
+            outage.holds.store(true, Ordering::SeqCst);
+            text_reply("polished", 10)
+        }));
+        let mut tools = ToolRegistry::new();
+        for name in ["c1", "c2"] {
+            tools
+                .register(FnTool::new(name, |_, _| async {
+                    Ok(ToolOutput::text("ran"))
+                }))
+                .unwrap();
+        }
+        let mut agent = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
+        agent.ledger = ledger.clone();
+        let personas = PersonaLoader::new(vec![Arc::new(MemorySource::new(
+            "test",
+            [("writer.toml".to_string(), WRITER.to_string())],
+        ))]);
+        let io = Flows {
+            inner: SimpleGraphIo::new(Arc::new(agent), personas),
+            flows: BTreeMap::from([("held".to_string(), held.to_string())]),
+        };
+        let flow = Flow::parse("test/both.toml", flow).unwrap();
+        let mut run = GraphRun::start(flow, topic(), user_capped(), &io)
+            .await
+            .unwrap();
+        let out = drive(&mut run, &io).await;
+        let GraphOutcome::Failed(error) = &out else {
+            panic!("not a failed run: {out:?}");
+        };
+        assert!(error.contains("hold is down"), "{error}");
+        assert_eq!(model.calls(), 1);
+        let paid = run.usage().cost_usd_micros;
+        assert!(paid > 0, "the sibling's spend left the run");
+        assert_eq!(run.owes(), records_down);
+        let recorded = if records_down { 0 } else { paid };
+        assert_eq!(ledger.inner.usage("user:u").cost_usd_micros, recorded);
+    }
 }

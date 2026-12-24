@@ -201,6 +201,16 @@ fn first_failure(works: &[Work], branches: &[Branch]) -> Option<&'static str> {
     })
 }
 
+/// Ends a step without a store as failed with the text of `e`, so the run is
+/// saved as any failed run. A durable step returns `e`: its caller drops the
+/// run and reloads it.
+fn fail_unstored(e: GraphError, durable: bool) -> Result<GraphOutcome, GraphError> {
+    match durable {
+        true => Err(e),
+        false => Ok(GraphOutcome::Failed(e.to_string())),
+    }
+}
+
 /// Marks a `graph.step` span failed for `reason`.
 fn fail_step(span: &mut Span, reason: &'static str) {
     span.fail("step failed");
@@ -2246,7 +2256,11 @@ impl GraphRun {
     /// only when both the scope and the spec keep it, or writes its file.
     /// Without a store of its own, the step binds agent and flow runs to
     /// their parent through the store `io.checkpoints()` returns, and a
-    /// refusal there ends the step as `GraphOutcome::Failed`.
+    /// refusal there ends the step as `GraphOutcome::Failed`. So does an error
+    /// of the usage ledger while the step reads the room under a period cap or
+    /// holds it for a tool: it comes before that run's branches work, the run
+    /// keeps what it owes, and [`retry`](GraphRun::retry) does not continue
+    /// it.
     ///
     /// A step outside every scope also feeds the process log at
     /// [`LogLevel::for_process`](troupekit_trace::LogLevel::for_process),
@@ -2942,9 +2956,10 @@ impl GraphRun {
         let mut seen = BTreeSet::new();
         self.child_ids(true, &mut seen);
         let mut carried = false;
-        let mut outcome = self
+        let worked = self
             .work(io, &em, store, marks, &mut seen, &mut carried)
-            .await?;
+            .await;
+        let mut outcome = worked.or_else(|e| fail_unstored(e, store.is_some()))?;
         if let Some(store) = store {
             self.adopt_children(store).await?;
         }
