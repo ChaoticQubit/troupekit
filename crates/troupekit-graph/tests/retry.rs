@@ -883,3 +883,59 @@ async fn a_nested_host_failure_of_an_older_run_stays_a_host_failure() {
     failure_text(run.step(&rig.io).await);
     assert!(run.host_failed());
 }
+
+/// `s` fans out to `g` then `d`, and to the twice failing `a`.
+fn late_tool_flow(late_first: bool) -> String {
+    let (first, second) = if late_first { ("g", "a") } else { ("a", "g") };
+    let nodes = [
+        step_toml("s", "seed", "", "s"),
+        step_toml("a", "read", "", "a"),
+        step_toml("g", "see", "", "g"),
+        step_toml("d", "shake", "", "d"),
+        "[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n".to_string(),
+    ];
+    let edges = [
+        edge("s", first),
+        edge("s", second),
+        edge("g", "d"),
+        edge("a", "j"),
+        edge("d", "j"),
+        edge("j", "e"),
+    ];
+    format!(
+        "name = 'late'\nstart = 's'\n[state]\ns = 'string?'\na = 'string?'\ng = 'string?'\nd = 'string?'\n{}{}",
+        nodes.concat(),
+        edges.concat()
+    )
+}
+
+#[tokio::test]
+async fn an_older_run_with_one_pin_keeps_the_key_of_every_failed_tool() {
+    for late_first in [true, false] {
+        let probe = probe(2);
+        let mut run = begun(&probe, &late_tool_flow(late_first)).await;
+        failure_text(run.step(&probe.io).await);
+        run.retry(None).unwrap();
+        failure_text(run.step(&probe.io).await);
+        assert_eq!((probe.of("read").len(), probe.of("shake").len()), (2, 1));
+        let mut cp = run.checkpoint();
+        for branch in cp.state["branches"].as_array_mut().unwrap() {
+            let branch = branch.as_object_mut().unwrap();
+            if branch["node"] == "a" {
+                branch["call"].as_object_mut().unwrap().remove("args");
+            } else {
+                branch.remove("call");
+            }
+        }
+        let mut run = GraphRun::from_checkpoint(&cp).unwrap();
+        run.retry(None).unwrap();
+        assert_done(&drive_on(&mut run, &probe).await);
+        for (tool, count) in [("read", 3), ("shake", 2)] {
+            let calls = probe.of(tool);
+            assert_eq!(calls.len(), count, "{tool} {late_first}");
+            for (key, _) in &calls {
+                assert_eq!(key, &calls[0].0, "{tool} {late_first}");
+            }
+        }
+    }
+}

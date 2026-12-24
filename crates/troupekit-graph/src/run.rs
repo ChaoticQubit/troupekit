@@ -1360,9 +1360,10 @@ impl GraphRun {
         Some((failure.unwrap_or(rest), error))
     }
 
-    /// Pins the tool branches of a failed run that an older version saved
-    /// without a pin: this version pins a call where it fails. A fork, still
-    /// at step 0, makes its calls anew.
+    /// Pins the tool branches without a pin in a failed run that an older
+    /// version saved, and keeps the pins it has. This version pins a call
+    /// with its arguments where it fails, and a fork, still at step 0, makes
+    /// its calls anew: both are left as they are.
     fn pin_older(&mut self) {
         let step = self.steps;
         let tools: Vec<bool> = self
@@ -1374,13 +1375,14 @@ impl GraphRun {
             tools.iter().any(|t| *t),
             "a tool failure leaves its branch at the tool"
         );
-        let mut at_tools = self.branches.iter().zip(&tools);
-        if step == 0 || at_tools.any(|(b, tool)| *tool && b.call.is_some()) {
+        let with_args = |c: &CallKey| c.args.is_some() || c.held.0.is_some();
+        let pinned_here = |b: &Branch| b.call.as_ref().is_some_and(with_args);
+        if step == 0 || self.branches.iter().any(pinned_here) {
             return;
         }
         for (index, (b, tool)) in self.branches.iter_mut().zip(tools).enumerate() {
             if tool {
-                b.call = Some(CallKey {
+                b.call.get_or_insert(CallKey {
                     step,
                     index,
                     args: None,
