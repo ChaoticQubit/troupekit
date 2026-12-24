@@ -699,6 +699,7 @@ impl TeamFlow {
         let cap = 2 * u64::from(workflow.max_steps) + u64::from(workflow.max_retries) + 8;
         let cancelled = || Err(KitError::Cancelled { run_id });
         run.set_stop(cancel.stop());
+        cancel.stepped(run.owes(), None);
         for _ in 0..cap {
             if cancel.is_set() {
                 return cancelled();
@@ -717,7 +718,7 @@ impl TeamFlow {
                     return Err(KitError::in_run(run_id, e));
                 }
             };
-            cancel.stepped(crate::graph::step_word(&outcome));
+            cancel.stepped(run.owes(), crate::graph::step_word(&outcome));
             if cancel.is_set() {
                 return cancelled();
             }

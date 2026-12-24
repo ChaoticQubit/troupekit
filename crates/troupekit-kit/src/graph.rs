@@ -1407,6 +1407,7 @@ impl BuiltGraph {
             self.keep_held(run, keeper).await.map_err(in_run)?;
         }
         run.set_stop(cancel.stop());
+        cancel.stepped(run.owes(), None);
         let cap =
             2 * u64::from(inner.workflow.max_steps) + u64::from(inner.workflow.max_retries) + 8;
         for _ in 0..cap {
@@ -1427,7 +1428,7 @@ impl BuiltGraph {
                     return Err(in_run(e));
                 }
             };
-            cancel.stepped(step_word(&outcome));
+            cancel.stepped(run.owes(), step_word(&outcome));
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }

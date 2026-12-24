@@ -107,19 +107,20 @@ impl Cancel {
         self.0.abandoned.load(Ordering::SeqCst)
     }
 
-    /// Records how the step just saved went: the trace word for a step
-    /// that did not succeed, or `None`. A stopped run returns `Cancelled`
-    /// whatever its last step did, so its trace reads this.
-    pub(crate) fn stepped(&self, word: Option<&'static str>) {
+    /// Records where the run stands after a saved step, or before its
+    /// first: `owes` when it `owes` the ledger a cost, else `word`, the
+    /// trace word of a step that did not succeed. A stopped run returns
+    /// `Cancelled` whatever its last step did, so its trace reads this.
+    pub(crate) fn stepped(&self, owes: bool, word: Option<&'static str>) {
         *self
             .0
             .last_step
             .lock()
-            .unwrap_or_else(PoisonError::into_inner) = word;
+            .unwrap_or_else(PoisonError::into_inner) = if owes { Some("owes") } else { word };
     }
 
-    /// Returns the word of the last step, `None` when it succeeded or no
-    /// step ran.
+    /// Returns the word `stepped` kept last, `None` when the run owed
+    /// nothing and its last step succeeded or no step ran.
     pub(crate) fn last_step(&self) -> Option<&'static str> {
         *self
             .0

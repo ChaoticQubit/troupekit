@@ -674,6 +674,7 @@ impl BuiltAgent {
             _ => {}
         }
         self.refuse_exhausted(run)?;
+        cancel.stepped(run.owes(), None);
         let saved_wait = retry_left(run, io.clock().now_ms());
         if !saved_wait.is_zero() {
             tokio::time::sleep(saved_wait).await;
@@ -817,7 +818,7 @@ async fn drive_until(
         }
         let outcome = run.step(io).await;
         store.save(run.checkpoint()).await?;
-        cancel.stepped(step_word(&outcome));
+        cancel.stepped(run.owes(), step_word(&outcome));
         if cancel.is_set() {
             return Ok(None);
         }

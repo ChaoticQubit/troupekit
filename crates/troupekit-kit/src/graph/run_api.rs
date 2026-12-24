@@ -155,6 +155,7 @@ impl BuiltGraph {
             GraphStatus::Queued | GraphStatus::Checkpointed
         );
         run.set_stop(cancel.stop());
+        cancel.stepped(run.owes(), None);
         let mut steps = 0u32;
         while steps < MAX_STEPS_PER_WINDOW && (settled || clock.now_ms() < deadline_ms) {
             if cancel.is_set() {
@@ -179,7 +180,7 @@ impl BuiltGraph {
                 }
             };
             steps += 1;
-            cancel.stepped(crate::graph::step_word(&outcome));
+            cancel.stepped(run.owes(), crate::graph::step_word(&outcome));
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }

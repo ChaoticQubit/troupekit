@@ -177,6 +177,7 @@ impl BuiltAgent {
             None => false,
         };
         let io: &dyn AgentIo = self.inner.io.as_ref();
+        cancel.stepped(run.owes(), None);
         let saved_wait = retry_left(&run, io.clock().now_ms());
         if !saved_wait.is_zero() {
             if spent(saved_wait) {
@@ -198,7 +199,7 @@ impl BuiltAgent {
                 return Err(self.lost(&run, e.into()).await);
             }
             steps += 1;
-            cancel.stepped(crate::built::step_word(&step));
+            cancel.stepped(run.owes(), crate::built::step_word(&step));
             if cancel.is_set() {
                 return Err(KitError::Cancelled { run_id });
             }
