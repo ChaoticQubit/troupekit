@@ -31,6 +31,7 @@ const PATTERNS: [(&str, &str); 6] = [
     ("Bearer token", r"(?i)\bbearer\s+[A-Za-z0-9._~+/=\-]{12,}"),
     ("password=", r#"(?i)password=[^\s&;,'"]+"#),
 ];
+const KEYBOARD_FLAG: &str = "enable_number_row_in_password=";
 const ESCAPES: &str = r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-_])";
 
 /// One match: the file, which reading of it, the byte offset in that
@@ -101,8 +102,8 @@ impl Rules {
             }
         }
         for (rule, re) in &self.patterns {
-            if let Some(m) = re.find(text) {
-                out.push(((*rule).to_string(), m.start()));
+            if let Some(at) = first_match(re, text) {
+                out.push(((*rule).to_string(), at));
             }
         }
         out
@@ -113,6 +114,34 @@ impl Rules {
     fn plain(&self, text: &str) -> String {
         self.escapes.replace_all(text, "").into_owned()
     }
+}
+
+/// The first match of one pattern that is not the Android keyboard's
+/// on-or-off setting `KEYBOARD_FLAG`, which every emulator log holds. The
+/// search goes on right behind that setting. Output: the byte offset.
+fn first_match(re: &Regex, text: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(m) = re.find_at(text, from) {
+        let Some(end) = keyboard_flag_end(text, m.start()) else {
+            return Some(m.start());
+        };
+        assert!(end > from, "the search moves on");
+        from = end;
+    }
+    None
+}
+
+/// Where the keyboard setting whose `password=` starts at `at` ends.
+/// Output: the byte offset behind its `true` or `false`, or `None` when
+/// the text there is anything else.
+fn keyboard_flag_end(text: &str, at: usize) -> Option<usize> {
+    let name = KEYBOARD_FLAG.len() - "password=".len();
+    let rest = text.get(at.checked_sub(name)?..)?;
+    let value = rest.strip_prefix(KEYBOARD_FLAG)?;
+    let on_off = ["true", "false"]
+        .into_iter()
+        .find(|v| value.starts_with(v))?;
+    Some(at + "password=".len() + on_off.len())
 }
 
 /// Reads the secrets a list names. Input: the comma-separated names, a
@@ -376,6 +405,30 @@ mod tests {
                     disk-backed-store-and-more-words agent--ask--answers_from_the_real_model\n";
         let found = scan_bytes(&rules(), Path::new("t.log"), text.as_bytes());
         assert!(found.is_empty(), "{found:?}");
+    }
+
+    #[test]
+    fn the_android_keyboard_setting_is_no_password_and_hides_none() {
+        let rules = Rules::new(Vec::new()).unwrap();
+        let hits = |text: &str| rules.hits(text);
+        let flag = "enable_number_row_in_password=";
+        for text in [
+            format!("row=false_{flag}true_enable_pk_simulator=false_x"),
+            format!("device=phone, {flag}false, enable_pk_simulator=false"),
+        ] {
+            assert_eq!(hits(&text), [], "{text}");
+        }
+        for text in [
+            format!("{flag}true_password=hunter22"),
+            format!("{flag}true\npassword=hunter22"),
+            "row_in_password=true".to_string(),
+            "password=true".to_string(),
+        ] {
+            let at = text.rfind("password=").unwrap();
+            assert_eq!(hits(&text), [("password=".to_string(), at)], "{text}");
+        }
+        let text = format!("{flag}hunter22");
+        assert_eq!(hits(&text).len(), 1, "{text}");
     }
 
     #[test]
