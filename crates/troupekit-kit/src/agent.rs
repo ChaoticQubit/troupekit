@@ -625,21 +625,22 @@ impl Agent {
                     !owed.owed.is_empty(),
                     "an unrecorded key comes with its error"
                 );
-                let debt_holds =
+                let debts =
                     crate::memory::hold_debts(ledger.as_ref(), &owed.owed, retries).await;
                 let paid = owed
                     .owed
                     .iter()
                     .filter(|(_, u)| u.cost_usd_micros > 0)
                     .count();
-                if debt_holds.len() == paid
+                if debts.held.len() == paid
                     && let Some(hold) = hold
                 {
                     crate::memory::release_room(ledger.as_ref(), hold, retries).await;
                 }
                 return Err(KitError::SpendNotRecorded {
                     owed: owed.owed,
-                    debt_holds,
+                    debt_holds: debts.held,
+                    unconfirmed_debts: debts.unconfirmed,
                     source,
                 });
             }

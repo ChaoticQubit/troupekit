@@ -100,12 +100,35 @@ pub enum KitError {
     /// is cleanup. Never re-run a settle that succeeded. A retried one is
     /// safe while the store keeps the released hold (30 days on SQLite and
     /// Postgres); after that `record_held` records as `record` does.
-    #[error("the ingest spent {} that the ledger did not record ({} debt holds keep it counted): {source}", owed_text(.owed), .debt_holds.len())]
+    ///
+    /// `unconfirmed_debts` pairs each paid key whose debt hold got no
+    /// answer with the id it was tried under, so the debt may or may not be
+    /// held. Settle it with one `record_held(key, usage, id)`, which on
+    /// SQLite and Postgres counts the cost once whether or not the debt
+    /// landed. Do not repeat that call after it succeeded: for a debt that
+    /// never landed the store keeps no row under `id`, so a second call
+    /// adds the cost again. After an error the call may or may not have
+    /// recorded the cost, and only for a debt that had landed does a repeat
+    /// add nothing.
+    ///
+    /// A key is in one of the two lists, or in neither when the ledger keeps
+    /// no durable holds or the key's usage cost nothing.
+    #[error("the ingest spent {} that the ledger did not record ({} debt holds keep it counted{}): {source}", owed_text(.owed), .debt_holds.len(), unconfirmed_text(.unconfirmed_debts))]
     SpendNotRecorded {
         owed: Vec<(String, Usage)>,
         debt_holds: Vec<(String, u64)>,
+        unconfirmed_debts: Vec<(String, u64)>,
         source: CoreError,
     },
+}
+
+/// Counts the debt holds that got no answer for `SpendNotRecorded`, empty
+/// when there are none.
+fn unconfirmed_text(unconfirmed: &[(String, u64)]) -> String {
+    match unconfirmed.len() {
+        0 => String::new(),
+        n => format!(", {n} unconfirmed"),
+    }
 }
 
 /// Names each owed key with its USD micros, for `SpendNotRecorded`.
