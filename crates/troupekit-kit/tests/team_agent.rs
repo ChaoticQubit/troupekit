@@ -1247,6 +1247,42 @@ fn fan(depth: u32, width: u32, name: &str) -> Agent {
     })
 }
 
+#[test]
+fn maximum_tool_member_nesting_builds_on_a_default_worker() {
+    const CHILD: &str = "TROUPEKIT_TEST_NESTED_BUILDER";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "team_agent::maximum_tool_member_nesting_builds_on_a_default_worker",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        return;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::spawn(async {
+                fan(16, 1, "root").build().await.unwrap();
+                let error = fan(17, 1, "root").build().await.unwrap_err();
+                assert!(team_config(error).contains("deeper than 16"));
+            })
+            .await
+            .unwrap();
+        });
+}
+
 /// Member builds are capped across the whole tree, not only per leader.
 #[tokio::test]
 async fn member_builds_are_capped_across_the_tree() {

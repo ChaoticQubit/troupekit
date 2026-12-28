@@ -296,6 +296,12 @@ impl Agent {
     }
 }
 
+fn nested_build(
+    member: Agent,
+) -> troupekit_core::join::BoxFuture<'static, Result<BuiltAgent, KitError>> {
+    troupekit_core::join::nested(Box::pin(member.build()))
+}
+
 /// Builds tool member `member` of leader `leader` at depth `nest + 1`,
 /// counted in `tree`, the member builds of the whole tree.
 /// A member that sets no ledger writes `shared`, the leader's, so the
@@ -319,7 +325,7 @@ async fn build_member(
     if member.storage.is_memory() {
         member.leader_store = store.cloned();
     }
-    let built = Box::pin(member.build()).await?;
+    let built = nested_build(member).await?;
     if built.is_team() {
         let m = format!(
             "member `{}` leads a team, which cannot run as a tool yet",
