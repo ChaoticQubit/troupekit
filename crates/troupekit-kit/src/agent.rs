@@ -90,6 +90,8 @@ pub struct Agent {
     pub(crate) memory: Option<crate::memory::AgentMemory>,
     #[cfg(feature = "knowledge")]
     pub(crate) knowledge: Option<crate::knowledge::Knowledge>,
+    #[cfg(feature = "knowledge")]
+    recovery: crate::IngestRecovery,
     catalog: Option<Catalog>,
     api_key: Option<Secret>,
     api_key_env: Option<String>,
@@ -151,6 +153,8 @@ impl Agent {
             memory: None,
             #[cfg(feature = "knowledge")]
             knowledge: None,
+            #[cfg(feature = "knowledge")]
+            recovery: crate::IngestRecovery::default(),
             catalog: None,
             api_key: None,
             api_key_env: None,
@@ -290,13 +294,27 @@ impl Agent {
     #[cfg(feature = "knowledge")]
     pub fn knowledge(mut self, knowledge: impl Into<crate::knowledge::Knowledge>) -> Self {
         self.knowledge = Some(knowledge.into());
+        self.recovery = crate::IngestRecovery::default();
         self
+    }
+
+    /// Keep this handle after configuring knowledge, ledger and limits.
+    /// A cancelled build returns its pending charges through the handle.
+    /// A clone's next build returns a pending error before a new ingest.
+    /// Clones share the handle until one replaces any of those settings.
+    #[cfg(feature = "knowledge")]
+    pub fn ingest_recovery(&self) -> crate::IngestRecovery {
+        self.recovery.clone()
     }
 
     /// Sets the spend limits checked before every model call.
     /// Defaults to [`Limits::default`](troupekit_agent::Limits), no limit.
     pub fn limits(mut self, limits: Limits) -> Self {
         self.limits = limits;
+        #[cfg(feature = "knowledge")]
+        {
+            self.recovery = crate::IngestRecovery::default();
+        }
         self
     }
 
@@ -471,6 +489,10 @@ impl Agent {
     /// to the `Storage::sqlite` file, else in memory per built agent.
     pub fn ledger(mut self, ledger: Arc<dyn UsageLedger>) -> Self {
         self.ledger = Some(ledger);
+        #[cfg(feature = "knowledge")]
+        {
+            self.recovery = crate::IngestRecovery::default();
+        }
         self
     }
 
@@ -606,6 +628,9 @@ impl Agent {
         #[cfg(feature = "knowledge")]
         let (this, preamble) = {
             this.prepare(None, &route_ledger)?;
+            if let Some(err) = this.recovery.take() {
+                return Err(err);
+            }
             let limits = this.limits.clone();
             let retries = this.retries;
             let hold = if this.knowledge.is_some() {
@@ -617,35 +642,16 @@ impl Agent {
                 .as_ref()
                 .map(troupekit_agent::budget::PeriodHold::amount);
             let spent = std::sync::Mutex::new(troupekit_core::event::Usage::default());
-            let recorder = crate::memory::Recorder::new(&limits, ledger.as_ref(), retries);
+            let recorder = crate::memory::Recorder::new(
+                &limits,
+                &ledger,
+                retries,
+                this.ingest_recovery(),
+                hold.as_ref()
+                    .and_then(troupekit_agent::budget::PeriodHold::stored),
+            );
             let attached = crate::memory::attach(this, &spent, cap, &recorder).await;
-            let owed = recorder.into_owed();
-            if let Some(source) = owed.error {
-                assert!(
-                    !owed.owed.is_empty(),
-                    "an unrecorded key comes with its error"
-                );
-                let debts = crate::memory::hold_debts(ledger.as_ref(), &owed.owed, retries).await;
-                let paid = owed
-                    .owed
-                    .iter()
-                    .filter(|(_, u)| u.cost_usd_micros > 0)
-                    .count();
-                if debts.held.len() == paid
-                    && let Some(hold) = hold
-                {
-                    crate::memory::release_room(ledger.as_ref(), hold, retries).await;
-                }
-                return Err(KitError::SpendNotRecorded {
-                    owed: owed.owed,
-                    debt_holds: debts.held,
-                    unconfirmed_debts: debts.unconfirmed,
-                    source,
-                });
-            }
-            if let Some(hold) = hold {
-                crate::memory::release_room(ledger.as_ref(), hold, retries).await;
-            }
+            recorder.finish(hold).await?;
             attached?
         };
         let prepared = this.prepare(None, &route_ledger)?;

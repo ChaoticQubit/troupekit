@@ -98,39 +98,187 @@ impl AgentMemory {
     }
 }
 
-/// What a build's ingest could not write to the ledger: each period key
-/// with the usage it misses, and the last ledger error.
-#[derive(Debug, Default)]
-pub(crate) struct Owed {
-    pub(crate) owed: Vec<(String, Usage)>,
-    pub(crate) error: Option<CoreError>,
+/// Retains charges when a build is cancelled after an embedding returned
+/// usage. Keep the handle until the build finishes or cancellation completes.
+/// Without a handle, settlement is best effort on the current Tokio runtime.
+/// The handle is in memory and cannot survive a process exit.
+#[derive(Clone, Default)]
+pub struct IngestRecovery {
+    inbox: Arc<Inbox>,
 }
 
-/// Writes a build's ingest spend to the ledger batch by batch, under the
-/// period keys of `limits`, each batch once under its own op (the build's
-/// `nonce` and the batch number), each key tried `retries` more times on
-/// the kit backoff. A key it could not write is kept as owed, and from
-/// then on every embed is refused, so no more unrecorded spend is paid.
+#[derive(Default)]
+struct Inbox(Mutex<Vec<KitError>>);
+
+impl IngestRecovery {
+    /// Takes one cancelled build's payment. Call `KitError::settle_ingest`
+    /// on it and keep it until that succeeds. Repeat until this returns
+    /// `None` if several clones were building at once.
+    pub fn take(&self) -> Option<KitError> {
+        self.inbox.0.lock().unwrap_or_else(|p| p.into_inner()).pop()
+    }
+
+    fn save(&self, err: KitError) {
+        self.inbox
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(err);
+    }
+}
+
+impl Drop for Inbox {
+    fn drop(&mut self) {
+        let pending = self.0.get_mut().unwrap_or_else(|p| p.into_inner());
+        for error in pending.drain(..) {
+            let payment = Unclaimed(Some(error));
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(payment.reconcile());
+            }
+        }
+    }
+}
+
+struct Unclaimed(Option<KitError>);
+
+impl Unclaimed {
+    async fn reconcile(mut self) {
+        const RETRIES: u32 = 3;
+        let error = self.0.as_mut().expect("the cancelled payment is pending");
+        for attempt in 0..=RETRIES {
+            if attempt != 0 {
+                tokio::time::sleep(crate::built::retry_delay(attempt - 1, None)).await;
+            }
+            if error.settle_ingest().await.is_ok() {
+                self.0 = None;
+                return;
+            }
+        }
+    }
+}
+
+impl Drop for Unclaimed {
+    fn drop(&mut self) {
+        if self.0.is_some() {
+            let _ = std::io::Write::write_all(
+                &mut std::io::stderr(),
+                b"troupekit: cancelled ingest settlement incomplete. Retain the ingest recovery handle to retry.\n",
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct Pending {
+    op: String,
+    owed: Vec<(String, Usage)>,
+    held: Vec<(String, u64)>,
+    unconfirmed: Vec<(String, u64)>,
+    room: Option<u64>,
+    error: Option<CoreError>,
+}
+
+/// A single ingest batch and its original ledger, carried in
+/// `KitError::SpendNotRecorded`. The ledger and its operation identity
+/// stay together even if the caller changes the error's diagnostic lists.
+pub struct IngestSettlement {
+    ledger: Arc<dyn UsageLedger>,
+    pending: Pending,
+}
+
+impl std::fmt::Debug for IngestSettlement {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IngestSettlement").finish_non_exhaustive()
+    }
+}
+
+impl IngestSettlement {
+    /// The operation used for every key of this batch. A ledger retries
+    /// writes under the same operation and key to avoid charging twice
+    /// when its previous reply was lost.
+    pub fn operation(&self) -> &str {
+        &self.pending.op
+    }
+
+    pub(crate) async fn settle(&mut self) -> Result<(), CoreError> {
+        let pending = &mut self.pending;
+        while let Some((key, id)) = pending.unconfirmed.last() {
+            let (_, usage) = pending
+                .owed
+                .iter()
+                .find(|(k, _)| k == key)
+                .expect("an unconfirmed debt belongs to an owed key");
+            if let Some(held) = self
+                .ledger
+                .hold_debt_once(*id, &[key], usage.cost_usd_micros)
+                .await?
+            {
+                pending.held.push((key.clone(), held));
+            }
+            pending.unconfirmed.pop();
+        }
+        while let Some((key, usage)) = pending.owed.last() {
+            self.ledger.record_once(key, *usage, &pending.op).await?;
+            pending.owed.pop();
+        }
+        while let Some((_, id)) = pending.held.last() {
+            self.ledger.release(*id).await?;
+            pending.held.pop();
+        }
+        if let Some(id) = pending.room {
+            self.ledger.release(id).await?;
+            pending.room = None;
+        }
+        Ok(())
+    }
+}
+
+/// Records batches sequentially. The first unconfirmed batch stops the
+/// embedder. Every charge and attempted debt id is saved before its write
+/// so cancellation can hand the same payment to the host.
 pub(crate) struct Recorder<'a> {
     limits: &'a Limits,
-    ledger: &'a dyn UsageLedger,
+    ledger: &'a Arc<dyn UsageLedger>,
     retries: u32,
     nonce: RunId,
     batches: AtomicU64,
-    state: Mutex<Owed>,
+    state: Mutex<Pending>,
+    recovery: IngestRecovery,
+}
+
+impl Drop for Recorder<'_> {
+    fn drop(&mut self) {
+        if self.owes() {
+            let err = self.take_error();
+            self.recovery.save(err);
+        }
+    }
 }
 
 impl<'a> Recorder<'a> {
-    /// A recorder for one build. Input: the limits, ledger and retry count.
-    pub(crate) fn new(limits: &'a Limits, ledger: &'a dyn UsageLedger, retries: u32) -> Self {
+    pub(crate) fn new(
+        limits: &'a Limits,
+        ledger: &'a Arc<dyn UsageLedger>,
+        retries: u32,
+        recovery: IngestRecovery,
+        room: Option<u64>,
+    ) -> Self {
         Recorder {
             limits,
             ledger,
             retries,
             nonce: RunId::new(),
             batches: AtomicU64::new(0),
-            state: Mutex::new(Owed::default()),
+            state: Mutex::new(Pending {
+                room,
+                ..Pending::default()
+            }),
+            recovery,
         }
+    }
+
+    fn pending(&mut self) -> &mut Pending {
+        self.state.get_mut().unwrap_or_else(|p| p.into_inner())
     }
 
     fn owes(&self) -> bool {
@@ -142,10 +290,24 @@ impl<'a> Recorder<'a> {
             .is_empty()
     }
 
-    /// Writes `usage` under each period key with `record_once` under one
-    /// op for this call, reused by its retries, so a write that landed
-    /// before its reply was lost counts once; a key that fails every try
-    /// is kept as owed with the error. A zero usage writes nothing.
+    fn take_error(&mut self) -> KitError {
+        let mut pending = std::mem::take(self.pending());
+        let source = pending
+            .error
+            .take()
+            .unwrap_or_else(|| CoreError::Store("ingest cancelled".into()));
+        KitError::SpendNotRecorded {
+            owed: pending.owed.clone(),
+            debt_holds: pending.held.clone(),
+            unconfirmed_debts: pending.unconfirmed.clone(),
+            settlement: Box::new(IngestSettlement {
+                ledger: self.ledger.clone(),
+                pending,
+            }),
+            source,
+        }
+    }
+
     async fn record(&self, usage: Usage) {
         if usage == Usage::default() {
             return;
@@ -156,7 +318,19 @@ impl<'a> Recorder<'a> {
             check_record_op(&op).is_ok(),
             "an ingest op fits 512 characters"
         );
-        for key in period_keys(self.limits) {
+        let keys = period_keys(self.limits);
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                state.owed.is_empty(),
+                "a paid batch precedes the next embed"
+            );
+            state.op.clone_from(&op);
+            state
+                .owed
+                .extend(keys.iter().map(|key| (key.clone(), usage)));
+        }
+        for key in keys {
             let mut attempt = 0;
             let failed = loop {
                 match self.ledger.record_once(&key, usage, &op).await {
@@ -168,69 +342,56 @@ impl<'a> Recorder<'a> {
                     Err(e) => break Some(e),
                 }
             };
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(e) = failed {
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                state.owed.push((key, usage));
                 state.error = Some(e);
+            } else {
+                state.owed.retain(|(k, _)| k != &key);
             }
         }
     }
 
-    /// Output: what could not be written, empty when every batch was.
-    pub(crate) fn into_owed(self) -> Owed {
-        self.state.into_inner().unwrap_or_else(|p| p.into_inner())
-    }
-}
-
-/// The debt holds of a build: each paid key with its debt hold id, split by
-/// whether the ledger answered the hold.
-#[derive(Debug, Default)]
-pub(crate) struct Debts {
-    pub(crate) held: Vec<(String, u64)>,
-    pub(crate) unconfirmed: Vec<(String, u64)>,
-}
-
-/// Holds each owed key's cost as a debt in `ledger`, each tried `retries`
-/// more times on the kit backoff under one id, so a hold whose answer was
-/// lost is not taken again. A key whose every try ended in an error is
-/// unconfirmed, with that id. Output: the debts; a key is in neither list
-/// when it has no cost or the ledger keeps no durable holds.
-pub(crate) async fn hold_debts(
-    ledger: &dyn UsageLedger,
-    owed: &[(String, Usage)],
-    retries: u32,
-) -> Debts {
-    let mut debts = Debts::default();
-    let paid = || owed.iter().filter(|(_, u)| u.cost_usd_micros > 0);
-    for (key, usage) in paid() {
+    async fn hold_debt(&mut self, key: &str, amount: u64) {
         let id = random_hold_id();
-        let mut attempt = 0;
-        loop {
-            match ledger
-                .hold_debt_once(id, &[key.as_str()], usage.cost_usd_micros)
-                .await
-            {
-                Ok(Some(held)) => {
-                    debts.held.push((key.clone(), held));
-                    break;
+        self.pending().unconfirmed.push((key.to_owned(), id));
+        for attempt in 0..=self.retries {
+            match self.ledger.hold_debt_once(id, &[key], amount).await {
+                Ok(held) => {
+                    self.pending().unconfirmed.pop();
+                    if let Some(held) = held {
+                        self.pending().held.push((key.to_owned(), held));
+                    }
+                    return;
                 }
-                Ok(None) => return debts,
-                Err(_) if attempt < retries => {
+                Err(_) if attempt < self.retries => {
                     tokio::time::sleep(crate::built::retry_delay(attempt, None)).await;
-                    attempt += 1;
                 }
-                Err(_) => {
-                    debts.unconfirmed.push((key.clone(), id));
-                    break;
-                }
+                Err(_) => return,
             }
         }
     }
-    assert!(
-        debts.held.len() + debts.unconfirmed.len() <= paid().count(),
-        "a paid key is listed at most once"
-    );
-    debts
+
+    pub(crate) async fn finish(mut self, hold: Option<PeriodHold>) -> Result<(), KitError> {
+        let paid = self.pending().owed.clone();
+        let mut count = 0;
+        for (key, usage) in &paid {
+            if usage.cost_usd_micros > 0 {
+                count += 1;
+                self.hold_debt(key, usage.cost_usd_micros).await;
+            }
+        }
+        if self.pending().held.len() == count
+            && let Some(hold) = hold
+            && release_room(self.ledger.as_ref(), hold, self.retries).await
+        {
+            self.pending().room = None;
+        }
+        if self.owes() {
+            Err(self.take_error())
+        } else {
+            Ok(())
+        }
+    }
 }
 
 const RELEASE_RETRIES: u32 = 1;
@@ -240,8 +401,8 @@ const RELEASE_RETRIES: u32 = 1;
 /// `retries` the build has; SQLite and Postgres release idempotently, so
 /// a retry ends the hold once. A release still failing is traced as
 /// `budget.release` ok false and the store expires the hold.
-/// Never records and never fails the build. Output: none.
-pub(crate) async fn release_room(ledger: &dyn UsageLedger, hold: PeriodHold, retries: u32) {
+/// Returns whether the release was confirmed.
+async fn release_room(ledger: &dyn UsageLedger, hold: PeriodHold, retries: u32) -> bool {
     let retries = retries.min(RELEASE_RETRIES);
     let stored = hold.stored();
     let mut released = hold.release(ledger).await;
@@ -258,7 +419,7 @@ pub(crate) async fn release_room(ledger: &dyn UsageLedger, hold: PeriodHold, ret
         attempt <= retries,
         "a release is tried at most retries + 1 times"
     );
-    if let Err(e) = released {
+    if let Err(e) = &released {
         trace!(
             Trace::Budget,
             "budget.release",
@@ -267,6 +428,7 @@ pub(crate) async fn release_room(ledger: &dyn UsageLedger, hold: PeriodHold, ret
             error = content(e.to_string()),
         );
     }
+    released.is_ok()
 }
 
 /// The ingest embedder as the build sees it: each call's usage, paid or
