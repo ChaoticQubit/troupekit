@@ -593,42 +593,6 @@ starts = "use llm_chain::{"
 url = "https://github.com/sobelio/llm-chain/blob/5d26adf8fecdbc2ea5e4b233620fdf206bd36446/crates/llm-chain-openai/examples/self_ask_with_search.rs"
 
 [[block]]
-page = "compare/mastra.md"
-n = 1
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/mastra.md"
-n = 2
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/mastra.md"
-n = 3
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
-
-[[block]]
-page = "compare/pydantic-ai.md"
-n = 1
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/pydantic-ai.md"
-n = 2
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/pydantic-ai.md"
-n = 3
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
-
-[[block]]
 page = "compare/rig.md"
 n = 1
 starts = "#[tokio::main]"
@@ -641,46 +605,10 @@ starts = "std::fs::write(&state_path, serde_json::to_vec_pretty(&run)?)?;"
 url = "https://github.com/0xPlaygrounds/rig/blob/f4d73dacdfabb3d9daa3f1de091efa490a84c601/examples/agent_with_durable_approval/src/main.rs"
 
 [[block]]
-page = "compare/rig.md"
-n = 3
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/rig.md"
-n = 4
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/rig.md"
-n = 5
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
-
-[[block]]
 page = "compare/swarms-rs.md"
 n = 1
 starts = "use swarms_macro::tool;"
 url = "https://github.com/The-Swarm-Corporation/swarms-rs/blob/1ccbfbfb4c08b877d58a3a584cc841037b7e49c9/README.md"
-
-[[block]]
-page = "compare/swarms-rs.md"
-n = 2
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/swarms-rs.md"
-n = 3
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/swarms-rs.md"
-n = 4
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
 
 [[block]]
 page = "compare/swiftide.md"
@@ -695,43 +623,7 @@ starts = "// ANCHOR: history"
 url = "https://github.com/bosun-ai/swiftide/blob/e377c4a2e76fe2559629ae0efdae3c6e0fb4d829/examples/agents_resume.rs"
 
 [[block]]
-page = "compare/swiftide.md"
-n = 3
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/swiftide.md"
-n = 4
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/swiftide.md"
-n = 5
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
-
-[[block]]
 page = "compare/yoagent.md"
 n = 1
 starts = "use yoagent::provider::ModelConfig;"
 url = "https://github.com/yologdev/yoagent/blob/0332b386c1525813f4bace6a471ba145dfcd237a/README.md"
-
-[[block]]
-page = "compare/yoagent.md"
-n = 2
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/yoagent.md"
-n = 3
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/yoagent.md"
-n = 4
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
