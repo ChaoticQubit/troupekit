@@ -201,6 +201,10 @@ fn add_total(name: &str, total: u64, more: u64) -> Result<u64, CoreError> {
 
 #[async_trait]
 impl UsageLedger for InMemoryLedger {
+    fn supports_ingest_replay(&self) -> bool {
+        true
+    }
+
     fn instance_id(&self) -> Option<u64> {
         Some(self.id)
     }
@@ -1092,6 +1096,7 @@ mod tests {
     #[tokio::test]
     async fn in_memory_record_once_adds_each_op_and_key_once() {
         let ledger = InMemoryLedger::default();
+        assert!(ledger.supports_ingest_replay());
         let paid = Usage {
             cost_usd_micros: 10,
             ..Usage::default()

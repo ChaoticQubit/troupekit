@@ -131,7 +131,8 @@ impl KitError {
     /// Reconciles `SpendNotRecorded` on its original ledger. Keep this error
     /// and retry it after failure or cancellation within the ledger's
     /// operation retention period (30 days on SQLite and Postgres).
-    /// Requires idempotent ledger writes. Other errors return a store error.
+    /// Requires `UsageLedger::supports_ingest_replay`. Otherwise inspect
+    /// the original payment before reconciling it manually.
     #[cfg(feature = "knowledge")]
     pub async fn settle_ingest(&mut self) -> Result<(), CoreError> {
         let Self::SpendNotRecorded { settlement, .. } = self else {

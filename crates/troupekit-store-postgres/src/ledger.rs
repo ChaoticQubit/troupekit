@@ -472,6 +472,10 @@ impl PgStore {
 
 #[async_trait]
 impl UsageLedger for PgStore {
+    fn supports_ingest_replay(&self) -> bool {
+        true
+    }
+
     fn instance_id(&self) -> Option<u64> {
         Some(self.ledger_id)
     }

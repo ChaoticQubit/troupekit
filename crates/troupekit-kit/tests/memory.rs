@@ -395,6 +395,29 @@ impl FailsFirst {
 
 #[async_trait::async_trait]
 impl troupekit_agent::UsageLedger for FailsFirst {
+    fn supports_ingest_replay(&self) -> bool {
+        self.inner.supports_ingest_replay()
+    }
+
+    async fn record_once(
+        &self,
+        key: &str,
+        usage: Usage,
+        op: &str,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        FailsFirst::fail(&self.failing)?;
+        self.inner.record_once(key, usage, op).await
+    }
+
+    async fn hold_debt_once(
+        &self,
+        id: u64,
+        keys: &[&str],
+        amount: u64,
+    ) -> Result<Option<u64>, troupekit_core::error::CoreError> {
+        self.inner.hold_debt_once(id, keys, amount).await
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -723,9 +746,9 @@ async fn an_unrecorded_ingest_stays_counted_after_the_hold_expires() {
     );
 }
 
-/// A ledger without operation deduplication can safely retry a failed
-/// release when the host keeps the settlement receipt. Once a record
-/// succeeds, only the release is retried.
+/// A payment can succeed before its debt hold is released.
+/// Retrying the same settlement receipt finishes that release
+/// without recording an additional charge.
 #[tokio::test]
 async fn a_debt_settle_retried_after_its_release_failed_counts_once() {
     use troupekit_agent::UsageLedger;
@@ -1275,6 +1298,10 @@ impl LandsThenFails {
 
 #[async_trait::async_trait]
 impl troupekit_agent::UsageLedger for LandsThenFails {
+    fn supports_ingest_replay(&self) -> bool {
+        self.inner.supports_ingest_replay()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -1453,6 +1480,10 @@ struct DeafToDebts {
 
 #[async_trait::async_trait]
 impl troupekit_agent::UsageLedger for DeafToDebts {
+    fn supports_ingest_replay(&self) -> bool {
+        self.inner.supports_ingest_replay()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -1863,4 +1894,104 @@ async fn cancellation_after_one_ambiguous_record_keeps_both_period_keys() {
         assert_eq!(ledger.held(key).await.unwrap(), 0);
         assert_eq!(ledger.period_total(key).await.unwrap(), spent);
     }
+}
+
+struct LostRecord {
+    inner: Arc<troupekit_store_sqlite::SqliteStore>,
+    landed: Option<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl troupekit_agent::UsageLedger for LostRecord {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await?;
+        if let Some(landed) = &self.landed {
+            landed.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Err(troupekit_core::error::CoreError::Store("lost reply".into()))
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        self.inner.hold(caps, amount).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.release(id).await
+    }
+}
+
+async fn unprotected_ingest(dir: &Path, suspend: bool) -> (Agent, Arc<LostRecord>) {
+    let ledger = Arc::new(LostRecord {
+        inner: sqlite_ledger(dir).await,
+        landed: suspend.then(tokio::sync::Notify::new),
+    });
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    let agent = ingester(dir, embedder, ledger.clone(), user_cap(ROOM));
+    (agent, ledger)
+}
+
+#[tokio::test]
+async fn default_record_once_does_not_replay_a_cancelled_ingest() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = unprotected_ingest(dir.path(), true).await;
+    tokio::select! {
+        biased;
+        _ = agent.build() => panic!("record should still be awaiting its reply"),
+        _ = ledger.landed.as_ref().unwrap().notified() => {}
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while Arc::strong_count(&ledger) > 1
+            && ledger.period_total("user:u").await.unwrap() == spent
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled payment was not released");
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+}
+
+#[tokio::test]
+async fn default_record_once_does_not_retry_an_ambiguous_record() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = unprotected_ingest(dir.path(), false).await;
+    let error = build_error(agent.retries(1)).await;
+    assert!(matches!(error, KitError::SpendNotRecorded { .. }));
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+}
+
+#[tokio::test]
+async fn default_record_once_refuses_an_unsafe_settlement() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = unprotected_ingest(dir.path(), false).await;
+    let mut error = build_error(agent.retries(0)).await;
+    let refusal = error.settle_ingest().await.unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("does not support ingest replay")
+    );
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
 }

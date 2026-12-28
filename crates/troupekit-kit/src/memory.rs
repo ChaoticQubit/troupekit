@@ -100,7 +100,8 @@ impl AgentMemory {
 
 /// Retains charges when a build is cancelled after an embedding returned
 /// usage. Keep the handle until the build finishes or cancellation completes.
-/// Without a handle, settlement is best effort on the current Tokio runtime.
+/// Without a handle, only ledgers supporting ingest replay get a best
+/// effort retry on the current Tokio runtime.
 /// The handle is in memory and cannot survive a process exit.
 #[derive(Clone, Default)]
 pub struct IngestRecovery {
@@ -111,9 +112,10 @@ pub struct IngestRecovery {
 struct Inbox(Mutex<Vec<KitError>>);
 
 impl IngestRecovery {
-    /// Takes one cancelled build's payment. Call `KitError::settle_ingest`
-    /// on it and keep it until that succeeds. Repeat until this returns
-    /// `None` if several clones were building at once.
+    /// Takes one cancelled build's payment. For ledgers supporting ingest
+    /// replay, keep it until `KitError::settle_ingest` succeeds. Otherwise
+    /// check the original payment before reconciling it manually.
+    /// Repeat until this returns `None` if several clones were building.
     pub fn take(&self) -> Option<KitError> {
         self.inbox.0.lock().unwrap_or_else(|p| p.into_inner()).pop()
     }
@@ -145,6 +147,11 @@ impl Unclaimed {
     async fn reconcile(mut self) {
         const RETRIES: u32 = 3;
         let error = self.0.as_mut().expect("the cancelled payment is pending");
+        if !matches!(error, KitError::SpendNotRecorded { settlement, .. }
+            if settlement.ledger.supports_ingest_replay())
+        {
+            return;
+        }
         for attempt in 0..=RETRIES {
             if attempt != 0 {
                 tokio::time::sleep(crate::built::retry_delay(attempt - 1, None)).await;
@@ -162,7 +169,7 @@ impl Drop for Unclaimed {
         if self.0.is_some() {
             let _ = std::io::Write::write_all(
                 &mut std::io::stderr(),
-                b"troupekit: cancelled ingest settlement incomplete. Retain the ingest recovery handle to retry.\n",
+                b"troupekit: cancelled ingest settlement incomplete. Retain the ingest recovery handle to reconcile the payment.\n",
             );
         }
     }
@@ -201,6 +208,11 @@ impl IngestSettlement {
     }
 
     pub(crate) async fn settle(&mut self) -> Result<(), CoreError> {
+        if !self.ledger.supports_ingest_replay() {
+            return Err(CoreError::Store(
+                "ledger does not support ingest replay. Check the original payment before reconciling manually.".into(),
+            ));
+        }
         let pending = &mut self.pending;
         while let Some((key, id)) = pending.unconfirmed.last() {
             let (_, usage) = pending
@@ -308,6 +320,14 @@ impl<'a> Recorder<'a> {
         }
     }
 
+    fn write_retries(&self) -> u32 {
+        if self.ledger.supports_ingest_replay() {
+            self.retries
+        } else {
+            0
+        }
+    }
+
     async fn record(&self, usage: Usage) {
         if usage == Usage::default() {
             return;
@@ -319,6 +339,7 @@ impl<'a> Recorder<'a> {
             "an ingest op fits 512 characters"
         );
         let keys = period_keys(self.limits);
+        let retries = self.write_retries();
         {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             assert!(
@@ -335,7 +356,7 @@ impl<'a> Recorder<'a> {
             let failed = loop {
                 match self.ledger.record_once(&key, usage, &op).await {
                     Ok(()) => break None,
-                    Err(_) if attempt < self.retries => {
+                    Err(_) if attempt < retries => {
                         tokio::time::sleep(crate::built::retry_delay(attempt, None)).await;
                         attempt += 1;
                     }
@@ -354,7 +375,8 @@ impl<'a> Recorder<'a> {
     async fn hold_debt(&mut self, key: &str, amount: u64) {
         let id = random_hold_id();
         self.pending().unconfirmed.push((key.to_owned(), id));
-        for attempt in 0..=self.retries {
+        let retries = self.write_retries();
+        for attempt in 0..=retries {
             match self.ledger.hold_debt_once(id, &[key], amount).await {
                 Ok(held) => {
                     self.pending().unconfirmed.pop();
@@ -363,7 +385,7 @@ impl<'a> Recorder<'a> {
                     }
                     return;
                 }
-                Err(_) if attempt < self.retries => {
+                Err(_) if attempt < retries => {
                     tokio::time::sleep(crate::built::retry_delay(attempt, None)).await;
                 }
                 Err(_) => return,

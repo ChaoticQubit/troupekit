@@ -176,6 +176,10 @@ impl Sharded {
 
 #[async_trait]
 impl UsageLedger for TenantLedger {
+    fn supports_ingest_replay(&self) -> bool {
+        self.inner.supports_ingest_replay()
+    }
+
     /// # Errors
     ///
     /// Returns an error for a key outside the scope, or when the inner
