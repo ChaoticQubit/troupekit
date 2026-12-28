@@ -835,6 +835,161 @@ async fn a_reloaded_retry_that_lost_an_untracked_value_fails_for_good() {
 }
 
 #[tokio::test]
+async fn sqlite_counts_one_charge_when_a_stopped_call_lost_its_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("charges.db");
+    let store = Arc::new(
+        troupekit_store_sqlite::SqliteStore::open(&db)
+            .await
+            .unwrap(),
+    );
+    let ledger = store.clone();
+    let charged = Arc::new(tokio::sync::Notify::new());
+    let notify = charged.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = attempts.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("pay", move |_, ctx| {
+            let ledger = ledger.clone();
+            let first = calls.fetch_add(1, SeqCst) == 0;
+            let notify = notify.clone();
+            async move {
+                let key = ctx.idempotency_key.unwrap();
+                ledger.record_once(KEY, paid().usage, &key).await.unwrap();
+                if first {
+                    notify.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(paid())
+            }
+        }))
+        .unwrap();
+    let io = SimpleGraphIo::new(Arc::new(SimpleIo::new(tools)), PersonaLoader::new(vec![]));
+    let flow = Flow::parse("pay.toml", &single("payment", "pay")).unwrap();
+    let input = json!({"topic":"cost"}).as_object().unwrap().clone();
+    let mut run = GraphRun::start(flow, input, Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    tokio::select! {
+        out = run.step_durable(&io, store.as_ref()) => panic!("charge must still be pending: {out:?}"),
+        () = charged.notified() => {}
+        () = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("charge never landed"),
+    }
+    drop(run);
+    assert_eq!(store.period_total(KEY).await.unwrap(), 700);
+    let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
+    run.retry(None).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
+    assert_done(&run.step_durable(&io, store.as_ref()).await.unwrap());
+    assert_eq!(attempts.load(SeqCst), 2);
+    assert_eq!(store.period_total(KEY).await.unwrap(), 700);
+}
+
+#[tokio::test]
+async fn crash_never_repeats_a_tool_with_null_in_place_of_a_lost_value() {
+    for stop in [false, true] {
+        let probe = probe(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.db");
+        let store = troupekit_store_sqlite::SqliteStore::open(&path)
+            .await
+            .unwrap();
+        let flow = Flow::parse("test/args.toml", &args_flow(true, HIDDEN, &setter())).unwrap();
+        let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &probe.io)
+            .await
+            .unwrap();
+        let id = run.run_id();
+        store.save(run.checkpoint()).await.unwrap();
+        assert_eq!(
+            run.step_durable(&probe.io, &store).await.unwrap(),
+            GraphOutcome::Continue
+        );
+        store.save(run.checkpoint()).await.unwrap();
+        failure_text(run.step_durable(&probe.io, &store).await.unwrap());
+        drop(run);
+        drop(store);
+        let store = troupekit_store_sqlite::SqliteStore::open(&path)
+            .await
+            .unwrap();
+        assert_eq!(args_of(&probe, "read"), [json!({"x":"first-value"})]);
+        for row in store.branch_writes(id, 2).await.unwrap() {
+            assert!(!row.write().to_string().contains("first-value"));
+        }
+        let mut run = GraphRun::restore(&store, id).await.unwrap();
+        if stop {
+            run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+            run = GraphRun::restore(&store, id).await.unwrap();
+            run.retry(None).unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+            run = GraphRun::restore(&store, id).await.unwrap();
+        }
+        let outcome = run.step_durable(&probe.io, &store).await.unwrap();
+        assert_eq!(args_of(&probe, "read"), [json!({"x":"first-value"})]);
+        let error = failure_text(outcome);
+        assert!(error.contains("untracked value"), "{error}");
+        assert!(!run.retryable());
+    }
+}
+
+#[tokio::test]
+async fn a_kept_result_wins_even_when_its_untracked_input_is_gone() {
+    let probe = probe(0);
+    let store = InMemCheckpoints::with_history();
+    let flow = Flow::parse("test/args.toml", &args_flow(false, HIDDEN, &setter())).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    for _ in 0..2 {
+        store.save(run.checkpoint()).await.unwrap();
+        assert_eq!(
+            run.step_durable(&probe.io, &store).await.unwrap(),
+            GraphOutcome::Continue
+        );
+    }
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    assert_eq!(
+        run.step_durable(&probe.io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_eq!(args_of(&probe, "read"), [json!({"x":"first-value"})]);
+    assert_eq!(args_of(&probe, "see"), [json!({"x":"later-value"})]);
+}
+
+#[tokio::test]
+async fn a_store_without_branch_writes_refuses_the_unsaved_call_before_dispatch() {
+    let probe = probe(0);
+    let store = InMemCheckpoints::default();
+    let mut run = begun(&probe, &args_flow(true, HIDDEN, &setter())).await;
+    let error = run.step_durable(&probe.io, &store).await.unwrap_err();
+    assert!(matches!(error, GraphError::Checkpoint(ref why) if why.contains("branch writes")));
+    assert!(probe.of("read").is_empty());
+    assert!(probe.of("set").is_empty());
+}
+
+#[tokio::test]
+async fn a_stopped_checkpoint_cannot_assign_a_future_tool_key() {
+    let probe = probe(0);
+    let mut run = begun(&probe, &args_flow(true, "", &setter())).await;
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    let mut cp = run.checkpoint();
+    for step in [0, cp.step + 1] {
+        cp.state["stopped_step"] = json!(step);
+        assert_refused(&cp, "stopped step", "out-of-range original call step");
+    }
+}
+
+#[tokio::test]
 async fn a_fork_of_a_failed_run_calls_anew() {
     let probe = probe(1);
     let mut run = begun(&probe, &args_flow(true, HIDDEN, &setter())).await;

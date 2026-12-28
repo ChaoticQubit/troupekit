@@ -538,6 +538,8 @@ struct SeqRange {
 }
 
 const SEQ_NODE: &str = "#seq";
+const UNSAVED_NODE: &str = "#unsaved";
+const UNSAVED_BRANCH: u32 = u32::MAX - MAX_SEQ_RANGES as u32;
 
 /// The node name of the write a durable step keeps for each child run it
 /// makes at its start, so dropping that attempt also finds the child's
@@ -826,6 +828,10 @@ pub struct GraphRun {
     active_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     stopped: Option<Stop>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    stopped_step: Option<u64>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    lost_calls: BTreeSet<Slot>,
     #[serde(skip)]
     why: Why,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1115,6 +1121,8 @@ impl GraphRun {
             time_limit_ms: None,
             active_ms: 0,
             stopped: None,
+            stopped_step: None,
+            lost_calls: BTreeSet::new(),
             failure: None,
             why: Why::default(),
             trace: None,
@@ -1299,6 +1307,9 @@ impl GraphRun {
         if matches!(self.status, GraphStatus::Done | GraphStatus::Failed { .. }) {
             return Err(GraphError::Resume("the run is finished".into()));
         }
+        if matches!(self.status, GraphStatus::Queued | GraphStatus::Checkpointed) {
+            self.stopped_step.get_or_insert(self.steps + 1);
+        }
         self.status = GraphStatus::Failed { error: why.error() };
         self.stopped = Some(why);
         self.carry_recovered();
@@ -1418,7 +1429,7 @@ impl GraphRun {
         let secret = args
             .iter()
             .any(|(k, v)| self.untracked(k) && Some(k) != item && !v.is_null());
-        let step = self.steps;
+        let step = self.stopped_step.unwrap_or(self.steps);
         let call = self.branches[index].call.get_or_insert(CallKey {
             step,
             index,
@@ -1745,6 +1756,8 @@ impl GraphRun {
         self.run_id = run_id;
         self.key = None;
         self.steps = 0;
+        self.stopped_step = None;
+        self.lost_calls.clear();
         self.seq = 0;
         self.parent = None;
         self.recovered.clear();
@@ -2586,7 +2599,7 @@ impl GraphRun {
     /// `ranges` or, for a child run a step can have made, into `made`.
     /// Returns why the row does not decode, or that its branch has two.
     fn read_row(
-        &self,
+        &mut self,
         w: &BranchWrite,
         kept: &mut BTreeMap<usize, (Slot, Finished)>,
         ranges: &mut Vec<u64>,
@@ -2596,6 +2609,8 @@ impl GraphRun {
         if w.node() == SEQ_NODE {
             let range = SeqRange::deserialize(w.write()).map_err(|e| e.to_string())?;
             ranges.push(range.from);
+        } else if w.node() == UNSAVED_NODE {
+            self.read_unsaved(w)?;
         } else if w.node() == CHILD_NODE {
             let child = MadeChild::deserialize(w.write()).map_err(|e| e.to_string())?;
             if self.can_have_made(&child) {
@@ -2607,6 +2622,15 @@ impl GraphRun {
                 return Err("the branch has two writes".into());
             }
         }
+        Ok(())
+    }
+
+    fn read_unsaved(&mut self, row: &BranchWrite) -> Result<(), String> {
+        if row.branch() != UNSAVED_BRANCH {
+            return Err("an unsaved call marker has the wrong branch".into());
+        }
+        let lost = BTreeSet::<Slot>::deserialize(row.write()).map_err(|e| e.to_string())?;
+        self.lost_calls.extend(lost);
         Ok(())
     }
 
@@ -2769,6 +2793,8 @@ impl GraphRun {
         }
         run.recovered.clear();
         run.steps = next;
+        run.stopped_step = None;
+        run.lost_calls.clear();
         run.status = GraphStatus::Queued;
         assert!(
             run.kept_writes_from() > next,
@@ -2913,7 +2939,7 @@ impl GraphRun {
                 let rows = store.branch_writes(id, 1).await?;
                 let kept: Vec<_> = rows
                     .iter()
-                    .filter(|w| w.node() != SEQ_NODE && w.node() != CHILD_NODE)
+                    .filter(|w| !matches!(w.node(), SEQ_NODE | CHILD_NODE | UNSAVED_NODE))
                     .map(|w| (w.node(), decode_kept(w).ok().map(|k| k.1)))
                     .collect();
                 let copies = flow_ids(kept.iter().filter_map(|k| k.1.as_ref()));
@@ -3008,6 +3034,8 @@ impl GraphRun {
                 }
                 child.recovered.clear();
                 child.steps = next;
+                child.stopped_step = None;
+                child.lost_calls.clear();
                 assert!(
                     child.kept_writes_from() > next,
                     "no dropped child write is read again"
@@ -3782,7 +3810,8 @@ impl GraphRun {
                 .expect("a child the settle made has an id from its count");
             let offset = u32::try_from(nth - base)
                 .ok()
-                .and_then(|o| CHILD_BRANCH.checked_add(o));
+                .and_then(|o| CHILD_BRANCH.checked_add(o))
+                .filter(|branch| *branch < UNSAVED_BRANCH);
             let branch = offset.ok_or_else(|| {
                 GraphError::Checkpoint(format!("step {step} made too many child runs"))
             })?;
@@ -3830,6 +3859,8 @@ impl GraphRun {
                 }
             }
         }
+        self.stopped_step = None;
+        self.lost_calls.clear();
         for (i, w) in failures_last(results, &self.branches) {
             let node = self.node(&self.branches[i].node).clone();
             match w {
@@ -4551,6 +4582,42 @@ impl GraphRun {
         Ok(Ok(holds))
     }
 
+    async fn mark_unsaved(
+        &self,
+        store: &dyn CheckpointStore,
+        workers: &[bool],
+        live: &[Slot],
+        done: &BTreeMap<usize, Finished>,
+    ) -> Result<(), GraphError> {
+        let mut unsaved = Vec::new();
+        for (i, b) in self.branches.iter().enumerate() {
+            if !workers[i] || done.contains_key(&i) || !self.at_tool(b) {
+                continue;
+            }
+            let item = b.item.as_ref().map(|it| &it.key);
+            if matches!(CallArgs::of(b.call.as_ref()), CallArgs::Read)
+                && self
+                    .node(&b.node)
+                    .reads
+                    .iter()
+                    .any(|k| Some(k) != item && self.scratch.get(k).is_some_and(|v| !v.is_null()))
+            {
+                unsaved.push(&live[i]);
+            }
+        }
+        if unsaved.is_empty() {
+            return Ok(());
+        }
+        let value = serde_json::to_value(&unsaved).expect("tool slots serialize");
+        let row = BranchWrite::new(UNSAVED_BRANCH, UNSAVED_NODE, value);
+        if !store.save_branch(self.run_id, self.steps, row).await? {
+            return Err(GraphError::Checkpoint(
+                "a tool reading an untracked value needs durable branch writes".into(),
+            ));
+        }
+        Ok(())
+    }
+
     async fn run_branches(
         &mut self,
         io: &dyn GraphIo,
@@ -4566,6 +4633,17 @@ impl GraphRun {
         let run_cap = self.tool_run_cap(&workers);
         self.worked |= workers.iter().any(|w| *w);
         let live = slots(&self.branches);
+        if let Some(store) = store
+            && !self.scratch.is_empty()
+            && let Err(e) = self.mark_unsaved(store, &workers, &live, &done).await
+        {
+            for hold in holds.into_iter().flatten() {
+                release_hold(io.agent().ledger(), hold).await;
+            }
+            return (Vec::new(), Some(e));
+        }
+        let tool_step = self.stopped_step.unwrap_or(self.steps);
+        let lost_calls = &self.lost_calls;
         let ledger = LedgerId::of(io.agent().ledger());
         let ledger_keys = troupekit_agent::budget::period_keys(&self.limits);
         let ledger_keys = &ledger_keys;
@@ -4642,8 +4720,10 @@ impl GraphRun {
                             (Work::Agent(outcome), finished)
                         }
                         (At::Enter, NodeKind::Tool { tool }) => {
-                            let (at, index) =
-                                b.call.as_ref().map_or((step, i), |c| (c.step, c.index));
+                            let (at, index) = b
+                                .call
+                                .as_ref()
+                                .map_or((tool_step, i), |c| (c.step, c.index));
                             let ctx = ToolContext::for_call(run_id, at, index)
                                 .with_max_usd_micros(tool_cap)
                                 .with_max_run_usd_micros(run_cap)
@@ -4655,7 +4735,11 @@ impl GraphRun {
                                 node,
                                 tool,
                                 item: b.item.as_deref(),
-                                args: CallArgs::of(b.call.as_ref()),
+                                args: if lost_calls.contains(&slot) {
+                                    CallArgs::Lost
+                                } else {
+                                    CallArgs::of(b.call.as_ref())
+                                },
                             };
                             let held = hold.take();
                             let call = call_tool(
@@ -5687,6 +5771,9 @@ fn loaded_child(run: &GraphRun, b: &Branch, child: &GraphRun, depth: usize) -> R
 /// its node reads, and a tool failure with no branch at a tool. Every branch
 /// of `run` sits at a node of its workflow.
 fn loaded_calls(run: &GraphRun) -> Result<(), String> {
+    if run.stopped_step.is_some_and(|s| s == 0 || s > run.steps) {
+        return Err("the stopped step must be a step the run has reached".into());
+    }
     for b in &run.branches {
         let Some(args) = b.call.as_ref().and_then(|c| c.args.as_ref()) else {
             continue;
@@ -5741,6 +5828,12 @@ async fn mark_child(
     let mut first = Ok(());
     for w in store.branch_writes(child.run_id, step).await? {
         if w.node() == SEQ_NODE {
+            continue;
+        }
+        if w.node() == UNSAVED_NODE {
+            if let Err(m) = child.read_unsaved(&w) {
+                first = first.and(Err(GraphError::Checkpoint(m)));
+            }
             continue;
         }
         if w.node() == CHILD_NODE {
