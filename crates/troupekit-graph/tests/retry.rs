@@ -850,7 +850,8 @@ async fn sqlite_counts_one_charge_when_a_stopped_call_lost_its_reply() {
     let calls = attempts.clone();
     let mut tools = ToolRegistry::new();
     tools
-        .register(FnTool::new("pay", move |_, ctx| {
+        .register(FnTool::new("pay", move |args, ctx| {
+            assert_eq!(args, json!({"topic":"cost"}));
             let ledger = ledger.clone();
             let first = calls.fetch_add(1, SeqCst) == 0;
             let notify = notify.clone();
@@ -866,7 +867,9 @@ async fn sqlite_counts_one_charge_when_a_stopped_call_lost_its_reply() {
         }))
         .unwrap();
     let io = SimpleGraphIo::new(Arc::new(SimpleIo::new(tools)), PersonaLoader::new(vec![]));
-    let flow = Flow::parse("pay.toml", &single("payment", "pay")).unwrap();
+    let source =
+        single("payment", "pay").replace("tool = 'pay'", "tool = 'pay'\nreads = ['topic']");
+    let flow = Flow::parse("pay.toml", &source).unwrap();
     let input = json!({"topic":"cost"}).as_object().unwrap().clone();
     let mut run = GraphRun::start(flow, input, Limits::default(), &io)
         .await
@@ -887,9 +890,58 @@ async fn sqlite_counts_one_charge_when_a_stopped_call_lost_its_reply() {
     run.retry(None).unwrap();
     store.save(run.checkpoint()).await.unwrap();
     let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
+    run.update_state("topic", json!("edited"), None).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
     assert_done(&run.step_durable(&io, store.as_ref()).await.unwrap());
+    assert_eq!(run.state()["topic"], "edited");
     assert_eq!(attempts.load(SeqCst), 2);
     assert_eq!(store.period_total(KEY).await.unwrap(), 700);
+}
+
+#[tokio::test]
+async fn stopped_map_uses_original_items_and_reads_until_the_next_step() {
+    let probe = probe(0);
+    let source = format!(
+        "name = 'mapped'\nstart = 'm'\n[state]\nxs = 'list'\nx = 'string?'\ny = 'string?'\nz = 'string?'\nout = 'list?'\n[[nodes]]\nid = 'm'\nkind = 'map'\nover = 'xs'\nitem = 'x'\nbody = 'w'\nwrites = 'out'\n{}{}[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}",
+        step_toml("w", "read", "'x', 'z'", "y"),
+        step_toml("after", "see", "'xs', 'z'", "y"),
+        edge("m", "after"),
+        edge("after", "e"),
+    );
+    let flow = Flow::parse("test/edited-map.toml", &source).unwrap();
+    let input = json!({"xs": ["first"]}).as_object().unwrap().clone();
+    let mut run = GraphRun::start(flow, input, Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    let before = run.checkpoint();
+    assert_eq!(run.step(&probe.io).await, GraphOutcome::Continue);
+    let mut run = GraphRun::from_checkpoint(&before).unwrap();
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    let mut run = reload_and_retry(&run.checkpoint());
+    run.update_state("xs", json!(["changed"]), None).unwrap();
+    run.update_state("z", json!("added"), None).unwrap();
+    run.update_state("xs", json!(["latest"]), None).unwrap();
+    let saved = run.checkpoint();
+    let mut run = GraphRun::from_checkpoint(&saved).unwrap();
+    assert_done(&drive_on(&mut run, &probe).await);
+    let calls = probe.of("read");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[1].1, json!({"x":"first","z":null}));
+    assert_eq!(
+        args_of(&probe, "see"),
+        [json!({"xs":["latest"],"z":"added"})]
+    );
+    let mut fork = GraphRun::fork(&saved).unwrap();
+    assert_done(&drive_on(&mut fork, &probe).await);
+    assert_eq!(
+        args_of(&probe, "read")[2],
+        json!({"x":"latest","z":"added"})
+    );
+    let mut bad = saved;
+    bad.state["stopped_inputs"]["xs"] = json!({"present":"not a list"});
+    assert_refused(&bad, "invalid stopped input", "wrong original list type");
 }
 
 #[tokio::test]
@@ -928,6 +980,10 @@ async fn crash_never_repeats_a_tool_with_null_in_place_of_a_lost_value() {
             store.save(run.checkpoint()).await.unwrap();
             run = GraphRun::restore(&store, id).await.unwrap();
             run.retry(None).unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+            run.update_state("need", json!("edited"), None).unwrap();
+            assert!(run.update_state("x", json!("secret"), None).is_err());
+            assert!(!run.checkpoint().state.to_string().contains("first-value"));
             store.save(run.checkpoint()).await.unwrap();
             run = GraphRun::restore(&store, id).await.unwrap();
         }
@@ -973,6 +1029,7 @@ async fn a_store_without_branch_writes_refuses_the_unsaved_call_before_dispatch(
     let mut run = begun(&probe, &args_flow(true, HIDDEN, &setter())).await;
     let error = run.step_durable(&probe.io, &store).await.unwrap_err();
     assert!(matches!(error, GraphError::Checkpoint(ref why) if why.contains("branch writes")));
+    assert!(!run.ran_work());
     assert!(probe.of("read").is_empty());
     assert!(probe.of("set").is_empty());
 }
