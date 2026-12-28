@@ -306,6 +306,7 @@ jobs:
       - name: release-build assertions
         run: cargo xtask check-asserts
       - name: test changed crates
+        id: changed
         shell: bash
         run: |
           set +e
@@ -320,7 +321,16 @@ jobs:
             echo "changed-crates failed with exit $code"
             exit "$code"
           fi
+          case " $pkgs " in
+            *" troupekit-kit "*|*" troupekit-local "*|*" troupekit-context "*|*" troupekit-providers "*) echo "local=true" >> "$GITHUB_OUTPUT" ;;
+          esac
           cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
+      - name: local models with knowledge
+        if: steps.changed.outputs.local == 'true'
+        shell: bash
+        run: &local-kit |
+          cargo xtask no-warnings cargo test --locked -p troupekit-kit --features local,knowledge --test main -- local::
+          cargo xtask no-warnings cargo test --locked -p troupekit-kit --features local,knowledge --test local_cache --test local_model_dir --test local_toml_cache
       - name: xtask tests with the ledger
         run: cargo test -p xtask --locked --features ledger
       - name: check every troupekit example
@@ -743,6 +753,9 @@ jobs:
           TROUPEKIT_E2E_RUNS: "100"
         shell: bash
         run: cargo xtask no-warnings cargo test --workspace --locked --no-fail-fast
+      - name: local models with knowledge
+        shell: bash
+        run: *local-kit
       - name: release-build assertions
         if: ${{ !cancelled() }}
         run: cargo xtask check-asserts

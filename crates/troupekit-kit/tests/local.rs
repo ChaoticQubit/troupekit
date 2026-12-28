@@ -243,7 +243,8 @@ async fn local_selector_names_unknown_and_doubled_models() {
 
 fn toml_persona(model: &str) -> Agent {
     Agent::from_toml(format!(
-        "name = \"toml\"\ninstructions = \"Answer.\"\nmodel = \"{model}\"\n"
+        "name = 'toml'\ndisplay_name = 'Greeter'\nrole = 'Greets visitors.'\n\
+         goal = 'Say hello.'\ninstructions = 'Be brief.'\nmodel = '{model}'\n"
     ))
 }
 

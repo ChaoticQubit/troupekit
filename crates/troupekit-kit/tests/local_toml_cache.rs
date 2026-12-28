@@ -23,7 +23,8 @@ fn toml_local_model_loads_from_the_cache() {
         .build()
         .unwrap();
     let persona = Agent::from_toml(
-        "name = \"toml\"\ninstructions = \"Answer.\"\nmodel = \"local/smollm2-135m-instruct-q2k\"\n",
+        "name = 'toml'\ndisplay_name = 'Greeter'\nrole = 'Greets visitors.'\n\
+         goal = 'Say hello.'\ninstructions = 'Be brief.'\nmodel = 'local/smollm2-135m-instruct-q2k'\n",
     );
     let text = runtime.block_on(config_error(persona));
     assert!(text.contains(".download(true)"), "{text}");
