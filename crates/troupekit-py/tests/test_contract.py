@@ -365,6 +365,98 @@ def test_version_matches_core():
     assert troupekit.version() == _troupekit.version()
 
 
+@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
+@pytest.mark.parametrize("first_use", ["build", "spend_ledger"])
+def test_fork_before_and_after_runtime_start(first_use, tmp_path):
+    """A fork can start its own runtime but cannot use inherited workers.
+
+    A fresh interpreter forks before and after a real build. Bound both
+    children so a lost worker cannot hang the suite.
+    """
+    script = textwrap.dedent(
+        """
+        import asyncio, os, signal, sys, traceback
+        import troupekit
+        from troupekit import aio
+
+        class Echo(troupekit.HostModel):
+            def id(self):
+                return "echo"
+            def capabilities(self):
+                return troupekit.HostModelCaps()
+            def generate(self, request, sink):
+                return troupekit.HostReply("hello")
+
+        def build():
+            return troupekit.AgentBuilder("helper").instructions("Help.").host_model(Echo()).build()
+
+        def child(call):
+            pid = os.fork()
+            if pid == 0:
+                signal.alarm(10)
+                try:
+                    call()
+                except BaseException:
+                    traceback.print_exc()
+                    os._exit(1)
+                os._exit(0)
+            _, status = os.waitpid(pid, 0)
+            assert os.waitstatus_to_exitcode(status) == 0, status
+
+        def fresh():
+            assert build().run("hi") == "hello"
+
+        def ledger():
+            return troupekit.AgentBuilder("pay").spend_ledger(sys.argv[2], "scope", 10)
+
+        def inherited():
+            calls = [
+                build,
+                ledger,
+                lambda: troupekit.GraphBuilder("g").build(),
+                lambda: asyncio.run(aio.AgentBuilder("a").build()),
+            ]
+            if first_use == "build":
+                calls.extend([
+                    lambda: agent.run("hi"),
+                    lambda: asyncio.run(aio.AgentHandle(agent).run("hi")),
+                    stream.next,
+                    stream.cancel,
+                    stream.dropped_deltas,
+                    lambda: stream.set_listener(object()),
+                ])
+            for call in calls:
+                try:
+                    call()
+                except troupekit.TroupekitError as error:
+                    assert error.code == int(troupekit.ErrorCode.Unsupported), error
+                    assert error.run_id is None
+                    assert "fork" in error.message and "spawn" in error.message
+                else:
+                    raise AssertionError("an inherited runtime accepted work")
+
+        first_use = sys.argv[1]
+        child(fresh)
+        if first_use == "build":
+            agent = build()
+            stream = agent.stream("hi")
+            stream.result()
+        else:
+            ledger()
+        child(inherited)
+        fresh()
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, first_use, str(tmp_path / "spend.db")],
+        capture_output=True,
+        text=True,
+        timeout=RUN_SECONDS_MAX,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 def test_missing_model_is_config_error():
     """An agent with no model and no host model is refused at build.
 

@@ -1,4 +1,4 @@
-use crate::block::{Cancel, flag, wait, wait_or_cancel};
+use crate::block::{Cancel, check_runtime, flag, wait, wait_or_cancel};
 use crate::host::{PyModel, PyTool, PyTraceListener, PyTransport};
 use crate::records::{Checkpoint, Progress, RunResult, TeamMode, log_level_of};
 use crate::records::{SqliteOptions, StoreKey};
@@ -83,12 +83,19 @@ impl AgentBuilder {
     #[pyo3(signature = (path, key, max_usd_micros, hold_ms=None))]
     fn spend_ledger(
         &self,
+        py: Python<'_>,
         path: String,
         key: String,
         max_usd_micros: u64,
         hold_ms: Option<u64>,
-    ) -> Self {
-        AgentBuilder(self.0.spend_ledger(path, key, max_usd_micros, hold_ms))
+    ) -> PyResult<Self> {
+        check_runtime(py)?;
+        Ok(AgentBuilder(self.0.spend_ledger(
+            path,
+            key,
+            max_usd_micros,
+            hold_ms,
+        )))
     }
 
     fn lease_ms(&self, lease_ms: u64) -> Self {

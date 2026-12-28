@@ -1,4 +1,4 @@
-use crate::block::wait;
+use crate::block::{check_runtime, wait};
 use crate::error::raise;
 use crate::host::PyListener;
 use crate::records::{Event, RunResult};
@@ -27,21 +27,25 @@ impl RunStream {
     }
 
     fn set_listener(&self, py: Python<'_>, listener: Py<PyAny>) -> PyResult<()> {
+        check_runtime(py)?;
         self.0
             .set_listener(Arc::new(PyListener(listener)))
             .map_err(|error| raise(py, error))
     }
 
-    fn cancel(&self) {
-        self.0.cancel()
+    fn cancel(&self, py: Python<'_>) -> PyResult<()> {
+        check_runtime(py)?;
+        self.0.cancel();
+        Ok(())
     }
 
     fn run_id(&self) -> String {
         self.0.run_id()
     }
 
-    fn dropped_deltas(&self) -> u64 {
-        self.0.dropped_deltas()
+    fn dropped_deltas(&self, py: Python<'_>) -> PyResult<u64> {
+        check_runtime(py)?;
+        Ok(self.0.dropped_deltas())
     }
 
     fn result(&self, py: Python<'_>) -> PyResult<RunResult> {
