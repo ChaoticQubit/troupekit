@@ -72,7 +72,7 @@ pub(crate) fn peak_ram_bytes() -> Option<u64> {
     }
 }
 
-/// Returns None: this target has no peak memory query in 0.3.
+/// Peak memory is unavailable outside 64-bit Unix targets.
 /// Windows and 32-bit targets land here.
 /// The metrics field stays empty.
 #[cfg(not(all(unix, target_pointer_width = "64")))]
