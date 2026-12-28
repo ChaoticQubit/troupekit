@@ -1,22 +1,22 @@
 ---
 title: Platform support
-description: The targets CI builds and tests troupekit 0.4 on.
+description: Desktop, server and mobile builds tested for Troupekit 0.5.
 ---
 
 # Platform support
 
-Troupekit is meant to run wherever your program runs, so CI builds the whole workspace for six targets on every pull request. You need Rust 1.89 or newer for every crate, all on edition 2024.
+The six targets below use Rust 1.89 or newer and edition 2024. The [CI workflow](https://github.com/ChaoticQubit/troupekit/blob/main/.github/workflows/ci.yml) runs the cross-platform matrix for code changes targeting `main`. Pull requests into a release branch use a smaller set of checks.
 
 The targets, and what CI checks on each beyond the build:
 
 | Target | Runner | Also checked |
 |---|---|---|
 | `x86_64-unknown-linux-gnu` | `ubuntu-latest` | tests of the changed crates |
-| `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | |
-| `aarch64-linux-android` | `ubuntu-latest`, cross build with the NDK | a build without the TLS stack; a SQLCipher build |
+| `aarch64-unknown-linux-gnu` | Linux ARM64 | workspace build |
+| `aarch64-linux-android` | Linux with the Android NDK | workspace excluding `troupekit-py`, build without the TLS stack and SQLCipher build |
 | `x86_64-pc-windows-msvc` | `windows-latest` | the SQLite store smoke tests |
-| macOS | `macos-latest` (macOS 26 with Xcode 26.6) | tests of the changed crates |
-| `aarch64-apple-ios` | `macos-latest`, cross build | workspace without `troupekit-cli`; a build without the TLS stack; a SQLCipher build |
+| macOS | macOS | changed-crate tests and the full workspace suite on release PRs |
+| `aarch64-apple-ios` | macOS cross build | workspace excluding `troupekit-cli`, `troupekit-py` and `xtask`, build without the TLS stack and SQLCipher build |
 
 A build "without the TLS stack" is `cargo build -p troupekit --no-default-features --features sqlite`. It leaves out `reqwest`, for an app that brings its own HTTP transport.
 
@@ -26,7 +26,7 @@ Two features get their own Linux jobs, because they pull in C code. The `llama` 
 
 ## Binding jobs
 
-The bindings have their own jobs. The Swift contract tests run on macOS with Xcode 26.6; the Swift package needs Xcode 26.4 or newer (Swift tools version 6.3) and runs on iOS 16 and macOS 13 or newer. The Kotlin contract tests run on the JVM on Linux and macOS, and again on an Android emulator; the Kotlin bindings build with Gradle 9.9.3, Android Gradle plugin 9.5.3 and Kotlin 2.5.0 against Android API 37, need JDK 17 or newer, and run on Android 8.0 (API 26) or newer. An app that uses them needs compileSdk 35 or newer and Kotlin 2.4 or newer. A Python wheel is built and tested with pytest for macOS arm64, Linux x86_64 and aarch64, and Windows x86_64.
+The bindings have their own jobs. The Swift contract tests run on macOS. The Swift package needs Xcode 26.4 or newer (Swift tools version 6.3) and runs on iOS 16 and macOS 13 or newer. The Kotlin contract tests run on the JVM on Linux and macOS, and again on an Android emulator; the Kotlin bindings build with Gradle 9.9.3, Android Gradle plugin 9.5.3 and Kotlin 2.5.0 against Android API 37, need JDK 17 or newer, and run on Android 8.0 (API 26) or newer. An app that uses them needs compileSdk 35 or newer and Kotlin 2.4 or newer. A Python wheel is built and tested with pytest for macOS arm64, Linux x86_64 and aarch64, and Windows x86_64.
 
 > [!NOTE]
 > CI builds for iOS and Android, and since 0.4 an app can call troupekit from Swift or Kotlin, and a script from Python. The bindings are built from source; no SPM, Maven or PyPI package is published yet.

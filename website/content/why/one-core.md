@@ -9,7 +9,7 @@ A Python agent framework needs a Python runtime wherever the agent runs, and a T
 
 ## Where it builds today
 
-CI builds the whole workspace on every pull request for six targets: Linux x86_64 and arm64, macOS, Windows, iOS (`aarch64-apple-ios`) and Android (`aarch64-linux-android`), including a build without the TLS stack and a SQLCipher build for both phones. [Platform support](../reference/platforms.md) lists what each target checks. A build without the TLS stack leaves out `reqwest`, for an app that brings its own HTTP transport.
+The release checks cover Linux x86_64 and arm64, macOS, Windows, iOS and Android. The phone builds exclude some workspace packages and include separate checks for SQLCipher and builds without the default HTTP client. [Platform support](../reference/platforms.md) lists the checks and exclusions for each target.
 
 ## Bindings, since 0.4
 

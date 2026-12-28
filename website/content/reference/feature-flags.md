@@ -13,6 +13,7 @@ Cargo features decide which parts of troupekit get compiled: hosted models over 
 |---|---|---|
 | `kit` | `troupekit-kit`: macros, `Agent`, `Graph` | yes |
 | `sqlite` | `troupekit-store-sqlite` | yes |
+| `postgres` | `troupekit-store-postgres` and Postgres storage in the kit when enabled | no |
 | `reqwest` | the reqwest HTTP transport in the agent, graph, host and kit crates | yes |
 | `knowledge` | `sqlite`, `kit`, `troupekit-context` and the kit's `knowledge` | no |
 | `sqlcipher` | `sqlite` with SQLCipher and vendored OpenSSL | no |
@@ -24,12 +25,14 @@ Cargo features decide which parts of troupekit get compiled: hosted models over 
 
 | Crate | Features | Default |
 |---|---|---|
-| `troupekit-kit` | `sqlite`, `knowledge`, `local`, `llama`, `reqwest` | `sqlite`, `reqwest` |
+| `troupekit-kit` | `postgres`, `sqlite`, `knowledge`, `local`, `llama`, `reqwest` | `sqlite`, `reqwest` |
 | `troupekit-agent` | `reqwest` | `reqwest` |
 | `troupekit-graph` | `reqwest` | `reqwest` |
 | `troupekit-host` | `reqwest` | `reqwest` |
 | `troupekit-tools` | `reqwest` | `reqwest` |
 | `troupekit-providers` | `reqwest`, `embeddings` | `reqwest` |
+| `troupekit-store-postgres` | none | none |
+| `troupekit-store-shard` | `sqlite` | none |
 | `troupekit-store-sqlite` | `sqlcipher`, `sqlcipher-system` | none |
 | `troupekit-local` | `llama`, `llama-vulkan`, `embed` | none |
 | `troupekit-context`, `troupekit-core`, `troupekit-index`, `troupekit-trace`, `troupekit-macros`, `troupekit-cli` | none | none |
@@ -38,8 +41,8 @@ Cargo features decide which parts of troupekit get compiled: hosted models over 
 
 | Crate | Features | Default |
 |---|---|---|
-| `troupekit-ffi-core` | `sqlite`, `reqwest`, `knowledge` | all three |
-| `troupekit-ffi` | `sqlite`, `reqwest`, `knowledge`, and `bindgen` for the `uniffi-bindgen` binary | `sqlite`, `reqwest`, `knowledge` |
+| `troupekit-ffi-core` | `sqlite`, `sqlcipher`, `reqwest`, `knowledge` | `sqlite`, `reqwest`, `knowledge` |
+| `troupekit-ffi` | `sqlcipher`, `sqlite`, `reqwest`, `knowledge`, and `bindgen` for the `uniffi-bindgen` binary | `sqlite`, `reqwest`, `knowledge` |
 | `troupekit-py` | `sqlite`, `reqwest`, `knowledge` | all three |
 
 ## Build notes
