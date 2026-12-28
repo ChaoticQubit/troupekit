@@ -75,4 +75,4 @@ The `troupekit-cli` crate builds a binary called `troupekit`:
 cargo install troupekit-cli
 ```
 
-It has two commands. `troupekit ingest` builds a searchable index from a folder, as [Knowledge](concepts/knowledge.md#from-the-command-line) shows, and `troupekit trace` shows a trace, as [Tracing and budgets](concepts/tracing.md#read-a-trace) shows.
+It has three commands. `troupekit ingest` builds a searchable index from a folder, as [Knowledge](concepts/knowledge.md#from-the-command-line) shows, `troupekit trace` shows a trace, as [Tracing and budgets](concepts/tracing.md#read-a-trace) shows, and `troupekit logs` prints the log, as [The log](concepts/tracing.md#the-log) shows.

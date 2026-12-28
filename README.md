@@ -77,7 +77,7 @@ The command line tool is a separate crate. Install it with:
 cargo install troupekit-cli
 ```
 
-It has three commands. `troupekit ingest` builds a searchable index from a folder of documents, `troupekit trace` shows a trace file in the terminal or as an HTML page, and `troupekit logs` prints the process-wide log, filtered by level or followed as it grows.
+It has three commands. `troupekit ingest` builds a searchable index from a folder of documents, `troupekit trace` shows a trace file in the terminal or as an HTML page, and `troupekit logs` prints the log, which a program that runs agents or graphs keeps in its `logs` folder unless you turn it off or name another folder, filtered by level or followed as it grows.
 
 <p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-build-agent.gif" alt="Animated walkthrough that builds an agent step by step with Agent::new: instructions, a model, an add tool marked #[tool], memory, knowledge from a docs folder, a local GGUF model, a route policy, run limits and tracing, then runs it. The dependency line is cargo add troupekit --features knowledge,llama." width="720"></p>
 
