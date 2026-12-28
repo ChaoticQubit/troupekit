@@ -1,15 +1,15 @@
 ---
 title: Troupekit and ADK-Rust
-description: ADK-Rust 2.3.0 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: ADK-Rust 2.3.0 next to troupekit 0.4, covering what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and ADK-Rust
 
 [ADK-Rust](https://github.com/zavora-ai/adk-rust) is a Rust agent development kit with a very wide scope: agents, graphs, teams, MCP, A2A, voice, browser use and evals. We compared release [`v2.3.0`](https://github.com/zavora-ai/adk-rust/tree/7dd31e2571e0e50ee5039b3edcec1150c106bcc6) from 2026-10-09, checked on 2026-11-28. Its main branch is far ahead of that release, so newer features may be missing here.
 
-## The same agent
+## Source examples
 
-The test agent is small on purpose: a persona, one tool, a run that is killed and resumed, and a spend cap.
+We looked for examples of agents, tool calls, crash recovery and spend limits in the cited release.
 
 ### In ADK-Rust
 
@@ -78,46 +78,11 @@ let graph = StateGraph::with_channels(&["task", "result"])
 
 A crash during a super-step runs every node of that step again, including nodes that had finished ([graph-agents.md](https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/docs/official_docs/agents/graph-agents.md#L1217-L1223)). The spend cap is `TeamBudget`, with `max_tokens` and `max_cost_microusd`, on team runs ([team.rs](https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/adk-agent/src/team.rs#L342-L370)); we found no cap on a single agent or graph.
 
-### In troupekit
+### In Troupekit
 
-The persona is the doc comment and the tool is a `#[tool]` function. This is the `tool_agent` example:
+The table compares Troupekit 0.4 as of 2026-11-28. In that version, the builder [validates law inputs](../why/proofs.md#laws-on-your-agents) without enforcing them during a run.
 
-```rust
-/// Adds numbers with the add tool.
-#[agent(model = "openai/gpt-6-luna", tools = [add])]
-fn calc() {}
-```
-
-A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and the checkpoint store are keys on the same macro. This one is from a test of the kit:
-
-```rust
-#[agent(
-    model = "fake/m",
-    role = "Checks facts.",
-    goal = "A short answer.",
-    display_name = "Fact Checker",
-    evals = ["min_items(items, 1)"],
-    limits = Limits { run: Some(5_000), ..Limits::default() },
-    checkpoints = Storage::memory(),
-    max_turns = 3,
-    max_tokens = 256,
-    retries = 1,
-    laws = "tests/fixtures/rules.bend",
-    auto_laws = false,
-)]
-```
-
-In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
-
-```rust
-("resume", Some(id)) => {
-    let run_id: RunId = serde_json::from_str(&format!("\"{id}\""))?;
-    let text = built.resume(run_id).await?;
-    println!("RESUMED {}", text.len());
-}
-```
-
-Nothing else is needed: no server, no second process to run the engine, no Python. [Durable runs](../why/durable-runs.md) and [Spend limits](../why/spend-limits.md) say what each part guarantees.
+[Run the Troupekit recovery example](index.md#run-the-troupekit-example) in a 0.5 checkout to see a tool call, a simulated spend cap and a restart from SQLite.
 
 ## Side by side
 
