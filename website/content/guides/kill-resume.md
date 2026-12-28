@@ -5,7 +5,7 @@ description: Kill a worker process with SIGKILL in the middle of a workflow step
 
 # Kill and resume a workflow
 
-Durability is easy to claim and hard to prove, so this example proves it. The `kill_resume` example starts a three-tool workflow in a SQLite file and kills the worker process with SIGKILL in the middle of the second tool. Then it resumes the run in a new process and compares the result with a run that was never interrupted. It exits 0 only when the two match.
+This example kills a worker in the second of three tools, resumes the workflow from SQLite and compares the result with an uninterrupted run.
 
 ## Run it
 
@@ -13,7 +13,7 @@ Durability is easy to claim and hard to prove, so this example proves it. The `k
 cargo run -p troupekit --example kill_resume
 ```
 
-You need the `sqlite` feature, which is on by default, and no model or key, because every node is a tool. The example prints five numbered lines, ending with `5. same as an uninterrupted run: true`.
+The default `sqlite` feature is enough. No model or API key is needed. The last two lines should report `same as an uninterrupted run: true` and `simulated spend: 3 of 4 USD micros`. The tools report simulated costs, so no money is spent.
 
 ## The workflow
 
@@ -61,7 +61,7 @@ to = "done"
 
 ## Start and enqueue
 
-We parse the workflow, create the run with its input and put it on the job queue:
+The example sets `RUN_CAP` to 4. Each completed tool reports one millionth of a dollar after checking the remaining allowance. The interrupted attempt stops before reporting usage.
 
 ```rust
 async fn start(troupe: &Troupe) -> RunId {
@@ -70,7 +70,11 @@ async fn start(troupe: &Troupe) -> RunId {
         .into_iter()
         .collect();
     let io = io(troupe, false);
-    let run = GraphRun::new(wf, input, Limits::default(), io.as_ref())
+    let limits = Limits {
+        run: Some(RUN_CAP),
+        ..Limits::default()
+    };
+    let run = GraphRun::new(wf, input, limits, io.as_ref())
         .await
         .expect("run");
     troupe.runner(io).enqueue(&run).await.expect("enqueue");

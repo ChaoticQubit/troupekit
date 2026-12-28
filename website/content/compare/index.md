@@ -1,18 +1,28 @@
 ---
 title: Compare
-description: Troupekit next to 20 agent frameworks in Rust, Python and TypeScript, each read at a named release on 2026-11-28, with the same small agent built in each.
+description: A source comparison of 20 agent frameworks with a runnable Troupekit recovery example.
 ---
 
 # Compare
 
-This section puts troupekit next to the agent frameworks people use today: ten in Rust, seven in Python and three in TypeScript. Each page builds the same small agent in both, shows the other project's own code from its docs or examples, and says where the other project is better.
+These pages compare ten Rust, seven Python and three TypeScript frameworks. They use published examples and source code. We did not run a common benchmark.
 
 ## How we compared
 
 - **One release each.** Every project was read at its latest release, pinned to the commit of its tag, and every claim links its docs or source at that commit. Where a project has no tag for its release, the page names the commit we read instead.
 - **Checked on 2026-11-28.** Projects move fast. A feature marked missing may have landed after that date, and the main branch may already have it; the pages say so where we saw it.
-- **The same agent.** A persona, one tool, a run that is killed and resumed, and a spend cap. Where a project cannot express a part, the page says so and shows its closest real example.
+- **Questions.** How does each framework define an agent, call tools, recover after interruption and limit spending? Each page shows what the cited release supports.
 - **Only what we can cite.** A mark of ✗ means we searched the project's docs and source at that release and did not find it, not that it is impossible to build on top.
+
+## Run the Troupekit example
+
+From a Troupekit 0.5 checkout, run this command without an API key.
+
+```sh
+cargo run --locked -p troupekit --example kill_resume
+```
+
+The [recovery example](../guides/kill-resume.md) runs three tools under a simulated spending cap. It kills the first worker inside the second tool, resumes from SQLite and checks the state, steps and reported spend against an uninterrupted run. Expect three of four simulated USD micros. The interrupted tool runs again. An external service must deduplicate any side effects.
 
 ## The matrix
 
