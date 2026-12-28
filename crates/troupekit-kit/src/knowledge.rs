@@ -280,9 +280,7 @@ fn ingest_hash(content_hash: &str, settings: &IngestSettings, embedder: Option<&
     let overlap = settings.chunk.overlap_tokens.to_string();
     let mut parts = vec![content_hash, settings.origin.as_str(), &max, &overlap];
     parts.extend(embedder);
-    let hash = format!("{:016x}", stable_hash(&parts));
-    assert_eq!(hash.len(), 16, "ingest hash is 16 hex chars");
-    hash
+    format!("{:016x}", stable_hash(&parts))
 }
 
 /// Refuses a run that would wipe the scope from an empty folder, or
@@ -496,14 +494,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn changing_one_chunk_setting_or_origin_invalidates_the_ingest_hash() {
+        let settings = IngestSettings::default();
+        let before = ingest_hash("abc", &settings, None);
+        let chunk = settings.chunk();
+        for changed in [
+            settings.clone().with_origin(Origin::Internal),
+            settings.clone().with_chunk(ChunkConfig {
+                max_tokens: chunk.max_tokens + 1,
+                ..chunk
+            }),
+            settings.with_chunk(ChunkConfig {
+                overlap_tokens: chunk.overlap_tokens + 1,
+                ..chunk
+            }),
+        ] {
+            assert_ne!(ingest_hash("abc", &changed, None), before, "{changed:?}");
+        }
+    }
+
+    #[test]
     fn an_embedder_without_an_id_keeps_the_hash_it_had_before_ids() {
         let settings = IngestSettings::default();
-        let max = settings.chunk.max_tokens.to_string();
-        let overlap = settings.chunk.overlap_tokens.to_string();
-        let before = format!(
-            "{:016x}",
-            stable_hash(&["abc", settings.origin.as_str(), &max, &overlap])
-        );
+        let before = "6f3b9d0a5a2dea65";
         assert_eq!(ingest_hash("abc", &settings, None), before);
         assert_ne!(ingest_hash("abc", &settings, Some("hashing:32")), before);
         assert_ne!(

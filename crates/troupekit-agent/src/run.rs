@@ -841,7 +841,7 @@ impl AgentRun {
         }
         check_ttl(persona.cache)
             .and_then(|()| persona.evals.iter().try_for_each(check_judge))
-            .map_err(&setup)?;
+            .map_err(setup)?;
         if let Some(t) = persona.tools.iter().find(|t| io.tools().get(t).is_none()) {
             return Err(setup(format!("tool `{t}` is not registered")));
         }

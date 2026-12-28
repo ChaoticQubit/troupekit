@@ -1053,7 +1053,6 @@ pub fn period_keys(limits: &Limits) -> Vec<String> {
         .map(|l| l.key.clone())
         .collect();
     keys.dedup();
-    assert!(keys.len() <= 2, "at most a scope and a user key");
     keys
 }
 
@@ -2122,6 +2121,18 @@ mod tests {
             }
             assert_eq!(reserved(id, "goal:free"), 0);
         }
+    }
+
+    #[test]
+    fn period_keys_preserve_scope_order_and_deduplicate_by_key() {
+        let mut limits = Limits::default();
+        assert!(period_keys(&limits).is_empty());
+        limits.user = capped("user", 20).scope;
+        assert_eq!(period_keys(&limits), ["user"]);
+        limits.scope = capped("workspace", 30).scope;
+        assert_eq!(period_keys(&limits), ["workspace", "user"]);
+        limits.scope = capped("user", 30).scope;
+        assert_eq!(period_keys(&limits), ["user"]);
     }
 
     #[tokio::test]
