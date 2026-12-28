@@ -1140,6 +1140,69 @@ async fn failed_source_is_retried_and_cleared_by_replace() {
 }
 
 #[tokio::test]
+async fn both_searches_apply_every_filter_before_the_limit() {
+    let t = temp();
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    let vectors = docs(&store).await;
+    let wanted = [("scope", "a"), ("lang", "en")];
+    let query = [1.0; DIMS];
+    vectors
+        .upsert(vec![
+            rec(
+                "a",
+                query.to_vec(),
+                "sale sale",
+                &[("scope", "a"), ("lang", "fr")],
+            ),
+            rec(
+                "b",
+                query.to_vec(),
+                "sale sale",
+                &[("scope", "b"), ("lang", "en")],
+            ),
+            rec("c", vec![-1.0; DIMS], "sale of the week", &wanted),
+        ])
+        .await
+        .unwrap();
+    let filter = filter(&wanted);
+    for hits in [
+        vectors.search(&query, 1, &filter).await.unwrap(),
+        vectors.search_text("sale", 1, &filter).await.unwrap(),
+    ] {
+        assert_eq!(ids(&hits), ["c"]);
+        assert_eq!(hits[0].text, "sale of the week");
+        assert_eq!(hits[0].meta, filter.0);
+    }
+}
+
+#[tokio::test]
+async fn both_searches_refuse_corrupt_chunk_metadata() {
+    let t = temp();
+    let store = SqliteStore::open(&t.path).await.unwrap();
+    let vectors = docs(&store).await;
+    let query = [1.0; DIMS];
+    vectors
+        .upsert(vec![rec("a", query.to_vec(), "sale", &[])])
+        .await
+        .unwrap();
+    let conn = rusqlite::Connection::open(&t.path).unwrap();
+    assert_eq!(
+        conn.execute("UPDATE chunk SET meta_json = '[]'", [])
+            .unwrap(),
+        1
+    );
+    let filter = Filter::default();
+    store_error(
+        vectors.search(&query, 1, &filter).await,
+        "corrupt store: chunk meta",
+    );
+    store_error(
+        vectors.search_text("sale", 1, &filter).await,
+        "corrupt store: chunk meta",
+    );
+}
+
+#[tokio::test]
 async fn filter_values_are_bound_not_spliced() {
     let t = temp();
     let store = SqliteStore::open(&t.path).await.unwrap();
