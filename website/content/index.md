@@ -7,7 +7,7 @@ description: What troupekit is, who it is for, what ships today, what comes next
 
 Troupekit is a Rust framework for building LLM agents that run inside your own program. You describe an agent in Rust with the `#[agent]` macro, or in a persona TOML file. You give it tools, documents and memory, and run it on a hosted model, on a model on the device, or on whichever of the two a policy picks for each call. The whole stack is one Rust library: there is no Python runtime, no server to deploy and no separate database. Its state lives in memory, or in one SQLite file when you want it to survive a crash.
 
-It is for Rust developers who want an agent as part of an app or a service rather than as a hosted product. A desktop app, a backend worker and a tool on a small Linux board all link the same crate. Phone apps can use it too: version 0.4 builds for iOS and Android and has the Swift and Kotlin bindings that let an app call it, built from source for now.
+Use Troupekit inside a desktop app, a backend worker or a service. Swift and Kotlin bindings let mobile apps use the same Rust core.
 
 ## The problem it solves
 
@@ -37,7 +37,7 @@ async fn main() -> Result<(), KitError> {
 
 ## What ships today
 
-Everything below is in 0.4 today. The Rust crates are on crates.io; the Swift, Kotlin and Python bindings are built from source.
+In 0.5, agents can work in teams, delegate tasks and hand work to another agent. The Rust crates ship on crates.io. Build the Swift, Kotlin and Python bindings from source.
 
 | Area | What you get |
 |---|---|
@@ -48,18 +48,18 @@ Everything below is in 0.4 today. The Rust crates are on crates.io; the Swift, K
 | Routing | A route policy, in Rust or TOML, that picks local or cloud per call and falls back when a target fails. |
 | Documents | Search over a folder by keyword (SQLite FTS5), by vector, or both fused. Vector indexes are exact or HNSW, with optional f16 or i8 quantization. See [Knowledge and retrieval](concepts/knowledge.md). |
 | Memory | Facts about one user and a summary of one session, kept apart per user. See [Memory and storage](concepts/memory.md). |
-| Workflows | The `Graph` builder for a chain of steps, and TOML workflows with agent, tool, human, router, join and end nodes. A workflow run resumes after a crash. See [Workflows and graphs](concepts/workflows.md). |
+| Workflows | Run parallel branches, join results, pause for a person and fork a run from a checkpoint. See [Workflows and graphs](concepts/workflows.md). |
 | Tracing | One call, `.tracing(true)`, records every model call, tool call and graph step as spans in a JSONL file. `troupekit trace` shows them in the terminal or as one HTML page. See [Tracing and budgets](concepts/tracing.md). |
-| Storage | Checkpoints, memory, blobs, a job queue and a usage ledger in memory or in one SQLite file, optionally encrypted with SQLCipher. |
+| Storage | Choose in-memory storage, SQLite or Postgres for checkpoints, logs, blobs, jobs and a usage ledger. SQLCipher can encrypt SQLite. |
 | Platforms | CI builds for Linux on x86_64 and aarch64, Windows, macOS, Android and iOS. See [Platform support](reference/platforms.md). |
 | Apps | Swift and Kotlin bindings for iOS and Android apps, Python bindings, and adapters for on-device models: Apple Foundation Models on iOS, and a LiteRT-LM model file your app supplies on Android. Built from the repository with `cargo xtask build-xcframework`, `cargo xtask build-aar` and `cargo xtask build-wheel`. |
 
 > [!NOTE]
-> Laws (`.bend` files) are checked, stored and traced in 0.4, but a run does not prove them yet; that arrives in 0.7.
+> Troupekit validates the inputs and stores your law settings. A run does not prove or enforce those laws. See [Proofs and laws](why/proofs.md#laws-on-your-agents).
 
 ## What is coming
 
-SPM, Maven and PyPI packages for the 0.4 bindings are not published yet. Version 0.5 is about agents working together: team, crew and handoff patterns in TOML, parallel branches, fan-out over a list, and forking a run from any checkpoint.
+The bindings require source builds. Registry packages and MCP support are future work.
 
 The [Roadmap](roadmap.md) lists every planned release.
 
@@ -93,7 +93,7 @@ Each of the others is the better pick for some jobs. Rig, the largest of these, 
 
 ## The crates
 
-Version 0.4 is a workspace of nineteen crates, seventeen of them on crates.io. You normally depend on `troupekit` only; it re-exports the engines as modules.
+Most applications need only `troupekit`. The workspace includes 19 publishable Rust crates and three unpublished packages for Python and testing, plus the repository tooling.
 
 | Crate | What it does |
 |---|---|
@@ -108,10 +108,13 @@ Version 0.4 is a workspace of nineteen crates, seventeen of them on crates.io. Y
 | `troupekit-tools` | Tool trait, registry, guarded web fetch, web search and declarative HTTP tools. |
 | `troupekit-context` | Memory scopes, chunking, embeddings and hybrid retrieval. |
 | `troupekit-index` | Vector indexes: exact brute force and HNSW, with f16 and i8 quantization. |
-| `troupekit-store-sqlite` | Checkpoints, memory logs, blobs, a job queue and a usage ledger in one SQLite file. |
+| `troupekit-store-sqlite` | Checkpoints, memory logs, blobs, jobs and spend in one SQLite file. |
+| `troupekit-store-postgres` | Durable storage and shared spend limits for multiple hosts. |
+| `troupekit-store-shard` | Route data by tenant or hash and keep one usage ledger. |
+| `troupekit-store-conformance` | Shared storage tests, unpublished. |
 | `troupekit-local` | On-device models: the `LocalModel` trait, model catalog and llama.cpp. |
 | `troupekit-trace` | Zero-dependency trace spans, sinks and viewers. |
-| `troupekit-cli` | Command line: ingest a folder into a searchable index, and view traces. |
+| `troupekit-cli` | Ingest documents, view traces and read the process log. |
 | `troupekit-ffi-core` | Binding-neutral API that the Swift, Kotlin and Python bindings share. |
 | `troupekit-ffi` | The UniFFI layer for the Swift and Kotlin bindings. |
 | `troupekit-py` | The PyO3 layer for the Python bindings; built from source, not on crates.io. |
