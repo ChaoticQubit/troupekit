@@ -306,7 +306,7 @@ fn first_failure(works: &[Work], branches: &[Branch]) -> Option<&'static str> {
         let child = match &b.at {
             At::Agent { run, .. } => Some(run.failure_code()),
             At::Flow { run } => Some(run.failure_code()),
-            At::Enter | At::Human { .. } | At::Joined | At::Left => None,
+            At::Enter | At::Human { .. } | At::Answered | At::Joined | At::Left => None,
         };
         match work {
             Work::Idle => None,
@@ -428,6 +428,7 @@ enum At {
     Human {
         data: Map<String, Value>,
     },
+    Answered,
     Flow {
         run: Box<GraphRun>,
     },
@@ -1378,7 +1379,7 @@ impl GraphRun {
                 let failed = matches!(run.status, GraphStatus::Failed { .. });
                 (failed && !run.retryable()) || run.failed_for_good()
             }
-            At::Enter | At::Human { .. } | At::Joined | At::Left => false,
+            At::Enter | At::Human { .. } | At::Answered | At::Joined | At::Left => false,
         })
     }
 
@@ -1408,7 +1409,7 @@ impl GraphRun {
                 };
                 Some((host, format!("node `{}`: subflow: {error}", b.node)))
             }
-            At::Enter | At::Human { .. } | At::Joined | At::Left => None,
+            At::Enter | At::Human { .. } | At::Answered | At::Joined | At::Left => None,
         })?;
         let rest = match self.failed_for_good() {
             true => Failure::Final,
@@ -2032,14 +2033,21 @@ impl GraphRun {
                 shown.clone_from(&value);
             }
         }
-        let previous = self.state.insert(key.to_string(), value);
-        if self.stopped_step.is_some() {
-            self.stopped_inputs
-                .entry(key.to_string())
-                .or_insert_with(|| previous.map_or(PreviousInput::Missing, PreviousInput::Present));
-        }
+        self.write_external(key.to_string(), value);
         self.queue();
         Ok(())
+    }
+
+    /// External edits and answers are visible immediately. Preserve the
+    /// first value for branches replaying an interrupted step, even when
+    /// the host edits or answers the same key more than once.
+    fn write_external(&mut self, key: String, value: Value) {
+        let previous = self.state.insert(key.clone(), value);
+        if self.stopped_step.is_some() {
+            self.stopped_inputs
+                .entry(key)
+                .or_insert_with(|| previous.map_or(PreviousInput::Missing, PreviousInput::Present));
+        }
     }
 
     /// Returns the node of a kept result the next step applies that writes
@@ -2226,9 +2234,9 @@ impl GraphRun {
 
     /// Answers human node `node` of the child run reached by `path` from
     /// this run with `answer`, checked against the node's `writes` type,
-    /// and queues the run; the branch moves on at the next step. An empty
-    /// `path` addresses this run's own human nodes. Take `path` and `node`
-    /// from [`HumanAsk`].
+    /// and queues the run. The branch advances after any interrupted step
+    /// replays. An empty `path` addresses this run's own human nodes.
+    /// Take `path` and `node` from [`HumanAsk`].
     ///
     /// # Errors
     ///
@@ -2280,8 +2288,12 @@ impl GraphRun {
                 errs.join("; ")
             )));
         }
-        self.write_state(key, answer);
-        self.branches[i].at = At::Left;
+        self.write_external(key, answer);
+        self.branches[i].at = if self.stopped_step.is_some() {
+            At::Answered
+        } else {
+            At::Left
+        };
         self.queue();
         Ok(())
     }
@@ -4077,7 +4089,7 @@ impl GraphRun {
                 run.status,
                 GraphStatus::Queued | GraphStatus::Checkpointed | GraphStatus::Done
             ),
-            At::Human { .. } | At::Joined | At::Left => false,
+            At::Human { .. } | At::Answered | At::Joined | At::Left => false,
         }
     }
 
@@ -4977,8 +4989,17 @@ impl GraphRun {
             .is_some_and(|f| f.untracked().iter().any(|k| k == key))
     }
 
+    /// Keep answered branches in their slots until replay finishes so
+    /// their successors cannot shift an interrupted tool's call index or
+    /// read inputs saved for that earlier step.
     fn clear_interrupted_step(&mut self) {
-        self.stopped_step = None;
+        if self.stopped_step.take().is_some() {
+            for branch in &mut self.branches {
+                if branch.at == At::Answered {
+                    branch.at = At::Left;
+                }
+            }
+        }
         self.stopped_inputs.clear();
         self.lost_calls.clear();
     }
@@ -5786,7 +5807,24 @@ fn loaded_shape(run: &GraphRun, depth: usize) -> Result<(), String> {
         let Some(node) = run.workflow.node(&b.node) else {
             return Err(format!("a branch sits at unknown node `{}`", b.node));
         };
-        if matches!(b.at, At::Human { .. }) && !matches!(node.kind, NodeKind::Human { .. }) {
+        if b.at == At::Answered {
+            if run.stopped_step.is_none() {
+                return Err(format!(
+                    "node `{}` has no interrupted step for its answer",
+                    b.node
+                ));
+            }
+            if !node.writes.as_ref().is_some_and(|key| {
+                run.state
+                    .get(key)
+                    .is_some_and(|v| run.workflow.check_value(key, v).is_empty())
+            }) {
+                return Err(format!("node `{}` has no valid answer", b.node));
+            }
+        }
+        if matches!(b.at, At::Human { .. } | At::Answered)
+            && !matches!(node.kind, NodeKind::Human { .. })
+        {
             return Err(format!(
                 "a branch waits for a human at `{}`, which is not a human node",
                 b.node
