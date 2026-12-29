@@ -149,7 +149,7 @@ In a long-lived service you usually do not call a workflow directly. `troupekit-
 
 A paused run waits in the store until you act on it. `runner.resume(run_id, node, answer)` answers a human node, and `runner.raise_budget(run_id, limits)` raises the limits of a run paused on its budget.
 
-This is how the kill and resume example starts a run. We parse the workflow, create the run with its input, and put it on the queue:
+The recovery example sets `RUN_CAP` to four millionths of a dollar. Each tool checks its remaining allowance and reports one simulated unit when it completes.
 
 ```rust
 async fn start(troupe: &Troupe) -> RunId {
@@ -158,7 +158,11 @@ async fn start(troupe: &Troupe) -> RunId {
         .into_iter()
         .collect();
     let io = io(troupe, false);
-    let run = GraphRun::new(wf, input, Limits::default(), io.as_ref())
+    let limits = Limits {
+        run: Some(RUN_CAP),
+        ..Limits::default()
+    };
+    let run = GraphRun::new(wf, input, limits, io.as_ref())
         .await
         .expect("run");
     troupe.runner(io).enqueue(&run).await.expect("enqueue");
