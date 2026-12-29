@@ -343,7 +343,6 @@ fn load_file(
         raw
     };
     let content_hash = format!("{:016x}", stable_hash(&[&text]));
-    assert_eq!(content_hash.len(), 16, "hash is 16 hex chars");
     Ok(LoadedFile {
         source,
         text,
@@ -351,80 +350,19 @@ fn load_file(
     })
 }
 
-/// `O_NONBLOCK` of the targets std builds for, since this crate has no
-/// `libc` edge: 4 on the BSD family, 0o4000 on Linux and Android. On any
-/// other target it is 0, and a FIFO swapped in after the check can block.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const O_NONBLOCK: i32 = 0x0004;
-/// `O_NONBLOCK` on Linux and Android for every architecture except the
-/// MIPS, SPARC, Alpha and PA-RISC families, which number it differently.
-/// Opening a FIFO with it returns at once instead of waiting for a writer.
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "s390x",
-        target_arch = "loongarch64"
-    )
-))]
-const O_NONBLOCK: i32 = 0o4000;
-/// No known `O_NONBLOCK` value for this target, so open stays blocking.
-/// The opened handle is still checked to be a regular file before reading.
-/// Listed in the eng-log as a known gap.
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )),
-    not(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "riscv64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))
-))]
-const O_NONBLOCK: i32 = 0;
-
 /// `FILE_FLAG_OPEN_REPARSE_POINT`: opens a symlink itself, not its target.
 #[cfg(windows)]
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-/// Opens `path` for reading without waiting on a FIFO, then checks that
-/// the opened handle is a regular file before anything reads from it. On
-/// Windows without `follow`, a symlink is opened itself and so refused.
-/// Gives the file and its handle metadata, or the reason: "not a regular
-/// file" for a link, FIFO, device or socket.
+/// Opens `path` and checks the handle is a regular file before reading.
+/// On Unix targets with a known nonblocking flag, a FIFO cannot wait for
+/// a writer. On Windows without `follow`, a symlink is opened and refused.
+/// Returns the file and its metadata or the reason the open failed.
 fn open_regular(path: &Path, follow: bool) -> Result<(fs::File, fs::Metadata), String> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, troupekit_core::O_NONBLOCK);
     #[cfg(windows)]
     if !follow {
         std::os::windows::fs::OpenOptionsExt::custom_flags(
@@ -559,6 +497,14 @@ mod tests {
             matches!(result, Err(ref why) if why.contains("not a regular file")),
             "{result:?}"
         );
+    }
+
+    #[test]
+    fn content_hash_keeps_leading_zeroes_for_stored_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("plain.txt"), "hi").unwrap();
+        let loaded = walk(dir.path(), &LoadSettings::default()).unwrap();
+        assert_eq!(loaded.files[0].content_hash, "08ba5f07b55ec3da");
     }
 
     #[test]
