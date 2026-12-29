@@ -835,6 +835,479 @@ async fn a_reloaded_retry_that_lost_an_untracked_value_fails_for_good() {
 }
 
 #[tokio::test]
+async fn sqlite_counts_one_charge_when_a_stopped_call_lost_its_reply() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("charges.db");
+    let store = Arc::new(
+        troupekit_store_sqlite::SqliteStore::open(&db)
+            .await
+            .unwrap(),
+    );
+    let ledger = store.clone();
+    let charged = Arc::new(tokio::sync::Notify::new());
+    let notify = charged.clone();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let calls = attempts.clone();
+    let mut tools = ToolRegistry::new();
+    tools
+        .register(FnTool::new("pay", move |args, ctx| {
+            assert_eq!(args, json!({"topic":"cost"}));
+            let ledger = ledger.clone();
+            let first = calls.fetch_add(1, SeqCst) == 0;
+            let notify = notify.clone();
+            async move {
+                let key = ctx.idempotency_key.unwrap();
+                ledger.record_once(KEY, paid().usage, &key).await.unwrap();
+                if first {
+                    notify.notify_one();
+                    std::future::pending::<()>().await;
+                }
+                Ok(paid())
+            }
+        }))
+        .unwrap();
+    let io = SimpleGraphIo::new(Arc::new(SimpleIo::new(tools)), PersonaLoader::new(vec![]));
+    let source =
+        single("payment", "pay").replace("tool = 'pay'", "tool = 'pay'\nreads = ['topic']");
+    let flow = Flow::parse("pay.toml", &source).unwrap();
+    let input = json!({"topic":"cost"}).as_object().unwrap().clone();
+    let mut run = GraphRun::start(flow, input, Limits::default(), &io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    store.save(run.checkpoint()).await.unwrap();
+    tokio::select! {
+        out = run.step_durable(&io, store.as_ref()) => panic!("charge must still be pending: {out:?}"),
+        () = charged.notified() => {}
+        () = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("charge never landed"),
+    }
+    drop(run);
+    assert_eq!(store.period_total(KEY).await.unwrap(), 700);
+    let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
+    run.retry(None).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
+    run.update_state("topic", json!("edited"), None).unwrap();
+    store.save(run.checkpoint()).await.unwrap();
+    let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
+    assert_done(&run.step_durable(&io, store.as_ref()).await.unwrap());
+    assert_eq!(run.state()["topic"], "edited");
+    assert_eq!(attempts.load(SeqCst), 2);
+    assert_eq!(store.period_total(KEY).await.unwrap(), 700);
+}
+
+#[tokio::test]
+async fn stopped_approval_shows_the_value_that_the_next_tool_uses() {
+    let probe = probe(0);
+    let source = format!(
+        "name = 'pay'\nstart = 'h'\n[state]\nx = 'string'\nok = 'bool'\ny = 'string'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nreads = ['x']\nwrites = 'ok'\n{}[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}",
+        step_toml("pay", "see", "'x'", "y"),
+        edge("h", "pay"),
+        edge("pay", "e"),
+    );
+    let flow = Flow::parse("test/approval.toml", &source).unwrap();
+    let input = json!({"x":"original"}).as_object().unwrap().clone();
+    let mut run = GraphRun::start(flow, input, Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    let mut run = reload_and_retry(&run.checkpoint());
+    run.update_state("x", json!("edited"), None).unwrap();
+    assert!(matches!(
+        drive_on(&mut run, &probe).await,
+        GraphOutcome::Waiting(_)
+    ));
+    assert_eq!(run.pending_human()[0].data["x"], json!("edited"));
+    run.update_state("x", json!("latest"), None).unwrap();
+    let mut run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    let seen = run.pending_human()[0].data.clone();
+    assert_eq!(seen["x"], json!("latest"));
+    run.resume("h", json!(true)).unwrap();
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_eq!(args_of(&probe, "see"), [Value::Object(seen)]);
+}
+
+fn parallel_human(approval: bool, mapped: bool) -> String {
+    let (ask, writes) = if approval {
+        ("approval", "ok")
+    } else {
+        ("question", "x")
+    };
+    let after = if mapped {
+        format!(
+            "[[nodes]]\nid = 'after'\nkind = 'map'\nover = 'xs'\nitem = 'item'\nbody = 'w'\nwrites = 'out'\n{}",
+            step_toml("w", "see", "'item', 'x'", "y")
+        )
+    } else {
+        step_toml("after", "see", "'x'", "y")
+    };
+    let nodes = [
+        step_toml("s", "seed", "", "seed"),
+        format!(
+            "[[nodes]]\nid = 'h'\nkind = 'human'\nask = '{ask}'\nreads = ['x']\nwrites = '{writes}'\n"
+        ),
+        after,
+        step_toml("b", "read", "'x'", "b"),
+        "[[nodes]]\nid = 'j'\nkind = 'join'\n[[nodes]]\nid = 'e'\nkind = 'end'\n".to_string(),
+    ];
+    let edges = [
+        edge("s", "h"),
+        edge("s", "b"),
+        edge("h", "after"),
+        edge("after", "j"),
+        edge("b", "j"),
+        edge("j", "e"),
+    ];
+    format!(
+        "name = 'parallel'\nstart = 's'\n[state]\nseed = 'string?'\nx = 'string'\nxs = 'list?'\nitem = 'string?'\nout = 'list?'\ny = 'string?'\nb = 'string?'\nok = 'bool'\n{}{}",
+        nodes.concat(),
+        edges.concat()
+    )
+}
+
+#[tokio::test]
+async fn a_waiting_approval_resumes_with_the_edit_while_a_sibling_retries() {
+    let probe = probe(0);
+    let input = json!({"x":"original"}).as_object().unwrap().clone();
+    let mut run = begun_with(&probe, &parallel_human(true, false), input).await;
+    assert_eq!(run.pending_human()[0].node, "h");
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    let mut run = reload_and_retry(&run.checkpoint());
+    run.update_state("x", json!("edited"), None).unwrap();
+    assert_eq!(run.pending_human()[0].data["x"], "edited");
+    run.resume("h", json!(true)).unwrap();
+    let mut run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_eq!(args_of(&probe, "see"), [json!({"x":"edited"})]);
+    assert_eq!(args_of(&probe, "read"), [json!({"x":"original"})]);
+    assert_ne!(probe.of("read")[0].0, probe.of("see")[0].0);
+}
+
+#[tokio::test]
+async fn a_deferred_human_answer_requires_the_interrupted_step_and_its_value() {
+    let probe = probe(0);
+    let input = json!({"x":"original"}).as_object().unwrap().clone();
+    let mut run = begun_with(&probe, &parallel_human(true, false), input).await;
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    run.retry(None).unwrap();
+    run.resume("h", json!(true)).unwrap();
+    let cp = run.checkpoint();
+    let mut bad = cp.clone();
+    bad.state.as_object_mut().unwrap().remove("stopped_step");
+    assert_refused(
+        &bad,
+        "interrupted step",
+        "a deferred answer without a replay",
+    );
+    let mut bad = cp.clone();
+    bad.state["state"].as_object_mut().unwrap().remove("ok");
+    bad.state.as_object_mut().unwrap().remove("stopped_inputs");
+    assert_refused(&bad, "answer", "a deferred approval without a value");
+    let mut fork = GraphRun::fork(&cp).unwrap();
+    assert_done(&drive_on(&mut fork, &probe).await);
+    assert_eq!(args_of(&probe, "see"), [json!({"x":"original"})]);
+}
+
+#[tokio::test]
+async fn sqlite_replays_the_interrupted_sibling_before_dispatching_post_answer_work() {
+    for (edit, mapped) in [(true, false), (false, false), (true, true), (false, true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            troupekit_store_sqlite::SqliteStore::open(dir.path().join("sibling.db"))
+                .await
+                .unwrap(),
+        );
+        let mut tools = ToolRegistry::new();
+        let seen: Seen = Default::default();
+        let charged = Arc::new(tokio::sync::Notify::new());
+        for name in ["seed", "read", "see"] {
+            let log = seen.clone();
+            let notify = charged.clone();
+            let ledger = store.clone();
+            tools
+                .register(FnTool::new(name, move |args, ctx| {
+                    let key = ctx.idempotency_key.clone().unwrap();
+                    let mut log = log.lock().unwrap();
+                    let first = !log.iter().any(|(other, ..)| *other == name);
+                    log.push((name, key.clone(), args));
+                    let notify = notify.clone();
+                    let ledger = ledger.clone();
+                    async move {
+                        if name == "read" {
+                            ledger.record_once(KEY, paid().usage, &key).await.unwrap();
+                            if first {
+                                notify.notify_one();
+                                std::future::pending::<()>().await;
+                            }
+                            return Ok(paid());
+                        }
+                        Ok(ToolOutput::text("done"))
+                    }
+                }))
+                .unwrap();
+        }
+        let probe = Probe {
+            io: Io(SimpleGraphIo::new(
+                Arc::new(SimpleIo::new(tools)),
+                PersonaLoader::new(vec![]),
+            )),
+            seen,
+        };
+        let input = json!({"x":"original","xs":["one","two"]})
+            .as_object()
+            .unwrap()
+            .clone();
+        let flow = Flow::parse("test/parallel.toml", &parallel_human(false, mapped)).unwrap();
+        let mut run = GraphRun::start(flow, input, Limits::default(), &probe.io)
+            .await
+            .unwrap();
+        let id = run.run_id();
+        store.save(run.checkpoint()).await.unwrap();
+        assert_eq!(
+            run.step_durable(&probe.io, store.as_ref()).await.unwrap(),
+            GraphOutcome::Continue
+        );
+        store.save(run.checkpoint()).await.unwrap();
+        assert_eq!(run.pending_human()[0].node, "h");
+        tokio::select! {
+            out = run.step_durable(&probe.io, store.as_ref()) => panic!("charge must still be pending: {out:?}"),
+            () = charged.notified() => {}
+            () = tokio::time::sleep(std::time::Duration::from_secs(10)) => panic!("charge never landed"),
+        }
+        drop(run);
+        let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
+        run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        run.retry(None).unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        if edit {
+            run.update_state("x", json!("edited"), None).unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+        }
+        run.resume("h", json!("answer")).unwrap();
+        assert!(run.pending_human().is_empty());
+        assert_eq!(run.state()["x"], "answer");
+        store.save(run.checkpoint()).await.unwrap();
+        let mut run = GraphRun::restore(store.as_ref(), id).await.unwrap();
+        loop {
+            let result = run.step_durable(&probe.io, store.as_ref()).await.unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+            if !matches!(result, GraphOutcome::Continue) {
+                assert_done(&result);
+                break;
+            }
+        }
+        let calls = probe.of("read");
+        assert_eq!(calls.len(), 2);
+        assert_same_calls(&calls, &json!("original"), "interrupted sibling");
+        assert_eq!(store.period_total(KEY).await.unwrap(), 700);
+        let after = probe.of("see");
+        assert_eq!(after.len(), if mapped { 2 } else { 1 });
+        for (key, args) in after {
+            assert_ne!(key, calls[0].0);
+            assert_eq!(args["x"], "answer");
+        }
+    }
+}
+
+#[tokio::test]
+async fn stopped_empty_map_replaces_only_the_input_it_writes() {
+    let mut probe = probe(0);
+    let routed = Arc::new(Mutex::new(Vec::new()));
+    let seen = routed.clone();
+    probe
+        .io
+        .0
+        .conditions
+        .register(
+            "pick",
+            Arc::new(move |state, _| {
+                seen.lock()
+                    .unwrap()
+                    .push((state["out"].clone(), state["z"].clone()));
+                Ok("go".to_string())
+            }),
+        )
+        .unwrap();
+    let source = format!(
+        "name = 'mapped'\nstart = 'm'\n[state]\nxs = 'list'\nx = 'string?'\ny = 'string?'\nz = 'string'\nout = 'list?'\n[[nodes]]\nid = 'm'\nkind = 'map'\nover = 'xs'\nitem = 'x'\nbody = 'w'\nwrites = 'out'\n{}[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'pick()'\n{}[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}when = 'go'\n{}",
+        step_toml("w", "read", "'x'", "y"),
+        step_toml("after", "see", "'out', 'z'", "y"),
+        edge("m", "r"),
+        edge("r", "after"),
+        edge("after", "e"),
+    );
+    let flow = Flow::parse("test/empty-map.toml", &source).unwrap();
+    let input = json!({"xs":[],"out":["old"],"z":"original"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let mut run = GraphRun::start(flow, input, Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    let mut run = reload_and_retry(&run.checkpoint());
+    run.update_state("out", json!(["edited"]), None).unwrap();
+    run.update_state("z", json!("edited"), None).unwrap();
+    let mut run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_eq!(run.state()["out"], json!([]));
+    assert_eq!(run.state()["z"], json!("edited"));
+    assert_eq!(*routed.lock().unwrap(), [(json!([]), json!("original"))]);
+    assert_eq!(args_of(&probe, "see"), [json!({"out":[],"z":"original"})]);
+}
+
+#[tokio::test]
+async fn stopped_map_uses_original_items_and_reads_until_the_next_step() {
+    let probe = probe(0);
+    let source = format!(
+        "name = 'mapped'\nstart = 'm'\n[state]\nxs = 'list'\nx = 'string?'\ny = 'string?'\nz = 'string?'\nout = 'list?'\n[[nodes]]\nid = 'm'\nkind = 'map'\nover = 'xs'\nitem = 'x'\nbody = 'w'\nwrites = 'out'\n{}{}[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}",
+        step_toml("w", "read", "'x', 'z'", "y"),
+        step_toml("after", "see", "'xs', 'z'", "y"),
+        edge("m", "after"),
+        edge("after", "e"),
+    );
+    let flow = Flow::parse("test/edited-map.toml", &source).unwrap();
+    let input = json!({"xs": ["first"]}).as_object().unwrap().clone();
+    let mut run = GraphRun::start(flow, input, Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    let before = run.checkpoint();
+    assert_eq!(run.step(&probe.io).await, GraphOutcome::Continue);
+    let mut run = GraphRun::from_checkpoint(&before).unwrap();
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    let mut run = reload_and_retry(&run.checkpoint());
+    run.update_state("xs", json!(["changed"]), None).unwrap();
+    run.update_state("z", json!("added"), None).unwrap();
+    run.update_state("xs", json!(["latest"]), None).unwrap();
+    let saved = run.checkpoint();
+    let mut run = GraphRun::from_checkpoint(&saved).unwrap();
+    assert_done(&drive_on(&mut run, &probe).await);
+    let calls = probe.of("read");
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0], calls[1]);
+    assert_eq!(calls[1].1, json!({"x":"first","z":null}));
+    assert_eq!(
+        args_of(&probe, "see"),
+        [json!({"xs":["latest"],"z":"added"})]
+    );
+    let mut fork = GraphRun::fork(&saved).unwrap();
+    assert_done(&drive_on(&mut fork, &probe).await);
+    assert_eq!(
+        args_of(&probe, "read")[2],
+        json!({"x":"latest","z":"added"})
+    );
+    let mut bad = saved;
+    bad.state["stopped_inputs"]["xs"] = json!({"present":"not a list"});
+    assert_refused(&bad, "invalid stopped input", "wrong original list type");
+}
+
+#[tokio::test]
+async fn crash_never_repeats_a_tool_with_null_in_place_of_a_lost_value() {
+    for stop in [false, true] {
+        let probe = probe(1);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("replay.db");
+        let store = troupekit_store_sqlite::SqliteStore::open(&path)
+            .await
+            .unwrap();
+        let flow = Flow::parse("test/args.toml", &args_flow(true, HIDDEN, &setter())).unwrap();
+        let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &probe.io)
+            .await
+            .unwrap();
+        let id = run.run_id();
+        store.save(run.checkpoint()).await.unwrap();
+        assert_eq!(
+            run.step_durable(&probe.io, &store).await.unwrap(),
+            GraphOutcome::Continue
+        );
+        store.save(run.checkpoint()).await.unwrap();
+        failure_text(run.step_durable(&probe.io, &store).await.unwrap());
+        drop(run);
+        drop(store);
+        let store = troupekit_store_sqlite::SqliteStore::open(&path)
+            .await
+            .unwrap();
+        assert_eq!(args_of(&probe, "read"), [json!({"x":"first-value"})]);
+        for row in store.branch_writes(id, 2).await.unwrap() {
+            assert!(!row.write().to_string().contains("first-value"));
+        }
+        let mut run = GraphRun::restore(&store, id).await.unwrap();
+        if stop {
+            run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+            run = GraphRun::restore(&store, id).await.unwrap();
+            run.retry(None).unwrap();
+            store.save(run.checkpoint()).await.unwrap();
+            run.update_state("need", json!("edited"), None).unwrap();
+            assert!(run.update_state("x", json!("secret"), None).is_err());
+            assert!(!run.checkpoint().state.to_string().contains("first-value"));
+            store.save(run.checkpoint()).await.unwrap();
+            run = GraphRun::restore(&store, id).await.unwrap();
+        }
+        let outcome = run.step_durable(&probe.io, &store).await.unwrap();
+        assert_eq!(args_of(&probe, "read"), [json!({"x":"first-value"})]);
+        let error = failure_text(outcome);
+        assert!(error.contains("untracked value"), "{error}");
+        assert!(!run.retryable());
+    }
+}
+
+#[tokio::test]
+async fn a_kept_result_wins_even_when_its_untracked_input_is_gone() {
+    let probe = probe(0);
+    let store = InMemCheckpoints::with_history();
+    let flow = Flow::parse("test/args.toml", &args_flow(false, HIDDEN, &setter())).unwrap();
+    let mut run = GraphRun::start(flow, Map::new(), Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    let id = run.run_id();
+    for _ in 0..2 {
+        store.save(run.checkpoint()).await.unwrap();
+        assert_eq!(
+            run.step_durable(&probe.io, &store).await.unwrap(),
+            GraphOutcome::Continue
+        );
+    }
+    drop(run);
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    assert_eq!(
+        run.step_durable(&probe.io, &store).await.unwrap(),
+        GraphOutcome::Continue
+    );
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_eq!(args_of(&probe, "read"), [json!({"x":"first-value"})]);
+    assert_eq!(args_of(&probe, "see"), [json!({"x":"later-value"})]);
+}
+
+#[tokio::test]
+async fn a_store_without_branch_writes_refuses_the_unsaved_call_before_dispatch() {
+    let probe = probe(0);
+    let store = InMemCheckpoints::default();
+    let mut run = begun(&probe, &args_flow(true, HIDDEN, &setter())).await;
+    let error = run.step_durable(&probe.io, &store).await.unwrap_err();
+    assert!(matches!(error, GraphError::Checkpoint(ref why) if why.contains("branch writes")));
+    assert!(!run.ran_work());
+    assert!(probe.of("read").is_empty());
+    assert!(probe.of("set").is_empty());
+}
+
+#[tokio::test]
+async fn a_stopped_checkpoint_cannot_assign_a_future_tool_key() {
+    let probe = probe(0);
+    let mut run = begun(&probe, &args_flow(true, "", &setter())).await;
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    let mut cp = run.checkpoint();
+    for step in [0, cp.step + 1] {
+        cp.state["stopped_step"] = json!(step);
+        assert_refused(&cp, "stopped step", "out-of-range original call step");
+    }
+}
+
+#[tokio::test]
 async fn a_fork_of_a_failed_run_calls_anew() {
     let probe = probe(1);
     let mut run = begun(&probe, &args_flow(true, HIDDEN, &setter())).await;

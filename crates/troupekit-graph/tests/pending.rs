@@ -311,6 +311,27 @@ async fn rerun_keeps_idempotency_keys_of_unfinished_branches() {
 }
 
 #[tokio::test]
+async fn crash_stop_and_retry_keep_the_unfinished_tool_key() {
+    let (store, gates) = (Store::default(), GatedTool::new());
+    let io = io(&gates, model());
+    let id = crash_after_branch_a(FAN, &io, &store, &gates).await;
+    for stop in [Stop::Cancelled, Stop::TimeLimit { limit_ms: 1 }] {
+        let mut run = GraphRun::restore(&store, id).await.unwrap();
+        run.stop(stop).unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+        let mut run = GraphRun::restore(&store, id).await.unwrap();
+        run.retry(None).unwrap();
+        store.save(run.checkpoint()).await.unwrap();
+    }
+    let mut run = GraphRun::restore(&store, id).await.unwrap();
+    gates.open("b");
+    done(drive(&mut run, &io, &store).await);
+    assert_eq!(gates.calls("a").len(), 1);
+    let key = Some(format!("{id}:2:1"));
+    assert_eq!(gates.calls("b"), [key.clone(), key]);
+}
+
+#[tokio::test]
 async fn agent_branch_model_call_is_not_billed_twice() {
     let straight_model = model();
     let (store, gates) = (Store::default(), GatedTool::new());
