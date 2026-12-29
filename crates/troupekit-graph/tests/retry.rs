@@ -900,6 +900,84 @@ async fn sqlite_counts_one_charge_when_a_stopped_call_lost_its_reply() {
 }
 
 #[tokio::test]
+async fn stopped_approval_shows_the_value_that_the_next_tool_uses() {
+    let probe = probe(0);
+    let source = format!(
+        "name = 'pay'\nstart = 'h'\n[state]\nx = 'string'\nok = 'bool'\ny = 'string'\n[[nodes]]\nid = 'h'\nkind = 'human'\nask = 'approval'\nreads = ['x']\nwrites = 'ok'\n{}[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}",
+        step_toml("pay", "see", "'x'", "y"),
+        edge("h", "pay"),
+        edge("pay", "e"),
+    );
+    let flow = Flow::parse("test/approval.toml", &source).unwrap();
+    let input = json!({"x":"original"}).as_object().unwrap().clone();
+    let mut run = GraphRun::start(flow, input, Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    let mut run = reload_and_retry(&run.checkpoint());
+    run.update_state("x", json!("edited"), None).unwrap();
+    assert!(matches!(
+        drive_on(&mut run, &probe).await,
+        GraphOutcome::Waiting(_)
+    ));
+    assert_eq!(run.pending_human()[0].data["x"], json!("edited"));
+    run.update_state("x", json!("latest"), None).unwrap();
+    let mut run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    let seen = run.pending_human()[0].data.clone();
+    assert_eq!(seen["x"], json!("latest"));
+    run.resume("h", json!(true)).unwrap();
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_eq!(args_of(&probe, "see"), [Value::Object(seen)]);
+}
+
+#[tokio::test]
+async fn stopped_empty_map_replaces_only_the_input_it_writes() {
+    let mut probe = probe(0);
+    let routed = Arc::new(Mutex::new(Vec::new()));
+    let seen = routed.clone();
+    probe
+        .io
+        .0
+        .conditions
+        .register(
+            "pick",
+            Arc::new(move |state, _| {
+                seen.lock()
+                    .unwrap()
+                    .push((state["out"].clone(), state["z"].clone()));
+                Ok("go".to_string())
+            }),
+        )
+        .unwrap();
+    let source = format!(
+        "name = 'mapped'\nstart = 'm'\n[state]\nxs = 'list'\nx = 'string?'\ny = 'string?'\nz = 'string'\nout = 'list?'\n[[nodes]]\nid = 'm'\nkind = 'map'\nover = 'xs'\nitem = 'x'\nbody = 'w'\nwrites = 'out'\n{}[[nodes]]\nid = 'r'\nkind = 'router'\ncondition = 'pick()'\n{}[[nodes]]\nid = 'e'\nkind = 'end'\n{}{}when = 'go'\n{}",
+        step_toml("w", "read", "'x'", "y"),
+        step_toml("after", "see", "'out', 'z'", "y"),
+        edge("m", "r"),
+        edge("r", "after"),
+        edge("after", "e"),
+    );
+    let flow = Flow::parse("test/empty-map.toml", &source).unwrap();
+    let input = json!({"xs":[],"out":["old"],"z":"original"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let mut run = GraphRun::start(flow, input, Limits::default(), &probe.io)
+        .await
+        .unwrap();
+    run.stop(troupekit_graph::Stop::Cancelled).unwrap();
+    let mut run = reload_and_retry(&run.checkpoint());
+    run.update_state("out", json!(["edited"]), None).unwrap();
+    run.update_state("z", json!("edited"), None).unwrap();
+    let mut run = GraphRun::from_checkpoint(&run.checkpoint()).unwrap();
+    assert_done(&drive_on(&mut run, &probe).await);
+    assert_eq!(run.state()["out"], json!([]));
+    assert_eq!(run.state()["z"], json!("edited"));
+    assert_eq!(*routed.lock().unwrap(), [(json!([]), json!("original"))]);
+    assert_eq!(args_of(&probe, "see"), [json!({"out":[],"z":"original"})]);
+}
+
+#[tokio::test]
 async fn stopped_map_uses_original_items_and_reads_until_the_next_step() {
     let probe = probe(0);
     let source = format!(

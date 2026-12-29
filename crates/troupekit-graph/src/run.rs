@@ -1934,8 +1934,8 @@ impl GraphRun {
     /// Writes `value` to `key` between steps as node `as_node` would (its
     /// reducer applies): steps + 1, status queued; recovered branch results
     /// stay pending and are applied as kept, even when they read the old
-    /// value. A stopped step or a tool call kept for retry uses its original
-    /// inputs. Later nodes see the edit.
+    /// value. Interrupted calls keep their original inputs. Human nodes
+    /// and subsequent steps see the edit.
     /// Refuses a finished run, a bad key or node, a key an answered
     /// approval saw or depends on, and a key a pending kept result writes.
     /// Load the run with `GraphRun::restore` so kept results are known.
@@ -2024,6 +2024,13 @@ impl GraphRun {
         let errs = self.workflow.check_value(key, &value);
         if !errs.is_empty() {
             return bad(format!("value does not match `{key}`: {}", errs.join("; ")));
+        }
+        for branch in &mut self.branches {
+            if let At::Human { data } = &mut branch.at
+                && let Some(shown) = data.get_mut(key)
+            {
+                shown.clone_from(&value);
+            }
         }
         let previous = self.state.insert(key.to_string(), value);
         if self.stopped_step.is_some() {
@@ -2273,7 +2280,7 @@ impl GraphRun {
                 errs.join("; ")
             )));
         }
-        self.state.insert(key, answer);
+        self.write_state(key, answer);
         self.branches[i].at = At::Left;
         self.queue();
         Ok(())
@@ -4365,6 +4372,11 @@ impl GraphRun {
         Ok(())
     }
 
+    fn write_state(&mut self, key: String, value: Value) {
+        self.stopped_inputs.remove(&key);
+        self.state.insert(key, value);
+    }
+
     fn write_map(&mut self, node: &Node, results: Vec<(usize, Value)>) -> Result<(), String> {
         let key = node.writes.clone().expect("map nodes write");
         let value = match self.reducer(&key) {
@@ -4389,7 +4401,7 @@ impl GraphRun {
                 errs.join("; ")
             ));
         }
-        self.state.insert(key, value);
+        self.write_state(key, value);
         Ok(())
     }
 
@@ -4917,7 +4929,7 @@ impl GraphRun {
         if self.untracked(key) {
             self.scratch.insert(key.to_string(), value);
         } else {
-            self.state.insert(key.to_string(), value);
+            self.write_state(key.to_string(), value);
         }
         Ok(())
     }
@@ -5058,7 +5070,7 @@ impl GraphRun {
                     errs.join("; ")
                 )));
             }
-            self.state.insert(key, value);
+            self.write_state(key, value);
         }
         Ok(())
     }
@@ -5179,7 +5191,12 @@ impl GraphRun {
                         self.branches[i] = Branch::enter(&edge.to);
                     }
                     NodeKind::Human { .. } => {
-                        let data = self.node_inputs(&node, item.as_deref()).map_err(fail)?;
+                        let live = StepInputs {
+                            before: &BTreeMap::new(),
+                            ..self.step_inputs()
+                        };
+                        let data = reads(&self.workflow, live, &node.reads, item.as_deref())
+                            .map_err(fail)?;
                         self.branches[i].at = At::Human { data };
                     }
                     NodeKind::Agent { persona, prompt } => {
