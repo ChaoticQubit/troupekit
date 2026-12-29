@@ -563,142 +563,16 @@ starts = "use adk_graph::checkpoint::SqliteCheckpointer;"
 url = "https://github.com/zavora-ai/adk-rust/blob/7dd31e2571e0e50ee5039b3edcec1150c106bcc6/docs/official_docs/agents/graph-agents.md"
 
 [[block]]
-page = "compare/adk-rust.md"
-n = 3
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/adk-rust.md"
-n = 4
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/adk-rust.md"
-n = 5
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
-
-[[block]]
-page = "compare/agno.md"
-n = 1
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/agno.md"
-n = 2
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/agno.md"
-n = 3
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
-
-[[block]]
-page = "compare/ai-sdk.md"
-n = 1
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/ai-sdk.md"
-n = 2
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/ai-sdk.md"
-n = 3
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
-
-[[block]]
 page = "compare/anchor-chain.md"
 n = 1
 starts = "use std::collections::HashMap;"
 url = "https://github.com/emersonmde/anchor-chain/blob/17971c70c6379fb17d3d64c64328091e87c61014/examples/ollama.rs"
 
 [[block]]
-page = "compare/anchor-chain.md"
-n = 2
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/anchor-chain.md"
-n = 3
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/anchor-chain.md"
-n = 4
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
-
-[[block]]
 page = "compare/autoagents.md"
 n = 1
 starts = "use autoagents::core::agent::memory::SlidingWindowMemory;"
 url = "https://github.com/liquidos-ai/AutoAgents/blob/83e58ded37152028a572d99677882aecf33c27aa/examples/basic/src/toolkit.rs"
-
-[[block]]
-page = "compare/autoagents.md"
-n = 2
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/autoagents.md"
-n = 3
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/autoagents.md"
-n = 4
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
-
-[[block]]
-page = "compare/autogen.md"
-n = 1
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/autogen.md"
-n = 2
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/autogen.md"
-n = 3
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
-
-[[block]]
-page = "compare/crewai.md"
-n = 1
-starts = "/// Adds numbers with the add tool."
-files = ["crates/troupekit/examples/tool_agent/main.rs"]
-
-[[block]]
-page = "compare/crewai.md"
-n = 2
-starts = "#[agent("
-files = ["crates/troupekit-kit/tests/macros_agent.rs"]
-
-[[block]]
-page = "compare/crewai.md"
-n = 3
-starts = '("resume", Some(id)) => {'
-files = ["crates/troupekit/examples/kill_model_call.rs"]
 
 [[block]]
 page = "compare/kalosm.md"
