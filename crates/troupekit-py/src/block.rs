@@ -2,7 +2,7 @@ use pyo3::prelude::*;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant};
@@ -10,6 +10,32 @@ use std::time::{Duration, Instant};
 /// How long one wait runs with the GIL released before it takes the GIL
 /// back to check for a signal such as Ctrl-C. Fixed at 100 ms.
 const SIGNAL_POLL: Duration = Duration::from_millis(100);
+
+/// Claim the runtime on first use, before any worker can start.
+/// A child inherits memory but not the parent's workers. An atomic
+/// owner cannot be left locked by a thread that vanished at fork.
+pub(crate) fn check_runtime(py: Python<'_>) -> PyResult<()> {
+    static OWNER: AtomicU32 = AtomicU32::new(0);
+    if !cfg!(unix) {
+        return Ok(());
+    }
+    let pid = std::process::id();
+    if OWNER.load(Ordering::Relaxed) == pid {
+        return Ok(());
+    }
+    match OWNER.compare_exchange(0, pid, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => Ok(()),
+        Err(owner) if owner == pid => Ok(()),
+        Err(_) => Err(crate::error::raise(
+            py,
+            troupekit_ffi_core::FfiError::new(
+                troupekit_ffi_core::ErrorCode::Unsupported,
+                "cannot use the parent's Troupekit runtime after fork. Use spawn or forkserver, \
+                 or fork before building agents or graphs or opening a spend ledger.",
+            ),
+        )),
+    }
+}
 
 /// Wakes the thread that is blocked in `poll_for`.
 /// One per `poll_for` call.
@@ -110,6 +136,7 @@ where
             );
             return Err(crate::error::raise(py, error));
         }
+        check_runtime(py)?;
         let polled = py.detach(|| poll_for(future.as_mut(), SIGNAL_POLL));
         if let Some(result) = polled {
             return result.map_err(|error| crate::error::raise(py, error));
