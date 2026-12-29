@@ -207,10 +207,18 @@ impl IngestSettlement {
         &self.pending.op
     }
 
+    /// The build's stored admission hold, if its release is unconfirmed.
+    /// Keep this ID private. On ledgers without replay, verify every payment
+    /// and debt hold before releasing this hold on the original ledger.
+    /// With replay support, use `KitError::settle_ingest` instead.
+    pub fn admission_hold(&self) -> Option<u64> {
+        self.pending.room
+    }
+
     pub(crate) async fn settle(&mut self) -> Result<(), CoreError> {
         if !self.ledger.supports_ingest_replay() {
             return Err(CoreError::Store(
-                "ledger does not support ingest replay. Check the original payment before reconciling manually.".into(),
+                "ledger does not support ingest replay. Verify payments and debt holds before releasing any admission hold returned by settlement.admission_hold().".into(),
             ));
         }
         let pending = &mut self.pending;

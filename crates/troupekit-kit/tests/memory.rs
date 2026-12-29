@@ -1888,8 +1888,13 @@ async fn cancellation_after_one_ambiguous_record_keeps_both_period_keys() {
     };
     assert_eq!(owed.len(), 2);
     assert!(settlement.operation().starts_with("ingest:"));
+    assert!(settlement.admission_hold().is_some());
     owed.clear();
     err.settle_ingest().await.unwrap();
+    let KitError::SpendNotRecorded { settlement, .. } = &err else {
+        panic!("expected settled payment");
+    };
+    assert_eq!(settlement.admission_hold(), None);
     for key in ["goal:g", "user:u"] {
         assert_eq!(ledger.held(key).await.unwrap(), 0);
         assert_eq!(ledger.period_total(key).await.unwrap(), spent);
@@ -1994,4 +1999,46 @@ async fn default_record_once_refuses_an_unsafe_settlement() {
             .contains("does not support ingest replay")
     );
     assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+}
+
+async fn reconcile_manually(mut error: KitError, ledger: &LostRecord, spent: u64) {
+    use troupekit_agent::UsageLedger;
+    let refusal = error.settle_ingest().await.unwrap_err();
+    assert!(refusal.to_string().contains("admission hold"));
+    assert_eq!(ledger.inner.held("user:u").await.unwrap(), ROOM);
+    let KitError::SpendNotRecorded { settlement, .. } = &error else {
+        panic!("expected a payment receipt");
+    };
+    let id = settlement.admission_hold().expect("admission hold missing");
+    assert_eq!(format!("{settlement:?}"), "IngestSettlement { .. }");
+    assert!(!refusal.to_string().contains(&id.to_string()));
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+    ledger.release(id).await.unwrap();
+    assert_eq!(ledger.inner.held("user:u").await.unwrap(), 0);
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+}
+
+#[tokio::test]
+async fn a_host_can_end_the_admission_hold_after_checking_a_lost_payment() {
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = unprotected_ingest(dir.path(), false).await;
+    let error = build_error(agent.retries(0)).await;
+    reconcile_manually(error, &ledger, spent).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_build_retains_its_admission_hold_for_manual_reconciliation() {
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = unprotected_ingest(dir.path(), true).await;
+    let recovery = agent.ingest_recovery();
+    tokio::select! {
+        biased;
+        _ = agent.build() => panic!("record should still be awaiting its reply"),
+        _ = ledger.landed.as_ref().unwrap().notified() => {}
+    }
+    let error = recovery.take().expect("cancelled payment missing");
+    reconcile_manually(error, &ledger, spent).await;
+    assert!(recovery.take().is_none());
 }
