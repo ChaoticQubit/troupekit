@@ -1,5 +1,6 @@
 import hashlib
 import json
+import multiprocessing
 import os
 import pathlib
 import re
@@ -365,14 +366,44 @@ def test_version_matches_core():
     assert troupekit.version() == _troupekit.version()
 
 
-@pytest.mark.skipif(not hasattr(os, "fork"), reason="requires os.fork")
-@pytest.mark.parametrize("first_use", ["build", "spend_ledger"])
-def test_fork_before_and_after_runtime_start(first_use, tmp_path):
-    """A fork can start its own runtime but cannot use inherited workers.
+def _run_local_agent():
+    """Run a local agent in an interpreter with its own workers.
 
-    A fresh interpreter forks before and after a real build. Bound both
-    children so a lost worker cannot hang the suite.
+    The spawn target must be importable by the child.
     """
+    agent = host_agent(ScriptedModel(["hello"])).build()
+    assert agent.run("hi") == "hello"
+
+
+@pytest.mark.parametrize(
+    "method", ["spawn", "fork"] if hasattr(os, "fork") else ["spawn"]
+)
+@pytest.mark.parametrize("first_use", ["build", "spend_ledger"])
+def test_child_process_after_runtime_start(method, first_use, tmp_path):
+    """Spawned children can build agents after the parent starts workers.
+
+    Fork needs a fresh interpreter to exercise both sides of startup.
+    Bound the children so a lost worker cannot hang the suite.
+    """
+    if method == "spawn":
+        if first_use == "build":
+            _run_local_agent()
+        else:
+            troupekit.AgentBuilder("pay").spend_ledger(
+                str(tmp_path / "spend.db"), "scope", 10
+            )
+        child = multiprocessing.get_context("spawn").Process(target=_run_local_agent)
+        child.start()
+        try:
+            child.join(RUN_SECONDS_MAX)
+            assert child.exitcode == 0
+        finally:
+            if child.is_alive():
+                child.kill()
+                child.join(RUN_SECONDS_MAX)
+            child.close()
+        return
+
     script = textwrap.dedent(
         """
         import asyncio, os, signal, sys, traceback
