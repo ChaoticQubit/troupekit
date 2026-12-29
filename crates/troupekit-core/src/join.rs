@@ -1,6 +1,8 @@
 //! Waiting on many futures at once without an extra dependency.
 
-use std::future::Future;
+use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Wake, Waker};
@@ -8,6 +10,64 @@ use std::task::{Context, Poll, Wake, Waker};
 /// A boxed, sendable future, for trait objects and callbacks that return
 /// one. Input: the lifetime it borrows for. Output: the future's value.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+tokio::task_local! {
+    static POLLS: RefCell<VecDeque<Box<dyn FnOnce()>>>;
+}
+
+struct Nested<T> {
+    work: BoxFuture<'static, T>,
+    output: Option<T>,
+}
+
+/// Polls recursive member work on the same task after the parent poll
+/// unwinds. The queue lasts one poll and borrows no caller stack frames.
+/// Only the caller owns the work, so dropping it cancels the child too.
+#[doc(hidden)]
+pub fn nested<T: Send + 'static>(work: BoxFuture<'static, T>) -> BoxFuture<'static, T> {
+    let state = Arc::new(Mutex::new(Nested { work, output: None }));
+    Box::pin(poll_fn(move |cx| {
+        let mut child = state.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(value) = child.output.take() {
+            return Poll::Ready(value);
+        }
+        let queued = POLLS.try_with(|polls| {
+            let weak = Arc::downgrade(&state);
+            let waker = cx.waker().clone();
+            let scope = troupekit_trace::current();
+            polls.borrow_mut().push_back(Box::new(move || {
+                let Some(state) = weak.upgrade() else {
+                    return;
+                };
+                let mut child = state.lock().unwrap_or_else(|p| p.into_inner());
+                if child.output.is_some() {
+                    return;
+                }
+                let mut poll = || child.work.as_mut().poll(&mut Context::from_waker(&waker));
+                let result = match scope {
+                    Some(scope) => scope.enter(poll),
+                    None => poll(),
+                };
+                if let Poll::Ready(value) = result {
+                    child.output = Some(value);
+                    drop(child);
+                    waker.wake();
+                }
+            }));
+        });
+        if queued.is_ok() {
+            return Poll::Pending;
+        }
+        POLLS.sync_scope(RefCell::default(), || {
+            let result = child.work.as_mut().poll(cx);
+            drop(child);
+            while let Some(poll) = POLLS.with(|q| q.borrow_mut().pop_front()) {
+                poll();
+            }
+            result
+        })
+    }))
+}
 
 enum Slot<F: Future> {
     Pending(Pin<Box<F>>),
@@ -188,6 +248,57 @@ mod tests {
 
     fn poll_once<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
         Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    #[test]
+    fn nested_polls_keep_the_callers_scope_and_wake_their_join_slot_without_a_runtime() {
+        let tracer = troupekit_trace::Tracer::builder()
+            .sink(Arc::new(troupekit_trace::MemorySink::default()))
+            .build()
+            .unwrap();
+        let trace_id = tracer.trace_id();
+        let mut work = nested(Box::pin(async move {
+            let children = [1, 2].map(|i| {
+                nested(Box::pin(async move {
+                    assert_eq!(troupekit_trace::current().unwrap().trace_id(), trace_id);
+                    i
+                }))
+            });
+            tracer.in_scope(join_all(children)).await
+        }));
+        assert!(poll_once(&mut work).is_pending());
+        assert!(troupekit_trace::current().is_none());
+        assert_eq!(poll_once(&mut work), Poll::Ready(vec![1, 2]));
+    }
+
+    #[test]
+    fn dropping_a_queued_child_prevents_its_first_poll() {
+        let mut work = nested(Box::pin(async {
+            let mut child = nested(Box::pin(async { panic!("cancelled child ran") }));
+            poll_fn(move |cx| {
+                assert!(child.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await
+        }));
+        assert_eq!(poll_once(&mut work), Poll::Ready(()));
+    }
+
+    #[test]
+    fn dropping_the_parent_drops_pending_member_work() {
+        let guard = Arc::new(());
+        let weak = Arc::downgrade(&guard);
+        let mut work = nested(Box::pin(async move {
+            nested(Box::pin(async move {
+                std::future::pending::<()>().await;
+                drop(guard);
+            }))
+            .await
+        }));
+        assert!(poll_once(&mut work).is_pending());
+        assert!(weak.upgrade().is_some());
+        drop(work);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

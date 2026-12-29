@@ -250,6 +250,10 @@ pub fn member_run_id(ctx: &ToolContext) -> RunId {
 /// derived from the call with a member store, fresh without one. Members
 /// see only `task` and `context`, never the caller's messages.
 pub struct AgentTool {
+    inner: Arc<Member>,
+}
+
+struct Member {
     spec: ToolSpec,
     persona: Persona,
     io: Arc<dyn AgentIo>,
@@ -294,13 +298,17 @@ impl AgentTool {
         };
         assert_eq!(spec.name, name);
         Ok(AgentTool {
-            spec,
-            persona,
-            io,
-            settings,
+            inner: Arc::new(Member {
+                spec,
+                persona,
+                io,
+                settings,
+            }),
         })
     }
+}
 
+impl Member {
     async fn start(
         &self,
         member: RunId,
@@ -639,12 +647,7 @@ fn text_arg<'a>(args: &'a Value, key: &str, required: bool) -> Result<Option<&'a
     }
 }
 
-#[async_trait]
-impl Tool for AgentTool {
-    fn spec(&self) -> &ToolSpec {
-        &self.spec
-    }
-
+impl Member {
     async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
         let task = text_arg(&args, "task", true)?.expect("a required argument is present");
         let context = text_arg(&args, "context", false)?;
@@ -669,6 +672,19 @@ impl Tool for AgentTool {
         let out = self.run_member(member, task, context, ctx).await;
         drop(active);
         Ok(out)
+    }
+}
+
+#[async_trait]
+impl Tool for AgentTool {
+    fn spec(&self) -> &ToolSpec {
+        &self.inner.spec
+    }
+
+    async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        let inner = self.inner.clone();
+        let ctx = ctx.clone();
+        troupekit_core::join::nested(Box::pin(async move { inner.call(args, &ctx).await })).await
     }
 
     fn needs_held_room(&self) -> bool {

@@ -1140,7 +1140,11 @@ async fn a_cancel_reaches_a_member_two_levels_down() {
 
 /// A delegate tool `name` around a member that asks `inner` once, if it has
 /// one, and then answers. Output: the tool and the member's model.
-fn teammate(name: &str, inner: Option<AgentTool>) -> (AgentTool, Arc<FakeModel>) {
+fn teammate(
+    name: &str,
+    inner: Option<AgentTool>,
+    settings: DelegateSettings,
+) -> (AgentTool, Arc<FakeModel>) {
     let mut tools = ToolRegistry::new();
     let mut replies = vec![text("member answer")];
     let mut allowed = String::new();
@@ -1152,15 +1156,16 @@ fn teammate(name: &str, inner: Option<AgentTool>) -> (AgentTool, Arc<FakeModel>)
     let model = FakeModel::new(replies);
     let io = SimpleIo::new(tools).with_model("fake/m", model.clone(), PRICE);
     let persona = member("helper", "fake/m", &allowed);
-    let settings = DelegateSettings::default();
     let tool = AgentTool::new(name, "Asks a helper.", persona, Arc::new(io), settings);
     (tool.unwrap(), model)
 }
 
-/// Runs a caller whose member asks a member of its own to its end.
-async fn delegate_two_members_deep() {
-    let (inner, inner_model) = teammate("inner", None);
-    let (middle, _) = teammate("helper", Some(inner));
+async fn delegate_members(depth: u32, settings: DelegateSettings) {
+    let (mut inner, inner_model) = teammate("inner", None, settings.clone());
+    for _ in 2..depth {
+        inner = teammate("inner", Some(inner), settings.clone()).0;
+    }
+    let (middle, _) = teammate("helper", Some(inner), settings);
     let mut side = setup(
         vec![
             tool_call("c1", "helper", json!({"task": "Go"})),
@@ -1179,6 +1184,8 @@ async fn delegate_two_members_deep() {
     .unwrap();
     crate::run::step_to_end(&mut run, &side.io).await;
     assert_eq!(inner_model.seen().len(), 1, "the inner member never ran");
+    let model_calls = 2 * u64::from(depth) + 1;
+    assert_eq!(run.usage().cost_usd_micros, 20 * model_calls);
     assert!(matches!(
         run.state(),
         troupekit_agent::run::RunState::Done { .. }
@@ -1197,7 +1204,36 @@ fn delegation_two_members_deep_fits_a_2_mib_stack_with_the_log_on() {
         assert!(log.contains("\"name\":\"coach\""), "{log}");
         return;
     };
-    on_2_mib(delegate_two_members_deep);
+    on_2_mib(|| delegate_members(2, DelegateSettings::default()));
+}
+
+#[test]
+fn maximum_delegation_depth_runs_on_a_default_worker() {
+    if child_dir().is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        log_at(
+            "delegate::maximum_delegation_depth_runs_on_a_default_worker",
+            dir.path(),
+            "info",
+        );
+        return;
+    }
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            tokio::spawn(delegate_members(3, DelegateSettings::default()))
+                .await
+                .unwrap();
+            tokio::spawn(delegate_members(
+                16,
+                DelegateSettings::default().with_max_depth(16),
+            ))
+            .await
+            .unwrap();
+        });
 }
 
 #[tokio::test]
