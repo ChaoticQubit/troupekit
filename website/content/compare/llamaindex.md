@@ -1,15 +1,15 @@
 ---
 title: Troupekit and LlamaIndex
-description: LlamaIndex 0.14.26 agents next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: LlamaIndex 0.14.26 agents next to troupekit 0.4, covering what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and LlamaIndex
 
 [LlamaIndex](https://github.com/run-llama/llama_index) is a Python framework for building on your own data, with agents built on its Workflows engine. We compared `FunctionAgent` at release [`v0.14.26`](https://github.com/run-llama/llama_index/tree/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b) and the Workflows package at [`llama-index-workflows@2.26.1`](https://github.com/run-llama/workflows-py/tree/6a612d9414971f579b4af7281332ef6d339080bc), checked on 2026-11-28.
 
-## The same agent
+## Source examples
 
-The test agent is small on purpose: a persona, one tool, a run that is killed and resumed, and a spend cap.
+We looked for examples of agents, tool calls, crash recovery and spend limits in the cited release.
 
 ### In LlamaIndex
 
@@ -49,46 +49,11 @@ For a kill and resume, an agent's run state is a `Context` that you snapshot wit
 
 There is no spend cap. `TokenCountingHandler` counts tokens for cost analysis but does not stop a run ([usage_pattern.md](https://github.com/run-llama/llama_index/blob/3aaab93a2e823b9637ce3c6f0611e5e18a4a7a5b/docs/src/content/docs/framework/understanding/evaluating/cost_analysis/usage_pattern.md#L23-L25)); the agent has a turn cap, `max_iterations`.
 
-### In troupekit
+### In Troupekit
 
-The persona is the doc comment and the tool is a `#[tool]` function. This is the `tool_agent` example:
+The table compares Troupekit 0.4 as of 2026-11-28. In that version, the builder [validates law inputs](../why/proofs.md#laws-on-your-agents) without enforcing them during a run.
 
-```rust
-/// Adds numbers with the add tool.
-#[agent(model = "openai/gpt-6-luna", tools = [add])]
-fn calc() {}
-```
-
-A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and the checkpoint store are keys on the same macro. This one is from a test of the kit:
-
-```rust
-#[agent(
-    model = "fake/m",
-    role = "Checks facts.",
-    goal = "A short answer.",
-    display_name = "Fact Checker",
-    evals = ["min_items(items, 1)"],
-    limits = Limits { run: Some(5_000), ..Limits::default() },
-    checkpoints = Storage::memory(),
-    max_turns = 3,
-    max_tokens = 256,
-    retries = 1,
-    laws = "tests/fixtures/rules.bend",
-    auto_laws = false,
-)]
-```
-
-In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
-
-```rust
-("resume", Some(id)) => {
-    let run_id: RunId = serde_json::from_str(&format!("\"{id}\""))?;
-    let text = built.resume(run_id).await?;
-    println!("RESUMED {}", text.len());
-}
-```
-
-Nothing else is needed: no server, no second process to run the engine, no Python. [Durable runs](../why/durable-runs.md) and [Spend limits](../why/spend-limits.md) say what each part guarantees.
+[Run the Troupekit recovery example](index.md#run-the-troupekit-example) in a 0.5 checkout to see a tool call, a simulated spend cap and a restart from SQLite.
 
 ## Side by side
 

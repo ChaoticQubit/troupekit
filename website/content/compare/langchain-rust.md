@@ -1,15 +1,15 @@
 ---
 title: Troupekit and langchain-rust
-description: langchain-rust 8.0.0 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: langchain-rust 8.0.0 next to troupekit 0.4, covering what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and langchain-rust
 
 [langchain-rust](https://github.com/Abraxas-365/langchain-rust) brings LangChain's chains, agents, memory and vector stores to Rust. We compared release [`v8.0.0`](https://github.com/Abraxas-365/langchain-rust/tree/5fc3f5aca4380da48829f95d6e2fd0217b1f2013) from 2026-11-03, checked on 2026-11-28.
 
-## The same agent
+## Source examples
 
-The test agent is small on purpose: a persona, one tool, a run that is killed and resumed, and a spend cap.
+We looked for examples of agents, tool calls, crash recovery and spend limits in the cited release.
 
 ### In langchain-rust
 
@@ -55,46 +55,11 @@ async fn main() {
 
 Chat history can live in SQLite or Postgres ([sql_history.rs](https://github.com/Abraxas-365/langchain-rust/blob/5fc3f5aca4380da48829f95d6e2fd0217b1f2013/src/memory/sql_history.rs#L51)), but a run is not checkpointed, so a killed run starts over. At this release nothing stops a run on cost: token usage is summed into the output ([executor.rs](https://github.com/Abraxas-365/langchain-rust/blob/5fc3f5aca4380da48829f95d6e2fd0217b1f2013/src/agent/executor.rs#L335-L336)) and the executor caps iterations at 10 by default. A token-usage hook, `with_usage_limit`, is on the main branch ([executor.rs](https://github.com/Abraxas-365/langchain-rust/blob/a61005c0dc370252d460f6828dd13d0b972a58eb/src/agent/executor.rs#L207)) and not yet released.
 
-### In troupekit
+### In Troupekit
 
-The persona is the doc comment and the tool is a `#[tool]` function. This is the `tool_agent` example:
+The table compares Troupekit 0.4 as of 2026-11-28. In that version, the builder [validates law inputs](../why/proofs.md#laws-on-your-agents) without enforcing them during a run.
 
-```rust
-/// Adds numbers with the add tool.
-#[agent(model = "openai/gpt-6-luna", tools = [add])]
-fn calc() {}
-```
-
-A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and the checkpoint store are keys on the same macro. This one is from a test of the kit:
-
-```rust
-#[agent(
-    model = "fake/m",
-    role = "Checks facts.",
-    goal = "A short answer.",
-    display_name = "Fact Checker",
-    evals = ["min_items(items, 1)"],
-    limits = Limits { run: Some(5_000), ..Limits::default() },
-    checkpoints = Storage::memory(),
-    max_turns = 3,
-    max_tokens = 256,
-    retries = 1,
-    laws = "tests/fixtures/rules.bend",
-    auto_laws = false,
-)]
-```
-
-In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
-
-```rust
-("resume", Some(id)) => {
-    let run_id: RunId = serde_json::from_str(&format!("\"{id}\""))?;
-    let text = built.resume(run_id).await?;
-    println!("RESUMED {}", text.len());
-}
-```
-
-Nothing else is needed: no server, no second process to run the engine, no Python. [Durable runs](../why/durable-runs.md) and [Spend limits](../why/spend-limits.md) say what each part guarantees.
+[Run the Troupekit recovery example](index.md#run-the-troupekit-example) in a 0.5 checkout to see a tool call, a simulated spend cap and a restart from SQLite.
 
 ## Side by side
 

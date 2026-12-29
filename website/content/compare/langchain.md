@@ -1,15 +1,15 @@
 ---
 title: Troupekit and LangChain
-description: LangChain 1.5.2 next to troupekit 0.4, with the same small agent in both, and what each needs for durability, spend limits, tracing, evals, local models and mobile.
+description: LangChain 1.5.2 next to troupekit 0.4, covering what each needs for durability, spend limits, tracing, evals, local models and mobile.
 ---
 
 # Troupekit and LangChain
 
 [LangChain](https://github.com/langchain-ai/langchain) is the most widely used Python framework for LLM apps, with 150,118 stars on 2026-11-28. Its agents run on [LangGraph](langgraph.md). We compared `langchain` at [`1.5.2`](https://github.com/langchain-ai/langchain/tree/ced9bdb1a8899516b6c541fc0e19ab5f349aa0ea), checked on 2026-11-28. Its docs live in a separate repository with no release tags, so docs links point at its commit [`ba020fb`](https://github.com/langchain-ai/docs/tree/ba020fb8603ab6480628cad12ef7605a36f89f21) from 2026-11-28.
 
-## The same agent
+## Source examples
 
-The test agent is small on purpose: a persona, one tool, a run that is killed and resumed, and a spend cap.
+We looked for examples of agents, tool calls, crash recovery and spend limits in the cited release.
 
 ### In LangChain
 
@@ -56,46 +56,11 @@ with PostgresSaver.from_conn_string(DB_URI) as checkpointer:
 
 There is no cap in money or tokens. `ModelCallLimitMiddleware` limits model calls per thread or run, "to prevent infinite loops or excessive costs" ([built-in.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/middleware/built-in.mdx?plain=1#L1561-L1583)), and token usage is reported by a callback, not enforced ([models.mdx](https://github.com/langchain-ai/docs/blob/ba020fb8603ab6480628cad12ef7605a36f89f21/src/oss/langchain/models.mdx?plain=1#L1905-L1941)).
 
-### In troupekit
+### In Troupekit
 
-The persona is the doc comment and the tool is a `#[tool]` function. This is the `tool_agent` example:
+The table compares Troupekit 0.4 as of 2026-11-28. In that version, the builder [validates law inputs](../why/proofs.md#laws-on-your-agents) without enforcing them during a run.
 
-```rust
-/// Adds numbers with the add tool.
-#[agent(model = "openai/gpt-6-luna", tools = [add])]
-fn calc() {}
-```
-
-A role, a goal, evals, a spend cap of 5 000 millionths of a dollar per run and the checkpoint store are keys on the same macro. This one is from a test of the kit:
-
-```rust
-#[agent(
-    model = "fake/m",
-    role = "Checks facts.",
-    goal = "A short answer.",
-    display_name = "Fact Checker",
-    evals = ["min_items(items, 1)"],
-    limits = Limits { run: Some(5_000), ..Limits::default() },
-    checkpoints = Storage::memory(),
-    max_turns = 3,
-    max_tokens = 256,
-    retries = 1,
-    laws = "tests/fixtures/rules.bend",
-    auto_laws = false,
-)]
-```
-
-In 0.4 the `laws` key is validated at `build` and not enforced by the run ([Proofs and laws](../why/proofs.md#laws-on-your-agents)). With the SQLite store as `checkpoints`, a new process resumes a killed run by its id. This is the `kill_model_call` example, which is killed in the middle of a local model call:
-
-```rust
-("resume", Some(id)) => {
-    let run_id: RunId = serde_json::from_str(&format!("\"{id}\""))?;
-    let text = built.resume(run_id).await?;
-    println!("RESUMED {}", text.len());
-}
-```
-
-Nothing else is needed: no server, no second process to run the engine, no Python. [Durable runs](../why/durable-runs.md) and [Spend limits](../why/spend-limits.md) say what each part guarantees.
+[Run the Troupekit recovery example](index.md#run-the-troupekit-example) in a 0.5 checkout to see a tool call, a simulated spend cap and a restart from SQLite.
 
 ## Side by side
 
