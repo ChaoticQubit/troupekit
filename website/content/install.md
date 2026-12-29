@@ -1,6 +1,6 @@
 ---
 title: Install
-description: Add troupekit 0.4 to a Rust project and pick its features.
+description: Add troupekit 0.5 to a Rust project and pick its features.
 ---
 
 # Install
@@ -46,6 +46,7 @@ With `cargo add`, that is `cargo add troupekit --features knowledge`.
 |---|---|
 | `kit` | The `#[agent]` and `#[tool]` macros and the `Agent` and `Graph` builders. Default. |
 | `sqlite` | All five stores in one SQLite file. Default. |
+| `postgres` | Postgres storage through `Storage::postgres` with the kit enabled. |
 | `reqwest` | The HTTP transport for hosted models and web tools. Default. |
 | `knowledge` | Folder search and long-term memory: `Knowledge`, `AgentMemory`, hybrid search. |
 | `local` | On-device models through the `LocalModel` trait. |

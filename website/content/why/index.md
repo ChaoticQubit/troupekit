@@ -38,4 +38,4 @@ Many frameworks have one or two of the pieces below. What we did not find in the
 
 ## What it does not do yet
 
-Being fair works both ways, so here is what is missing, with the release that plans it: SPM, Maven and PyPI packages for the bindings (later), team and crew patterns (0.5), MCP tools (0.6), `troupekit verify`, record and replay, and an eval harness (0.7), and external vector databases (2.0). The [Roadmap](../roadmap.md) lists them all. Troupekit is young and its community is small; every comparison page says where the other project is the better pick.
+Future work includes registry packages for the bindings, MCP tools and a command for verifying workflows. The [Roadmap](../roadmap.md) lists the planned releases.
