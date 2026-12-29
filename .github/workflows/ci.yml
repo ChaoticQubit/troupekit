@@ -96,7 +96,8 @@ jobs:
           bad="$(printf '%s\n' "$out" | sed -n "s|^Diff in $PWD/\([^:]*\):.*|\1|p" | sort -u | grep -Fx -f <(printf '%s\n' "${files[@]}") || true)"
           if [ -n "$bad" ]; then
             printf '%s\n' "$out"
-            printf '::error file=%s::not rustfmt-formatted; run cargo fmt\n' $bad
+            mapfile -t invalid <<< "$bad"
+            printf '::error file=%s::not rustfmt-formatted; run cargo fmt\n' "${invalid[@]}"
             exit 1
           fi
           echo "${#files[@]} changed Rust files are formatted"
@@ -306,8 +307,9 @@ jobs:
       - name: release-build assertions
         run: cargo xtask check-asserts
       - name: test changed crates
+        id: changed
         shell: bash
-        run: |
+        run: &changed-crates |
           set +e
           pkgs="$(cargo xtask changed-crates HEAD^1)"
           code=$?
@@ -320,7 +322,21 @@ jobs:
             echo "changed-crates failed with exit $code"
             exit "$code"
           fi
-          cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
+          read -r -a packages <<< "${pkgs//$'\n'/ }"
+          if (( ${#packages[@]} == 0 )); then
+            echo "changed-crates returned no packages"
+            exit 1
+          fi
+          case " ${packages[*]} " in
+            *" troupekit-kit "*|*" troupekit-local "*|*" troupekit-context "*|*" troupekit-providers "*) echo "local=true" >> "$GITHUB_OUTPUT" ;;
+          esac
+          cargo xtask no-warnings cargo test --locked --no-fail-fast "${packages[@]}"
+      - name: local models with knowledge
+        if: steps.changed.outputs.local == 'true'
+        shell: bash
+        run: &local-kit |
+          cargo xtask no-warnings cargo test --locked -p troupekit-kit --features local,knowledge --test main -- local::
+          cargo xtask no-warnings cargo test --locked -p troupekit-kit --features local,knowledge --test local_cache --test local_model_dir --test local_toml_cache
       - name: xtask tests with the ledger
         run: cargo test -p xtask --locked --features ledger
       - name: check every troupekit example
@@ -388,12 +404,14 @@ jobs:
       - name: android toolchain
         if: env.CODE != 'false' && (matrix.target == 'aarch64-linux-android')
         shell: bash
-        run: |
+        run: &android-toolchain |
           bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
-          echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-          echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
+          {
+            echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME"
+            echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang"
+            echo "AR_aarch64_linux_android=$bin/llvm-ar"
+            echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang"
+          } >> "$GITHUB_ENV"
           echo "$bin" >> "$GITHUB_PATH"
       - name: build workspace
         if: env.CODE != 'false' && (!matrix.cross)
@@ -636,13 +654,7 @@ jobs:
       - name: android toolchain
         if: env.CODE != 'false' && (matrix.target == 'aarch64-linux-android')
         shell: bash
-        run: |
-          bin="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_LATEST_HOME" >> "$GITHUB_ENV"
-          echo "CC_aarch64_linux_android=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-          echo "AR_aarch64_linux_android=$bin/llvm-ar" >> "$GITHUB_ENV"
-          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$bin/aarch64-linux-android24-clang" >> "$GITHUB_ENV"
-          echo "$bin" >> "$GITHUB_PATH"
+        run: *android-toolchain
       - name: build
         if: env.CODE != 'false'
         shell: bash
@@ -697,20 +709,7 @@ jobs:
       - name: test changed crates
         if: ${{ !cancelled() && !startsWith(github.head_ref, 'release/') }}
         shell: bash
-        run: |
-          set +e
-          pkgs="$(cargo xtask changed-crates HEAD^1)"
-          code=$?
-          set -e
-          if [ "$code" -eq 3 ]; then
-            echo "no crate changed"
-            exit 0
-          fi
-          if [ "$code" -ne 0 ]; then
-            echo "changed-crates failed with exit $code"
-            exit "$code"
-          fi
-          cargo xtask no-warnings cargo test --locked --no-fail-fast $pkgs
+        run: *changed-crates
       - name: full suite
         if: ${{ !cancelled() && startsWith(github.head_ref, 'release/') }}
         env:
@@ -743,6 +742,9 @@ jobs:
           TROUPEKIT_E2E_RUNS: "100"
         shell: bash
         run: cargo xtask no-warnings cargo test --workspace --locked --no-fail-fast
+      - name: local models with knowledge
+        shell: bash
+        run: *local-kit
       - name: release-build assertions
         if: ${{ !cancelled() }}
         run: cargo xtask check-asserts

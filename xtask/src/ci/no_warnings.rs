@@ -215,6 +215,37 @@ mod tests {
     }
 
     #[test]
+    fn the_test_and_release_jobs_run_local_kit_tests() {
+        let text = ci_yml();
+        let test = text
+            .split_once("\n  test:\n")
+            .and_then(|(_, rest)| rest.split_once("\n  ci-ok:"))
+            .expect("test job")
+            .0;
+        let full = text
+            .split_once("\n  full:\n")
+            .and_then(|(_, rest)| rest.split_once("\n  publish-dry-run:"))
+            .expect("full job")
+            .0;
+        let (_, run) = test
+            .split_once("run: &local-kit |")
+            .expect("local kit tests");
+        let mut commands = run.lines().filter(|line| !line.is_empty());
+        let main = commands.next().expect("local test module");
+        let bins = commands.next().expect("local test binaries");
+        for command in [main, bins] {
+            assert!(
+                command.contains("cargo test --locked -p troupekit-kit --features local,knowledge")
+            );
+        }
+        assert!(main.ends_with("--test main -- local::"));
+        assert!(
+            bins.ends_with("--test local_cache --test local_model_dir --test local_toml_cache")
+        );
+        assert!(full.contains("run: *local-kit"), "missing release coverage");
+    }
+
+    #[test]
     fn the_test_job_runs_the_ledger_feature_xtask_tests() {
         let text = ci_yml();
         let job = text
