@@ -395,6 +395,29 @@ impl FailsFirst {
 
 #[async_trait::async_trait]
 impl troupekit_agent::UsageLedger for FailsFirst {
+    fn supports_ingest_replay(&self) -> bool {
+        self.inner.supports_ingest_replay()
+    }
+
+    async fn record_once(
+        &self,
+        key: &str,
+        usage: Usage,
+        op: &str,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        FailsFirst::fail(&self.failing)?;
+        self.inner.record_once(key, usage, op).await
+    }
+
+    async fn hold_debt_once(
+        &self,
+        id: u64,
+        keys: &[&str],
+        amount: u64,
+    ) -> Result<Option<u64>, troupekit_core::error::CoreError> {
+        self.inner.hold_debt_once(id, keys, amount).await
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -686,12 +709,12 @@ async fn an_unrecorded_ingest_stays_counted_after_the_hold_expires() {
         inner: HashingEmbedder::new(32),
         verified: true,
     });
-    let err =
+    let mut err =
         build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1))
             .await;
     let KitError::SpendNotRecorded {
         owed, debt_holds, ..
-    } = err
+    } = &err
     else {
         panic!("expected SpendNotRecorded, got {err}");
     };
@@ -714,9 +737,7 @@ async fn an_unrecorded_ingest_stays_counted_after_the_hold_expires() {
         "the debt outlives hold_ms: {counted} < {spent}"
     );
     *ledger.failing.lock().unwrap() = 0;
-    let (key, hold) = &debt_holds[0];
-    ledger.record_held(key, owed[0].1, *hold).await.unwrap();
-    ledger.release(*hold).await.unwrap();
+    err.settle_ingest().await.unwrap();
     assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
     assert_eq!(
         ledger.held("user:u").await.unwrap(),
@@ -725,11 +746,9 @@ async fn an_unrecorded_ingest_stays_counted_after_the_hold_expires() {
     );
 }
 
-/// sec-PC4-4 / rev RC4-1: a host settles an ingest's debt, its release
-/// fails, and it retries the whole settle. Each debt is recorded with
-/// `record_held` under the hold the error names for its key, so the retry
-/// adds nothing: the total is what the ingest paid, once, and nothing is
-/// left held.
+/// A payment can succeed before its debt hold is released.
+/// Retrying the same settlement receipt finishes that release
+/// without recording an additional charge.
 #[tokio::test]
 async fn a_debt_settle_retried_after_its_release_failed_counts_once() {
     use troupekit_agent::UsageLedger;
@@ -746,33 +765,18 @@ async fn a_debt_settle_retried_after_its_release_failed_counts_once() {
         inner: HashingEmbedder::new(32),
         verified: true,
     });
-    let err =
+    let mut err =
         build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1))
             .await;
     *ledger.failing_releases.lock().unwrap() = 1;
-    let KitError::SpendNotRecorded {
-        owed, debt_holds, ..
-    } = err
-    else {
-        panic!("expected SpendNotRecorded, got {err}");
-    };
     *ledger.failing.lock().unwrap() = 0;
-    let settle = || async {
-        for (key, hold) in &debt_holds {
-            let usage = owed
-                .iter()
-                .find(|(k, _)| k == key)
-                .expect("a debt hold names an owed key")
-                .1;
-            ledger.record_held(key, usage, *hold).await?;
-        }
-        for (_, hold) in &debt_holds {
-            ledger.release(*hold).await?;
-        }
-        Ok::<(), troupekit_core::error::CoreError>(())
-    };
-    assert!(settle().await.is_err(), "the first release fails");
-    settle().await.unwrap();
+    assert!(
+        err.settle_ingest().await.is_err(),
+        "the first release fails"
+    );
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+    assert_eq!(ledger.held("user:u").await.unwrap(), spent);
+    err.settle_ingest().await.unwrap();
     assert_eq!(
         ledger.period_total("user:u").await.unwrap(),
         spent,
@@ -1273,11 +1277,12 @@ async fn knowledge_ingest_stops_at_the_period_cap() {
 
 /// A sqlite ledger whose first write of either kind lands and then
 /// returns a store error, as a commit whose reply was lost does. With
-/// `refuses_records`, `record_once` writes nothing and fails every time.
+/// `refuses_records`, writes fail until the first lost debt reply.
 struct LandsThenFails {
     inner: troupekit_store_sqlite::SqliteStore,
     lost: std::sync::atomic::AtomicBool,
     refuses_records: bool,
+    landed: Option<tokio::sync::Notify>,
 }
 
 impl LandsThenFails {
@@ -1293,6 +1298,10 @@ impl LandsThenFails {
 
 #[async_trait::async_trait]
 impl troupekit_agent::UsageLedger for LandsThenFails {
+    fn supports_ingest_replay(&self) -> bool {
+        self.inner.supports_ingest_replay()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -1312,10 +1321,13 @@ impl troupekit_agent::UsageLedger for LandsThenFails {
         usage: Usage,
         op: &str,
     ) -> Result<(), troupekit_core::error::CoreError> {
-        if self.refuses_records {
+        if self.refuses_records && self.lost.load(Ordering::SeqCst) {
             return Err(troupekit_core::error::CoreError::Store("down".into()));
         }
         self.inner.record_once(key, usage, op).await?;
+        if let Some(notify) = &self.landed {
+            notify.notify_one();
+        }
         self.reply()
     }
 
@@ -1362,6 +1374,9 @@ impl troupekit_agent::UsageLedger for LandsThenFails {
         amount: u64,
     ) -> Result<Option<u64>, troupekit_core::error::CoreError> {
         let held = self.inner.hold_debt_once(id, keys, amount).await?;
+        if let Some(notify) = &self.landed {
+            notify.notify_one();
+        }
         self.reply()?;
         Ok(held)
     }
@@ -1380,6 +1395,7 @@ async fn an_ingest_record_that_lands_then_errors_is_counted_once() {
             .unwrap(),
         lost: std::sync::atomic::AtomicBool::new(true),
         refuses_records: false,
+        landed: None,
     });
     let embedder = Arc::new(PerByte {
         inner: HashingEmbedder::new(32),
@@ -1414,17 +1430,18 @@ async fn a_debt_whose_first_reply_was_lost_is_held_once() {
             .unwrap(),
         lost: std::sync::atomic::AtomicBool::new(true),
         refuses_records: true,
+        landed: None,
     });
     let embedder = Arc::new(PerByte {
         inner: HashingEmbedder::new(32),
         verified: true,
     });
-    let err =
+    let mut err =
         build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(1_000_000)).retries(1))
             .await;
     let KitError::SpendNotRecorded {
         owed, debt_holds, ..
-    } = err
+    } = &err
     else {
         panic!("expected SpendNotRecorded, got {err}");
     };
@@ -1433,13 +1450,13 @@ async fn a_debt_whose_first_reply_was_lost_is_held_once() {
         "the lost reply happened"
     );
     assert_eq!(debt_holds.len(), 1);
+    assert_eq!(owed[0].1.cost_usd_micros, spent);
     assert_eq!(
         ledger.held("user:u").await.unwrap(),
         spent,
         "the debt is held once"
     );
-    let (key, hold) = &debt_holds[0];
-    ledger.record_held(key, owed[0].1, *hold).await.unwrap();
+    err.settle_ingest().await.unwrap();
     assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
     assert_eq!(ledger.held("user:u").await.unwrap(), 0, "all room is free");
 }
@@ -1458,10 +1475,15 @@ struct DeafToDebts {
     inner: troupekit_store_sqlite::SqliteStore,
     unheard: &'static [&'static str],
     how: Option<Unheard>,
+    online: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
 impl troupekit_agent::UsageLedger for DeafToDebts {
+    fn supports_ingest_replay(&self) -> bool {
+        self.inner.supports_ingest_replay()
+    }
+
     async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
         self.inner.period_total(key).await
     }
@@ -1476,10 +1498,13 @@ impl troupekit_agent::UsageLedger for DeafToDebts {
 
     async fn record_once(
         &self,
-        _: &str,
-        _: Usage,
-        _: &str,
+        key: &str,
+        usage: Usage,
+        op: &str,
     ) -> Result<(), troupekit_core::error::CoreError> {
+        if self.online.load(Ordering::SeqCst) {
+            return self.inner.record_once(key, usage, op).await;
+        }
         Err(troupekit_core::error::CoreError::Store("down".into()))
     }
 
@@ -1517,7 +1542,8 @@ impl troupekit_agent::UsageLedger for DeafToDebts {
         let Some(how) = self.how else {
             return Ok(None);
         };
-        if !keys.iter().any(|key| self.unheard.contains(key)) {
+        if self.online.load(Ordering::SeqCst) || !keys.iter().any(|key| self.unheard.contains(key))
+        {
             return self.inner.hold_debt_once(id, keys, amount).await;
         }
         if how == Unheard::Lands {
@@ -1555,6 +1581,7 @@ async fn deaf_build(
         inner,
         unheard,
         how,
+        online: std::sync::atomic::AtomicBool::new(false),
     });
     let embedder = Arc::new(PerByte {
         inner: HashingEmbedder::new(32),
@@ -1564,13 +1591,15 @@ async fn deaf_build(
     (ledger, clock, err)
 }
 
-/// Settles a lost debt in the two steps of the error's docs, the second sent
-/// twice, and checks that the cost is recorded once and the debt not held.
+/// A receipt survives a failed reconciliation, confirms the hold
+/// when the ledger recovers and releases both holds after recording.
+/// Retrying the same receipt does no additional work.
 async fn settle_one_unconfirmed(how: Unheard) {
     use troupekit_agent::UsageLedger;
     let spent = one_ingest().await;
     let dir = tempfile::tempdir().unwrap();
-    let (ledger, clock, err) = deaf_build(dir.path(), &["user:u"], Some(how), user_cap(ROOM)).await;
+    let (ledger, clock, mut err) =
+        deaf_build(dir.path(), &["user:u"], Some(how), user_cap(ROOM)).await;
     let message = err.to_string();
     assert!(
         message.contains("(0 debt holds keep it counted, 1 unconfirmed)"),
@@ -1581,7 +1610,7 @@ async fn settle_one_unconfirmed(how: Unheard) {
         debt_holds,
         unconfirmed_debts,
         ..
-    } = err
+    } = &err
     else {
         panic!("expected SpendNotRecorded, got {message}");
     };
@@ -1596,21 +1625,19 @@ async fn settle_one_unconfirmed(how: Unheard) {
         "the admission hold is kept beside the debt that landed"
     );
     let usage = owed[0].1;
-    let (keys, cost) = ([key.as_str()], usage.cost_usd_micros);
-    let deaf = ledger.hold_debt_once(*id, &keys, cost).await;
-    assert!(deaf.is_err(), "the ledger answered while deaf: {deaf:?}");
-    let held = ledger.inner.hold_debt_once(*id, &keys, cost).await;
-    assert_eq!(held.unwrap(), Some(*id));
-    ledger.record_held(key, usage, *id).await.unwrap();
-    ledger.record_held(key, usage, *id).await.unwrap();
-    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
-    assert_eq!(
-        ledger.held("user:u").await.unwrap(),
-        ROOM,
-        "the debt is ended and the admission hold stays"
-    );
-    let again = ledger.inner.hold_debt_once(*id, &keys, cost).await;
-    assert!(again.is_err(), "the first step passed after the second");
+    let cost = usage.cost_usd_micros;
+    let id = *id;
+    let key = key.clone();
+    assert!(err.settle_ingest().await.is_err());
+    assert_eq!(ledger.period_total(&key).await.unwrap(), 0);
+    assert_eq!(ledger.held(&key).await.unwrap(), ROOM + landed);
+    ledger.online.store(true, Ordering::SeqCst);
+    err.settle_ingest().await.unwrap();
+    err.settle_ingest().await.unwrap();
+    assert_eq!(ledger.period_total(&key).await.unwrap(), spent);
+    assert_eq!(ledger.held(&key).await.unwrap(), 0);
+    let again = ledger.inner.hold_debt_once(id, &[&key], cost).await;
+    assert!(again.is_err(), "the ended debt cannot be held again");
     clock.advance(HOLD_MS as i64 + 1);
     assert_eq!(
         ledger.held("user:u").await.unwrap(),
@@ -1643,7 +1670,7 @@ async fn each_debt_is_listed_as_confirmed_or_unconfirmed() {
         }),
         ..user_cap(ROOM)
     };
-    let (ledger, _clock, err) =
+    let (ledger, _clock, mut err) =
         deaf_build(dir.path(), &["goal:g"], Some(Unheard::Lands), limits).await;
     let message = err.to_string();
     assert!(
@@ -1654,18 +1681,24 @@ async fn each_debt_is_listed_as_confirmed_or_unconfirmed() {
         debt_holds,
         unconfirmed_debts,
         ..
-    } = err
+    } = &err
     else {
         panic!("expected SpendNotRecorded, got {message}");
     };
     let keys = |of: &[(String, u64)]| of.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
-    assert_eq!(keys(&debt_holds), ["user:u"]);
-    assert_eq!(keys(&unconfirmed_debts), ["goal:g"]);
+    assert_eq!(keys(debt_holds), ["user:u"]);
+    assert_eq!(keys(unconfirmed_debts), ["goal:g"]);
     assert_eq!(
         ledger.held("user:u").await.unwrap(),
         ROOM + spent,
         "an unconfirmed debt released the admission hold"
     );
+    ledger.online.store(true, Ordering::SeqCst);
+    err.settle_ingest().await.unwrap();
+    for key in ["goal:g", "user:u"] {
+        assert_eq!(ledger.period_total(key).await.unwrap(), spent);
+        assert_eq!(ledger.held(key).await.unwrap(), 0);
+    }
 }
 
 /// A ledger with no durable holds names no debt in either list and keeps the
@@ -1674,7 +1707,7 @@ async fn each_debt_is_listed_as_confirmed_or_unconfirmed() {
 async fn a_ledger_without_durable_holds_names_no_debt() {
     use troupekit_agent::UsageLedger;
     let dir = tempfile::tempdir().unwrap();
-    let (ledger, _clock, err) = deaf_build(dir.path(), &["user:u"], None, user_cap(ROOM)).await;
+    let (ledger, _clock, mut err) = deaf_build(dir.path(), &["user:u"], None, user_cap(ROOM)).await;
     let message = err.to_string();
     assert!(
         message.contains("(0 debt holds keep it counted)"),
@@ -1684,10 +1717,328 @@ async fn a_ledger_without_durable_holds_names_no_debt() {
         debt_holds,
         unconfirmed_debts,
         ..
-    } = err
+    } = &err
     else {
         panic!("expected SpendNotRecorded, got {message}");
     };
     assert!(debt_holds.is_empty() && unconfirmed_debts.is_empty());
     assert_eq!(ledger.held("user:u").await.unwrap(), ROOM);
+    ledger.online.store(true, Ordering::SeqCst);
+    err.settle_ingest().await.unwrap();
+    assert_eq!(ledger.held("user:u").await.unwrap(), 0);
+    assert_eq!(
+        ledger.period_total("user:u").await.unwrap(),
+        one_ingest().await
+    );
+}
+
+#[tokio::test]
+async fn an_ingest_with_no_record_acknowledgement_settles_once() {
+    use troupekit_agent::UsageLedger;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(LandsThenFails {
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db"))
+            .await
+            .unwrap(),
+        lost: std::sync::atomic::AtomicBool::new(true),
+        refuses_records: false,
+        landed: None,
+    });
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    let mut err =
+        build_error(ingester(dir.path(), embedder, ledger.clone(), user_cap(ROOM)).retries(0))
+            .await;
+    let KitError::SpendNotRecorded {
+        owed, debt_holds, ..
+    } = &err
+    else {
+        panic!("expected SpendNotRecorded, got {err}");
+    };
+    let spent = owed[0].1.cost_usd_micros;
+    assert!(spent > 0);
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+    assert_eq!(debt_holds.len(), 1);
+    err.settle_ingest().await.unwrap();
+    err.settle_ingest().await.unwrap();
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+    assert_eq!(ledger.held("user:u").await.unwrap(), 0);
+}
+
+async fn losing_debt_reply(dir: &Path) -> (Agent, Arc<LandsThenFails>) {
+    let ledger = Arc::new(LandsThenFails {
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.join("ledger.db"))
+            .await
+            .unwrap(),
+        lost: std::sync::atomic::AtomicBool::new(true),
+        refuses_records: true,
+        landed: Some(tokio::sync::Notify::new()),
+    });
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    let agent = ingester(dir, embedder, ledger.clone(), user_cap(ROOM)).retries(1);
+    (agent, ledger)
+}
+
+async fn cancel_during_backoff(agent: Agent, ledger: &LandsThenFails) {
+    tokio::select! {
+        biased;
+        _ = agent.build() => panic!("backoff finished before cancellation"),
+        _ = ledger.landed.as_ref().unwrap().notified() => {}
+    }
+}
+
+#[tokio::test]
+async fn cancelled_ingest_settles_a_debt_after_the_first_lost_hold_reply() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = losing_debt_reply(dir.path()).await;
+    let handle = agent.ingest_recovery();
+    let other = agent.clone().limits(user_cap(ROOM / 2));
+    cancel_during_backoff(agent.clone(), &ledger).await;
+    assert!(other.ingest_recovery().take().is_none());
+    assert_eq!(ledger.held("user:u").await.unwrap(), ROOM + spent);
+    let mut err = handle.take().unwrap();
+    assert!(agent.ingest_recovery().take().is_none());
+    err.settle_ingest().await.unwrap();
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+    assert_eq!(ledger.held("user:u").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn cancelled_ingest_without_a_retained_builder_reconciles_in_the_runtime() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = losing_debt_reply(dir.path()).await;
+    cancel_during_backoff(agent, &ledger).await;
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while ledger.held("user:u").await.unwrap() != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled ingest left orphaned holds");
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+}
+
+#[tokio::test]
+async fn a_builder_clone_returns_cancelled_spend_before_another_ingest() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = losing_debt_reply(dir.path()).await;
+    cancel_during_backoff(agent.clone(), &ledger).await;
+    let mut err = build_error(agent).await;
+    let KitError::SpendNotRecorded {
+        owed,
+        unconfirmed_debts,
+        ..
+    } = &err
+    else {
+        panic!("expected retained payment, got {err}");
+    };
+    assert_eq!(owed[0].1.cost_usd_micros, spent);
+    assert_eq!(unconfirmed_debts.len(), 1);
+    err.settle_ingest().await.unwrap();
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+    assert_eq!(ledger.held("user:u").await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn cancellation_after_one_ambiguous_record_keeps_both_period_keys() {
+    use troupekit_agent::UsageLedger;
+    let dir = tempfile::tempdir().unwrap();
+    let ledger = Arc::new(LandsThenFails {
+        inner: troupekit_store_sqlite::SqliteStore::open(dir.path().join("ledger.db"))
+            .await
+            .unwrap(),
+        lost: std::sync::atomic::AtomicBool::new(true),
+        refuses_records: false,
+        landed: Some(tokio::sync::Notify::new()),
+    });
+    let limits = troupekit_agent::Limits {
+        scope: Some(troupekit_agent::PeriodLimit {
+            key: "goal:g".into(),
+            max_usd_micros: ROOM,
+        }),
+        ..user_cap(ROOM)
+    };
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    let agent = ingester(dir.path(), embedder, ledger.clone(), limits).retries(1);
+    let handle = agent.ingest_recovery();
+    cancel_during_backoff(agent, &ledger).await;
+    let spent = ledger.period_total("goal:g").await.unwrap();
+    assert!(spent > 0);
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), 0);
+    let mut err = handle.take().unwrap();
+    let KitError::SpendNotRecorded {
+        owed, settlement, ..
+    } = &mut err
+    else {
+        panic!("expected cancelled payment");
+    };
+    assert_eq!(owed.len(), 2);
+    assert!(settlement.operation().starts_with("ingest:"));
+    assert!(settlement.admission_hold().is_some());
+    owed.clear();
+    err.settle_ingest().await.unwrap();
+    let KitError::SpendNotRecorded { settlement, .. } = &err else {
+        panic!("expected settled payment");
+    };
+    assert_eq!(settlement.admission_hold(), None);
+    for key in ["goal:g", "user:u"] {
+        assert_eq!(ledger.held(key).await.unwrap(), 0);
+        assert_eq!(ledger.period_total(key).await.unwrap(), spent);
+    }
+}
+
+struct LostRecord {
+    inner: Arc<troupekit_store_sqlite::SqliteStore>,
+    landed: Option<tokio::sync::Notify>,
+}
+
+#[async_trait::async_trait]
+impl troupekit_agent::UsageLedger for LostRecord {
+    async fn period_total(&self, key: &str) -> Result<u64, troupekit_core::error::CoreError> {
+        self.inner.period_total(key).await
+    }
+
+    async fn record(
+        &self,
+        key: &str,
+        usage: Usage,
+    ) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.record(key, usage).await?;
+        if let Some(landed) = &self.landed {
+            landed.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Err(troupekit_core::error::CoreError::Store("lost reply".into()))
+    }
+
+    async fn hold(
+        &self,
+        caps: &[(&str, u64)],
+        amount: u64,
+    ) -> Result<troupekit_core::store::Hold, troupekit_core::error::CoreError> {
+        self.inner.hold(caps, amount).await
+    }
+
+    async fn release(&self, id: u64) -> Result<(), troupekit_core::error::CoreError> {
+        self.inner.release(id).await
+    }
+}
+
+async fn unprotected_ingest(dir: &Path, suspend: bool) -> (Agent, Arc<LostRecord>) {
+    let ledger = Arc::new(LostRecord {
+        inner: sqlite_ledger(dir).await,
+        landed: suspend.then(tokio::sync::Notify::new),
+    });
+    let embedder = Arc::new(PerByte {
+        inner: HashingEmbedder::new(32),
+        verified: true,
+    });
+    let agent = ingester(dir, embedder, ledger.clone(), user_cap(ROOM));
+    (agent, ledger)
+}
+
+#[tokio::test]
+async fn default_record_once_does_not_replay_a_cancelled_ingest() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = unprotected_ingest(dir.path(), true).await;
+    tokio::select! {
+        biased;
+        _ = agent.build() => panic!("record should still be awaiting its reply"),
+        _ = ledger.landed.as_ref().unwrap().notified() => {}
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while Arc::strong_count(&ledger) > 1
+            && ledger.period_total("user:u").await.unwrap() == spent
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled payment was not released");
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+}
+
+#[tokio::test]
+async fn default_record_once_does_not_retry_an_ambiguous_record() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = unprotected_ingest(dir.path(), false).await;
+    let error = build_error(agent.retries(1)).await;
+    assert!(matches!(error, KitError::SpendNotRecorded { .. }));
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+}
+
+#[tokio::test]
+async fn default_record_once_refuses_an_unsafe_settlement() {
+    use troupekit_agent::UsageLedger;
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = unprotected_ingest(dir.path(), false).await;
+    let mut error = build_error(agent.retries(0)).await;
+    let refusal = error.settle_ingest().await.unwrap_err();
+    assert!(
+        refusal
+            .to_string()
+            .contains("does not support ingest replay")
+    );
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+}
+
+async fn reconcile_manually(mut error: KitError, ledger: &LostRecord, spent: u64) {
+    use troupekit_agent::UsageLedger;
+    let refusal = error.settle_ingest().await.unwrap_err();
+    assert!(refusal.to_string().contains("admission hold"));
+    assert_eq!(ledger.inner.held("user:u").await.unwrap(), ROOM);
+    let KitError::SpendNotRecorded { settlement, .. } = &error else {
+        panic!("expected a payment receipt");
+    };
+    let id = settlement.admission_hold().expect("admission hold missing");
+    assert_eq!(format!("{settlement:?}"), "IngestSettlement { .. }");
+    assert!(!refusal.to_string().contains(&id.to_string()));
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+    ledger.release(id).await.unwrap();
+    assert_eq!(ledger.inner.held("user:u").await.unwrap(), 0);
+    assert_eq!(ledger.period_total("user:u").await.unwrap(), spent);
+}
+
+#[tokio::test]
+async fn a_host_can_end_the_admission_hold_after_checking_a_lost_payment() {
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = unprotected_ingest(dir.path(), false).await;
+    let error = build_error(agent.retries(0)).await;
+    reconcile_manually(error, &ledger, spent).await;
+}
+
+#[tokio::test]
+async fn a_cancelled_build_retains_its_admission_hold_for_manual_reconciliation() {
+    let spent = one_ingest().await;
+    let dir = tempfile::tempdir().unwrap();
+    let (agent, ledger) = unprotected_ingest(dir.path(), true).await;
+    let recovery = agent.ingest_recovery();
+    tokio::select! {
+        biased;
+        _ = agent.build() => panic!("record should still be awaiting its reply"),
+        _ = ledger.landed.as_ref().unwrap().notified() => {}
+    }
+    let error = recovery.take().expect("cancelled payment missing");
+    reconcile_manually(error, &ledger, spent).await;
+    assert!(recovery.take().is_none());
 }

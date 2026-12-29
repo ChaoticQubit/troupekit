@@ -77,7 +77,7 @@ pub use graph::{BuiltGraph, Graph, GraphReport};
 pub use knowledge::Knowledge;
 pub use laws::Laws;
 #[cfg(feature = "knowledge")]
-pub use memory::AgentMemory;
+pub use memory::{AgentMemory, IngestRecovery, IngestSettlement};
 pub use output::{IntoToolOutput, Json};
 pub use patterns::{Crew, Handoff, Task, Team};
 pub use storage::Storage;

@@ -1051,6 +1051,14 @@ pub trait UsageLedger: Send + Sync {
         self.hold_debt(keys, amount).await
     }
 
+    /// Opts into retrying knowledge payments after errors or cancellation.
+    /// Return true only when `record_once` deduplicates by operation and key,
+    /// `hold_debt_once` deduplicates by id or keeps no holds, and `release`
+    /// is idempotent. Keep these guarantees for at least 30 days.
+    fn supports_ingest_replay(&self) -> bool {
+        false
+    }
+
     /// True only if `record_held` counts a key at most once per hold id
     /// while the ledger keeps the hold, live, ended or released, for at
     /// least 30 days after it ends. The default false means a member's
