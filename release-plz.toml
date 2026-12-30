@@ -51,8 +51,10 @@ body = """
 {% for group, commits in commits | group_by(attribute="group") %}
 ### {{ group }}
 
-{% for commit in commits -%}
-- {{ commit.message | upper_first }}
+{% for commit in commits | unique(attribute="message", case_sensitive=true) -%}
+{% set subject = commit.message | replace_regex(from="(?s)^([^[:cntrl:]]*).*", to="$1") -%}
+{% set title = subject | replace_regex(from="^(feat|fix|refactor|perf)([(][^)]+[)])?!?: +", to="") -%}
+- {{ title | replace_regex(from="^0[.][0-9]+ [A-Z][0-9]+ +", to="") | upper_first }}
 {% endfor -%}
 {% endfor %}
 """
