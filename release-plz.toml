@@ -62,6 +62,9 @@ trim = true
 sort_commits = "oldest"
 protect_breaking_commits = true
 commit_preprocessors = [
+  { pattern = '(?m) +\(0\.5 [AB][0-9]+(?: part)?\)$', replace = "" },
+  { pattern = '(?m)\b[A-Za-z]+ A3 highs on durable steps, maps and reducers$', replace = "Preserve completed reducer writes on retry and validate map items before dispatch" },
+  { pattern = '(?m)\b[A-Za-z]+ A7\+A8 highs CA28 to CA30$', replace = "Use the checkpoint sequence when a store declines a branch reservation" },
   { pattern = '(?m)\s*\((?:[A-Z]{1,4}[0-9]+[a-z0-9-]*(?:,\s*)?)+\)\s*$', replace = "" },
 ]
 commit_parsers = [
