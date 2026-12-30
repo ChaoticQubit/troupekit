@@ -493,6 +493,34 @@ async fn ledger_sums_per_key() {
 }
 
 #[tokio::test]
+async fn cached_calls_record_their_billed_totals_once_across_reopen() {
+    let t = temp();
+    let ledger = t.open().await;
+    let usage = Usage {
+        input_tokens: 1800,
+        output_tokens: 284,
+        cost_usd_micros: 341,
+        cache_read_tokens: 179,
+        cache_write_tokens: 573,
+        cache_write_1h_tokens: 40,
+        local_cache_hits: 1,
+    };
+    ledger.record("user", usage).await.unwrap();
+    ledger.record_once("user", usage, "op").await.unwrap();
+    let Hold::Held(id) = ledger.hold(&[("user", 1500)], 500).await.unwrap() else {
+        panic!("the hold fits");
+    };
+    ledger.record_held("user", usage, id).await.unwrap();
+    drop(ledger);
+    let ledger = t.open().await;
+    ledger.record_once("user", usage, "op").await.unwrap();
+    ledger.record_held("user", usage, id).await.unwrap();
+    assert_eq!(ledger.held("user").await.unwrap(), 0);
+    assert_eq!(ledger.period_total("user").await.unwrap(), 1023);
+    assert_eq!(usage_row(&t.path, "user"), Some((5400, 852, 1023)));
+}
+
+#[tokio::test]
 async fn ledger_survives_reopen() {
     let t = temp();
     let u = Usage {

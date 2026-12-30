@@ -270,7 +270,13 @@ async fn two_store_handles_cannot_both_spend_the_last_room() {
         .await
         .expect("the second run reached the model: the first run's hold was not seen");
     assert!(
-        matches!(refused, Err(troupekit::KitError::Paused { .. })),
+        matches!(
+            &refused,
+            Err(troupekit::KitError::Paused {
+                reason: troupekit_core::event::PauseReason::Budget { limit },
+                ..
+            }) if limit == "user_held"
+        ),
         "{refused:?}"
     );
     model.gate.add_permits(1);

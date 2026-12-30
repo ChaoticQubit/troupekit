@@ -278,7 +278,13 @@ async fn concurrent_runs_never_share_the_last_room() {
     let answered = results.iter().filter(|r| r.is_ok()).count();
     let paused = results
         .iter()
-        .filter(|r| matches!(r, Err(KitError::Paused { reason: PauseReason::Budget { limit }, .. }) if limit == "user"))
+        .filter(|r| {
+            matches!(
+                r,
+                Err(KitError::Paused { reason: PauseReason::Budget { limit }, .. })
+                    if matches!(limit.as_str(), "user" | "user_held")
+            )
+        })
         .count();
     assert_eq!(answered + paused, 8, "a run ended another way: {results:?}");
     assert!(answered >= 1, "no run got the room: {results:?}");
