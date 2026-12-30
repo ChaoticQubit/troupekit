@@ -322,6 +322,8 @@ mod tests {
             ),
         )
         .unwrap();
+        fs::write(root.join("AGENT.md"), "# Public guide\n").unwrap();
+        fs::write(root.join("AGENTS.md"), "private instructions").unwrap();
         fs::write(html.join(".nojekyll"), "").unwrap();
         let r = root.display().to_string();
         assert_eq!(main(std::slice::from_ref(&r)).unwrap(), 0);
@@ -331,6 +333,13 @@ mod tests {
                 .unwrap_err()
                 .ends_with("already has a canonical link")
         );
+        let guide = html.join("AGENTS.md");
+        assert_eq!(fs::read_to_string(&guide).unwrap(), "# Public guide\n");
+        fs::write(&guide, "stale").unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::remove_file(&guide).unwrap();
+        assert_eq!(main(&[r.clone(), "--check".into()]).unwrap(), 1);
+        fs::write(&guide, "# Public guide\n").unwrap();
         let built = html.join(skill::served("troupekit"));
         let good = "---\nname: troupekit\ndescription: d\n---\n\ntroupekit 0.4.3\n";
         assert_eq!(fs::read_to_string(&built).unwrap(), good);

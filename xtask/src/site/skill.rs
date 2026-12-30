@@ -112,6 +112,7 @@ pub fn write_all(root: &Path, html: &Path) -> Result<(), String> {
         fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         write(&out, &filled(root, name)?)?;
     }
+    write(&html.join("AGENTS.md"), &read(&root.join("AGENT.md"))?)?;
     write(&html.join(INDEX), &index(html)?)
 }
 
@@ -120,6 +121,10 @@ pub fn write_all(root: &Path, html: &Path) -> Result<(), String> {
 /// from its source filled with the workspace version.
 pub fn check_all(root: &Path, html: &Path) -> Result<Vec<String>, String> {
     let mut bad = Vec::new();
+    let guide = html.join("AGENTS.md");
+    if !guide.is_file() || read(&guide)? != read(&root.join("AGENT.md"))? {
+        bad.push("FAIL: AGENTS.md is missing or differs from AGENT.md".into());
+    }
     for name in SKILLS {
         let rel = served(name);
         let out = html.join(&rel);

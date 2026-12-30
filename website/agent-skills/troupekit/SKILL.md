@@ -7,6 +7,8 @@ description: "Build LLM agents in Rust with the troupekit crate. Covers adding t
 
 Troupekit is a Rust library: agents run inside your own program. This skill matches troupekit {{troupekit_version}}. Guide: https://troupekit.org/. API: https://docs.rs/troupekit.
 
+For a short project guide with a keyless example, see [AGENTS.md](https://troupekit.org/AGENTS.md). Merge the sections you need into existing instructions.
+
 ## Add the crate
 
 ```sh
@@ -177,11 +179,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let graph = triage(Path::new("runs.db")).await?;
     let run_id: RunId = match std::fs::read_to_string("run-id") {
         Ok(saved) => saved.trim().parse()?,
-        Err(_) => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let id = graph.start("  my parcel   is late  ").await?;
             std::fs::write("run-id", id.to_string())?;
             id
         }
+        Err(e) => return Err(e.into()),
     };
     let output = graph.resume(run_id).await?;
     println!("{}", output.as_str().unwrap_or_default());
@@ -190,10 +193,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
 ```
 
 - Resume needs the same graph on the same file; a graph with different steps is refused.
-- The step that was in flight runs again. For side effects (email, payment) take a `ctx: troupekit::ToolContext` argument and use `ctx.idempotency_key`, an `Option<String>` that is the same for a replayed call and new for every other.
+- An interrupted tool can run again. Accept `ctx: troupekit::ToolContext` and deduplicate the effect using `ctx.idempotency_key` at the destination. If a required key is missing or a payment is uncertain, reconcile the effect before retrying.
 - Only one process may resume a run at a time.
 - A single agent works the same way: `.checkpoints(Storage::sqlite(path))`, then `BuiltAgent::start(input)` and `resume(run_id)`.
-- `Storage::memory()` is the default and cannot resume.
+- A built graph keeps its in-memory runs until you drop it. Use durable storage for `start` and recovery across processes. Only start a new run when you know no saved run exists.
 
 ## Hosted, Ollama and on-device models
 
