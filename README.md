@@ -32,6 +32,8 @@ Search documents by keyword, vector or both. The SQLite store supports HNSW and 
 
 ## Quick start
 
+Using a coding agent? Save the [Troupekit guide](https://troupekit.org/AGENTS.md) as `AGENTS.md` in your application. If you already have one, merge the relevant sections into it. The guide starts with a two-tool workflow you can run without an API key.
+
 Try crash recovery from a clone. This example runs three tools without a model or an API key.
 
 ```sh
