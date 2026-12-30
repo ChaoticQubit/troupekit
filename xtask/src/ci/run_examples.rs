@@ -689,12 +689,27 @@ fn run_one(root: &Path, krate: &str, name: &str, features: &str, need: &str, res
             cmd.args(&words);
         }
     }
-    run(&mut cmd).is_ok()
+    run_unattended(&mut cmd)
+}
+
+fn run_unattended(cmd: &mut Command) -> bool {
+    run(cmd.stdin(std::process::Stdio::null())).is_ok()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn recorded_examples_cannot_read_approvals_from_the_terminal() {
+        let input = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(input.path(), b"yes\n").unwrap();
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "! read -r answer"])
+            .stdin(input.reopen().unwrap());
+        assert!(run_unattended(&mut cmd));
+    }
 
     #[test]
     fn every_example_on_disk_is_in_the_table() {

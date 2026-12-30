@@ -676,11 +676,27 @@ fn add_usage(tx: &Transaction<'_>, key: &str, usage: Usage) -> Result<(), CoreEr
         )
         .map_err(db)?;
     assert_eq!(written, 1);
-    assert_eq!(read_usage(tx, key)?, total + usage);
+    let stored = read_usage(tx, key)?;
+    assert_eq!(stored.input_tokens, total.input_tokens + usage.input_tokens);
+    assert_eq!(
+        stored.output_tokens,
+        total.output_tokens + usage.output_tokens
+    );
+    assert_eq!(
+        stored.cost_usd_micros,
+        total.cost_usd_micros + usage.cost_usd_micros
+    );
     Ok(())
 }
 
-fn read_usage(conn: &Connection, key: &str) -> Result<Usage, CoreError> {
+#[derive(Default)]
+struct LedgerTotal {
+    input_tokens: u64,
+    output_tokens: u64,
+    cost_usd_micros: u64,
+}
+
+fn read_usage(conn: &Connection, key: &str) -> Result<LedgerTotal, CoreError> {
     let row: Option<(i64, i64, i64)> = conn
         .query_row(
             "SELECT input_tokens, output_tokens, cost_usd_micros FROM usage_total \
@@ -691,13 +707,12 @@ fn read_usage(conn: &Connection, key: &str) -> Result<Usage, CoreError> {
         .optional()
         .map_err(db)?;
     let Some((input, output, cost)) = row else {
-        return Ok(Usage::default());
+        return Ok(LedgerTotal::default());
     };
-    Ok(Usage {
+    Ok(LedgerTotal {
         input_tokens: from_sql_int("input_tokens", input)?,
         output_tokens: from_sql_int("output_tokens", output)?,
         cost_usd_micros: from_sql_int("cost_usd_micros", cost)?,
-        ..Default::default()
     })
 }
 
@@ -1336,6 +1351,32 @@ mod tests {
         let record = hold_end(&sink);
         assert_eq!(record["level"], "error", "{record}");
         assert_eq!(record["fields"]["reason"], "no_runtime", "{record}");
+    }
+
+    #[test]
+    fn mismatched_ledger_totals_abort_the_transaction() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::migrate(&mut conn, crate::schema::STEPS).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER alter_cost AFTER INSERT ON usage_total BEGIN
+                UPDATE usage_total SET cost_usd_micros = 0;
+             END;",
+        )
+        .unwrap();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let tx = immediate(&mut conn).unwrap();
+            let usage = Usage {
+                cost_usd_micros: 1,
+                ..Usage::default()
+            };
+            add_usage(&tx, "user", usage)?;
+            tx.commit().map_err(db)
+        }));
+        assert!(result.is_err());
+        let rows: i64 = conn
+            .query_row("SELECT count(*) FROM usage_total", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 0);
     }
 
     #[tokio::test]
