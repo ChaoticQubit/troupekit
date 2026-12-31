@@ -391,6 +391,16 @@ macro_rules! row {
     };
 }
 
+pub fn http_statuses(sink: &troupekit::trace::MemorySink) -> Vec<u16> {
+    sink.lines()
+        .iter()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| record["t"] == "end")
+        .filter_map(|record| u16::try_from(record["fields"]["status"].as_u64()?).ok())
+        .filter(|status| (100..=599).contains(status))
+        .collect()
+}
+
 /// Returns what each local model call saw and said, from a sink a run
 /// traced to with content on: every `model.call` start's `messages` and
 /// every matching end's `reply`, in order. Input: the sink. Output: one

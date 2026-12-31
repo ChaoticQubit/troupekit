@@ -78,6 +78,7 @@ async fn pipeline(db: &Path) -> Result<BuiltGraph, KitError> {
         .agent("draft", drafter())
         .step("save", save)
         .checkpoints(Storage::sqlite(db))
+        .lease_ms(troupekit::MIN_LEASE_MS as i64)
         .limits(Limits {
             run: Some(30_000),
             ..Limits::default()
@@ -128,6 +129,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                 return Err("the crash child exited cleanly instead of dying in hold".into());
             }
             let run = std::fs::read_to_string(folder.path().join("run-id"))?;
+            tokio::time::sleep(std::time::Duration::from_millis(troupekit::MIN_LEASE_MS)).await;
             if !child("resume", folder.path(), Some(&run))? {
                 return Err("the resume child failed".into());
             }

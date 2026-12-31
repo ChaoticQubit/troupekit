@@ -2374,6 +2374,7 @@ impl AgentRun {
         );
         let started = span.is_enabled().then(Instant::now);
         let mut first_delta: Option<Instant> = None;
+        let mut emitted_text = false;
         let result = if stream {
             let (sink, clock, run_id, seq) = (io.events(), io.clock(), self.run_id, &mut self.seq);
             let first = &mut first_delta;
@@ -2383,6 +2384,7 @@ impl AgentRun {
                     first.get_or_insert_with(Instant::now);
                 }
                 if let Delta::TextDelta { text } = d {
+                    emitted_text |= !text.is_empty();
                     sink.emit(Event {
                         run_id,
                         seq: *seq,
@@ -2403,15 +2405,14 @@ impl AgentRun {
                 at.saturating_duration_since(started).as_micros() as u64,
             );
         }
-        if let Err(FailedCall { error: e, .. }) = &result {
-            span.fail("model call failed");
-            span.record("reason", e.kind.code());
-            span.record("retryable", e.is_retryable());
-            span.record("error", content(e.to_string()));
-        }
         let mut reply = match result {
             Ok(r) => r,
             Err(FailedCall { error: e, usage }) => {
+                let retryable = !emitted_text && e.is_retryable();
+                span.fail("model call failed");
+                span.record("reason", e.kind.code());
+                span.record("retryable", retryable);
+                span.record("error", content(e.to_string()));
                 drop(span);
                 if usage != Usage::default() {
                     let billed = priced_failure(handle, req, usage);
@@ -2429,7 +2430,7 @@ impl AgentRun {
                     )
                     .await?;
                 }
-                if e.is_retryable() {
+                if retryable {
                     self.why = Why(Some(e.kind.code()));
                     return Err(StepOutcome::Retry {
                         error: e.to_string(),

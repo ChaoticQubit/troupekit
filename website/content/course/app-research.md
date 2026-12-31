@@ -51,6 +51,7 @@ async fn pipeline(db: &Path) -> Result<BuiltGraph, KitError> {
         .agent("draft", drafter())
         .step("save", save)
         .checkpoints(Storage::sqlite(db))
+        .lease_ms(troupekit::MIN_LEASE_MS as i64)
         .limits(Limits {
             run: Some(30_000),
             ..Limits::default()
@@ -64,7 +65,7 @@ Four nodes in a line, checkpointed into SQLite after each one, with one spend ca
 
 ## Kill, resume, compare
 
-The program runs itself twice, as in the advanced lesson: a first child that dies inside `hold`, then a second child that calls `resume(run_id)` on the same file. Then the parent compares the two outline copies:
+The program runs itself twice, as in the advanced lesson: the first child dies inside `hold`. The parent waits one second for the lease to expire before starting the second child, which calls `resume(run_id)` on the same file. The parent compares the two outline copies.
 
 ```rust
 let before = std::fs::read_to_string(folder.path().join("outline-crash.txt"))?;

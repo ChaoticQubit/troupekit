@@ -82,7 +82,11 @@ async fn tool_round_trip(p: Online, row: &crate::harness::Row) {
         return row.skip();
     }
     let spend = Spend::open().await;
+    let sink = Arc::new(troupekit::trace::MemorySink::new(512));
     let agent = Agent::new(format!("keeper-{}", p.need))
+        .tracing(true)
+        .trace_to(sink.clone())
+        .trace_content(false)
         .instructions(
             "You look up vault codes with the vault_code tool and reply with the code only.",
         )
@@ -92,7 +96,13 @@ async fn tool_round_trip(p: Online, row: &crate::harness::Row) {
         .agent(agent, &spend)
         .run_with(question)
         .await
-        .expect("the tool agent answers");
+        .unwrap_or_else(|error| {
+            let statuses = crate::harness::http_statuses(&sink);
+            panic!(
+                "{} tool call failed with HTTP statuses {statuses:?}: {error}",
+                p.model
+            );
+        });
     charge(row, &outcome);
     let calls = VAULT_CALLS
         .lock()

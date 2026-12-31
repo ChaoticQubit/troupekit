@@ -204,11 +204,16 @@ async fn a_rate_limited_call_waits_the_server_delay_then_answers() {
     };
     let spend = Spend::open().await;
     let proxy = Proxy::start(vec![Step::TooMany]).await;
+    let sink = Arc::new(troupekit::trace::MemorySink::new(512));
     let text = through(&spend, &model, proxy.port)
+        .tracing(true)
+        .trace_to(sink.clone())
+        .trace_content(false)
         .run("Hello!")
         .await
         .expect("the retried call answers");
     assert!(!text.trim().is_empty(), "an empty answer");
+    assert_eq!(crate::harness::http_statuses(&sink), [429, 200]);
     let at = proxy.arrivals();
     assert!(
         at.len() >= 2,
