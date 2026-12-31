@@ -23,7 +23,7 @@ const KOTLIN_PIN: &str = "c62c88eb6e135f28abd2b54c645c77d44604529a0121b14ce93402
 
 const SWIFT_PIN: &str = "d1ce9a7982c27aa292d2e8026ec8d32b95b578470d39eea6122af84c932e4046";
 
-const WORKFLOW_PIN: &str = "04ac4e2fc58ede4e31058254e6689169fa3dd336493b7db473473921cebbcec8";
+const WORKFLOW_PIN: &str = "ed3493759a2e73f9410e08d853fdc323eb0ac60010608e15fa22ad24f96f7a77";
 
 const WORKFLOW: &str = include_str!("../../../.github/workflows/e2e.yml");
 
@@ -887,10 +887,14 @@ const STEP_IFS: [&str; 2] = ["${{ !cancelled() }}", "env.E2E_RECORD == 'true'"];
 
 const E2E_IF: &str = r####"    if: >-
       !cancelled() && needs.binding-guard.result == 'success' && needs.changes.outputs.code != 'false' &&
+      (github.event_name != 'workflow_dispatch' || !inputs.responses_only) &&
       (github.event_name != 'pull_request' ||
        (startsWith(github.head_ref, 'release/') &&
         github.event.pull_request.head.repo.full_name == github.repository))
 "####;
+
+const RESPONSES_IF: &str =
+    "    if: github.event_name == 'workflow_dispatch' && inputs.responses_only\n";
 
 const SWIFT_IF: &str = r####"    if: >-
       (github.event_name != 'pull_request' ||
@@ -1039,7 +1043,9 @@ fn paid_job(name: &str, job: &str) -> Result<(), String> {
                 ("RESULTS_STEP", RESULTS_STEP),
             ],
         ),
-        _ => (SWIFT_IF, &[("SWIFT_SCAN_STEP", SWIFT_SCAN_STEP)]),
+        "swift" => (SWIFT_IF, &[("SWIFT_SCAN_STEP", SWIFT_SCAN_STEP)]),
+        "responses" => (RESPONSES_IF, &[]),
+        _ => return Err(format!("unexpected paid job {name}")),
     };
     if job_condition(header(job)) != condition {
         return Err(format!(
@@ -1105,7 +1111,12 @@ fn cancel_workflow(workflow: &str) -> Result<(), String> {
     let (e2e, swift) = (job_block(workflow, "e2e")?, job_block(workflow, "swift")?);
     paid_job("e2e", e2e)?;
     paid_job("swift", swift)?;
-    let rest = workflow.replacen(e2e, "", 1).replacen(swift, "", 1);
+    let responses = job_block(workflow, "responses")?;
+    paid_job("responses", responses)?;
+    let rest = workflow
+        .replacen(e2e, "", 1)
+        .replacen(swift, "", 1)
+        .replacen(responses, "", 1);
     let held = |line: &&str| line.contains("environment:") || names_secrets_key(line);
     if let Some(line) = rest.lines().find(held) {
         return Err(format!(
@@ -1126,26 +1137,28 @@ const SPEND_DB_LINE: &str =
     "          echo \"E2E_SPEND_DB=$RUNNER_TEMP/e2e-spend.db\" >> \"$GITHUB_ENV\"\n";
 const GUARD_RUN: &str = "        run: cargo test -p xtask --locked -- ci::binding_guard\n";
 
-/// The ledger identity the helpers and the reserve check against: the e2e job
-/// sets the run key and the ledger path exactly once, to the values the
-/// runner's own variables give, and nothing else assigns them.
+/// Each independent run uses a fresh ledger and the current attempt's key.
+/// The full suite also shares its identity with the binding helpers.
+/// Refuse missing assignments and overrides anywhere in the workflow.
 fn identity_workflow(workflow: &str) -> Result<(), String> {
-    let e2e = job_block(workflow, "e2e")?;
-    if !header(e2e).contains(RUN_KEY_LINE) {
-        return Err("the e2e job must set E2E_RUN_KEY to run_id-run_attempt".into());
+    let jobs = ["e2e", "responses"];
+    for name in jobs {
+        let job = job_block(workflow, name)?;
+        if !header(job).contains(RUN_KEY_LINE) || !job.contains(SPEND_DB_LINE) {
+            return Err(format!(
+                "the {name} job must use its run attempt and runner temp ledger"
+            ));
+        }
+        ledger_is_job_local(job)?;
     }
-    if !e2e.contains(SPEND_DB_LINE) {
-        return Err("the e2e job must set E2E_SPEND_DB to $RUNNER_TEMP/e2e-spend.db".into());
-    }
-    ledger_is_job_local(e2e)?;
     for (name, assigns) in [
         ("E2E_RUN_KEY", ["E2E_RUN_KEY:", "E2E_RUN_KEY="]),
         ("E2E_SPEND_DB", ["E2E_SPEND_DB:", "E2E_SPEND_DB="]),
     ] {
         let count: usize = assigns.iter().map(|a| workflow.matches(a).count()).sum();
-        if count != 1 {
+        if count != jobs.len() {
             return Err(format!(
-                "{name} is assigned {count} times; it must be assigned once"
+                "{name} is assigned {count} times; it must be assigned once per ledger job"
             ));
         }
     }
@@ -1217,6 +1230,34 @@ const KT_FILE: &str = "kotlin/dev/troupekit/real/RealSupport.kt";
 fn the_real_model_trees_are_the_ones_the_ledger_guard_was_written_for() {
     tree_check("python", &read_tree(PYTHON_DIR), PYTHON_PIN).unwrap();
     tree_check("kotlin", &read_tree(KOTLIN_DIR), KOTLIN_PIN).unwrap();
+}
+
+#[test]
+fn responses_only_is_manual_capped_and_excludes_the_full_suite() {
+    let job = job_block(WORKFLOW, "responses").unwrap();
+    let head = header(job);
+    assert!(head.contains("    environment: e2e\n"));
+    assert!(head.contains("    needs: binding-guard\n"));
+    assert!(head.contains("github.event_name == 'workflow_dispatch' && inputs.responses_only"));
+    assert!(head.contains("    runs-on: ubuntu-latest\n"));
+    assert!(
+        header(job_block(WORKFLOW, "e2e").unwrap())
+            .contains("(github.event_name != 'workflow_dispatch' || !inputs.responses_only)")
+    );
+    assert!(WORKFLOW.contains("      responses_only:"));
+    assert!(WORKFLOW.contains("        type: boolean\n        default: false"));
+    assert_eq!(
+        job.matches("--exact agents::tool_call_openai_responses")
+            .count(),
+        2
+    );
+    assert!(HARNESS.contains("pub const AGENT_RUN_CAP_USD_MICROS: u64 = 200_000;"));
+    assert_eq!(job.matches("secrets.").count(), 1);
+    assert!(job.contains("E2E_REQUIRE: openai"));
+    assert!(job.contains("secrets.OPENAI_API_KEY"));
+    assert!(job.contains("length == 1"));
+    assert!(job.contains(r#".[0].status == "pass""#));
+    assert!(job.contains(".[0].cost_usd_micros <= 200000"));
 }
 
 #[test]
@@ -2112,7 +2153,7 @@ fn spend_outside_the_checked_steps_is_refused() {
 fn every_keyed_block_opens_with_the_trap() {
     const TRAP: &str = "          trap 'exit 130' INT TERM\n";
     let traps: Vec<usize> = WORKFLOW.match_indices(TRAP).map(|(at, _)| at).collect();
-    assert_eq!(traps.len(), 8, "one per keyed block");
+    assert_eq!(traps.len(), 9, "one per keyed block");
     for at in traps {
         let edited = format!("{}{}", &WORKFLOW[..at], &WORKFLOW[at + TRAP.len()..]);
         let why = cancel_workflow(&edited).unwrap_err();
