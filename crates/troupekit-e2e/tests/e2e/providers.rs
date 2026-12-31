@@ -104,7 +104,7 @@ async fn ollama_streams_a_tool_answer_at_no_cost() {
     });
     let agent = Agent::new("locker-keeper")
         .instructions(
-            "You look up locker codes with the locker_code tool and reply with the code only. /no_think",
+            "Always call locker_code to get the code. After the tool returns, reply with just the six digits. /no_think",
         )
         .tool(locker_code);
     let built = spend
@@ -115,7 +115,7 @@ async fn ollama_streams_a_tool_answer_at_no_cost() {
         .await
         .expect("build an agent on the Ollama server");
     let stream = built
-        .stream("What is the code of locker blue?")
+        .stream("Call locker_code with locker=\"blue\". What code does it return? /no_think")
         .await
         .expect("stream");
     let mut streamed = String::new();
@@ -134,7 +134,10 @@ async fn ollama_streams_a_tool_answer_at_no_cost() {
         .unwrap_or_else(|p| p.into_inner())
         .clone();
     assert!(
-        tools.iter().any(|t| t == "locker_code") && !calls.is_empty(),
+        tools.iter().any(|t| t == "locker_code")
+            && calls
+                .iter()
+                .any(|name| name.trim().eq_ignore_ascii_case("blue")),
         "the model never called locker_code: events {tools:?}, calls {calls:?}, replies {:?}",
         transport.replies()
     );

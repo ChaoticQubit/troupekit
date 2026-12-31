@@ -54,6 +54,7 @@ async fn pipeline(db: &Path) -> Result<BuiltGraph, KitError> {
         .step("gist", condense)
         .step("report", publish)
         .checkpoints(Storage::sqlite(db))
+        .lease_ms(troupekit::MIN_LEASE_MS as i64)
         .build()
         .await
 }
@@ -65,7 +66,7 @@ The node ids are `notes`, `gist` and `report`, and the arguments follow them: `c
 
 ## Two processes
 
-The program starts itself twice. The first child runs the pipeline and dies in `condense`. The second child resumes:
+The program starts itself twice. The first child runs the pipeline and dies in `condense`. The parent waits one full lease after the child exits. The example uses the shortest supported lease, one second. The second child can now resume the run.
 
 ```rust
 Ok("resume") => {

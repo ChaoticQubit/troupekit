@@ -1358,7 +1358,7 @@ async fn retryable_error_keeps_state() {
 
 /// A model whose calls fail after its provider reported 10 input and 5
 /// output tokens: retryable on the first call, fatal after.
-struct FailsBilled(AtomicUsize);
+struct FailsBilled(AtomicUsize, Option<&'static str>);
 
 fn failed_after_usage(calls: &AtomicUsize) -> FailedCall {
     let kind = match calls.fetch_add(1, Ordering::SeqCst) {
@@ -1399,17 +1399,49 @@ impl Model for FailsBilled {
     async fn stream_billed(
         &self,
         _: &CompletionRequest,
-        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, FailedCall> {
+        if let Some(text) = self.1 {
+            on_delta(&Delta::TextDelta { text: text.into() });
+        }
         Err(failed_after_usage(&self.0))
     }
 }
 
 #[tokio::test]
+async fn a_cut_stream_is_billed_without_retry_after_visible_text() {
+    let s = setup(vec![], PRICE);
+    let model = Arc::new(FailsBilled(AtomicUsize::new(0), Some("partial")));
+    let io = s.io.with_model("fake/m", model.clone(), PRICE);
+    let mut run = AgentRun::new(&persona(""), ask(), Limits::default(), &io)
+        .await
+        .unwrap();
+    let outcome = run.step(&io).await;
+    assert!(
+        s.sink
+            .events()
+            .iter()
+            .any(|e| matches!(&e.body, EventBody::TextDelta { text } if text == "partial"))
+    );
+    assert_eq!(
+        outcome,
+        StepOutcome::Failed("Server: cut after usage".into())
+    );
+    assert_eq!(model.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        run.usage().cost_usd_micros,
+        PRICE.cost_usd_micros(&usage(10, 5))
+    );
+}
+
+#[tokio::test]
 async fn a_failed_call_that_reported_usage_is_billed() {
     let s = setup(vec![], PRICE);
-    let io =
-        s.io.with_model("fake/m", Arc::new(FailsBilled(AtomicUsize::new(0))), PRICE);
+    let io = s.io.with_model(
+        "fake/m",
+        Arc::new(FailsBilled(AtomicUsize::new(0), None)),
+        PRICE,
+    );
     let limits = Limits {
         scope: Some(PeriodLimit {
             key: "goal:1".into(),
@@ -1453,7 +1485,7 @@ async fn a_failed_call_is_billed_every_search_it_allowed() {
     let s = setup(vec![], searching);
     let io = s.io.with_model(
         "fake/m",
-        Arc::new(FailsBilled(AtomicUsize::new(0))),
+        Arc::new(FailsBilled(AtomicUsize::new(0), None)),
         searching,
     );
     let limits = Limits {
