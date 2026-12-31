@@ -446,21 +446,22 @@ fn incomplete_stop(response: &Value) -> StopReason {
     }
 }
 
-/// Maps a Responses `error` object, or a stream `error` event, to a
-/// provider error. `rate_limit_exceeded` is `RateLimited`, `server_error`
-/// and `vector_store_timeout` are `Server`, and a missing code is `Server`
-/// as the Chat decoder maps an unknown error. Every other code, such as
-/// `invalid_*` or a policy or size refusal, is `BadRequest`, never retried.
+/// Reads flat error fields first, then nested fields from a stream event.
+/// Rate limits, server errors, vector store timeouts and missing codes
+/// are retryable. Other codes are permanent request failures.
 fn provider_error(error: &Value) -> ProviderError {
-    let code = str_at(error, "/code").unwrap_or_default();
+    let code = str_at(error, "/code")
+        .or_else(|| str_at(error, "/error/code"))
+        .unwrap_or_default();
     let kind = match code {
-        "rate_limit_exceeded" => ProviderErrorKind::RateLimited,
+        "rate_limit_exceeded" | "too_many_requests" => ProviderErrorKind::RateLimited,
         "" | "server_error" | "vector_store_timeout" => ProviderErrorKind::Server,
         _ => ProviderErrorKind::BadRequest,
     };
     ProviderError::new(
         kind,
         str_at(error, "/message")
+            .or_else(|| str_at(error, "/error/message"))
             .unwrap_or("provider error")
             .to_owned(),
     )

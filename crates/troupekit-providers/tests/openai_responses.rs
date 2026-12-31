@@ -1139,6 +1139,7 @@ async fn only_transient_error_codes_are_retryable() {
         ("server_error", ProviderErrorKind::Server),
         ("vector_store_timeout", ProviderErrorKind::Server),
         ("rate_limit_exceeded", ProviderErrorKind::RateLimited),
+        ("too_many_requests", ProviderErrorKind::RateLimited),
         (
             "image_content_policy_violation",
             ProviderErrorKind::BadRequest,
@@ -1151,7 +1152,9 @@ async fn only_transient_error_codes_are_retryable() {
         let event = json!({"type": "error", "code": code, "message": "m"});
         let failed = json!({"type": "response.failed",
             "response": {"status": "failed", "error": {"code": code, "message": "m"}}});
-        for terminal in [event, failed] {
+        let nested = json!({"type": "error", "sequence_number": 2,
+            "error": {"code": code, "message": "m", "param": null}});
+        for terminal in [event, failed, nested] {
             let (model, _) = scripted_model(
                 Protocol::OpenAiResponses,
                 vec![Scripted::chunked(&sse(&[terminal]), 16)],
@@ -1161,8 +1164,46 @@ async fn only_transient_error_codes_are_retryable() {
                 .await
                 .unwrap_err();
             assert_eq!(err.error.kind, kind, "code {code:?}");
+            assert_eq!(err.error.message, "m");
+            assert_eq!(err.usage, Usage::default());
         }
     }
+}
+
+#[tokio::test]
+async fn a_nested_permanent_error_is_redacted_and_never_retried() {
+    use troupekit_providers::{RetryModel, RetryPolicy};
+
+    let event = json!({"type": "error", "error": {
+        "code": "invalid_prompt", "message": "refused test-key-123"
+    }});
+    let (model, transport) = scripted_model(
+        Protocol::OpenAiResponses,
+        vec![Scripted::chunked(&sse(&[event]), 7)],
+    );
+    let retry = RetryModel::new(Box::new(model), RetryPolicy::default()).unwrap();
+    let failure = retry
+        .stream_billed(&CompletionRequest::user("hi", 10), &mut |_: &Delta| {})
+        .await
+        .unwrap_err();
+    assert_eq!(transport.sent().len(), 1);
+    assert_eq!(failure.error.kind, ProviderErrorKind::BadRequest);
+    assert_eq!(failure.error.message, "refused [redacted]");
+    assert_eq!(failure.usage, Usage::default());
+}
+
+#[test]
+fn stream_errors_prefer_flat_fields_and_fill_missing_details_from_the_envelope() {
+    let mut decoder = Decoder::new(Protocol::OpenAiResponses);
+    let event = json!({
+        "type": "error",
+        "code": "invalid_prompt",
+        "message": null,
+        "error": {"code": "server_error", "message": "detail"}
+    });
+    let error = decoder.event(&event).unwrap_err();
+    assert_eq!(error.kind, ProviderErrorKind::BadRequest);
+    assert_eq!(error.message, "detail");
 }
 
 #[tokio::test]
