@@ -1,3 +1,4 @@
+use crate::common::{PLANTED_PROMPT, assert_failures, child_tracer, traced_and_logged};
 use async_trait::async_trait;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -41,6 +42,7 @@ fn reply() -> CompletionResponse {
             input_tokens: 1000,
             output_tokens: 2000,
             cost_usd_micros: 0,
+            ..Default::default()
         },
         stop: StopReason::EndTurn,
     }
@@ -337,6 +339,8 @@ async fn meter_fills_in_the_cost() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let (inner, _) = fake("a", vec![Step::Reply, Step::Reply]);
     let model = MeteredModel::new(inner, price);
@@ -385,6 +389,7 @@ fn spent(tokens: u64) -> FailedCall {
             input_tokens: tokens,
             output_tokens: tokens,
             cost_usd_micros: 0,
+            ..Default::default()
         },
     }
 }
@@ -465,6 +470,26 @@ async fn plain_calls_return_the_replys_own_usage() {
 }
 
 #[tokio::test]
+async fn split_keeps_every_nested_failed_try_apart_from_the_reply() {
+    let (plain, _) = retrying(billed(vec![Ok(reply())]), policy());
+    let (got, kept) = plain.complete_split(&req()).await.unwrap();
+    assert_eq!((got, kept), (reply(), Usage::default()));
+    let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let (outer, _) = retrying(Box::new(inner), policy());
+    let (got, kept) = outer.complete_split(&req()).await.unwrap();
+    assert_eq!((got, kept), (reply(), spent(5).usage));
+    let (inner, _) = retrying(billed(vec![Err(spent(5)), Ok(reply())]), policy());
+    let model = FallbackModel::new(billed(vec![Err(spent(2))]), vec![Box::new(inner)]);
+    let (got, kept) = model
+        .stream_split(&req(), &mut |_: &Delta| {})
+        .await
+        .unwrap();
+    let mut want = spent(2).usage;
+    want += spent(5).usage;
+    assert_eq!((got, kept), (reply(), want));
+}
+
+#[tokio::test]
 async fn fallback_bills_every_failed_model() {
     let model = FallbackModel::new(billed(vec![Err(spent(5))]), vec![billed(vec![Ok(reply())])]);
     let mut want = reply().usage;
@@ -515,6 +540,8 @@ async fn meter_prices_a_failed_call_and_keeps_its_error() {
         verified: true,
         long_context: None,
         search_usd_micros: 0,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
     let failed = model.complete_billed(&req()).await.unwrap_err();
@@ -567,6 +594,7 @@ fn bound(req: &CompletionRequest) -> Usage {
         input_tokens: req.max_input_tokens(),
         output_tokens: u64::from(req.max_tokens),
         cost_usd_micros: 0,
+        ..Default::default()
     }
 }
 
@@ -630,6 +658,8 @@ async fn meter_bills_every_allowed_search_on_a_failed_call() {
         verified: true,
         long_context: None,
         search_usd_micros: 10_000,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let r = search_req(3);
     let model = MeteredModel::new(billed(vec![Err(spent(10)), Err(spent(10))]), price);
@@ -663,6 +693,8 @@ async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vend
         verified: true,
         long_context: None,
         search_usd_micros: 10_000,
+        cache_read_usd_micros_per_mtok: None,
+        cache_write_usd_micros_per_mtok: None,
     };
     let script = vec![Err(spent(10)), Err(err(ProviderErrorKind::Server).into())];
     let model = MeteredModel::new(billed(script), price);
@@ -674,4 +706,206 @@ async fn meter_bills_the_search_allowance_of_a_failed_call_that_reached_the_vend
     );
     let failed = model.complete_billed(&search_req(2)).await.unwrap_err();
     assert_eq!(failed.usage.cost_usd_micros, 0, "never reached the vendor");
+}
+
+#[tokio::test]
+async fn a_retry_is_a_warning_with_the_reason_of_the_failed_try() {
+    let test = "middleware::a_retry_is_a_warning_with_the_reason_of_the_failed_try";
+    if let Some(seen) = traced_and_logged(test) {
+        let want = [("warn", "server"), ("warn", "rate_limited")];
+        assert_failures(&seen, "model.retry", &want);
+        return;
+    }
+    let failed = |kind| Step::Fail(ProviderError::new(kind, PLANTED_PROMPT));
+    let (inner, _) = fake(
+        "m",
+        vec![
+            failed(ProviderErrorKind::Server),
+            failed(ProviderErrorKind::RateLimited),
+            Step::Reply,
+        ],
+    );
+    let model = RetryModel::new(inner, RetryPolicy::default())
+        .unwrap()
+        .with_sleep(Arc::new(Recorder::default()));
+    let req = CompletionRequest::user(PLANTED_PROMPT, 10);
+    child_tracer().in_scope(model.complete(&req)).await.unwrap();
+}
+
+type Scripted = (bool, Result<CompletionResponse, FailedCall>);
+
+#[derive(Clone, Default)]
+struct Methods(Arc<Mutex<Vec<&'static str>>>);
+
+impl Methods {
+    fn seen(&self) -> Vec<&'static str> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+struct Tries {
+    script: Mutex<VecDeque<Scripted>>,
+    methods: Methods,
+}
+
+fn tries(script: Vec<Scripted>) -> (Box<dyn Model>, Methods) {
+    let methods = Methods::default();
+    let model = Tries {
+        script: Mutex::new(script.into()),
+        methods: methods.clone(),
+    };
+    (Box::new(model), methods)
+}
+
+impl Tries {
+    fn next(&self, method: &'static str) -> Scripted {
+        self.methods.0.lock().unwrap().push(method);
+        self.script
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("script ran out")
+    }
+}
+
+#[async_trait]
+impl Model for Tries {
+    fn id(&self) -> &str {
+        "tries"
+    }
+
+    async fn complete(&self, _: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("a wrapper asks for the billed call")
+    }
+
+    async fn stream(
+        &self,
+        _: &CompletionRequest,
+        _: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, ProviderError> {
+        unreachable!("a wrapper asks for the billed call")
+    }
+
+    async fn complete_billed(
+        &self,
+        _: &CompletionRequest,
+    ) -> Result<CompletionResponse, FailedCall> {
+        self.next("complete").1
+    }
+
+    async fn stream_billed(
+        &self,
+        _: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<CompletionResponse, FailedCall> {
+        let (emits, result) = self.next("stream");
+        if emits {
+            on_delta(&Delta::ToolCallArgs {
+                index: 0,
+                json: "{".into(),
+            });
+        }
+        result
+    }
+}
+
+fn cut(tokens: u64, kind: ProviderErrorKind) -> FailedCall {
+    FailedCall {
+        error: err(kind),
+        ..spent(tokens)
+    }
+}
+
+async fn run(
+    model: &dyn Model,
+    streamed: bool,
+    seen: &mut usize,
+) -> Result<CompletionResponse, FailedCall> {
+    if streamed {
+        model
+            .stream_billed(&req(), &mut |_: &Delta| *seen += 1)
+            .await
+    } else {
+        model.complete_billed(&req()).await
+    }
+}
+
+#[tokio::test]
+async fn a_retried_stream_stops_at_a_delta_and_bills_every_try() {
+    let (inner, methods) = tries(vec![
+        (false, Err(cut(5, ProviderErrorKind::RateLimited))),
+        (true, Err(cut(2, ProviderErrorKind::Network))),
+    ]);
+    let (model, sleeps) = retrying(inner, policy());
+    let mut seen = 0;
+    let failed = run(&model, true, &mut seen).await.unwrap_err();
+    assert_eq!(failed.usage, spent(7).usage);
+    assert_eq!(failed.error.kind, ProviderErrorKind::Network);
+    assert_eq!(methods.seen(), ["stream", "stream"]);
+    assert_eq!(*sleeps.0.lock().unwrap(), [100]);
+    assert_eq!(seen, 1);
+}
+
+#[tokio::test]
+async fn a_streamed_retry_warns_only_for_the_try_that_runs_again() {
+    let test = "middleware::a_streamed_retry_warns_only_for_the_try_that_runs_again";
+    if let Some(seen) = traced_and_logged(test) {
+        assert_failures(&seen, "model.retry", &[("warn", "server")]);
+        return;
+    }
+    let (inner, _) = tries(vec![
+        (false, Err(cut(1, ProviderErrorKind::Server))),
+        (true, Err(cut(1, ProviderErrorKind::Network))),
+    ]);
+    let (model, _) = retrying(inner, policy());
+    let mut seen = 0;
+    let call = run(&model, true, &mut seen);
+    assert!(child_tracer().in_scope(call).await.is_err());
+}
+
+#[tokio::test]
+async fn whole_and_streamed_retries_bill_and_wait_alike() {
+    for (streamed, method) in [(false, "complete"), (true, "stream")] {
+        let (inner, methods) = tries(vec![
+            (false, Err(cut(1, ProviderErrorKind::Server))),
+            (false, Err(cut(2, ProviderErrorKind::Server))),
+            (false, Err(cut(3, ProviderErrorKind::RateLimited))),
+        ]);
+        let (model, sleeps) = retrying(inner, policy());
+        let failed = run(&model, streamed, &mut 0).await.unwrap_err();
+        assert_eq!(failed.usage, spent(6).usage, "streamed {streamed}");
+        assert_eq!(failed.error.kind, ProviderErrorKind::RateLimited);
+        assert_eq!(methods.seen(), [method; 3]);
+        assert_eq!(*sleeps.0.lock().unwrap(), [100, 200]);
+    }
+}
+
+#[tokio::test]
+async fn whole_and_streamed_fallbacks_bill_every_model_alike() {
+    for (streamed, method) in [(false, "complete"), (true, "stream")] {
+        let (a, a_methods) = tries(vec![(false, Err(cut(5, ProviderErrorKind::Server)))]);
+        let (b, b_methods) = tries(vec![(false, Err(cut(2, ProviderErrorKind::Network)))]);
+        let model = FallbackModel::new(a, vec![b]);
+        let failed = run(&model, streamed, &mut 0).await.unwrap_err();
+        assert_eq!(failed.usage, spent(7).usage, "streamed {streamed}");
+        assert_eq!(failed.error.kind, ProviderErrorKind::Network);
+        assert_eq!(
+            (a_methods.seen(), b_methods.seen()),
+            (vec![method], vec![method])
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_fallback_stream_stops_at_a_delta_and_bills_every_model() {
+    let (a, _) = tries(vec![(false, Err(cut(5, ProviderErrorKind::Server)))]);
+    let (b, _) = tries(vec![(true, Err(cut(2, ProviderErrorKind::Network)))]);
+    let (c, c_methods) = tries(vec![]);
+    let model = FallbackModel::new(a, vec![b, c]);
+    let mut seen = 0;
+    let failed = run(&model, true, &mut seen).await.unwrap_err();
+    assert_eq!(failed.usage, spent(7).usage);
+    assert_eq!(failed.error.kind, ProviderErrorKind::Network);
+    assert!(c_methods.seen().is_empty());
+    assert_eq!(seen, 1);
 }

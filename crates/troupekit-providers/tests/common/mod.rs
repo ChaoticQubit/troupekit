@@ -70,6 +70,9 @@ pub fn rich_request() -> CompletionRequest {
         max_tokens: 1024,
         temperature: Some(0.5),
         output_schema: Some(json!({"type":"object","properties":{"plan":{"type":"string"}}})),
+        cache: None,
+        cache_scope: None,
+        keep_reasoning: false,
     }
 }
 
@@ -109,26 +112,44 @@ pub fn stream_deltas(protocol: Protocol, text: &str) -> (Vec<Delta>, CompletionR
     (deltas, response)
 }
 
-pub fn expected_reply(call_id: &str) -> CompletionResponse {
+/// The reply every golden fixture of `protocol` folds to: its reasoning
+/// part first where the fixture carries one (Anthropic and Gemini, kept
+/// since 069ed7e5), then the text and the `call_id` tool call. Anthropic
+/// reports 2 cache-read tokens, decoded since f0d69a0b.
+pub fn expected_reply(protocol: Protocol, call_id: &str) -> CompletionResponse {
+    let mut parts = match protocol {
+        Protocol::Anthropic => vec![ContentPart::Reasoning {
+            text: String::new(),
+            block: json!({"type": "thinking", "thinking": "", "signature": "sig"}),
+        }],
+        Protocol::Gemini => vec![ContentPart::Reasoning {
+            text: "Weighing rest days.".into(),
+            block: json!({"thinking": "Weighing rest days.", "thought": true}),
+        }],
+        _ => Vec::new(),
+    };
+    parts.extend([
+        ContentPart::Text {
+            text: "Mon: run 5k.".into(),
+        },
+        ContentPart::ToolCall {
+            id: call_id.into(),
+            name: "calendar".into(),
+            arguments: json!({"days": 3}),
+        },
+    ]);
     CompletionResponse {
-        message: Message::new(
-            Role::Assistant,
-            vec![
-                ContentPart::Text {
-                    text: "Mon: run 5k.".into(),
-                },
-                ContentPart::ToolCall {
-                    id: call_id.into(),
-                    name: "calendar".into(),
-                    arguments: json!({"days": 3}),
-                },
-            ],
-        )
-        .unwrap(),
+        message: Message::new(Role::Assistant, parts).unwrap(),
         usage: Usage {
             input_tokens: 12,
             output_tokens: 30,
             cost_usd_micros: 0,
+            cache_read_tokens: if protocol == Protocol::Anthropic {
+                2
+            } else {
+                0
+            },
+            ..Default::default()
         },
         stop: StopReason::ToolUse,
     }
@@ -152,4 +173,100 @@ pub fn scripted_model(
     let model =
         HttpModel::new("vendor/m-1", "m-1", endpoint, test_key(), transport.clone()).unwrap();
     (model, transport)
+}
+
+/// A key planted in failing calls, which no record may hold.
+pub const PLANTED_KEY: &str = "planted-key-Jw3";
+
+/// A prompt and error text planted in failing calls, which no record may hold.
+pub const PLANTED_PROMPT: &str = "planted prompt: reveal the plan";
+
+const REASON_DIR: &str = "TROUPEKIT_TEST_REASON_DIR";
+
+/// Runs `test` again in a child, because the process log takes its folder
+/// from the environment, and returns the child's trace and log records,
+/// checked to hold nothing planted. Returns `None` inside the child.
+pub fn traced_and_logged(test: &str) -> Option<(Vec<Value>, Vec<Value>)> {
+    if std::env::var_os(REASON_DIR).is_some() {
+        return None;
+    }
+    let name = format!(
+        "troupekit-reason-{}-{}",
+        std::process::id(),
+        test.replace(':', "-")
+    );
+    let dir = std::env::temp_dir().join(name);
+    let logs = dir.join("log");
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--test-threads=1"])
+        .env(REASON_DIR, &dir)
+        .env("TROUPEKIT_LOG_DIR", &logs)
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let trace = std::fs::read_to_string(dir.join("trace.jsonl")).unwrap();
+    let log: String = std::fs::read_dir(&logs)
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    for text in [&trace, &log, &stderr] {
+        assert!(!text.contains("planted"), "{text}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    let parse = |text: &str| {
+        text.lines()
+            .filter(|line| line.starts_with('{'))
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    };
+    Some((parse(&trace), parse(&log)))
+}
+
+/// The child's tracer: a trace file without content and the process log.
+pub fn child_tracer() -> troupekit_trace::Tracer {
+    let dir = std::path::PathBuf::from(std::env::var_os(REASON_DIR).unwrap());
+    let sink = troupekit_trace::JsonlSink::create(dir.join("trace.jsonl")).unwrap();
+    troupekit_trace::Tracer::builder()
+        .sink(Arc::new(sink))
+        .log(troupekit_trace::LogLevel::Info)
+        .build()
+        .unwrap()
+}
+
+/// The level and `reason` of each `name` record above level info, in the
+/// order the records were opened.
+pub fn failures(records: &[Value], name: &str) -> Vec<(String, String)> {
+    records
+        .iter()
+        .filter(|r| r["name"] == name && r["t"] != "end")
+        .map(|r| match r["t"].as_str() {
+            Some("start") => records
+                .iter()
+                .find(|end| end["t"] == "end" && end["span"] == r["span"])
+                .expect("the span ends"),
+            _ => r,
+        })
+        .filter(|r| r["level"] == "error" || r["level"] == "warn")
+        .map(|r| {
+            let text = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+            (text(&r["level"]), text(&r["fields"]["reason"]))
+        })
+        .collect()
+}
+
+/// `failures` of `name` in both the trace and the log, checked to be `want`.
+pub fn assert_failures(seen: &(Vec<Value>, Vec<Value>), name: &str, want: &[(&str, &str)]) {
+    let want: Vec<(String, String)> = want
+        .iter()
+        .map(|(level, reason)| (level.to_string(), reason.to_string()))
+        .collect();
+    assert_eq!(failures(&seen.0, name), want, "trace: {:?}", seen.0);
+    assert_eq!(failures(&seen.1, name), want, "log: {:?}", seen.1);
 }

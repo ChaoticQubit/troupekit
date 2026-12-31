@@ -21,7 +21,7 @@ fn lookup(input: String) -> Result<String, String> {
             .map_err(|e| e.to_string())?;
         let lower = text.to_lowercase();
         let score = words.iter().filter(|w| lower.contains(w.as_str())).count();
-        if best.as_ref().map_or(true, |(top, _)| score > *top) {
+        if best.as_ref().is_none_or(|(top, _)| score > *top) {
             best = Some((score, text));
         }
     }

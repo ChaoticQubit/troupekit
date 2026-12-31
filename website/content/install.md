@@ -1,6 +1,6 @@
 ---
 title: Install
-description: Add troupekit 0.4 to a Rust project and pick its features.
+description: Add troupekit 0.5 to a Rust project and pick its features.
 ---
 
 # Install
@@ -26,7 +26,7 @@ That gives you these lines in `Cargo.toml`:
 
 ```toml
 [dependencies]
-troupekit = "0.4"
+troupekit = "0.5"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -37,7 +37,7 @@ To try unreleased changes on `main`, depend on the repository instead: `troupeki
 The defaults, `sqlite`, `reqwest` and `kit`, give you agents, tools, hosted models and the SQLite store. Add other features in the dependency line:
 
 ```toml
-troupekit = { version = "0.4", features = ["knowledge"] }
+troupekit = { version = "0.5", features = ["knowledge"] }
 ```
 
 With `cargo add`, that is `cargo add troupekit --features knowledge`.
@@ -46,6 +46,7 @@ With `cargo add`, that is `cargo add troupekit --features knowledge`.
 |---|---|
 | `kit` | The `#[agent]` and `#[tool]` macros and the `Agent` and `Graph` builders. Default. |
 | `sqlite` | All five stores in one SQLite file. Default. |
+| `postgres` | Postgres storage through `Storage::postgres` with the kit enabled. |
 | `reqwest` | The HTTP transport for hosted models and web tools. Default. |
 | `knowledge` | Folder search and long-term memory: `Knowledge`, `AgentMemory`, hybrid search. |
 | `local` | On-device models through the `LocalModel` trait. |
@@ -75,4 +76,4 @@ The `troupekit-cli` crate builds a binary called `troupekit`:
 cargo install troupekit-cli
 ```
 
-It has two commands. `troupekit ingest` builds a searchable index from a folder, as [Knowledge](concepts/knowledge.md#from-the-command-line) shows, and `troupekit trace` shows a trace, as [Tracing and budgets](concepts/tracing.md#read-a-trace) shows.
+It has three commands. `troupekit ingest` builds a searchable index from a folder, as [Knowledge](concepts/knowledge.md#from-the-command-line) shows, `troupekit trace` shows a trace, as [Tracing and budgets](concepts/tracing.md#read-a-trace) shows, and `troupekit logs` prints the log, as [The log](concepts/tracing.md#the-log) shows.

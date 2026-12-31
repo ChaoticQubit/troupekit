@@ -1,4 +1,4 @@
-use crate::harness::{ANTHROPIC, GEMINI, Mode, OPENAI, Online, Spend, nonce};
+use crate::harness::{ANTHROPIC, GEMINI, Mode, OPENAI, OPENAI_RESPONSES, Online, Spend, nonce};
 use crate::row;
 use serde::Deserialize;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -82,7 +82,11 @@ async fn tool_round_trip(p: Online, row: &crate::harness::Row) {
         return row.skip();
     }
     let spend = Spend::open().await;
+    let sink = Arc::new(troupekit::trace::MemorySink::new(512));
     let agent = Agent::new(format!("keeper-{}", p.need))
+        .tracing(true)
+        .trace_to(sink.clone())
+        .trace_content(false)
         .instructions(
             "You look up vault codes with the vault_code tool and reply with the code only.",
         )
@@ -92,7 +96,13 @@ async fn tool_round_trip(p: Online, row: &crate::harness::Row) {
         .agent(agent, &spend)
         .run_with(question)
         .await
-        .expect("the tool agent answers");
+        .unwrap_or_else(|error| {
+            let statuses = crate::harness::http_statuses(&sink);
+            panic!(
+                "{} tool call failed with HTTP statuses {statuses:?}: {error}",
+                p.model
+            );
+        });
     charge(row, &outcome);
     let calls = VAULT_CALLS
         .lock()
@@ -128,6 +138,16 @@ async fn tool_call_openai() {
         Mode::Online
     );
     tool_round_trip(OPENAI, &row).await;
+}
+
+#[tokio::test]
+async fn tool_call_openai_responses() {
+    let row = row!(
+        "tool.macro.openai_responses",
+        "agents::tool_call_openai_responses",
+        Mode::Online
+    );
+    tool_round_trip(OPENAI_RESPONSES, &row).await;
 }
 
 #[tokio::test]

@@ -28,20 +28,29 @@ Everything lives in one Rust workspace, with no Python runtime: agents, workflow
 
 The model can be hosted or local. Troupekit calls Anthropic, OpenAI, Gemini and any OpenAI-compatible server, or runs a GGUF model on the device through llama.cpp. A route policy can pick between them for each call.
 
-Your own documents are searchable by keyword, by vector or both, with HNSW and quantized indexes, all in the same SQLite file. CI builds the whole thing for Linux on x86_64 and aarch64, Windows, macOS, Android and iOS.
+Search documents by keyword, vector or both. The SQLite store supports HNSW and quantized indexes. See [platform support](https://troupekit.org/reference/platforms.html) for the desktop, server and mobile builds.
 
 ## Quick start
 
-The quickest way to see it run is the bundled example, from a clone:
+Using a coding agent? Save the [Troupekit guide](https://troupekit.org/AGENTS.md) as `AGENTS.md` in your application. If you already have one, merge the relevant sections into it. The guide starts with a two-tool workflow you can run without an API key.
+
+Try crash recovery from a clone. This example runs three tools without a model or an API key.
 
 ```sh
 git clone https://github.com/ChaoticQubit/troupekit
 cd troupekit
-export OPENAI_API_KEY=sk-...
-cargo run -p troupekit --example hello
+cargo run --locked -p troupekit --example kill_resume
 ```
 
-The example is the whole program:
+Look for `same as an uninterrupted run: true`. The example kills a worker inside the second tool and checks that a fresh worker reaches the same state, step count and usage. The interrupted tool runs again. Use its idempotency key to deduplicate external effects such as sending a payment.
+
+To try a hosted model from the same clone, set `OPENAI_API_KEY` in your environment and run this command.
+
+```sh
+cargo run --locked -p troupekit --example hello
+```
+
+Here is the complete hosted example.
 
 ```rust
 use troupekit::prelude::*;
@@ -65,7 +74,7 @@ To use it in your own project, add it with the `cargo add` lines at the top, or 
 
 ```toml
 [dependencies]
-troupekit = "0.4"
+troupekit = "0.5"
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -77,7 +86,7 @@ The command line tool is a separate crate. Install it with:
 cargo install troupekit-cli
 ```
 
-It has two commands. `troupekit ingest` builds a searchable index from a folder of documents, and `troupekit trace` shows a trace file in the terminal or as an HTML page.
+It has three commands. `troupekit ingest` builds a searchable index from a folder of documents, `troupekit trace` shows a trace file in the terminal or as an HTML page, and `troupekit logs` prints the log, which a program that runs agents or graphs keeps in its `logs` folder unless you turn it off or name another folder, filtered by level or followed as it grows.
 
 <p align="center"><img src="https://raw.githubusercontent.com/ChaoticQubit/troupekit/main/assets/readme/readme-build-agent.gif" alt="Animated walkthrough that builds an agent step by step with Agent::new: instructions, a model, an add tool marked #[tool], memory, knowledge from a docs folder, a local GGUF model, a route policy, run limits and tracing, then runs it. The dependency line is cargo add troupekit --features knowledge,llama." width="720"></p>
 
@@ -85,7 +94,7 @@ It has two commands. `troupekit ingest` builds a searchable index from a folder 
 
 Most programs depend on `troupekit` alone. It re-exports the engines as modules (`agent`, `core`, `graph`, `host`, `providers`, `tools` and `trace`, plus `local` with the `local` feature and `context` with `knowledge`), and its feature flags turn the optional crates on, so one dependency line brings in a matching set. Three other entry points sit beside it: `troupekit-cli` for the command line, `troupekit-ffi` for Swift and Kotlin, and `troupekit-py` for Python.
 
-The 17 crates on crates.io stack in layers. A crate depends only on crates in its own layer or a lower one:
+The following table groups the 19 publishable Rust crates by responsibility.
 
 | Layer | Crates |
 |---|---|
@@ -93,14 +102,14 @@ The 17 crates on crates.io stack in layers. A crate depends only on crates in it
 | APIs over the engines | `troupekit-kit`, `troupekit-macros`, `troupekit-ffi-core` |
 | Runs | `troupekit-host` runs graphs from a job queue, `troupekit-graph` runs workflows of agents, `troupekit-agent` runs one agent |
 | Engines | `troupekit-providers`, `troupekit-local`, `troupekit-tools`, `troupekit-context` |
-| Storage | `troupekit-store-sqlite`, which implements the storage traits of `troupekit-core` and keeps vectors through `troupekit-index` |
+| Storage | `troupekit-store-sqlite`, `troupekit-store-postgres` and `troupekit-store-shard` implement storage traits from `troupekit-core` |
 | Foundation | `troupekit-core`, `troupekit-index`, `troupekit-trace` |
 
-`troupekit-py` is built from source and is not on crates.io, and `troupekit-e2e` is the end-to-end test suite, also unpublished.
+The workspace also includes the Python binding `troupekit-py`, the end-to-end tests in `troupekit-e2e` and shared storage tests in `troupekit-store-conformance`. These three crates are unpublished.
 
 Why the split:
 
-- **Native code stays opt-in.** SQLite is compiled only by `troupekit-store-sqlite`, llama.cpp only by `troupekit-local` with its `llama` feature, SQLCipher only with the `sqlcipher` or `sqlcipher-system` feature (the first also compiles OpenSSL), the HTTP and TLS stack only with `reqwest`, and ONNX embeddings only with the `onnx` feature of `troupekit-context`, which no other crate turns on. With these features off, none of that code is built.
+- **Build features and runtime storage are separate.** Default builds include bundled SQLite and the HTTP client. Runs use memory until you choose persistent storage. Set `default-features = false` to select features individually. The `llama`, `sqlcipher` and `sqlcipher-system` features are optional.
 - **Macros need a crate of their own.** Rust builds procedural macros as a separate crate type, so `#[agent]` and `#[tool]` live in `troupekit-macros`, which depends on nothing but the compiler's `proc_macro` crate.
 - **Engines work alone.** A program that only needs vector search can depend on `troupekit-index`, and one that runs persona TOML agents without the builders can depend on `troupekit-agent` and `troupekit-providers`.
 - **One API for every language.** `troupekit-ffi-core` holds the binding-neutral handles, records and host traits once. `troupekit-ffi` (UniFFI) and `troupekit-py` (PyO3) only translate them, so Swift, Kotlin and Python share one implementation.
@@ -121,9 +130,11 @@ Why the split:
 | `troupekit-agent` | Persona TOML agents: layered loader, checkpointable run, typed output, evals and LLM judge, budgets |
 | `troupekit-graph` | TOML workflows of agent, tool, human, router, join and end nodes, with parallel branches, human pauses and retries |
 | `troupekit-host` | Leased job queue, event log and a runner with worker and serverless step modes, crash-safe resume |
-| `troupekit-store-sqlite` | One SQLite file for checkpoints, memory logs, blobs, the job queue and the usage ledger; optional SQLCipher |
+| `troupekit-store-sqlite` | One SQLite file for checkpoints, memory logs, blobs, the job queue and the usage ledger, with optional SQLCipher |
+| `troupekit-store-postgres` | Share checkpoints, memory logs, blobs, jobs and spend limits across hosts |
+| `troupekit-store-shard` | Route runs, logs, blobs and jobs by tenant or hash. The ledger stays on one backend |
 | `troupekit-trace` | Zero-dependency trace spans, sinks and viewers |
-| `troupekit-cli` | The `troupekit` command: `troupekit ingest <dir>` builds a searchable index in one SQLite file, `troupekit trace <file>` shows a trace |
+| `troupekit-cli` | The `troupekit` command: `troupekit ingest <dir>` builds a searchable index in one SQLite file, `troupekit trace <file>` shows a trace, `troupekit logs` reads the log |
 | `troupekit-ffi-core` | Binding-neutral API: plain Rust handles, records and host traits that the binding crates translate |
 | `troupekit-ffi` | The UniFFI layer for the Swift and Kotlin bindings |
 | `troupekit-py` | The PyO3 layer for the Python bindings; built from source, not on crates.io |
@@ -136,6 +147,7 @@ Features of the `troupekit` crate:
 |---|---|---|
 | `kit` | yes | The `#[agent]` and `#[tool]` macros and the `Agent` and `Graph` builders |
 | `sqlite` | yes | SQLite stores through `Troupe::builder().sqlite(path)` |
+| `postgres` | no | Share a Postgres database through `Storage::postgres` with `kit` |
 | `reqwest` | yes | The HTTP transport for cloud providers. Turn it off to build without the TLS stack |
 | `knowledge` | no | Document loading, embeddings and hybrid search for agents |
 | `sqlcipher` | no | Encrypted SQLite with a vendored OpenSSL |
@@ -155,15 +167,15 @@ The Kotlin bindings build with Gradle 9.9.3, Android Gradle plugin 9.5.3 and Kot
 
 ## Status and roadmap
 
-Troupekit is at 0.4, before 1.0: the API can change between minor versions.
+Troupekit is at 0.5. Before 1.0, minor releases can change the API.
 
 | Release | Theme | A user can |
 |---|---|---|
 | 0.1 | Survives a restart | Kill the app mid-run and resume from SQLite |
 | 0.2 | Knows your docs | Search local documents by keyword, vector or hybrid, and remember facts |
 | 0.3 | Thinks offline | Run on a local GGUF model or switch to cloud by policy, and trace a run |
-| 0.4 (current) | In your app | Call Troupekit from Swift, Kotlin and Python, and use Apple and Android on-device models (built from source; no SPM, Maven or PyPI package is published yet) |
-| 0.5 | Works in teams | Use team, crew and handoff patterns in TOML, parallel branches, and fork a run |
+| 0.4 | In your app | Build Swift, Kotlin and Python bindings from source. |
+| 0.5 (current) | Works in teams | Build teams, run parallel branches, pause for approval, fork runs and store checkpoints in Postgres. |
 | 0.6 | Plugs in anywhere | Use MCP tools, and expose Troupekit as an MCP server |
 | 0.7 | Proven | Prove workflow properties with Bend, replay runs deterministically and run evals |
 | 1.0 | On-device core | Meet the 1.0 acceptance criteria on Linux, Windows, macOS, Android and iOS |

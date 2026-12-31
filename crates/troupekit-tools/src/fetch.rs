@@ -1,13 +1,14 @@
+use crate::JsonSchema;
 use crate::http::{HttpRequest, Transport, receive};
 use crate::text::{fence_capped, response_text};
 use crate::tool::{Tool, ToolContext, ToolError, ToolOutput};
 use crate::typed::typed_tool;
-use schemars::JsonSchema;
 use serde::Deserialize;
 use std::sync::Arc;
 
 /// Arguments of the `web_fetch` tool.
 #[derive(Deserialize, JsonSchema)]
+#[schema(crate = "crate")]
 #[serde(deny_unknown_fields)]
 struct FetchArgs {
     /// Absolute http or https URL of a public page.
@@ -57,6 +58,23 @@ mod tests {
     fn web_fetch_reports_the_network() {
         let fake = FakeHttp::new(vec![]);
         assert!(web_fetch(fake, 10).uses_network());
+    }
+
+    #[test]
+    fn web_fetch_schema_matches_schemars_1_2_3() {
+        let fake = FakeHttp::new(vec![]);
+        assert_eq!(
+            web_fetch(fake, 10).spec().schema,
+            json!({
+                "type": "object",
+                "description": "Arguments of the `web_fetch` tool.",
+                "additionalProperties": false,
+                "properties": {
+                    "url": {"type": "string", "description": "Absolute http or https URL of a public page."}
+                },
+                "required": ["url"]
+            })
+        );
     }
 
     #[tokio::test]

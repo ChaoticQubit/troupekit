@@ -6,7 +6,7 @@ version.workspace = true
 license.workspace = true
 repository.workspace = true
 homepage.workspace = true
-readme.workspace = true
+readme = "README.md"
 keywords = ["cli", "ingest", "sqlite", "search", "llm"]
 categories = ["command-line-utilities"]
 rust-version.workspace = true
@@ -17,9 +17,9 @@ name = "troupekit"
 path = "src/main.rs"
 
 [dependencies]
-troupekit-trace = { path = "../troupekit-trace", version = "0.4.7" }
-troupekit = { path = "../troupekit", version = "0.4.7", features = ["knowledge"] }
-troupekit-providers = { path = "../troupekit-providers", version = "0.4.7", features = ["embeddings", "reqwest"] }
+troupekit-trace = { path = "../troupekit-trace", version = "0.5.0" }
+troupekit = { path = "../troupekit", version = "0.5.0", features = ["knowledge"] }
+troupekit-providers = { path = "../troupekit-providers", version = "0.5.0", features = ["embeddings", "reqwest"] }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]

@@ -95,3 +95,60 @@ async fn laws_are_stored_and_run_ignores_them() {
     assert_eq!(built.laws().inline(), ["def main = 1".to_string()]);
     assert_eq!(built.run("x").await.unwrap(), "Hello! You said: x");
 }
+
+const LOG_CHILD: &str = "TROUPEKIT_TEST_LOG_CHILD";
+const PLANTED_DIR: &str = "planted-sk-planted-0000";
+
+/// Builds an agent whose law file is under `dir`, with the log at info, and
+/// writes the trace to `dir`.
+async fn build_with_a_law_file(dir: &std::path::Path) {
+    use troupekit_trace::{LogLevel, MemorySink, Tracer};
+    let sink = std::sync::Arc::new(MemorySink::default());
+    let tracer = Tracer::builder()
+        .log(LogLevel::Info)
+        .sink(sink.clone())
+        .build()
+        .unwrap();
+    let laws = dir.join(PLANTED_DIR).join("rules.bend");
+    std::fs::create_dir(dir.join(PLANTED_DIR)).unwrap();
+    std::fs::write(&laws, "def main = 1").unwrap();
+    tracer
+        .in_scope(greeter().laws(&laws).build())
+        .await
+        .unwrap();
+    drop(tracer);
+    std::fs::write(dir.join("trace"), sink.lines().join("\n")).unwrap();
+}
+
+#[tokio::test]
+async fn a_law_file_path_stays_out_of_the_log_and_the_trace() {
+    if let Some(dir) = std::env::var_os(LOG_CHILD).map(PathBuf::from) {
+        return build_with_a_law_file(&dir).await;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let name = "laws::a_law_file_path_stays_out_of_the_log_and_the_trace";
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(LOG_CHILD, dir.path())
+        .env("TROUPEKIT_LOG_DIR", dir.path().join("logs"))
+        .env_remove("TROUPEKIT_LOG")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("1 passed"),
+        "{stdout}"
+    );
+    let log: String = std::fs::read_dir(dir.path().join("logs"))
+        .into_iter()
+        .flatten()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|e| e == "jsonl"))
+        .map(|path| std::fs::read_to_string(path).unwrap())
+        .collect();
+    let trace = std::fs::read_to_string(dir.path().join("trace")).unwrap();
+    for out in [log, trace] {
+        assert!(out.contains("law.load"), "{out}");
+        assert!(!out.contains(PLANTED_DIR), "{out}");
+    }
+}

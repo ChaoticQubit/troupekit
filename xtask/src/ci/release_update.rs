@@ -113,6 +113,8 @@ fn patch_target(reference: &str) -> Option<String> {
 /// table gets one at the end. Input: the file text and the new package
 /// names. Output: the new text.
 fn update_config(text: &str, new: &[String]) -> String {
+    const FIRST_RELEASE: &str =
+        "git_only = false\ngit_tag_name = \"{{ package }}-v{{ version }}\"\n";
     let mut sections: Vec<Vec<&str>> = vec![Vec::new()];
     for line in text.lines() {
         let bare: String = line.split_whitespace().collect();
@@ -150,7 +152,9 @@ fn update_config(text: &str, new: &[String]) -> String {
             if let Some(n) = name {
                 tabled.push(n);
             }
-            if unreleased || is_new {
+            if is_new {
+                out.push_str(FIRST_RELEASE);
+            } else if unreleased {
                 out.push_str("git_only = false\n");
             }
         }
@@ -158,7 +162,7 @@ fn update_config(text: &str, new: &[String]) -> String {
     }
     for name in new.iter().filter(|n| !tabled.contains(n)) {
         out.push_str(&format!(
-            "\n[[package]]\nname = \"{name}\"\ngit_only = false\n"
+            "\n[[package]]\nname = \"{name}\"\n{FIRST_RELEASE}"
         ));
     }
     out
@@ -677,6 +681,32 @@ mod tests {
         assert_eq!(git_only("troupekit-e2e"), Some(false));
         assert_eq!(git_only("troupekit"), None);
         assert!(config["changelog"].get("git_only").is_none());
+    }
+
+    #[test]
+    fn first_releases_do_not_inherit_the_workspace_tag() {
+        let text = r#"[workspace]
+[[package]]
+name = "existing"
+[[package]]
+name = "declared"
+"#;
+        let new = ["declared".to_owned(), "implicit".to_owned()];
+        let config: toml::Table = update_config(text, &new).parse().unwrap();
+        assert_eq!(
+            config["workspace"]["git_tag_name"].as_str(),
+            Some("v{{ version }}")
+        );
+        let packages = config["package"].as_array().unwrap();
+        assert_eq!(packages.len(), 3);
+        for package in packages {
+            let tag = package.get("git_tag_name").and_then(toml::Value::as_str);
+            match package["name"].as_str().unwrap() {
+                "existing" => assert_eq!(tag, None),
+                "declared" | "implicit" => assert_eq!(tag, Some("{{ package }}-v{{ version }}")),
+                other => panic!("unexpected package {other}"),
+            }
+        }
     }
 
     #[test]

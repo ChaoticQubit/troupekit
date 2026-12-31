@@ -20,7 +20,7 @@ import android.widget.TextView
 /**
  * The demo's single screen, built from platform views: conversation, streaming answer,
  * run id, step count, window progress, and the input row. `AgentHost` runs the agent; the launch
- * extras `resetState`, `scripted` and `resumeForBudgetMs` drive the end-to-end tests.
+ * extras `resetState`, `scripted`, `resumeForBudgetMs` and `scriptedGapMs` drive the end-to-end tests.
  */
 class MainActivity : Activity() {
     private lateinit var state: ChatState
@@ -38,6 +38,8 @@ class MainActivity : Activity() {
         AgentHost.settings = LaunchSettings(
             scripted = intent.getBooleanExtra("scripted", false),
             resumeForBudgetMs = if (intent.hasExtra("resumeForBudgetMs")) intent.getLongExtra("resumeForBudgetMs", 0L) else null,
+            scriptedGapMs = intent.getLongExtra("scriptedGapMs", LaunchSettings.DEFAULT_GAP_MS)
+                .takeIf { it in 0..LaunchSettings.MAX_GAP_MS } ?: LaunchSettings.DEFAULT_GAP_MS,
         )
         state = AgentHost.state
         vault = AgentHost.vault

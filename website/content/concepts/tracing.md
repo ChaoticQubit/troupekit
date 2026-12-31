@@ -7,9 +7,44 @@ description: Trace every model call, tool call and graph step with one setting, 
 
 An agent that answers wrongly, or spends more than you expected, is hard to debug from its final answer alone. A trace records what happened on the way: each model call, tool call, search and graph step, as spans in a JSONL file you can read in the terminal or open as an HTML page. Budgets are the other half of keeping a run under control: they stop a run before it spends more than you allow.
 
+## The log
+
+Every program that runs a troupekit agent or graph keeps a log, without any setting. It answers the first question after something went wrong: what ran, and what failed.
+
+The log is a set of JSONL files in the folder `logs`, in the folder your program runs in. Warnings and errors also go to stderr. Read the newest log with the command line tool:
+
+```sh
+cargo install troupekit-cli
+troupekit logs
+troupekit logs --level warn
+troupekit logs --follow
+```
+
+It records names, run ids, model and tool hosts, token counts, costs and the reason of each failure. It never records prompts, replies, or tool arguments and results, and the API keys you give to an agent are removed. If you write your own `trace!` events, wrap your users' text in `content(..)`: plain fields go to the log as they are.
+
+| Level | What it adds |
+|---|---|
+| `error` | runs, steps, model calls and tool calls that failed, and a cost that could not be saved |
+| `warn` | what went wrong without stopping the run, such as a retry or a fallback to another model |
+| `info`, the default | each run, step, model call and tool call |
+| `debug` | details such as each checkpoint that is saved or loaded |
+
+Set the level with the variable `TROUPEKIT_LOG`, or in code with `.log_level(LogLevel::Warn)`; the code wins over the variable. There are two ways to turn the log off:
+
+- For all agents and graphs, set `TROUPEKIT_LOG=off`, which wins over their settings in code. Only a tracer you build yourself does not read the variable.
+- For one agent or graph, call `.logging(false)` on the one you run. Its members and nodes follow it, and none of them can be turned off alone. An agent that a tool runs inside a logged run is logged too.
+
+`TROUPEKIT_LOG_DIR` names another folder. Three things to know about the folder:
+
+- A `logs` folder that the log creates keeps itself out of git. One that already exists does not, so add it to your `.gitignore`.
+- If a web server serves the folder your program runs in, it serves `logs` too. Name a folder outside it.
+- On iOS and Android nothing is written unless the app names a folder with `setLogDir` before it builds its first agent or graph, or `TROUPEKIT_LOG_DIR` names one.
+
+A file holds at most 16 MiB, and the oldest files are deleted to keep the folder near 128 MiB. A log that cannot be written does not stop a run, with one exception: under a process file size limit, such as `ulimit -f`, a write past the limit can end the program. `TROUPEKIT_LOG=off` avoids that.
+
 ## Turn tracing on
 
-Tracing is off by default. Call `.tracing(true)` on an agent or a graph, and `build` and every run write spans for every category to `./traces/<name>-<trace id>.jsonl`. Set `$TROUPEKIT_TRACE_DIR` to write them somewhere else.
+The log says that a step failed; a trace shows everything around it. Tracing is off by default. Call `.tracing(true)` on an agent or a graph, and `build` and every run write spans for every category to `./traces/<name>-<trace id>.jsonl`. Set `$TROUPEKIT_TRACE_DIR` to write them somewhere else.
 
 | Method | Meaning | Default |
 |---|---|---|

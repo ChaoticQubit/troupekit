@@ -3,7 +3,9 @@ use serde::{Deserialize, Serialize};
 /// Errors from core types and storage backends.
 ///
 /// Covers bad input, optimistic-lock conflicts, vector dimension mismatches,
-/// missing records and backend failures; each variant carries its detail.
+/// missing records, values above a store's size or depth caps (`TooLarge`,
+/// never fixed by a retry) and backend failures; each variant carries its
+/// detail.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum CoreError {
     #[error("invalid message: {0}")]
@@ -16,6 +18,24 @@ pub enum CoreError {
     NotFound(String),
     #[error("store error: {0}")]
     Store(String),
+    #[error("too large: {0}")]
+    TooLarge(String),
+}
+
+impl CoreError {
+    /// Returns the fixed code of this error for trace records, which holds
+    /// none of its text.
+    #[doc(hidden)]
+    pub fn code(&self) -> &'static str {
+        match self {
+            CoreError::InvalidMessage(_) => "invalid_message",
+            CoreError::Conflict { .. } => "conflict",
+            CoreError::DimensionMismatch { .. } => "dimension_mismatch",
+            CoreError::NotFound(_) => "not_found",
+            CoreError::Store(_) => "store",
+            CoreError::TooLarge(_) => "too_large",
+        }
+    }
 }
 
 /// Kind of a failed model or provider call.
@@ -33,6 +53,23 @@ pub enum ProviderErrorKind {
     Stalled,
     Decode,
     Host,
+}
+
+impl ProviderErrorKind {
+    /// Returns the fixed code of this kind for trace records.
+    #[doc(hidden)]
+    pub fn code(self) -> &'static str {
+        match self {
+            ProviderErrorKind::RateLimited => "rate_limited",
+            ProviderErrorKind::Auth => "auth",
+            ProviderErrorKind::BadRequest => "bad_request",
+            ProviderErrorKind::Server => "server",
+            ProviderErrorKind::Network => "network",
+            ProviderErrorKind::Stalled => "stalled",
+            ProviderErrorKind::Decode => "decode",
+            ProviderErrorKind::Host => "host",
+        }
+    }
 }
 
 /// A failed provider call.

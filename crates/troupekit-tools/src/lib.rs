@@ -20,12 +20,12 @@
 //! # Examples
 //!
 //! ```
-//! use schemars::JsonSchema;
 //! use serde::Deserialize;
 //! use std::sync::Arc;
-//! use troupekit_tools::{ToolContext, ToolOutput, ToolRegistry, typed_tool};
+//! use troupekit_tools::{JsonSchema, ToolContext, ToolOutput, ToolRegistry, typed_tool};
 //!
 //! #[derive(Deserialize, JsonSchema)]
+//! #[schema(crate = "::troupekit_tools")]
 //! struct Args {
 //!     city: String,
 //! }
@@ -53,6 +53,8 @@ pub mod declarative;
 pub mod fetch;
 pub mod http;
 pub mod registry;
+pub mod schema;
+pub mod schema_check;
 pub mod search;
 pub mod secrets;
 pub mod text;
@@ -68,12 +70,17 @@ pub use http::{
     is_public_ip, receive,
 };
 pub use registry::{ToolRegistry, Toolkit, compile_schema, schema_errors, valid_tool_name};
+pub use schema::JsonSchema;
+pub use schema_check::Schema;
 pub use search::{BraveSearch, SearchHit, SearchProvider, SearchToolkit, SearxngSearch};
 pub use secrets::{EnvSecrets, SecretSource};
 pub use text::{
     MAX_TEXT_CHARS, cap_chars, fence_capped, fence_untrusted, html_to_text, response_text,
 };
-pub use tool::{Tool, ToolContext, ToolError, ToolOutput, hosted};
+#[doc(hidden)]
+pub use tool::HeldRoom;
+pub use tool::{OwedEntry, StopFlag, Tool, ToolContext, ToolError, ToolOutput, hosted};
 pub use troupekit_core::tool::HostedTool;
 pub use troupekit_core::tool::ToolSpec;
+pub use troupekit_macros::JsonSchema;
 pub use typed::{TypedTool, typed_tool};

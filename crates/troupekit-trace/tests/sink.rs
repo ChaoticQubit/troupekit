@@ -284,6 +284,69 @@ fn append_refuses_a_symlink_and_makes_the_file_private() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[test]
+fn append_makes_an_empty_file_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir("empty-mode");
+    let path = dir.join("t.jsonl");
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let sink = JsonlSink::with_options(&path, append()).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    drop(sink);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn append_refuses_a_fifo_and_a_device() {
+    let dir = scratch_dir("fifo");
+    let fifo = dir.join("t.jsonl");
+    let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+    assert!(made.unwrap().success());
+    for path in [fifo.as_path(), std::path::Path::new("/dev/null")] {
+        let refused = JsonlSink::with_options(path, append()).err();
+        let kind = refused.map(|error| error.kind());
+        assert_eq!(kind, Some(std::io::ErrorKind::InvalidInput), "{path:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn append_refuses_a_file_with_another_hard_link() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir("hard-link");
+    let (other, path) = (dir.join("other"), dir.join("t.jsonl"));
+    std::fs::write(&other, "").unwrap();
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::hard_link(&other, &path).unwrap();
+    let refused = JsonlSink::with_options(&path, append()).err();
+    let kind = refused.map(|error| error.kind());
+    assert_eq!(kind, Some(std::io::ErrorKind::InvalidInput));
+    let mode = std::fs::metadata(&other).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o644);
+    assert_eq!(std::fs::read(&other).unwrap(), b"");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn append_sets_the_private_mode_even_on_a_private_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch_dir("always-mode");
+    let path = dir.join("t.jsonl");
+    std::fs::write(&path, "").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o4600)).unwrap();
+    let sink = JsonlSink::with_options(&path, append()).unwrap();
+    let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+    assert_eq!(mode & 0o7777, 0o600);
+    drop(sink);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn file_limit_counts_the_truncated_record() {
     let dir = scratch_dir("tiny");
@@ -305,17 +368,6 @@ fn file_limit_counts_the_truncated_record() {
     assert!(written <= 300);
     assert!(text.lines().last().unwrap().contains("\"t\":\"truncated\""));
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[cfg(target_os = "linux")]
-#[test]
-fn failed_write_stops_the_sink_without_charging_bytes() {
-    let sink = JsonlSink::with_options("/dev/full", append()).unwrap();
-    sink.write(&"x".repeat(64 * 1024));
-    assert!(sink.errors() >= 1);
-    assert_eq!(sink.bytes_written(), 0);
-    sink.write("{}");
-    assert_eq!(sink.bytes_written(), 0);
 }
 
 #[test]

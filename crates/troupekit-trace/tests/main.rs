@@ -1,5 +1,7 @@
 mod defaults;
 mod html;
+mod log;
+mod log_dir;
 mod manifest;
 mod record;
 mod redact;

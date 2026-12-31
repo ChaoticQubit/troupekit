@@ -21,6 +21,8 @@ Cut a short-lived branch from `main` named `type/short-slug`, where `type` is on
 
 ## Commits
 
+Troupekit uses AI throughout development. Maintainers are responsible for what ships. Commit credits identify people.
+
 Every commit subject follows [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/):
 
 ```text

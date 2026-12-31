@@ -1,7 +1,7 @@
 {
   "model": "claude-opus-5-5",
   "max_tokens": 1024,
-  "system": "You plan workouts.",
+  "system": [{"type": "text", "text": "You plan workouts.", "cache_control": {"type": "ephemeral"}}],
   "messages": [
     {
       "role": "user",
@@ -28,9 +28,11 @@
     {
       "name": "calendar",
       "description": "Reads free slots",
-      "input_schema": {"type": "object", "properties": {"days": {"type": "integer"}}, "required": ["days"]}
+      "input_schema": {"type": "object", "properties": {"days": {"type": "integer"}}, "required": ["days"]},
+      "cache_control": {"type": "ephemeral"}
     }
   ],
+  "cache_control": {"type": "ephemeral"},
   "output_config": {
     "format": {"type": "json_schema", "schema": {"type": "object", "properties": {"plan": {"type": "string"}}}}
   }

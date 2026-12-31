@@ -110,6 +110,7 @@ A public course, level by level. Each lesson is one page and one example of the 
 |---|---|---|
 | Configuration (TOML) | `reference/configuration.md` | `crates/troupekit-agent/src/persona.rs`, `crates/troupekit-graph/src/workflow.rs`, `crates/troupekit-providers/catalog/providers.toml`, `crates/troupekit-tools/catalog/search.toml` |
 | Feature flags | `reference/feature-flags.md` | `[features]` of every `crates/*/Cargo.toml` |
+| Dependencies | `reference/dependencies.md` | `Cargo.toml`, every `crates/*/Cargo.toml`, `xtask/Cargo.toml`, `Cargo.lock`, `cargo tree` |
 | Platform support | `reference/platforms.md` | `.github/workflows/ci.yml`, `Cargo.toml` |
 | API reference | `reference/api.md` | docs.rs links, one per published crate |
 

@@ -38,16 +38,16 @@ fn cases() -> Vec<Case> {
         .collect()
 }
 
-fn scratch(kind: &str, cases: &[&Case]) -> PathBuf {
+fn scratch(kind: &str, cases: &[&Case], edition: &str) -> PathBuf {
     let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kit-ui");
-    let root = base.join(kind);
+    let root = base.join(edition).join(kind);
     let _ = std::fs::remove_dir_all(root.join("src"));
     std::fs::create_dir_all(root.join("src/bin")).unwrap();
     let kit = manifest_dir().display().to_string().replace('\\', "/");
     std::fs::write(
         root.join("Cargo.toml"),
         format!(
-            "[package]\nname = \"kit-ui-{kind}\"\nversion = \"0.0.0\"\nedition = \"2021\"\npublish = false\n\n\
+            "[package]\nname = \"kit-ui-{kind}\"\nversion = \"0.0.0\"\nedition = \"{edition}\"\npublish = false\n\n\
              [workspace]\n\n[dependencies]\ntroupekit-kit = {{ path = \"{kit}\", default-features = false }}\n"
         ),
     )
@@ -91,6 +91,12 @@ fn check(root: &Path, name: &str) -> (bool, String) {
 
 #[test]
 fn ui_cases_match_expected_errors() {
+    for edition in ["2021", "2024"] {
+        check_ui_cases_match_expected_errors(edition);
+    }
+}
+
+fn check_ui_cases_match_expected_errors(edition: &str) {
     let all = cases();
     let failing: Vec<&Case> = all
         .iter()
@@ -103,7 +109,7 @@ fn ui_cases_match_expected_errors() {
             case.name
         );
     }
-    let root = scratch("fail", &failing);
+    let root = scratch("fail", &failing, edition);
     let mut problems = Vec::new();
     for case in &failing {
         let (ok, stderr) = check(&root, &case.name);
@@ -118,15 +124,25 @@ fn ui_cases_match_expected_errors() {
             }
         }
     }
-    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+    assert!(
+        problems.is_empty(),
+        "Rust {edition}: {}",
+        problems.join("\n\n")
+    );
 }
 
 #[test]
 fn pass_cases_compile() {
+    for edition in ["2021", "2024"] {
+        check_pass_cases_compile(edition);
+    }
+}
+
+fn check_pass_cases_compile(edition: &str) {
     let all = cases();
     let passing: Vec<&Case> = all.iter().filter(|c| c.name.starts_with("pass_")).collect();
     assert!(!passing.is_empty());
-    let root = scratch("pass", &passing);
+    let root = scratch("pass", &passing, edition);
     let mut problems = Vec::new();
     for case in &passing {
         let (ok, stderr) = check(&root, &case.name);
@@ -134,5 +150,9 @@ fn pass_cases_compile() {
             problems.push(format!("{}:\n{stderr}", case.name));
         }
     }
-    assert!(problems.is_empty(), "{}", problems.join("\n\n"));
+    assert!(
+        problems.is_empty(),
+        "Rust {edition}: {}",
+        problems.join("\n\n")
+    );
 }

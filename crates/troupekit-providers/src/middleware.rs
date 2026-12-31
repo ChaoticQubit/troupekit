@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use troupekit_core::error::ProviderError;
 use troupekit_core::event::Usage;
-use troupekit_trace::{Trace, trace};
+use troupekit_trace::{Level, Trace, trace};
 
 /// Waits between retries.
 ///
@@ -161,66 +161,39 @@ impl RetryModel {
 
     fn trace_retry(&self, failures: u32, wait_ms: u64, err: &ProviderError) {
         trace!(
+            level: Level::Warn,
             Trace::Models,
             "model.retry",
             model = self.inner.id(),
             failures = failures,
             wait_ms = wait_ms,
+            reason = err.kind.code(),
             kind = format!("{:?}", err.kind),
         );
     }
 }
 
 impl RetryModel {
-    /// Runs every try of `req` and returns the reply with `spent`, the
-    /// usage of the failed tries before it, kept apart so `complete` returns
-    /// the reply's own usage and `complete_billed` bills every try. On
-    /// failure returns the last failure billed with all of it.
-    async fn complete_tries(
+    /// Runs every try of `req`, streamed into `on_delta` when given, moving
+    /// on only while no delta has reached it. Returns the reply with
+    /// `spent`, the usage of the failed tries before it, kept apart so
+    /// `complete` returns the reply's own usage and `complete_billed` bills
+    /// every try. On failure returns the last failure billed with all of it.
+    async fn tries(
         &self,
         req: &CompletionRequest,
+        mut on_delta: OnDelta<'_, '_>,
     ) -> Result<(CompletionResponse, Usage), FailedCall> {
         let mut failures = 0;
         let mut spent = Usage::default();
         loop {
-            let failed = match self.inner.complete_billed(req).await {
-                Ok(reply) => return Ok((reply, spent)),
-                Err(failed) => failed,
-            };
-            spent += failed.usage;
-            failures += 1;
-            match self.policy.next_delay_ms(failures, &failed.error) {
-                Some(ms) => {
-                    self.trace_retry(failures, ms, &failed.error);
-                    self.sleep.sleep(ms).await
-                }
-                None => return Err(spent_on(failed.error, spent)),
-            }
-        }
-    }
-
-    /// Streams every try of `req` as `complete_tries` runs them, moving on
-    /// only while no delta has reached `on_delta`, and returns the reply and
-    /// the spend of the failed tries, or the last failure billed with all of
-    /// it.
-    async fn stream_tries(
-        &self,
-        req: &CompletionRequest,
-        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
-    ) -> Result<(CompletionResponse, Usage), FailedCall> {
-        let mut failures = 0;
-        let mut spent = Usage::default();
-        loop {
-            let mut emitted = false;
-            let result = self
-                .inner
-                .stream_billed(req, &mut |d: &Delta| {
-                    emitted = true;
-                    on_delta(d);
-                })
-                .await;
+            let sink = on_delta.as_deref_mut();
+            let (result, emitted) = one_try(self.inner.as_ref(), req, sink).await;
             let failed = match result {
-                Ok(reply) => return Ok((reply, spent)),
+                Ok((reply, more)) => {
+                    spent += more;
+                    return Ok((reply, spent));
+                }
                 Err(failed) => failed,
             };
             spent += failed.usage;
@@ -249,6 +222,10 @@ impl Model for RetryModel {
         self.inner.prices_replies()
     }
 
+    fn failures_carry_usage(&self) -> bool {
+        self.inner.failures_carry_usage()
+    }
+
     fn meter_price(&self) -> Option<Price> {
         self.inner.meter_price()
     }
@@ -261,7 +238,7 @@ impl Model for RetryModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_tries(req)
+        self.tries(req, None)
             .await
             .map(|(reply, _)| reply)
             .map_err(|failed| failed.error)
@@ -272,7 +249,7 @@ impl Model for RetryModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
-        self.stream_tries(req, on_delta)
+        self.tries(req, Some(on_delta))
             .await
             .map(|(reply, _)| reply)
             .map_err(|failed| failed.error)
@@ -282,7 +259,7 @@ impl Model for RetryModel {
         &self,
         req: &CompletionRequest,
     ) -> Result<CompletionResponse, FailedCall> {
-        self.complete_tries(req)
+        self.tries(req, None)
             .await
             .map(|(reply, spent)| with_spent(reply, spent))
     }
@@ -292,22 +269,60 @@ impl Model for RetryModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, FailedCall> {
-        self.stream_tries(req, on_delta)
+        self.tries(req, Some(on_delta))
             .await
             .map(|(reply, spent)| with_spent(reply, spent))
     }
+
+    async fn complete_split(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.tries(req, None).await
+    }
+
+    async fn stream_split(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.tries(req, Some(on_delta)).await
+    }
+}
+
+/// The caller's stream callback, or `None` for a whole reply.
+pub(crate) type OnDelta<'a, 'b> = Option<&'a mut (dyn for<'d> FnMut(&'d Delta) + Send + 'b)>;
+
+/// Makes one try of `req` on `model`, streamed into `on_delta` when given.
+/// Returns its result and whether any delta reached the caller.
+pub(crate) async fn one_try(
+    model: &dyn Model,
+    req: &CompletionRequest,
+    on_delta: OnDelta<'_, '_>,
+) -> (Result<(CompletionResponse, Usage), FailedCall>, bool) {
+    let Some(on_delta) = on_delta else {
+        return (model.complete_split(req).await, false);
+    };
+    let mut emitted = false;
+    let result = model
+        .stream_split(req, &mut |d: &Delta| {
+            emitted = true;
+            on_delta(d);
+        })
+        .await;
+    (result, emitted)
 }
 
 /// Adds `spent`, the usage of the failed tries before `reply`, to the
 /// reply, so a caller bills every try a wrapper made.
-fn with_spent(mut reply: CompletionResponse, spent: Usage) -> CompletionResponse {
+pub(crate) fn with_spent(mut reply: CompletionResponse, spent: Usage) -> CompletionResponse {
     reply.usage += spent;
     reply
 }
 
 /// The failure a wrapper returns after its last try: `error`, billed
 /// with `spent`, the usage every failed try reported.
-fn spent_on(error: ProviderError, spent: Usage) -> FailedCall {
+pub(crate) fn spent_on(error: ProviderError, spent: Usage) -> FailedCall {
     FailedCall {
         error,
         usage: spent,
@@ -342,13 +357,12 @@ impl FallbackModel {
 }
 
 impl FallbackModel {
-    /// Runs every try of `req` and returns the reply with `spent`, the
-    /// usage of the failed tries before it, kept apart so `complete` returns
-    /// the reply's own usage and `complete_billed` bills every try. On
-    /// failure returns the last failure billed with all of it.
-    async fn complete_tries(
+    /// Tries each model in order as [`RetryModel`]'s `tries` does, moving on
+    /// only while no delta has reached `on_delta`.
+    async fn tries(
         &self,
         req: &CompletionRequest,
+        mut on_delta: OnDelta<'_, '_>,
     ) -> Result<(CompletionResponse, Usage), FailedCall> {
         assert!(
             !self.models.is_empty(),
@@ -357,42 +371,13 @@ impl FallbackModel {
         let mut spent = Usage::default();
         let mut last = None;
         for model in &self.models {
-            match model.complete_billed(req).await {
-                Ok(reply) => return Ok((reply, spent)),
-                Err(failed) => {
-                    spent += failed.usage;
-                    last = Some(failed.error);
-                }
-            }
-        }
-        Err(spent_on(last.expect("the loop ran at least once"), spent))
-    }
-
-    /// Streams every try of `req` as `complete_tries` runs them, moving on
-    /// only while no delta has reached `on_delta`, and returns the reply and
-    /// the spend of the failed tries, or the last failure billed with all of
-    /// it.
-    async fn stream_tries(
-        &self,
-        req: &CompletionRequest,
-        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
-    ) -> Result<(CompletionResponse, Usage), FailedCall> {
-        assert!(
-            !self.models.is_empty(),
-            "a fallback chain always holds a model"
-        );
-        let mut spent = Usage::default();
-        let mut last = None;
-        for model in &self.models {
-            let mut emitted = false;
-            let result = model
-                .stream_billed(req, &mut |d: &Delta| {
-                    emitted = true;
-                    on_delta(d);
-                })
-                .await;
+            let sink = on_delta.as_deref_mut();
+            let (result, emitted) = one_try(model.as_ref(), req, sink).await;
             match result {
-                Ok(reply) => return Ok((reply, spent)),
+                Ok((reply, more)) => {
+                    spent += more;
+                    return Ok((reply, spent));
+                }
                 Err(failed) => {
                     spent += failed.usage;
                     if emitted {
@@ -416,6 +401,10 @@ impl Model for FallbackModel {
         self.models.iter().all(|m| m.prices_replies())
     }
 
+    fn failures_carry_usage(&self) -> bool {
+        self.models.iter().any(|m| m.failures_carry_usage())
+    }
+
     fn meter_price(&self) -> Option<Price> {
         let first = self.models.first()?.meter_price()?;
         let same = self.models.iter().all(|m| m.meter_price() == Some(first));
@@ -431,7 +420,7 @@ impl Model for FallbackModel {
     }
 
     async fn complete(&self, req: &CompletionRequest) -> Result<CompletionResponse, ProviderError> {
-        self.complete_tries(req)
+        self.tries(req, None)
             .await
             .map(|(reply, _)| reply)
             .map_err(|failed| failed.error)
@@ -442,7 +431,7 @@ impl Model for FallbackModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, ProviderError> {
-        self.stream_tries(req, on_delta)
+        self.tries(req, Some(on_delta))
             .await
             .map(|(reply, _)| reply)
             .map_err(|failed| failed.error)
@@ -452,7 +441,7 @@ impl Model for FallbackModel {
         &self,
         req: &CompletionRequest,
     ) -> Result<CompletionResponse, FailedCall> {
-        self.complete_tries(req)
+        self.tries(req, None)
             .await
             .map(|(reply, spent)| with_spent(reply, spent))
     }
@@ -462,9 +451,24 @@ impl Model for FallbackModel {
         req: &CompletionRequest,
         on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
     ) -> Result<CompletionResponse, FailedCall> {
-        self.stream_tries(req, on_delta)
+        self.tries(req, Some(on_delta))
             .await
             .map(|(reply, spent)| with_spent(reply, spent))
+    }
+
+    async fn complete_split(
+        &self,
+        req: &CompletionRequest,
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.tries(req, None).await
+    }
+
+    async fn stream_split(
+        &self,
+        req: &CompletionRequest,
+        on_delta: &mut (dyn for<'d> FnMut(&'d Delta) + Send),
+    ) -> Result<(CompletionResponse, Usage), FailedCall> {
+        self.tries(req, Some(on_delta)).await
     }
 }
 
@@ -517,6 +521,10 @@ impl Model for MeteredModel {
 
     fn prices_replies(&self) -> bool {
         true
+    }
+
+    fn failures_carry_usage(&self) -> bool {
+        self.inner.failures_carry_usage()
     }
 
     fn meter_price(&self) -> Option<Price> {

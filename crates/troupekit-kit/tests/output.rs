@@ -6,13 +6,13 @@ use troupekit::__private::spec;
 use troupekit::{IntoToolOutput, Json, tool};
 use troupekit_tools::{Tool, ToolContext, ToolOutput, ToolRegistry, typed_tool};
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 struct AddArgs {
     a: i64,
     b: i64,
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
+#[derive(Deserialize, troupekit::JsonSchema)]
 #[allow(dead_code)]
 struct Oracle {
     count: i64,

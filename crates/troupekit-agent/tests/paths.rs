@@ -12,6 +12,7 @@ async fn old_ledger_paths_name_the_core_trait() {
         input_tokens: 1,
         output_tokens: 2,
         cost_usd_micros: 3,
+        ..Default::default()
     };
     core.record("k", usage).await.unwrap();
     root.record("k", usage).await.unwrap();

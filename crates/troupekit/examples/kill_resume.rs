@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use troupekit::agent::{Limits, PersonaLoader, SimpleIo};
 use troupekit::core::clock::SystemClock;
+use troupekit::core::event::Usage;
 use troupekit::core::ids::RunId;
 use troupekit::core::store::{BlobStore, JobState};
 use troupekit::graph::{GraphRun, SimpleGraphIo, Workflow};
@@ -53,6 +54,7 @@ from = "third"
 to = "done"
 "#;
 
+const RUN_CAP: u64 = 4;
 const MARKER: &str = "example/marker";
 const DEADLINE: Duration = Duration::from_secs(10);
 
@@ -70,7 +72,10 @@ impl Tool for Join {
         &self.spec
     }
 
-    async fn call(&self, args: Value, _ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+    async fn call(&self, args: Value, ctx: &ToolContext) -> Result<ToolOutput, ToolError> {
+        if ctx.max_usd_micros.unwrap_or_default() < 1 {
+            return Err(ToolError::Failed("no room for a tool call".into()));
+        }
         let input = args
             .as_object()
             .and_then(|m| m.values().next())
@@ -85,9 +90,14 @@ impl Tool for Join {
             std::future::pending::<()>().await;
         }
         let out = format!("{input}>{}", self.spec.name);
-        Ok(ToolOutput::text(
-            serde_json::to_string(&out).expect("a string serializes"),
-        ))
+        Ok(
+            ToolOutput::text(serde_json::to_string(&out).expect("a string serializes")).with_usage(
+                Usage {
+                    cost_usd_micros: 1,
+                    ..Usage::default()
+                },
+            ),
+        )
     }
 }
 
@@ -120,7 +130,11 @@ async fn start(troupe: &Troupe) -> RunId {
         .into_iter()
         .collect();
     let io = io(troupe, false);
-    let run = GraphRun::new(wf, input, Limits::default(), io.as_ref())
+    let limits = Limits {
+        run: Some(RUN_CAP),
+        ..Limits::default()
+    };
+    let run = GraphRun::new(wf, input, limits, io.as_ref())
         .await
         .expect("run");
     troupe.runner(io).enqueue(&run).await.expect("enqueue");
@@ -129,7 +143,7 @@ async fn start(troupe: &Troupe) -> RunId {
 
 async fn work(path: &Path, id: RunId, gate: bool) {
     let troupe = Troupe::builder().sqlite(path).build().await.expect("open");
-    let runner = troupe.runner(io(&troupe, gate)).with_lease_ms(200);
+    let runner = troupe.runner(io(&troupe, gate)).with_lease_ms(1_000);
     let store = SqliteStore::open(path).await.expect("open");
     let start = Instant::now();
     while store.job(id).await.expect("job") != Some(JobState::Done) {
@@ -203,7 +217,9 @@ async fn parent() -> ExitCode {
         Value::Object(resumed.state().clone())
     );
     println!("5. same as an uninterrupted run: {same}");
-    if status.success() && same {
+    let spend = resumed.usage().cost_usd_micros;
+    println!("6. simulated spend: {spend} of {RUN_CAP} USD micros");
+    if status.success() && same && spend == 3 {
         ExitCode::SUCCESS
     } else {
         ExitCode::FAILURE

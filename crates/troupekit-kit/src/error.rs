@@ -1,6 +1,6 @@
 use troupekit_agent::{AgentError, PersonaError};
 use troupekit_core::error::CoreError;
-use troupekit_core::event::PauseReason;
+use troupekit_core::event::{PauseReason, Usage};
 use troupekit_core::ids::RunId;
 use troupekit_graph::{GraphError, WorkflowError};
 use troupekit_providers::CatalogError;
@@ -78,16 +78,69 @@ pub enum KitError {
         attempts: u32,
         last_error: String,
     },
-    /// An execution failure, such as a checkpoint save, tied to the run
-    /// it happened in so the caller can resume or inspect it.
+    /// Run `run_id` lost its lease or save to another holder before its
+    /// step was saved, so the saved run is the other holder's. What it
+    /// owed was recorded in the ledger, by hold or op where it had one;
+    /// `unsettled` names each entry the ledger refused.
+    #[error("{}: {source}", troupekit_graph::settle::lost_text(*.run_id, .unsettled))]
+    LeaseLost {
+        run_id: RunId,
+        unsettled: Vec<troupekit_graph::settle::Unsettled>,
+        source: CoreError,
+    },
     #[error("run {run_id}: {source}")]
     InRun {
         run_id: RunId,
         source: Box<KitError>,
     },
+    /// The ledger did not confirm an ingest payment. The lists describe
+    /// the original failure. A write may already have landed. Call
+    /// `settle_ingest` on this error to reuse the operation and release
+    /// its holds. A separate `record_held` could double the charge.
+    #[non_exhaustive]
+    #[error("the ingest spent {} that the ledger did not confirm ({} debt holds keep it counted{}): {source}", owed_text(.owed), .debt_holds.len(), unconfirmed_text(.unconfirmed_debts))]
+    SpendNotRecorded {
+        owed: Vec<(String, Usage)>,
+        debt_holds: Vec<(String, u64)>,
+        unconfirmed_debts: Vec<(String, u64)>,
+        #[cfg(feature = "knowledge")]
+        settlement: Box<crate::IngestSettlement>,
+        source: CoreError,
+    },
+}
+
+/// Counts the debt holds that got no answer for `SpendNotRecorded`, empty
+/// when there are none.
+fn unconfirmed_text(unconfirmed: &[(String, u64)]) -> String {
+    match unconfirmed.len() {
+        0 => String::new(),
+        n => format!(", {n} unconfirmed"),
+    }
+}
+
+/// Names each owed key with its USD micros, for `SpendNotRecorded`.
+fn owed_text(owed: &[(String, Usage)]) -> String {
+    let each: Vec<String> = owed
+        .iter()
+        .map(|(key, usage)| format!("{} USD micros under `{key}`", usage.cost_usd_micros))
+        .collect();
+    each.join(", ")
 }
 
 impl KitError {
+    /// Reconciles `SpendNotRecorded` on its original ledger. Keep this error
+    /// and retry it after failure or cancellation within the ledger's
+    /// operation retention period (30 days on SQLite and Postgres).
+    /// Requires `UsageLedger::supports_ingest_replay`. Otherwise inspect
+    /// the original payment before reconciling it manually.
+    #[cfg(feature = "knowledge")]
+    pub async fn settle_ingest(&mut self) -> Result<(), CoreError> {
+        let Self::SpendNotRecorded { settlement, .. } = self else {
+            return Err(CoreError::Store("no ingest payment to settle".into()));
+        };
+        settlement.settle().await
+    }
+
     pub(crate) fn config(agent: &str, message: impl Into<String>) -> Self {
         KitError::Config {
             agent: agent.to_string(),
@@ -119,6 +172,33 @@ impl KitError {
         }
     }
 
+    /// A fixed word for the kind of this error, safe for a trace record.
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            KitError::Config { .. } => "config",
+            KitError::MissingKey { .. } => "missing_key",
+            KitError::Catalog { .. } => "catalog",
+            KitError::Persona(_) => "persona",
+            KitError::Agent(_) => "agent",
+            KitError::Tool(e) => e.code(),
+            KitError::Workflow(_) => "workflow",
+            KitError::Graph(_) => "graph",
+            KitError::Store(e) => e.code(),
+            #[cfg(feature = "knowledge")]
+            KitError::Context(e) => e.code(),
+            KitError::Route(_) => "route",
+            #[cfg(feature = "local")]
+            KitError::Local(_) => "local",
+            KitError::Failed { .. } | KitError::HostFailed { .. } => "failed",
+            KitError::Paused { .. } => "paused",
+            KitError::Cancelled { .. } => "cancelled",
+            KitError::Retries { .. } => "retries",
+            KitError::LeaseLost { .. } => "lease_lost",
+            KitError::InRun { source, .. } => source.code(),
+            KitError::SpendNotRecorded { .. } => "spend_not_recorded",
+        }
+    }
+
     /// Returns the run this error belongs to, for traces and callers: the
     /// run id of a failed, paused, cancelled, retried or wrapped run, and
     /// `None` for pre-run errors.
@@ -129,6 +209,7 @@ impl KitError {
             | KitError::Paused { run_id, .. }
             | KitError::Cancelled { run_id }
             | KitError::Retries { run_id, .. }
+            | KitError::LeaseLost { run_id, .. }
             | KitError::InRun { run_id, .. } => Some(*run_id),
             _ => None,
         }

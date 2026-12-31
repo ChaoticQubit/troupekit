@@ -29,7 +29,7 @@
 //! };
 //! assert!(Message::new(Role::User, vec![call]).is_err());
 //!
-//! let step = Usage { input_tokens: 12, output_tokens: 3, cost_usd_micros: 40 };
+//! let step = Usage { input_tokens: 12, output_tokens: 3, cost_usd_micros: 40, ..Usage::default() };
 //! assert_eq!((step + step).cost_usd_micros, 80);
 //! # Ok(())
 //! # }
@@ -48,6 +48,40 @@ pub mod ids;
 pub mod inmem;
 pub mod join;
 pub mod message;
+pub mod redact;
 pub mod secret;
 pub mod store;
 pub mod tool;
+
+/// Unix open flag that prevents waiting for a writer on a FIFO.
+/// An unknown target uses zero, so opening a FIFO there can block.
+/// Callers must check the opened handle before reading from it.
+#[cfg(unix)]
+#[doc(hidden)]
+pub const O_NONBLOCK: i32 = if cfg!(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+)) {
+    0x0004
+} else if cfg!(all(
+    any(target_os = "linux", target_os = "android"),
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "loongarch64"
+    )
+)) {
+    0o4000
+} else {
+    0
+};

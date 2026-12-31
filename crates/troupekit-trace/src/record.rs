@@ -1,13 +1,46 @@
-use crate::category::Trace;
+use crate::category::{Trace, TraceSet};
 use crate::json::{push_f64, push_i64, push_key, push_str, push_u64};
+use crate::level::Level;
 use crate::redact::{self, Clean, FIELDS_MAX, Policy};
 use crate::span::Open;
-use crate::tracer::{Ctx, Inner, Shared};
+use crate::tracer::{Ctx, Inner};
 use crate::value::Value;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const VERSION: u64 = 1;
+
+/// The `dropped` and `truncated` counts of one output's footer.
+#[derive(Default)]
+pub(crate) struct Counts {
+    dropped: AtomicU64,
+    truncated: AtomicU64,
+}
+
+impl Counts {
+    pub(crate) fn add(&self, dropped: u64, truncated: u64) {
+        self.dropped.fetch_add(dropped, Ordering::Relaxed);
+        self.truncated.fetch_add(truncated, Ordering::Relaxed);
+    }
+}
+
+/// How one build of a record treats content, which trace and parent it names,
+/// and the counts of the outputs it is built for.
+#[derive(Clone, Copy)]
+pub(crate) struct Pass<'a> {
+    pub(crate) content: bool,
+    pub(crate) trace: u64,
+    pub(crate) parent: u64,
+    pub(crate) counts: [Option<&'a Counts>; 2],
+}
+
+impl Pass<'_> {
+    fn count(&self, dropped: u64, truncated: u64) {
+        for counts in self.counts.into_iter().flatten() {
+            counts.add(dropped, truncated);
+        }
+    }
+}
 
 /// Returns wall-clock microseconds since the Unix epoch, 0 before it.
 pub(crate) fn now_us() -> u64 {
@@ -32,16 +65,21 @@ fn push_num(out: &mut String, key: &str, value: u64) {
     push_u64(out, value);
 }
 
+fn push_level(out: &mut String, level: Level) {
+    push_key(out, "level", false);
+    push_str(out, level.as_str());
+}
+
 /// Returns the `header` record line of a new tracer.
-pub(crate) fn header(inner: &Inner) -> String {
+pub(crate) fn header(inner: &Inner, categories: TraceSet, pass: Pass) -> String {
     let mut out = String::with_capacity(256);
-    open_record(&mut out, "header", inner.shared.trace_id);
+    open_record(&mut out, "header", pass.trace);
     push_key(&mut out, "name", false);
-    push_str(&mut out, &scrub(inner, &inner.shared.name));
-    push_num(&mut out, "started_us", now_us());
+    push_str(&mut out, &scrub(inner, pass, &inner.shared.name));
+    push_num(&mut out, "started_us", inner.shared.started_us);
     push_key(&mut out, "categories", false);
     out.push('[');
-    for (i, t) in inner.categories.iter().enumerate() {
+    for (i, t) in categories.iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
@@ -49,50 +87,59 @@ pub(crate) fn header(inner: &Inner) -> String {
     }
     out.push(']');
     push_key(&mut out, "content", false);
-    out.push_str(if inner.content { "true" } else { "false" });
+    out.push_str(if pass.content { "true" } else { "false" });
     push_key(&mut out, "troupekit", false);
     push_str(&mut out, env!("CARGO_PKG_VERSION"));
     out.push('}');
     out
 }
 
-/// Returns the `start` record line of span `span` under the scope's span.
+/// Returns the `start` record line of span `span` under the pass's parent.
 pub(crate) fn start(
-    scope: &Ctx,
+    (scope, pass): (&Ctx, Pass),
     span: u64,
+    ts_us: u64,
     cat: Trace,
+    level: Level,
     name: &str,
     fields: Vec<(&'static str, Value)>,
 ) -> String {
-    assert!(span > scope.span_id());
+    assert!(span > pass.parent);
     let mut out = String::with_capacity(160);
-    open_record(&mut out, "start", scope.trace_id());
+    open_record(&mut out, "start", pass.trace);
     push_num(&mut out, "span", span);
     point_tail(
         &mut out,
-        scope,
+        (scope, pass),
         cat,
+        level,
         name,
+        ts_us,
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)),
     );
     out
 }
 
-/// Returns an `event` record line under the scope's current span.
+/// Returns an `event` record line under the pass's parent.
 pub(crate) fn event(
     scope: &Ctx,
+    pass: Pass,
     cat: Trace,
+    level: Level,
     name: &str,
+    ts_us: u64,
     fields: Vec<(&'static str, Value)>,
 ) -> String {
     let mut out = String::with_capacity(160);
-    open_record(&mut out, "event", scope.trace_id());
+    open_record(&mut out, "event", pass.trace);
     push_num(&mut out, "span", 0);
     point_tail(
         &mut out,
-        scope,
+        (scope, pass),
         cat,
+        level,
         name,
+        ts_us,
         fields.into_iter().map(|(k, v)| (k.to_owned(), v)),
     );
     out
@@ -100,37 +147,41 @@ pub(crate) fn event(
 
 fn point_tail(
     out: &mut String,
-    scope: &Ctx,
+    (scope, pass): (&Ctx, Pass),
     cat: Trace,
+    level: Level,
     name: &str,
+    ts_us: u64,
     fields: impl Iterator<Item = (String, Value)>,
 ) {
-    push_num(out, "parent", scope.span_id());
+    push_num(out, "parent", pass.parent);
     push_key(out, "cat", false);
     push_str(out, cat.as_str());
     push_key(out, "name", false);
-    push_str(out, &scrub(&scope.inner, name));
-    push_num(out, "ts_us", now_us());
-    push_fields(out, &scope.inner, fields);
+    push_str(out, &scrub(&scope.inner, pass, name));
+    push_level(out, level);
+    push_num(out, "ts_us", ts_us);
+    push_fields(out, &scope.inner, pass, fields);
     out.push('}');
 }
 
 /// Returns the `end` record line of an open span.
-pub(crate) fn end(open: &Open) -> String {
+pub(crate) fn end(open: &Open, pass: Pass, ts_us: u64, dur_us: u64) -> String {
     let ctx = &open.ctx;
     let mut out = String::with_capacity(128);
-    open_record(&mut out, "end", ctx.trace_id());
+    open_record(&mut out, "end", pass.trace);
     push_num(&mut out, "span", ctx.span_id());
-    push_num(&mut out, "ts_us", now_us());
-    let dur_us = u64::try_from(open.started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    push_num(&mut out, "ts_us", ts_us);
     push_num(&mut out, "dur_us", dur_us);
     push_key(&mut out, "ok", false);
     out.push_str(if open.err.is_none() { "true" } else { "false" });
+    let failed = open.err.is_some();
+    push_level(&mut out, if failed { Level::Error } else { open.level });
     if let Some(err) = &open.err {
         push_key(&mut out, "err", false);
-        push_str(&mut out, &scrub(&ctx.inner, err));
+        push_str(&mut out, &scrub(&ctx.inner, pass, err));
     }
-    push_fields(&mut out, &ctx.inner, open.fields.iter().cloned());
+    push_fields(&mut out, &ctx.inner, pass, open.fields.iter().cloned());
     out.push('}');
     out
 }
@@ -138,26 +189,33 @@ pub(crate) fn end(open: &Open) -> String {
 /// Returns the `footer` record line written when a trace ends.
 /// `dropped` counts fields dropped past the per-record cap and `truncated`
 /// counts string values cut at the size cap.
-pub(crate) fn footer(shared: &Shared) -> String {
+pub(crate) fn footer(trace_id: u64, counts: &Counts) -> String {
     let mut out = String::with_capacity(96);
-    open_record(&mut out, "footer", shared.trace_id);
-    push_num(&mut out, "dropped", shared.dropped.load(Ordering::Relaxed));
+    open_record(&mut out, "footer", trace_id);
+    push_num(&mut out, "dropped", counts.dropped.load(Ordering::Relaxed));
     push_num(
         &mut out,
         "truncated",
-        shared.truncated.load(Ordering::Relaxed),
+        counts.truncated.load(Ordering::Relaxed),
     );
     out.push('}');
     out
 }
 
-fn push_fields(out: &mut String, inner: &Inner, fields: impl Iterator<Item = (String, Value)>) {
+fn push_fields(
+    out: &mut String,
+    inner: &Inner,
+    pass: Pass,
+    fields: impl Iterator<Item = (String, Value)>,
+) {
+    let secrets = inner.secrets();
     let policy = Policy {
-        secrets: &inner.scrub,
-        content: inner.content,
+        secrets: &secrets,
+        content: pass.content,
     };
     let mut written = 0usize;
     let mut dropped = 0u64;
+    let mut truncated = 0u64;
     let mut names: Vec<String> = Vec::new();
     for (key, value) in fields {
         if written == FIELDS_MAX {
@@ -171,9 +229,7 @@ fn push_fields(out: &mut String, inner: &Inner, fields: impl Iterator<Item = (St
         out.push(':');
         let (clean, was_cut) = redact::value(&key, value, &policy);
         push_clean(out, clean);
-        if was_cut {
-            inner.shared.truncated.fetch_add(1, Ordering::Relaxed);
-        }
+        truncated += u64::from(was_cut);
         written += 1;
     }
     if written > 0 {
@@ -181,7 +237,7 @@ fn push_fields(out: &mut String, inner: &Inner, fields: impl Iterator<Item = (St
     }
     assert!(written <= FIELDS_MAX);
     assert_eq!(names.len(), written);
-    inner.shared.dropped.fetch_add(dropped, Ordering::Relaxed);
+    pass.count(dropped, truncated);
 }
 
 fn push_clean(out: &mut String, clean: Clean) {
@@ -199,11 +255,9 @@ fn push_clean(out: &mut String, clean: Clean) {
     }
 }
 
-fn scrub(inner: &Inner, text: &str) -> String {
-    let (clean, was_cut) = redact::scrub_cut(text, &inner.scrub);
-    if was_cut {
-        inner.shared.truncated.fetch_add(1, Ordering::Relaxed);
-    }
+fn scrub(inner: &Inner, pass: Pass, text: &str) -> String {
+    let (clean, was_cut) = redact::scrub_cut(text, &inner.secrets());
+    pass.count(0, u64::from(was_cut));
     clean
 }
 

@@ -6,6 +6,7 @@
 use crate::embed::{Embedder, embed_checked};
 use crate::error::ContextError;
 use crate::ingest::META_SCOPE;
+use crate::retrieve::check_scopes;
 use std::collections::BTreeMap;
 use troupekit_core::store::{Filter, KeywordStore, Scored, VectorStore};
 use troupekit_trace::{Trace, content, trace_span};
@@ -253,6 +254,7 @@ pub async fn hybrid_search(
         Ok(hits) => span.record("hits", hits.len()),
         Err(e) => {
             span.fail("knowledge search failed");
+            span.record("reason", e.code());
             span.record("error", content(e.to_string()));
         }
     }
@@ -278,16 +280,7 @@ async fn search_scopes(
             cfg.max_query_chars
         )));
     }
-    if scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()) {
-        return Err(ContextError::Invalid(
-            "need at least one non-empty scope".into(),
-        ));
-    }
-    if base.0.contains_key(META_SCOPE) {
-        return Err(ContextError::Invalid(
-            "base filter must not set the scope key".into(),
-        ));
-    }
+    check_scopes(scopes, base)?;
     if base.0.len() + 1 > cfg.max_filter_pairs {
         return Err(ContextError::Invalid(format!(
             "base filter has {} pairs, above max_filter_pairs {} with the scope key",

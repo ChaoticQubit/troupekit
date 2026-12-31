@@ -178,7 +178,7 @@ async fn event_sink_sees_the_local_run() {
 }
 
 /// The arguments of the offline closure tool row.
-#[derive(serde::Deserialize, schemars::JsonSchema)]
+#[derive(serde::Deserialize, troupekit::JsonSchema)]
 struct Town {
     city: String,
 }

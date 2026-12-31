@@ -31,12 +31,22 @@ impl troupekit_host::JobQueue for NoQueue {
     async fn fail(&self, _lease: &troupekit_host::Lease, _error: &str) -> Result<(), CoreError> {
         Ok(())
     }
+    async fn retry(&self, _lease: &troupekit_host::Lease, _due_ms: i64) -> Result<(), CoreError> {
+        Ok(())
+    }
     async fn reschedule(
         &self,
         _lease: &troupekit_host::Lease,
         _due_ms: i64,
     ) -> Result<(), CoreError> {
         Ok(())
+    }
+    async fn claim(
+        &self,
+        _run_id: RunId,
+        _lease_ms: i64,
+    ) -> Result<Option<(troupekit_host::Lease, Option<troupekit_host::JobState>)>, CoreError> {
+        Ok(None)
     }
 }
 

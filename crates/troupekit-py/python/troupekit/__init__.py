@@ -1,9 +1,8 @@
-"""Troupekit for Python: build and run troupekit agents.
-
-Re-exports every public name of the native module `troupekit._troupekit`.
-Calls block with the GIL released; `troupekit.aio` has async forms.
-Input: none. Output: the package namespace.
-"""
+"""Build and run Troupekit agents from Python.
+Calls release the GIL while waiting. Use `troupekit.aio` for async calls.
+Use `spawn` or `forkserver`, or fork before building an agent or graph
+or opening a spend ledger. A forked child that tries to use its parent's
+runtime gets `TroupekitError` with code `Unsupported`."""
 
 from troupekit import _troupekit
 from troupekit._troupekit import *

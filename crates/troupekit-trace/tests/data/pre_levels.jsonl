@@ -1,0 +1,7 @@
+{"v":1,"t":"header","trace":"d056cdc370282b51","name":"before-levels","started_us":1797980652346678,"categories":["agents","models","tools","memory","knowledge","graphs","laws","evals","budget","store","routing"],"content":false,"troupekit":"0.4.1"}
+{"v":1,"t":"start","trace":"d056cdc370282b51","span":1,"parent":0,"cat":"agents","name":"agent.run","ts_us":1797980652346685,"fields":{"run":"r1"}}
+{"v":1,"t":"event","trace":"d056cdc370282b51","span":0,"parent":1,"cat":"laws","name":"law.check","ts_us":1797980652346689,"fields":{"held":false}}
+{"v":1,"t":"start","trace":"d056cdc370282b51","span":2,"parent":1,"cat":"models","name":"model.call","ts_us":1797980652346692,"fields":{"model":"m"}}
+{"v":1,"t":"end","trace":"d056cdc370282b51","span":2,"ts_us":1797980652346694,"dur_us":0,"ok":false,"err":"model call failed"}
+{"v":1,"t":"end","trace":"d056cdc370282b51","span":1,"ts_us":1797980652346696,"dur_us":8,"ok":true}
+{"v":1,"t":"footer","trace":"d056cdc370282b51","dropped":0,"truncated":0}

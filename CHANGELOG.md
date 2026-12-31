@@ -3,6 +3,764 @@
 All notable changes to troupekit are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+## [0.5.0](https://github.com/ChaoticQubit/troupekit/compare/v0.4.7...v0.5.0) - 2026-12-30
+
+### Added
+
+- Give every point and span record a level
+- Make warnings and errors stand out in the trace viewer
+- Add one process-wide log that tracers can feed
+- Keep at most 200 of the log's own files
+- Name the log folder from code with set_log_dir
+- Add the branch write timing example
+- Time a fork of a 200-step run in the branch write example
+- Route stores across shards by hash or tenant
+- Add SqliteShards, one lazily opened file per shard
+- Add tenant views and strict directories
+- Scope a shared ledger to one tenant's keys
+- Add the Postgres store for checkpoints, memory and blobs
+- Add the job queue and the spend ledger with holds
+- Add vector and BM25 keyword search
+- Split a reply's own usage from its failed tries with complete_split and stream_split
+- Read the tools reasoning effort from the catalog
+- Encode OpenAI requests for the Responses API
+- Decode and bill OpenAI Responses API replies
+- Send GPT-6.2 Sol and GPT-6.1 Terra through the Responses API
+- Report the reused llama prompt prefix as cache reads
+- Agents as tools, delegates, batch, history, fork and continue_from
+- #[agent] keys agents and delegates
+- Agent::members and Agent::manages run a team flow
+- #[agent] key manages
+- #[agent] keys members and team
+- Agent::handoffs and the handoffs #[agent] key
+- Fan out with Graph::parallel and merge with Graph::join
+- Add Graph::join_any, Graph::after and Trigger
+- Add Graph::approval, Graph::question and BuiltGraph::answer
+- Reduce a join's branches into one key with Graph::reducer
+- Map a body node over its feeder's JSON array with Graph::map
+- Graph runs step durably and memory storage keeps history
+- Time travel on BuiltGraph: history, fork, forks, update_state, replay_from
+- Graph::switch, Graph::defer and Graph::untracked
+- Graph::goto, an agent node that picks its next node
+- Graph::subgraph runs a child graph as one node
+- Team, Crew and Handoff builders, alone or as a graph node
+- Turn the interaction record on from the agent builder and macro
+- Set the cache mode, TTL and match from the agent builder
+- Set the cache embedder and vectors for similar matching
+- Keep similar cache vectors in the sqlite storage file
+- Take cache = "off" | "local" | "provider" | "both" in #[agent]
+- Add log switches to the agent and graph builders
+- Name the debts whose hold got no answer
+- Step runs durably and fork a run at any kept step
+- Time a 253-item map against a 253-branch fan-out
+- Answer a paused child run by its path through the kit and host
+- Give each job its tenant's ledger and host limits
+- Log every job of a runner in one trace
+- Flow TOML parser and validator
+- Reducer functions and the GatedTool test helper
+- Pattern loader and team route and coordinate modes
+- Team collaborate and broadcast modes
+- Step shortcuts: agent, parallel, when and feedback
+- Apply declared reducers in branch index order
+- Per-branch pending writes and restore
+- Map fan-out over a list
+- Nested fan-outs, any-joins and deferred nodes
+- Switch, goto agents and per-node model override
+- Delegates in agent nodes
+- Subflow nodes
+- Untracked state
+- Even budget split across concurrent branches
+- Fork, edit state, replay point and lineage
+- Agent reply fields and sets for handoffs and team tasks
+- Fork re-keys live agent runs with AgentRun::fork
+- Handoff pattern on goto agents with reply fields
+- Team mode tasks as a bounded leader loop
+- Log graph runs stepped outside a trace scope
+- Keep history, branch writes and fork links in memory
+- Keep branch writes and fork links in schema step 3
+- Keep model reasoning and send Anthropic thinking back
+- Add an interaction record and a response cache to the store traits
+- Add a redactor for the interaction record
+- Delete vectors by id and list expired cache keys
+- Say whether a usage ledger keeps holds in its own store
+- Drop the onnx feature and OnnxEmbedder (#192)
+- Report what each embed call costs
+- Record the embedder that built a vector index (#192)
+- Fork an AgentRun and continue from a message
+- Agents as tools and delegation tools
+- Crew patterns, sequential and hierarchical
+- Check tool schemas with our own validator
+- Write a redacted interaction record when a persona turns it on
+- Keep refused record rows in the checkpoint and retry only the write
+- Mark Anthropic requests for the vendor prompt cache
+- Send OpenAI a stable prompt_cache_key per agent and model
+- Ask Gemini for thought summaries only when the record is on
+- Answer identical requests from a local response cache
+- Answer a request from the local cache by meaning
+- Hold the period room for a spender outside a run
+- Carry a handed debt's spend time across member boundaries
+- Let a typed tool that runs a member opt out of the held room
+- End a ledger hold only when its keys are in scope
+- Log runs stepped outside a trace scope
+- Turn the process log on by default at level info
+- Contract and wiring for flows, stores and delegation
+- Crew_report and team_triage examples on the host runner
+- Add the parallel kill example
+- Derive tool argument schemas in troupekit-macros, drop schemars
+- Export Team, Crew, Task and Handoff from the kit, its prelude and the facade
+- Report and price provider cache reads and writes
+- Add per-slot store setters and Storage::postgres
+- Give tenant views a queue that never claims
+- Add the logs command to read the process log
+
+### Changed
+
+- Open only the log files about to be deleted
+- Skip the clock for an event no output takes
+- Step the category counters without a deprecated atomic call
+- Search only secrets that fit the text, and lend them
+- Give the waits of stderr their own file
+- Mark ToolContext and ToolOutput non_exhaustive
+- Share the URL origin split between crates
+- Open an up-to-date file without taking the write lock
+- Share the vector index write steps
+- Check k and filter size in one place
+- Indent the shared write closures
+- Separate vector query logic
+- Compute a lease end and token in one place
+- Write a spend hold and its keys in one place
+- Drop the unused integer parameter type
+- Fold the Anthropic event wrapper into its decoder
+- Build the API-key header in one place
+- Share the catalog's selector split and key check
+- Share the image URL and cache key across the OpenAI wires
+- Decode Anthropic body usage with the stream decoder
+- Release a spend hold in one place
+- Fold streamed thinking text in linear time
+- Write each try-again loop once
+- Keep a routed call's future small and compare its whole span in the test
+- Name the schema rule tuple
+- Share the repeated agent key arms and mode parser
+- Skip struct and field visibility in one place
+- Drop the integer branch kind_of_name already covers
+- Build chain tables with the flow helpers
+- Finish both subgraph kinds in one place
+- Build team and handoff files with the pattern helpers
+- Share the small text, pointer and input helpers
+- Pick the key and transport in one place
+- Keep trace categories as a plain set
+- Drop an unused lease argument
+- Restore and check a kept run in one place
+- End a paid run with a failed store in one place
+- Scan each out-edge once in the cycle check
+- Build branch snapshots only when a store keeps them
+- Group call_tool's node arguments and name the reply maps
+- Check 0.1 and 0.5 nodes with one function
+- Check the shared header keys without a TOML round trip
+- Build pattern switch, join and human nodes with shared helpers
+- Keep one copy of the range check, node cap and TOML error helpers
+- Share the search scope checks
+- Split the logs command into file, line and text modules
+- Keep non-blocking open values for macOS and 64-bit Linux only
+- Keep line reading with the log printer
+- Keep the opening of a log with the logs command
+- Keep the trace scan with the other file reading
+- Make RunId our own 16-byte id and drop the uuid crate
+- Keep each owed entry and its spend time in one struct
+- Write the cap helpers once
+- Share nonblocking file flags and test invariants
+
+### Fixed
+
+- Accept const blocks in trace and trace_span arguments
+- Do not count a log file's own header as a session
+- Write a trace's header before any of its records
+- Give one event the same time in every output
+- Count the fields lost from a replayed span start
+- Remove a log file whose header cannot be written
+- Refuse a default log folder that others control
+- Give a forked child its own log
+- Keep the log folder of the parent in a forked child
+- Pass the wasm32 lint when a header fails
+- Give the log every category and leave the trace file as it was
+- Take content only from the tracer that owns the sink
+- Close the ancestor's log file in a forked child
+- Do not make a forked child wait on a half-set log slot
+- Give a sink's records the id of its header
+- Merge only the secrets a scope does not have yet
+- Count span ids once for the whole process
+- Count live categories without a lock a forked child can wait on
+- Keep content out of an outer sink that refused it
+- Remove an inner tracer's secrets from outer scope records
+- Hang a span under a parent that is read after it
+- Read 0, false, no and none as off in TROUPEKIT_LOG
+- Learn each entry's secrets as one group
+- Keep secrets under 8 bytes to their own tracer's scope
+- Learn a group again when its claimed slot is still empty
+- Start no log file for a closing record
+- Write a run's header into a forked child's log file
+- Never let a warning wait for a stderr nobody reads
+- Keep warnings when no file descriptor is free
+- Do not add up waits behind a slow stderr reader
+- Count lines stderr did not take and keep one-time notices
+- Cut a long line on stderr so a pipe takes it whole
+- Limit the sum of all callers' waits for stderr to 50 ms a second
+- Keep a refused one-time notice and try it again with the next line
+- Stop waiting once stderr refuses the notice a line stands behind
+- Count a notice that stderr takes only in part as left out
+- Try a refused stderr notice again without waiting for a line
+- Try a refused stderr notice again after at most 4 seconds
+- Append only to a private regular file that is the one checked
+- Redact more secret field names and unclear URL authorities
+- Tighten the checks on a trace file opened for appending
+- Redact more field names and unclear URL hosts
+- Match field names without separators and keep encoded relative paths
+- Withhold a relative first segment that holds an encoded at sign
+- Write the log file on a thread of its own, not the caller's
+- Let each last footer wait for the disk until one wait runs out
+- Give errors a wait budget that no other record can spend
+- Let every footer wait for the disk, also with other traces open
+- Fail the whole check when it goes too deep
+- Keep the schema check macro on the 2021 expr fragment for edition 2024
+- Tell why a web request failed in the log
+- Index the response cache by hash, not by request bytes
+- Take the 0.4.1 step 3 and move the 0.5 steps after it
+- Create the record-once op table only when missing
+- Keep leases on runs no worker queued private and renew leases
+- End a hold only when its keys are in scope
+- Make ledger hold ids unguessable
+- Give store failures a reason and withhold error text
+- Keep a vector index name out of the log
+- Answer NotFound for a lease of an unknown job on any shard
+- Refuse a tenant for a run saved before it on any shard
+- Keep tenants off untenanted run data and other tenants' names
+- Claim a run's owner at its first untenanted write
+- Renew leases through the shard that holds the job
+- Report a lazy store's renewal from its first shard
+- Reword link_fork mismatch advice
+- Refuse adopting a child with unowned default-shard data or a keyless derived id
+- Share one tenant ledger across a tenant's jobs
+- Share one tenant ledger per inner ledger in a process
+- Fail a job whose stored limits leave its tenant
+- Name the tenant wrapper table type
+- Keep a tenant's ledger alive while its provider lives
+- Log a failed claim on one shard as an error with its reason
+- Log a dead shard once, not at every claim
+- Give a tenant ledger its own id over a ledger that keeps holds
+- Refuse url with host or port, cap history bytes before fetching
+- Break HNSW ties by key and say the index is approximate
+- Hold spend in the database through the ledger trait
+- Keep expired holds 30 days so a retried settle never records twice
+- Keep a released hold so a restored settle counts once
+- Put the 0.5-only store crates on the workspace lints and rust-version
+- Link the Postgres and shard store crates to the docs site
+- End a debt hold with its last key and a settled hold's keys
+- Lock the debt hold before ending it after its last key
+- Lock the hold row before its keys when settling
+- Record a settled hold once on retry
+- Pass the release_within scope without a wrapper closure
+- Keep checkpoint error text out of the log
+- Assert that a hold names each key once
+- Notice a dead connection within a minute
+- Hold the branch column to u32 and keep the url out of test output
+- Never give a call hold the expiry of a debt
+- Refuse a hold that a clock at its end cannot expire
+- Charge Anthropic cache writes at the write rate
+- Keep the cache-write TTL split across an Anthropic stream
+- Return the reply's own usage from a plain retry or fallback call
+- Say a plain routed call returns the reply's own usage, and never bill a route below it
+- Bill an unconfirmed embed price at the highest confirmed one
+- Hold the route daily cap in a ledger that keeps holds
+- Release a route ledger hold in the write's own task
+- Release a route charge's ledger hold once its own spend is written
+- Bill a cold cache write on a cut-off reply to a cache-marked request
+- Bill the cold write only on a cut-off reply that reported nothing
+- Write held route spend per hold, at most once
+- Build embedding_price only with the embeddings feature
+- Trace a failed release of a free route call's store hold
+- Bill a request whose send failed after it may have left at its bound
+- Merge the split-seen usage check into one let chain
+- Bill a connect error unless we know no byte left
+- Keep cache-write tokens across message_delta
+- Bill cache writes not labelled 5m at the 1h rate
+- Reserve a route's free local target when a parent prices it
+- Bill the bound when a Responses stream fails after output with no usage
+- Retry only transient Responses API error codes
+- Bill the usage a failed Responses stream reports
+- Bill the bound when a Responses stream fails after reasoning started
+- Bill the bound when a failed reply reports partial usage
+- Bill the bound when a declared error reports partial usage
+- Bill the bound when a stream fails before its final usage
+- Reject a long cache write rate below the input rate
+- Never bill 12-hour cache writes below the reported breakdown
+- Bill 30-minute cache writes when only their breakdown is reported
+- Make an invalid long cache write rate unrepresentable in a model row
+- Bill an unknown cache write ttl at the long rate
+- Bill the bound for any stream that fails after output
+- Count only ttl keys as cache writes
+- Bill unlabelled cache writes at the long rate
+- Never price a long cache write below a short one
+- Count an error chunk's content and non-empty metadata as output
+- Bill lifecycle output and the usage an error chunk carries
+- Never let an error's usage lower the bill
+- Merge an error's usage in the costlier direction per count
+- Refuse a catalog price order the billing cannot bound
+- Normalise a price only by raising rates
+- Return Responses refusals as refusals and assert stream true
+- Keep each reported Responses count on a failed reply
+- Tell a partial zero usage report from no report
+- Price the merged error usage and keep reported cache reads
+- Bill an error body that carries output in any protocol
+- Ignore an error that reports no usage when billing
+- Price a route's view at its costliest target's cache rates
+- Bill a failed embedding batch that left the machine
+- Tie a route reservation pool to its live ledger
+- Record a route call under the day it was admitted
+- Keep the path of a model address out of plain trace fields
+- Give a failed model call a reason in the log
+- Give retries, fallbacks and a route with no answer a reason
+- Record why a hold release or spend write failed, in the call's scope
+- Record failed ledger writes once per pass
+- Record a failed hold release in the trace of its own call
+- Count a route charge once when its write answer is lost
+- Log all the spend a route owes while a write fails
+- Name a refused route key when a capped route sends no remote call
+- Ask a route's ledger once for its key without a cap too
+- Ask a ledger for the route key once, and again after a refused write
+- Start the timer of an uncapped route's ledger read only when it waits
+- Decode the team string before matching its mode
+- Pair member results with calls of the same turn
+- Map takes a list feeder and can start a graph
+- Trace BuiltGraph::answer like resume
+- Team and handoff flows take the leader's retries as max_retries
+- Refuse a team member with its own checkpoint storage
+- Refuse an explicitly empty delegates set at build
+- A step fed by an any-join must take Option for each branch
+- A team leader without retries keeps the team flow default of 5
+- A flow-built graph declares its input as a string
+- Build without the knowledge, local and sqlite features
+- Refuse a private agent with a member that is not private
+- Refuse an on-device team agent until teams load one
+- Share the leader's route ledger with team members
+- A built agent used as a tool reports the network unless private
+- Say an untracked key is why a step must take Option
+- Feed a subgraph whose flow table has no edges
+- Give a streamed run the record and response cache stores
+- Continue_from and fork refuse another agent's run and keep the persona budget
+- Apply the agent's current limits when a team run resumes
+- Resume a team under the limits a new team run starts with
+- Stream refuses a team agent instead of running its leader alone
+- Team and graph members checkpoint to the durable store, and team steps keep branch writes
+- Refuse an edit of a run the graph is stepping in this process
+- History and forks refuse a run another workflow or agent started
+- Hold a graph run from before its load until its steps end
+- Never report a graph run ended while its cost is owed
+- Hold the user's room while a build ingests knowledge
+- Record a build's ingest spend batch by batch
+- Keep a step tool's spend and handed debt when wrapping its output
+- Keep a team run stepping while it owes after it ends
+- Name the owed debt when a graph or team run hits its step cap
+- Retry and trace a failed release of the build's room hold
+- Take the process-wide claim before editing a run
+- Accept a job queue for custom storage and a lease length for graphs
+- Lease a graph run's job while a graph steps or edits it
+- Take and end a graph run's lease on the detached task
+- Lease agent and team runs on the detached task
+- Apply sqlite_with durability and key, refuse a key without sqlcipher
+- Keep team members and store cleanup under the run's lease
+- Lease kit graph and agent runs for 30 s by default
+- Keep delegate members of graph and agent runs under the run's lease
+- Skip prune and branch-write drops on a lost lease
+- Name the run in a failed team step's error
+- Record each ingest batch once under its own op
+- Refuse a team member persona that turns on its own tracing
+- Name team and handoff pattern nodes by persona
+- Checkpoint storage-less delegate members in the leader's store
+- Reserve a try for free targets whose failures carry usage
+- Box the leased work of a streamed run so a debug stack does not overflow
+- Bound the admission-hold release wait to one retry
+- Cap member builds across the tree, refuse a second team mode, share one SQLite handle
+- Refuse a self-listing agent and panic on an agent fn cycle
+- Reschedule a taken-over lease on the queue clock
+- Order every price before billing, not only catalog loads
+- Key the agent cycle guard by each definition
+- Refuse only a provable self reference
+- Share a route's cloud reservations across routes on one ledger
+- Open the trace file once for an agent with members
+- Scrub the model keys of members from the trace and the log
+- Count a repeated model key once in the secret limit
+- Warn when the log cannot start
+- Build tool members under the leader's log setting
+- Refuse a log setting on a node, subgraph or team member
+- Keep a law file path out of the log
+- Trace started, windowed and forked runs like run
+- Keep the log off while a run steps when the code says so
+- Keep the trace scope for the runs a batch spawns
+- Tell the trace around a finished agent its model keys
+- Tell the outer trace a finished graph's model keys
+- Give each run of a quiet agent its own key list
+- Keep the log off for a graph whose keys cannot be scrubbed
+- Replace the agent key in error messages of a caller's model client
+- Give failed stream setup and budget release records a reason
+- Make members follow the leader's log setting and keep the over-limit warning
+- Say on logging that members follow a leader without a setting
+- Read the named key variable for a model alias too
+- End a dropped run's root span where its work ends
+- Log a dropped run that owes money as failed
+- Log a dropped short window of a run that owes as failed
+- Draw a debt's id before the first try
+- Refuse an untracked node that feeds a map
+- Preserve settlement identity across lost writes and cancellation
+- Expose the ingest admission hold for manual reconciliation
+- A store that keeps failing after paid work fails the job
+- Only a run the ledger still refuses keeps retrying past the paid-try cap
+- Keep InMemQueue leases on runs no worker queued private
+- Keep a failed private InMemQueue lease private
+- Renew a job's lease while its step runs and save nothing once it is lost
+- Fail a job once on a queue that cannot renew leases
+- Run each step on its own task
+- Keep a failed job failed when its holder dies
+- Let one step run per run while a dropped step finishes
+- Let one step run per run and lease in a process
+- Link a forked run before saving it
+- Fail a job whose step panics instead of stopping the worker
+- Fail a panicked job with a clean reason and never drop the fail error
+- Bound an owing run that keeps panicking and never drop a fail error
+- Contain a panic while naming a panicked job's debt
+- Fail a panicked job even when the caller drops process
+- Hold a panicked step's claim until its job is failed
+- Check a job's claim limit and lease around its ledger lookups
+- Log each claimed job in its own trace
+- Record a panicked or cancelled job as failed in the caller's scope too
+- Log a queue that cannot be claimed, once
+- Log a failed run that still owes in the claim that failed it
+- Log a job cut off by a shutdown as cancelled
+- Report the flow error for nested fan-outs in workflow files
+- Count goto edges as join inputs in fan-out validation
+- Never compile a read of a key a route can skip
+- Read an absent nullable state key as null
+- Hand the latest step result on every path past a when step
+- Preserve completed reducer writes on retry and validate map items before dispatch
+- Reserve an event seq range per restored attempt
+- Use the checkpoint sequence when a store declines a branch reservation
+- Gate per-node model overrides through GraphIo::allow_model
+- Keep a flow's shared budget split when it runs as v1; fix three stale tests
+- Refuse an untracked set beside a tracked whole reply
+- Update_state cannot change what a human approved
+- Reducer::reduce returns an error for bad write order and hides values
+- Kept agent runs must be the branch's own run; map errors hide values
+- A losing any-join branch never expands its map
+- Update_state cannot change a source of an approved value
+- A run's own kept work fits a raised budget
+- Approval guard covers map bodies and sets writers
+- Type handoff receipts as a list of reply objects
+- A child's scheduled retry keeps the parent retrying
+- A retryable child failure makes the parent retryable
+- Child flow nodes get the full setup checks at start
+- Keep a child flow's progress in a durable parent step
+- Refuse an agent that writes or sets an untracked key
+- Freed budget resumes a budget-paused subflow
+- One branch may write several reducer keys
+- Update_state waits for recovered branch results
+- Tasks leader reads every earlier pass's results
+- Tasks runs at most max_iterations leader passes
+- Tasks leader reports only this pass's work in finished
+- Every queuing call waits for recovered branch results
+- Recovered branch results survive stop and retry
+- Recovered branch writes survive every step bump and restart
+- Match kept branch writes by a stable slot, not index
+- Drop branch writes after each save; say so in step_durable
+- Refuse human_input on a crew task inside an async span
+- Refuse a pattern node id over 64 characters at its field
+- Report a trigger-only step on steps[i].trigger
+- Min, max and sum reducers keep integers exact
+- Check a stored flow again when a checkpoint loads
+- Distinct switch labels may share a destination
+- Gated test tools leave on cancel and finish after the reply
+- GraphRun::flow keeps a non-default budget split
+- Update_state as a node accepts a key the node sets
+- Update_state refuses a key a pending kept result writes
+- A step bump on a run loaded without restore keeps its kept step; add Runner::update_state
+- Keep untracked values out of failure text
+- A durable step keeps each finished branch of a child step
+- Cap tool node spend at the remaining run budget and charge it to the run
+- Charge every tool branch's spend before a failed branch ends the step
+- A child made during a re-run step reads its kept writes; a saved parent drops settled child writes
+- A child run keeps its id across a step bump before the re-run
+- A kept child write from a changed flow fails the retry by name; drop_kept gets past it
+- Drop_kept removes the writes of the children the dropped attempt made
+- A child that takes another child's kept slot fails the job by name
+- Cap tool branches from the free budget under an even split
+- Drop kept child results in the escape and trace a dropped kept write
+- Skip a moved child's run ids ahead when it makes child runs
+- Read the trace keys in flow files
+- Refuse a kept write that matches no branch instead of rerunning into it
+- Dropped kept results keep their usage in the run total
+- Cap handoffs by goto moves, not by steps
+- Run delegated members under the graph's period caps
+- Tighten a kept agent or child run to the branch instead of refusing it
+- Owe and settle the cost of agents inside child flows
+- Carry kept results past a settle-only step bump
+- Drop a child's own children before counting its dropped usage
+- Key node agent run ids on the agent count alone
+- Keep tool node spend the ledger refuses owed and record only what a tool hands over
+- Move running agent and subflow branches to the period keys raise_budget sets
+- Lower a restored agent branch's caps to its persona's current budget
+- Refuse a steps or crew when on a key that is not bool
+- Check a when key by its parsed type, not its spelling
+- Answer with the last task without when when a crew skips its last task
+- Skip an owed agent branch whose kept write already recorded the cost
+- Record owed spend in the step that ends a run and keep an owing done job
+- Carry a kept tool result's refused spend in its kept write
+- Retry a running graph's owed tool spend at each step start
+- Retry a running graph's owed tool spend at each step end
+- Settle a stopped run's pending kept tool debt once
+- Skip a lost owed slot and move a dropped run's kept tool debt
+- Keep a dropped kept run's debt and clear its restored run's
+- Refuse a kept debt whose record-once op is empty or too long
+- Hold a refused handed debt's in-process room until the graph records it
+- Make two restores of one step conflict on the seq reserve
+- Keep a tool node's in-process hold while its own spend is owed
+- Fail an owing job after a day of tries and name its debt
+- Name the run's debt when a graph run's owed tries run out
+- Carry a restored step's kept writes past a crossed tool hold
+- Keep caps_read out of the checkpoint so every load re-reads caps
+- Re-run a dropped kept agent step under a new agent id
+- Skip a child's agent ids ahead before re-running its dropped step
+- Leave agent debt to the step after the one that took or stepped it
+- Refuse a human node in a child flow at setup
+- Settle what a run owed once it lost its lease
+- Settle a held entry by its hold only on a ledger that records holds once
+- Record a handed member debt under its op so a landed write counts once
+- Give SimpleGraphIo a member checkpoint store
+- Answer human nodes in child flows, recheck reloaded children, hide bad switch values
+- Refuse a checkpoint that pauses on a node that is not human
+- Route a human answer to the child run that asked
+- Stop nested members when a graph or team run is cancelled
+- Bind a graph agent node's run to its tenant
+- Require a flow child's derivation key instead of scanning for it
+- Refuse a nested flow child without its key instead of panicking
+- Keep an agent run's derivation key in its checkpoint
+- Load a checkpoint whose agent branch predates the key
+- Elide a needless lifetime
+- Resume a pre-0.5 agent branch that has no derivation key
+- Refuse a derived agent run that lost its derivation key
+- Refuse a child whose key does not derive its id
+- Bind agent runs through the io store when stepping without one
+- Collapse the io-store adoption guard for clippy
+- Refuse a paid tool node once the run cap is spent
+- Withhold budget keys of a taken over run from the log
+- Say why a node or job failed in the log
+- Log a refused settle as an error with a reason
+- Log an owing failed job once and keep its own failure reason
+- Keep the max_steps reason after a reload
+- Log restored workflow names only when they are valid
+- Log tool names and edge labels only when they are valid
+- Check restored agent runs at every depth and check the trace settings of restored agents
+- Refuse a bad kept child result before any branch starts and name the step's whole debt
+- Look ahead only at crash-cut child runs and name each debt of a refused step once
+- Keep the debts and cost of skipped child runs on a drop, keep unbegun child steps and reserve the first seq slot
+- Name the whole debt of a refused restore, visit dropped child runs once and name unread child rows
+- Name the debt when no event seq is left and say what restore names
+- Name the saved debt when the recovered steps are out of order
+- Report a ledger error of a step without a store instead of a panic
+- Refuse to retry a run whose child flow failed for good
+- Let a run be retried after a ledger outage in a step
+- Keep the arguments and key of a failed tool for its retry
+- Let a final failure win over a retryable one
+- Report a nested host failure as one
+- Keep every key of a failed run an older version saved
+- Repeat a call whose untracked value was never set
+- Refuse a checkpoint with arguments its node does not read
+- Save on a pinned call that its arguments were held back
+- Repeat the call of a map item under an untracked key
+- Keep a null map result over a reload and refuse an untracked body result
+- Take untracked only on a step whose output can stay unsaved
+- Refuse a child flow that returns an untracked key
+- Refuse to load a run inside a child that returns an untracked key
+- Preserve tool identity and refuse lost inputs on retry
+- Keep original inputs when retrying a stopped step
+- Keep approvals current and honor new writes on retry
+- Defer answered branches until interrupted calls replay
+- Read one kept step with CheckpointStore::at; fork uses it
+- Fail jobs on errors no retry fixes; restore_dropping_kept escapes a refused kept write
+- Find a card or IBAN the redact regex matched with a neighbour
+- Count only paid tries, durably, and keep the job of a run that owes
+- Keep unrecorded ingest spend counted as a durable debt
+- Pair each ingest debt hold with its key and settle it with record_held
+- Let a job queue renew a lease it holds
+- Add a lease keeper that renews a held lease while a step runs
+- Let a job queue say whether it renews leases
+- Let a job queue say when a live lease ends
+- Report the time a live lease has left on the queue's own clock
+- Record every entry a lost run owed and trace how
+- Keep a failed private job's failure across a dead holder's lease
+- Bill nothing for a refused connection
+- Keep a done job when its holder ends a lease
+- Cap in-memory blobs like the durable stores
+- Never end a debt hold through release_within
+- Say why an in-memory checkpoint save failed
+- Log successful checkpoint saves and loads at debug
+- Keep a lease through a queue outage shorter than it
+- Take every u32 branch index so a restored run can step
+- Ask the store before a lease is given up
+- Keep a lease another caller renewed
+- Renew sooner after a failed lease renew
+- Give every clone of a tenant ledger an id of its own
+- Hold a debt once when its first answer was lost
+- Bill an embed reply that fails after the vendor charged
+- Give a failed search, ingest or memory tool a reason code
+- Quote and write out log text that could mislead a reader
+- Count an unmatched log end record as a bad line
+- Bound the scan for a second trace in logs
+- Accept every record the log writes and refuse overfull lines
+- Open a log once and read only a regular file without blocking
+- Choose log files by owner and real date and name each one read
+- Report a log or folder that cannot be read while following
+- Follow every successor of one listing before listing again
+- Write out blank and tag characters in log output
+- Flush followed output after each chunk that is read
+- Look only at successor names while following a log
+- Skip hard linked and far future files when searching for a log
+- Read only the file that was listed
+- Refuse another user's log in a folder that was not named
+- Say that the log stays on when its variable is mistyped
+- Name the log files that troupekit logs skips
+- Name a log skipped while following after many others
+- Assert the budget layer of a capped member and full docstrings
+- Sort team state keys instead of assuming map order
+- A fork cut keeps every tool call's result
+- Refuse a fork cut that leaves a tool call without its result
+- Check only the exchange a fork cut lands in for missing results
+- Cap member runs at the caller's remaining run budget and charge their spend to it
+- An even split reserves what a branch without a share may still spend
+- Count delegated member spend in the caller's run cap and ledger
+- Record delegated spend once when caller and member share a ledger key
+- Refuse a spend total above i64::MAX on every ledger instead of clamping it
+- Charge Anthropic 1-hour cache writes at twice the input price
+- Apply builder record and cache settings to TOML agents too
+- Compare only the latest user message by meaning
+- Keep owed spend with the parent when a run forks
+- Bill every embed call to the run and the ledger
+- Hold member runs to the caller's period limits
+- Leave a member's unrecorded keys to its caller
+- Cap the cache embed and refuse unconfirmed embed prices
+- Give a restored member the current member limits
+- Derive node agent run ids so a restore makes the same id
+- Delete cache vectors whose entry expired
+- Delete the vector of every expired similar entry
+- Hand over a member's owed spend per key and keep refused tool spend owed
+- Owed entries keep their hold id and record through record_held
+- Save a member that hands over its debt at its next step
+- Reset turn and retry counters on a fork cut at a message
+- Refuse an all-when crew only for process sequential
+- Keep judge evals off the local response cache
+- Admit the cache embed before the model call
+- Key the local response cache on the user and scope keys
+- Bound every pre-flight estimate by a cold cache write
+- Move a left branch's owed cost into the parent run
+- End a handed debt's hold even when the member still owes
+- Cap tool spend by the period room as well as the run room
+- Embed one user text once per run for a lookup by meaning
+- Carry a failed paid embed's cost on EmbedFailure
+- Record an ingest billed past its held room in full
+- Carry the hold id with a debt a tool hands its caller
+- Hand a member's hold over with its debt instead of releasing it
+- Settle a kept agent run's own debt and never its restored run's
+- Keep a dropped agent's in-process holds with its moved debt
+- Keep a handed debt's in-process room held until the caller records
+- Record a kept tool debt once by its op after a lost save
+- Hand a stored member's debt again when its caller reruns the call
+- Hold each paid tool call's cap under the period caps while it runs
+- Cap a member run by the caller's run share, not its period room
+- Count a tool step's paid spend before its record can fail
+- Leave zero cache counts out of serialized usage
+- Record a restored member's handed debt before it steps
+- Clear the two clippy errors of the 0.5 integration
+- Drop handed entries once recorded or past the hold retention
+- Leave handed debt to the caller on a ledger that may count it twice
+- Age a handed debt from its spend, not its hand-over
+- Assert a taken-back entry was kept when the ledger keeps handed debt
+- Build the hand-over time with then_some for clippy some_filter
+- Cap a taken-over spend time at the caller's take-over time
+- Record a saved hold-less debt once by its step-start op
+- Refuse a bad record-once op in with_op instead of panicking
+- Check every record-once op before any write
+- Keep an owed entry's op when a step is cut inside its settle
+- Take the next step after settle_owed's settle returns
+- Record each call's cost under its own saved record-once op
+- Carry a call's record-once op through a member hand-over
+- Refuse a checkpoint whose saved owed op is out of bounds
+- Make the merged 0.4.3 examples and decode text true on 0.5
+- Answer with a finished member's result once its debt is handed over
+- Keep a member's Retry unless only its handed debt held it
+- Bill a model call whose step was dropped
+- Count a dropped call in owed debt and keep its hold
+- Bill a dropped call under the keys it was admitted with
+- Keep a dropped call's cost in a forked child's usage
+- Record a hold-less owed entry once under its own op
+- Bound the in-memory ledger's record-once ops to 30 days
+- Satisfy clippy in the hold-less owed op
+- Bill OpenAI 12-hour cache writes at their documented rate
+- Stop a member run when its leader is cancelled
+- Settle or refuse a member's debt under its own ledger key
+- Pass the stop flag to a member's own members
+- Save a member after each debt settle try
+- Bind a derived child run to its parent's tenant
+- Restore a member after a failed hand-over save before settling
+- Adopt a child only under the run it was derived from
+- Count a held bound as spent when a reservation drops in a panic
+- Bind a pre-0.5 agent run to its parent's owner
+- Key a panic-kept hold by a ledger id that is never reused
+- Key panic-kept holds by a full ledger id
+- Make the release_within scope accept any key lifetime
+- Refuse a paid tool node when its period cap is spent
+- Refuse a member on another ledger that settles from a stored run
+- Refuse a paid tool once the run cap is spent
+- Bound the spent cap check by the admission timeout
+- Write the trace file inside a scope that only logs
+- Withhold embed error text from the log
+- Withhold a made up tool name from the log
+- Give a forked run its own log trace
+- Give each failure in the log a fixed reason code
+- Keep step futures off the stack so two-level delegation fits with the log on
+- Log an unverified price refusal as unverified_price, not over_budget
+- Log a restored persona's name only when it is a valid one
+- Log a law that held at debug
+- Log tool names and judge selectors only when they are valid
+- Refuse a cache TTL past the clock before any model call
+- Refuse a judge eval no persona file may declare
+- Refuse restored states a step would panic on
+- Warn about a shared cache without naming the persona source
+- Keep an invalid run name out of the trace file header
+- Log a model id only when it is valid
+- Keep the model names of a fallback chain in the log
+- Refuse of a restored run only what a step cannot run, and name its owed spend
+- Name a refused run's whole debt once and quote no saved trace setting
+- Say a refused run's debt is what the checkpoint lists, not what the ledger lacks
+- Refuse a saved owed op out of bounds when it is parsed
+- Give every shipped ledger an id that is never reused
+- Name and keep a debt whose saved op is out of bounds
+- Let callers of one store that keeps holds admit side by side
+- Give every clone of a store a ledger id of its own
+- Keep only .jsonl trace file names in saved runs
+- Refuse a capped paid call on a ledger with neither holds nor an id
+- Bound nested tool stack use
+- Require ledger support before replaying ingest payments
+- Goto test reply carries reason; docs say steps are capped
+- Keep carried branch writes across save, drop them explicitly
+- Fail the course examples when their claim does not hold
+- Fail the shared-budget and team examples when the cap does not hold
+- Let the team cap stop the first run between members
+- Read every peer line and clear the clippy errors
+- Check the shared budget survives a reopen, not a second pause
+- Bound the example runner's spend under the e2e cap on 0.5
+- Runner edits hold the run's job lease, so no worker step is lost
+- Give a member without a store a fresh run id
+- Refuse job leases under a 1000 ms floor instead of panicking
+- Raise every sub-floor job lease to MIN_LEASE_MS
+- Clear the clippy 1.100 lints edition 2024 raises in 0.5 code
+- Default the store to a private per-user folder
 ## [0.4.7](https://github.com/ChaoticQubit/troupekit/compare/v0.4.6...v0.4.7) - 2026-12-12
 
 ### Changed

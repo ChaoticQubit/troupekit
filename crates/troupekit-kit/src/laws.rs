@@ -1,7 +1,7 @@
 use crate::error::KitError;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use troupekit_trace::{Trace, trace};
+use troupekit_trace::{Trace, content, trace};
 
 const MAX_LAW_FILE_BYTES: u64 = 1024 * 1024;
 const MAX_INLINE_LAW_BYTES: usize = 64 * 1024;
@@ -80,7 +80,7 @@ impl Laws {
                 "law.load",
                 owner = owner,
                 source = "file",
-                path = shown,
+                path = content(shown),
                 auto = auto,
             );
         }
@@ -112,70 +112,14 @@ impl Default for Laws {
     }
 }
 
-/// `O_NONBLOCK` on the BSD family, so opening a FIFO returns at once.
-#[cfg(any(
-    target_os = "macos",
-    target_os = "ios",
-    target_os = "freebsd",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const O_NONBLOCK: i32 = 0x0004;
-/// `O_NONBLOCK` on Linux and Android for every architecture except the
-/// MIPS, SPARC, Alpha and PA-RISC families, which number it differently.
-#[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "x86",
-        target_arch = "x86_64",
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "riscv64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "s390x",
-        target_arch = "loongarch64"
-    )
-))]
-const O_NONBLOCK: i32 = 0o4000;
-/// No known `O_NONBLOCK` value for this target, so open stays blocking;
-/// the opened handle is still checked to be a regular file.
-#[cfg(all(
-    unix,
-    not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly"
-    )),
-    not(all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86",
-            target_arch = "x86_64",
-            target_arch = "arm",
-            target_arch = "aarch64",
-            target_arch = "riscv64",
-            target_arch = "powerpc",
-            target_arch = "powerpc64",
-            target_arch = "s390x",
-            target_arch = "loongarch64"
-        )
-    ))
-))]
-const O_NONBLOCK: i32 = 0;
-
-/// Opens a user-named file for reading without waiting on a FIFO, as the
-/// context loader does; the caller then checks the handle is a regular
-/// file.
+/// Opens a user-named file for reading. On Unix targets with a known
+/// nonblocking flag, a FIFO cannot wait for a writer. The caller checks
+/// that the resulting handle refers to a regular file.
 pub(crate) fn open_nonblocking(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, troupekit_core::O_NONBLOCK);
     options.open(path)
 }
 

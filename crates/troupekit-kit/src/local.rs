@@ -77,6 +77,18 @@ impl LocalChoice {
             LocalChoice::Model(_) => "local/model".to_string(),
         }
     }
+
+    /// The id a knowledge embedder loaded from this choice carries, so its
+    /// vector index refuses another model: `local/` and the catalog id,
+    /// `file:` and the full path, or none for a model value.
+    #[cfg(feature = "knowledge")]
+    pub(crate) fn embedder_id(&self) -> Option<String> {
+        match self {
+            LocalChoice::Catalog(id) => Some(format!("local/{id}")),
+            LocalChoice::File(path) => Some(format!("file:{}", path.display())),
+            LocalChoice::Model(_) => None,
+        }
+    }
 }
 
 /// Models loaded during one `build`, by catalog id or file path, so two
@@ -214,6 +226,16 @@ impl Agent {
         }
     }
 
+    /// Returns true when the agent runs an on-device model: one set with
+    /// `.local(..)`, one already loaded, or a `local/<id>` selector without
+    /// its own model client. Read only.
+    pub(crate) fn wants_local(&self) -> bool {
+        let selector = self.selector().filter(|_| !self.has_client());
+        self.route.local_model.is_some()
+            || self.local.is_some()
+            || selector.is_some_and(|s| s.starts_with("local/"))
+    }
+
     /// Loads the on-device model named by `.local(..)` or a
     /// `local/<id>` selector, from `.model(..)` or a TOML persona, into
     /// the route's on-device slot; without a cloud model the agent becomes
@@ -271,51 +293,10 @@ impl Agent {
     }
 }
 
-impl LocalChoice {
-    /// The id an on-device embedder from this choice reports: `local/<id>`
-    /// for a catalog model, `file:<path>` for a file, and `None` for a
-    /// model value, which has no stable name.
-    #[cfg(feature = "knowledge")]
-    pub(crate) fn embedder_id(&self) -> Option<String> {
-        match self {
-            LocalChoice::Catalog(id) => Some(format!("local/{id}")),
-            LocalChoice::File(path) => Some(format!("file:{}", path.display())),
-            LocalChoice::Model(_) => None,
-        }
-    }
-}
-
-/// An on-device embedder with the id of the model it was loaded from,
-/// so an ingest can tell one local model from another.
-#[cfg(feature = "knowledge")]
-struct NamedEmbedder {
-    inner: troupekit_local::LocalEmbedder,
-    id: Option<String>,
-}
-
-#[cfg(feature = "knowledge")]
-#[async_trait::async_trait]
-impl troupekit_context::embed::Embedder for NamedEmbedder {
-    fn dims(&self) -> usize {
-        self.inner.dims()
-    }
-
-    async fn embed(
-        &self,
-        texts: &[String],
-    ) -> Result<Vec<Vec<f32>>, troupekit_context::error::ContextError> {
-        self.inner.embed(texts).await
-    }
-
-    fn id(&self) -> Option<String> {
-        self.id.clone()
-    }
-}
-
-/// Wraps `model` as an on-device embedder for agent `owner` that reports
-/// `id`, the name of the model it was loaded from. Fails with a `Config`
-/// error naming `Knowledge::local_embedder(..)` when the model cannot
-/// embed.
+/// Wraps `model` as an on-device embedder for agent `owner`, named `id`
+/// so its vector index refuses another model. Output: the embedder, or a
+/// `Config` error naming `Knowledge::local_embedder(..)` when the model
+/// cannot embed.
 #[cfg(feature = "knowledge")]
 pub(crate) fn embedder_of(
     owner: &str,
@@ -323,7 +304,10 @@ pub(crate) fn embedder_of(
     id: Option<String>,
 ) -> Result<Arc<dyn troupekit_context::embed::Embedder>, KitError> {
     match troupekit_local::LocalEmbedder::new(model.clone()) {
-        Ok(inner) => Ok(Arc::new(NamedEmbedder { inner, id })),
+        Ok(embedder) => Ok(Arc::new(match id {
+            Some(id) => embedder.with_id(id),
+            None => embedder,
+        })),
         Err(troupekit_local::LocalError::Unsupported(_)) => Err(KitError::config(
             owner,
             "the local model cannot embed: call Knowledge::dir(..).local_embedder(..) \

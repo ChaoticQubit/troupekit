@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use troupekit_trace::{Trace, TraceSet};
+use troupekit_trace::{Level, Trace, TraceSet};
 
 /// Usage line printed for any bad call, with exit code 2.
 /// Lists every flag; the key is read from the variable named by
@@ -11,6 +11,12 @@ pub const USAGE: &str = "usage: troupekit ingest <dir> [--db FILE] [--index NAME
 /// `--html` without a value writes `<file>.html` next to the trace.
 pub const TRACE_USAGE: &str =
     "usage: troupekit trace <file> [--html [OUT]] [--only CATS] [--no-color]";
+
+/// Usage line of `troupekit logs`, printed after `TRACE_USAGE` for a bad
+/// call. `PATH` is a log folder or file, else `TROUPEKIT_LOG_DIR`, else
+/// `./logs`.
+pub const LOGS_USAGE: &str =
+    "usage: troupekit logs [PATH] [--level error|warn|info|debug] [--follow]";
 
 const MAX_DIMS: usize = 65_536;
 const MAX_TOKENS: usize = 1_000_000;
@@ -203,11 +209,22 @@ pub struct TraceArgs {
     pub color: bool,
 }
 
-/// One parsed command line: `ingest` exactly as `parse` returns it, or `trace`.
+/// A parsed `troupekit logs` call. `path` is `None` for the default folder;
+/// `level` is the least severe level shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LogsArgs {
+    pub path: Option<PathBuf>,
+    pub level: Level,
+    pub follow: bool,
+}
+
+/// One parsed command line: `ingest` exactly as `parse` returns it, `trace`
+/// or `logs`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Ingest(IngestArgs),
     Trace(TraceArgs),
+    Logs(LogsArgs),
 }
 
 /// Parses the arguments after the program name, such as
@@ -216,8 +233,39 @@ pub enum Command {
 pub fn command(args: &[String]) -> Result<Command, String> {
     match args.first().map(String::as_str) {
         Some("trace") => trace(&args[1..]).map(Command::Trace),
+        Some("logs") => logs(&args[1..]).map(Command::Logs),
         _ => parse(args).map(Command::Ingest),
     }
+}
+
+fn logs(args: &[String]) -> Result<LogsArgs, String> {
+    let mut it = args.iter();
+    let mut path = None;
+    let mut level = None;
+    let mut follow = false;
+    while let Some(arg) = it.next() {
+        let repeated = match arg.as_str() {
+            "--follow" => std::mem::replace(&mut follow, true),
+            "--level" => {
+                let value = it.next().ok_or("--level needs a value")?;
+                let parsed: Level = value.parse().map_err(|_| {
+                    format!("--level must be error, warn, info or debug, got {value:?}")
+                })?;
+                level.replace(parsed).is_some()
+            }
+            flag if flag.starts_with("--") => return Err(format!("unknown flag {flag}")),
+            _ if path.is_some() => return Err(format!("unexpected argument {arg:?}")),
+            _ => path.replace(PathBuf::from(arg)).is_some(),
+        };
+        if repeated {
+            return Err(format!("{arg} given twice"));
+        }
+    }
+    Ok(LogsArgs {
+        path,
+        level: level.unwrap_or(Level::Info),
+        follow,
+    })
 }
 
 fn categories(value: &str) -> Result<TraceSet, String> {

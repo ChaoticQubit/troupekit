@@ -6,10 +6,13 @@ use crate::schema::compile_output;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use troupekit_core::ids::RunId;
+use troupekit_core::redact::{RedactConfig, Redactor};
+use troupekit_providers::CacheMode;
 use troupekit_providers::model::valid_model_id;
 use troupekit_tools::valid_tool_name;
-use troupekit_trace::{JsonlOptions, JsonlSink, TraceSpec, Tracer, default_trace_path};
+use troupekit_trace::{JsonlOptions, JsonlSink, LogLevel, TraceSpec, Tracer, default_trace_path};
 
 /// Model calls a run may make when the persona sets no `max_turns`.
 /// Counts every agent model call, the repair call included;
@@ -91,7 +94,8 @@ pub struct Persona {
     pub max_tokens: u32,
     /// The persona's own spend limits.
     pub budget: Budget,
-    /// The file the persona came from, for error messages.
+    pub record: Option<RedactConfig>,
+    pub cache: CacheSettings,
     pub source: String,
 }
 
@@ -120,6 +124,96 @@ struct PersonaFile {
     trace: Option<toml::Value>,
     trace_content: Option<bool>,
     trace_file: Option<String>,
+    record: Option<RecordFile>,
+    cache: Option<CacheFile>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheFile {
+    mode: Option<CacheMode>,
+    ttl: Option<String>,
+    #[serde(rename = "match")]
+    matching: Option<toml::Value>,
+}
+
+/// How an agent uses caches: the mode (default `provider`), the local
+/// cache's time to live in milliseconds (no default: without it the
+/// local cache does nothing) and how a local entry must match.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct CacheSettings {
+    pub mode: CacheMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "CacheMatch::is_exact")]
+    pub matching: CacheMatch,
+}
+
+/// How a local cache entry must match a request: byte for byte, or by
+/// meaning with a cosine score at or above the threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CacheMatch {
+    #[default]
+    Exact,
+    Similar(f32),
+}
+
+impl CacheMatch {
+    fn is_exact(&self) -> bool {
+        *self == CacheMatch::Exact
+    }
+}
+
+/// Parses a duration such as `90s`, `30m`, `2h` or `1d` to milliseconds.
+/// Input: the text. Output: a positive count, or why it is not one.
+pub fn duration_ms(text: &str) -> Result<u64, String> {
+    let bad = || format!("`{text}` must be a whole number followed by s, m, h or d, above 0");
+    let unit = text.chars().last().ok_or_else(bad)?;
+    let number = &text[..text.len() - unit.len_utf8()];
+    let unit_ms: u64 = match unit {
+        's' => 1_000,
+        'm' => 60_000,
+        'h' => 3_600_000,
+        'd' => 86_400_000,
+        _ => return Err(bad()),
+    };
+    let n: u64 = number.parse().map_err(|_| bad())?;
+    match n.checked_mul(unit_ms) {
+        Some(ms) if ms > 0 && ms <= i64::MAX as u64 => Ok(ms),
+        _ => Err(bad()),
+    }
+}
+
+/// Reads a `match` value: `"exact"` or `{ similar = <0..1> }`.
+/// Output: the setting, or why it is not one.
+fn cache_match(value: &toml::Value) -> Result<CacheMatch, String> {
+    let bad = || "must be \"exact\" or { similar = <0.0 to 1.0> }".to_string();
+    match value {
+        toml::Value::String(s) if s == "exact" => Ok(CacheMatch::Exact),
+        toml::Value::Table(t) if t.len() == 1 => {
+            let score = match t.get("similar") {
+                Some(toml::Value::Float(f)) => *f,
+                Some(toml::Value::Integer(i)) => *i as f64,
+                _ => return Err(bad()),
+            };
+            if (0.0..=1.0).contains(&score) {
+                Ok(CacheMatch::Similar(score as f32))
+            } else {
+                Err(format!("similar = {score} is outside 0.0 to 1.0"))
+            }
+        }
+        _ => Err(bad()),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecordFile {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    redact: RedactConfig,
 }
 
 #[derive(Deserialize)]
@@ -240,6 +334,32 @@ impl Persona {
             raw.trace_file.as_deref(),
         )
         .map_err(|(field, msg)| err(field, msg))?;
+        let record = match raw.record {
+            Some(r) if r.enabled => {
+                Redactor::new(&r.redact).map_err(|e| err("record.redact", e.to_string()))?;
+                Some(r.redact)
+            }
+            _ => None,
+        };
+        let cache = match raw.cache {
+            None => CacheSettings::default(),
+            Some(c) => CacheSettings {
+                mode: c.mode.unwrap_or_default(),
+                ttl_ms: c
+                    .ttl
+                    .as_deref()
+                    .map(duration_ms)
+                    .transpose()
+                    .map_err(|e| err("cache.ttl", e))?,
+                matching: c
+                    .matching
+                    .as_ref()
+                    .map(cache_match)
+                    .transpose()
+                    .map_err(|e| err("cache.match", e))?
+                    .unwrap_or_default(),
+            },
+        };
         Ok(Persona {
             name: raw.name,
             display_name: raw.display_name,
@@ -256,6 +376,8 @@ impl Persona {
             max_turns,
             max_tokens,
             budget,
+            record,
+            cache,
             source: file.to_string(),
         })
     }
@@ -378,7 +500,7 @@ pub fn trace_keys(
     };
     let mut spec = TraceSpec::parse_value(names).map_err(|e| ("trace", e.to_string()))?;
     if let Some(path) = file {
-        if !valid_relative_path(path) || !path.ends_with(".jsonl") {
+        if !valid_trace_file(path) {
             return Err((
                 "trace_file",
                 format!(
@@ -403,17 +525,34 @@ pub fn trace_keys(
 pub struct SavedTrace {
     categories: Vec<String>,
     content: bool,
-    #[serde(serialize_with = "persisted_file")]
+    #[serde(
+        default,
+        serialize_with = "persisted_file",
+        deserialize_with = "loaded_file"
+    )]
     file: Option<String>,
 }
 
-/// Writes the trace file of a checkpoint: only a path `valid_relative_path`
-/// accepts, so a path set in code outside the working folder is never
-/// stored.
+/// Whether a trace file may be kept in a persona file or a checkpoint: a
+/// path [`valid_relative_path`] accepts that ends in `.jsonl`.
+fn valid_trace_file(path: &str) -> bool {
+    valid_relative_path(path) && path.ends_with(".jsonl")
+}
+
+/// Writes the trace file of a checkpoint: only a relative `.jsonl` path
+/// without `..`, so no other path set in code is stored.
 fn persisted_file<S: serde::Serializer>(file: &Option<String>, out: S) -> Result<S::Ok, S::Error> {
     file.as_deref()
-        .filter(|path| valid_relative_path(path))
+        .filter(|path| valid_trace_file(path))
         .serialize(out)
+}
+
+/// Reads the trace file of a checkpoint. A safe relative path with another
+/// ending is left out. An unsafe path is kept for
+/// [`SavedTrace::check_loaded`] to refuse.
+fn loaded_file<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    let file = Option::<String>::deserialize(input)?;
+    Ok(file.filter(|path| !valid_relative_path(path) || valid_trace_file(path)))
 }
 
 impl SavedTrace {
@@ -438,20 +577,22 @@ impl SavedTrace {
     ///
     /// # Errors
     ///
-    /// Returns the reason for an unknown category or an unsafe file path.
+    /// Returns the reason for an unknown category or an unsafe file path,
+    /// quoting neither.
     pub fn check_loaded(&self) -> Result<(), String> {
-        self.spec()?;
+        self.spec()
+            .map_err(|_| "unknown trace category".to_string())?;
         match &self.file {
-            Some(path) if !valid_relative_path(path) => Err(format!(
-                "trace file `{path}` must be a relative path without `..`"
-            )),
+            Some(path) if !valid_relative_path(path) => {
+                Err("the trace file must be a relative path without `..`".into())
+            }
             _ => Ok(()),
         }
     }
 
     /// Rebuilds the spec. The file path is kept as set: a path from TOML
-    /// was checked by [`trace_keys`], one set in code may be absolute and is
-    /// kept in memory only.
+    /// was checked by [`trace_keys`], one set in code may be absolute or have
+    /// another ending and is then kept in memory only.
     ///
     /// # Errors
     ///
@@ -466,9 +607,25 @@ impl SavedTrace {
     }
 }
 
+/// Says once per process that a trace file was refused, without its path:
+/// every later step would repeat the same record.
+fn warn_refused_once() {
+    static WARNED: AtomicBool = AtomicBool::new(false);
+    if troupekit_trace::current().is_some() && !WARNED.swap(true, Ordering::Relaxed) {
+        troupekit_trace::trace!(
+            level: troupekit_trace::Level::Warn,
+            troupekit_trace::Trace::Agents,
+            "trace.refused",
+            reason = "the trace file cannot be opened"
+        );
+    }
+}
+
 /// Opens a tracer for a run that steps outside any trace scope: a JSONL
 /// file at the spec's `trace_file`, else [`default_trace_path`] named after
-/// `name` and `run_id`, appended to on every step.
+/// `name` and `run_id`, appended to on every step. The file's header holds
+/// `name` when [`valid_name`] passes it or the spec keeps content, else
+/// nothing.
 ///
 /// # Errors
 ///
@@ -476,18 +633,69 @@ impl SavedTrace {
 /// tracer cannot be built; callers step untraced on an error.
 pub fn open_trace(spec: &TraceSpec, name: &str, run_id: RunId) -> Result<Tracer, String> {
     let path = spec.file().map_or_else(
-        || default_trace_path(name, run_id.0.as_u128() as u64),
+        || default_trace_path(name, u128::from_be_bytes(run_id.to_bytes()) as u64),
         std::path::PathBuf::from,
     );
+    let header = if valid_name(name) || spec.content() {
+        name
+    } else {
+        ""
+    };
     let options = JsonlOptions::default().with_append(true);
-    let sink = JsonlSink::with_options(&path, options).map_err(|e| e.to_string())?;
+    let sink = JsonlSink::with_options(&path, options).map_err(|e| {
+        warn_refused_once();
+        e.to_string()
+    })?;
     Tracer::builder()
         .categories(spec.categories())
         .content(spec.content())
-        .name(name)
+        .name(header)
         .sink(Arc::new(sink))
         .build()
         .map_err(|e| e.to_string())
+}
+
+/// A tracer named `name` that only feeds the process log, for a run that
+/// steps outside any trace scope. `None` when [`LogLevel::for_process`] is
+/// off or the tracer cannot be built.
+#[doc(hidden)]
+pub fn open_log(name: &str) -> Option<Tracer> {
+    let level = LogLevel::for_process();
+    if level == LogLevel::Off {
+        return None;
+    }
+    Tracer::builder().name(name).log(level).build().ok()
+}
+
+/// The log tracer of one run, opened by its first step outside any trace
+/// scope. Kept in this process only: a clone shares the tracer, and two of
+/// these compare equal whatever they hold.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct RunLog(Option<Option<Tracer>>);
+
+impl RunLog {
+    /// The tracer to step in, opened by [`open_log`] on the first call.
+    /// `None` inside a trace scope or when the run does not log.
+    pub fn tracer(&mut self, name: &str) -> Option<Tracer> {
+        if matches!(self.0, Some(None)) || troupekit_trace::current().is_some() {
+            return None;
+        }
+        self.0.get_or_insert_with(|| open_log(name)).clone()
+    }
+}
+
+impl std::fmt::Debug for RunLog {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let open = matches!(self.0, Some(Some(_)));
+        f.debug_tuple("RunLog").field(&open).finish()
+    }
+}
+
+impl PartialEq for RunLog {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
 }
 
 /// Reports whether `name` is a safe persona name: 1 to 64 of
@@ -515,7 +723,7 @@ pub fn valid_relative_path(path: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"_./-".contains(&b))
 }
 
-fn valid_model(model: &str) -> bool {
+pub(crate) fn valid_model(model: &str) -> bool {
     match model.split_once('/') {
         Some((vendor, rest)) => !vendor.is_empty() && !rest.is_empty() && valid_model_id(model),
         None => {
@@ -528,7 +736,7 @@ fn valid_model(model: &str) -> bool {
     }
 }
 
-fn check_judge(call: &Call) -> Result<(), String> {
+pub(crate) fn check_judge(call: &Call) -> Result<(), String> {
     if call.name != "judge" {
         return Ok(());
     }
@@ -864,5 +1072,66 @@ actions = "list<{name, minutes: int}>"
             let err = trace_spec("p.toml", &traced(&keys)).unwrap_err();
             assert_eq!(err.field, "trace_file", "{path}");
         }
+    }
+
+    #[test]
+    fn saved_trace_stores_only_a_jsonl_file() {
+        for (file, stored) in [
+            ("a/b.jsonl", Some("a/b.jsonl")),
+            ("notes.txt", None),
+            ("a/b.toml", None),
+            ("x.jsonl.sh", None),
+        ] {
+            let spec = TraceSpec::default().with_file(file);
+            let saved = SavedTrace::from_spec(&spec);
+            assert_eq!(saved.spec().unwrap(), spec);
+            let json = serde_json::to_value(&saved).unwrap();
+            assert_eq!(json["file"], serde_json::json!(stored), "{file}");
+        }
+    }
+
+    fn loaded_trace(file: &str) -> SavedTrace {
+        let saved = SavedTrace::from_spec(&TraceSpec::default());
+        let mut json = serde_json::to_value(&saved).unwrap();
+        json["file"] = serde_json::json!(file);
+        serde_json::from_value(json).unwrap()
+    }
+
+    #[test]
+    fn saved_trace_loads_without_a_file_of_another_ending() {
+        for (file, kept) in [
+            ("a/b.jsonl", Some("a/b.jsonl")),
+            ("notes.txt", None),
+            ("a/b.toml", None),
+            ("x.jsonl.sh", None),
+        ] {
+            let saved = loaded_trace(file);
+            assert_eq!(saved.check_loaded(), Ok(()), "{file}");
+            assert_eq!(saved.spec().unwrap().file(), kept, "{file}");
+        }
+    }
+
+    #[test]
+    fn saved_trace_with_an_unsafe_file_is_refused() {
+        for file in [
+            "../x.jsonl",
+            "../notes.txt",
+            "/tmp/x.jsonl",
+            "/tmp/notes.txt",
+        ] {
+            assert_eq!(
+                loaded_trace(file).check_loaded(),
+                Err("the trace file must be a relative path without `..`".into()),
+                "{file}"
+            );
+        }
+    }
+
+    #[test]
+    fn saved_trace_without_a_file_key_loads() {
+        let saved = SavedTrace::from_spec(&TraceSpec::default());
+        let mut json = serde_json::to_value(&saved).unwrap();
+        json.as_object_mut().unwrap().remove("file").unwrap();
+        assert_eq!(serde_json::from_value::<SavedTrace>(json).unwrap(), saved);
     }
 }

@@ -248,9 +248,9 @@ pub fn expand_tool(t: &ToolFn) -> Vec<Piece> {
     out.extend(cfg());
     out.push(Piece::Code(format!(
         "#[doc(hidden)] #[allow(non_camel_case_types)] \
-         #[derive({p}::serde::Deserialize, {p}::schemars::JsonSchema)] \
+         #[derive({p}::serde::Deserialize, {p}::JsonSchema)] \
          #[serde(crate = \"{p}::serde\", deny_unknown_fields)] \
-         #[schemars(crate = \"{p}::schemars\")] struct {args_ty}"
+         #[schema(crate = \"{p}::tools\")] struct {args_ty}"
     )));
     let mut fields = Vec::new();
     for param in t.params.iter().filter(|p| p.kind == ParamKind::Arg) {
@@ -413,7 +413,7 @@ fn parse_param(entry: &[Tok]) -> Result<Param, Error> {
     })
 }
 
-fn split_params(toks: &[Tok]) -> Vec<Vec<Tok>> {
+pub(crate) fn split_params(toks: &[Tok]) -> Vec<Vec<Tok>> {
     let mut out = vec![Vec::new()];
     let mut depth = 0usize;
     let mut prev_dash = false;
@@ -445,7 +445,7 @@ fn last_segment(ty: &[Tok]) -> Option<&str> {
     }
 }
 
-fn type_head(ty: &[Tok]) -> Option<&str> {
+pub(crate) fn type_head(ty: &[Tok]) -> Option<&str> {
     let end = ty.iter().position(|t| t.is_punct('<'))?;
     match ty[..end].last() {
         Some(Tok::Ident(name, _)) => Some(name.as_str()),

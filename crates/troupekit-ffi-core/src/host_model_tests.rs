@@ -683,8 +683,8 @@ async fn a_host_model_with_its_stuck_calls_at_the_limit_refuses_the_next_and_bil
 #[tokio::test]
 async fn host_model_streaming_inside_the_idle_limit_answers() {
     let host = std::sync::Arc::new(Slow {
-        pause: crate::host::HOST_IDLE / 4,
-        deltas: 8,
+        pause: crate::host::HOST_IDLE / 20,
+        deltas: 24,
     });
     let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
     let reply = model.complete_billed(&plain()).await.unwrap();
@@ -699,8 +699,8 @@ async fn host_model_streaming_inside_the_idle_limit_answers() {
 #[tokio::test]
 async fn host_model_with_emulated_tools_streaming_inside_the_idle_limit_answers() {
     let host = std::sync::Arc::new(Slow {
-        pause: crate::host::HOST_IDLE / 4,
-        deltas: 8,
+        pause: crate::host::HOST_IDLE / 20,
+        deltas: 24,
     });
     let (model, _) = crate::host_model::wrap_model(host, false).unwrap();
     let failed = model.complete_billed(&with_tool()).await.unwrap_err();

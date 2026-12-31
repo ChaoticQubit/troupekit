@@ -1,7 +1,9 @@
-use crate::agent::AgentBuilder;
+use crate::agent::{AgentBuilder, LogLevel};
+use crate::cancel::{CancelToken, neutral as neutral_token};
 use crate::error::TroupekitError;
 use crate::host::{HostTool, ToolBridge, TraceBridge, TraceListener};
-use crate::records::{GraphResult, Progress};
+use crate::records::{Checkpoint, ForkLink, GraphResult, Progress, QuestionRoute, Reducer};
+use crate::store::{SqliteOptions, StoreKey};
 use crate::stream::RunStream;
 use std::sync::Arc;
 use troupekit_ffi_core as neutral;
@@ -46,10 +48,53 @@ impl GraphBuilder {
         Self::wrap(self.0.edge(from, to))
     }
 
+    pub fn parallel(&self, from: String, to: Vec<String>) -> Arc<Self> {
+        Self::wrap(self.0.parallel(from, to))
+    }
+
+    pub fn join(&self, id: String, from: Vec<String>) -> Arc<Self> {
+        Self::wrap(self.0.join(id, from))
+    }
+
+    pub fn join_any(&self, id: String, from: Vec<String>) -> Arc<Self> {
+        Self::wrap(self.0.join_any(id, from))
+    }
+
+    pub fn approval(&self, id: String, prompt: String) -> Arc<Self> {
+        Self::wrap(self.0.approval(id, prompt))
+    }
+
+    pub fn question(&self, id: String, prompt: String, routes: Vec<QuestionRoute>) -> Arc<Self> {
+        Self::wrap(
+            self.0
+                .question(id, prompt, routes.into_iter().map(Into::into).collect()),
+        )
+    }
+
+    pub fn reducer(&self, join: String, reducer: Reducer) -> Arc<Self> {
+        Self::wrap(self.0.reducer(join, reducer.into()))
+    }
+
     /// Keeps graph checkpoints in the SQLite file at `path`, so runs
     /// survive a restart. Needed by `start` and `resume_for`.
     pub fn sqlite(&self, path: String) -> Arc<Self> {
         Self::wrap(self.0.sqlite(path))
+    }
+
+    pub fn lease_ms(&self, lease_ms: u64) -> Arc<Self> {
+        Self::wrap(self.0.lease_ms(lease_ms))
+    }
+
+    #[uniffi::method(default(key = None))]
+    pub fn sqlite_with(
+        &self,
+        path: String,
+        options: SqliteOptions,
+        key: Option<Arc<StoreKey>>,
+    ) -> Arc<Self> {
+        let options = options.into();
+        let key = key.map(|key| key.0.clone());
+        Self::wrap(self.0.sqlite_with(path, options, key))
     }
 
     /// Caps the steps of one graph run.
@@ -81,6 +126,38 @@ impl GraphBuilder {
     /// then hold byte counts only. Keys are scrubbed either way.
     pub fn trace_content(&self, on: bool) -> Arc<Self> {
         Self::wrap(self.0.trace_content(on))
+    }
+
+    /// Turns the process-wide log on at the `Info` level, or off. The same
+    /// as `log_level`; the last call of either wins. Without a call the
+    /// log is on at `Info`; `log_level` says what `TROUPEKIT_LOG` changes, what
+    /// the log holds and where it goes.
+    pub fn logging(&self, on: bool) -> Arc<Self> {
+        Self::wrap(self.0.logging(on))
+    }
+
+    /// Turns the process-wide log on at `level`, or off with `Off`. The last
+    /// call of this or `logging` wins.
+    ///
+    /// The log holds one JSON line per record of every trace category at or
+    /// above `level`, whatever `trace` lists: runs, model calls, tool calls
+    /// and failures. Prompts, replies and tool text are withheld, also with
+    /// `trace_content` on, and keys are removed. Warnings and errors also go
+    /// to stderr.
+    ///
+    /// It is one log per process, in the folder named by
+    /// `TROUPEKIT_LOG_DIR`, else by `set_log_dir`, else `./logs`.
+    /// `TROUPEKIT_LOG=off` turns it off whatever the code says; otherwise the
+    /// code, `Off` included, wins over the variable. Without a call, the
+    /// variable sets the level, and with neither the log is on at `Info`. A
+    /// log that cannot be written never fails `build` or a run.
+    ///
+    /// A phone app has no default folder, so nothing is written there unless
+    /// `TROUPEKIT_LOG_DIR` names one or the app calls `set_log_dir`
+    /// (`setLogDir` in Swift and Kotlin) before the first agent or graph is
+    /// built.
+    pub fn log_level(&self, level: LogLevel) -> Arc<Self> {
+        Self::wrap(self.0.log_level(level.into()))
     }
 
     /// Writes trace records to the new JSON Lines file `path`; an
@@ -140,8 +217,13 @@ impl GraphHandle {
     ///
     /// The errors of the neutral `GraphHandle.run`, as a
     /// `TroupekitError` failure with the code as a number.
-    pub async fn run(&self, input: String) -> Result<String, TroupekitError> {
-        Ok(self.0.run(input).await?)
+    #[uniffi::method(default(cancel = None))]
+    pub async fn run(
+        &self,
+        input: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<String, TroupekitError> {
+        Ok(neutral::until_cancelled(neutral_token(&cancel), self.0.run(input)).await?)
     }
 
     /// Runs the graph on `input` to the end and returns the whole result.
@@ -150,8 +232,17 @@ impl GraphHandle {
     ///
     /// The errors of the neutral `GraphHandle.run_result`, as a
     /// `TroupekitError` failure with the code as a number.
-    pub async fn run_result(&self, input: String) -> Result<GraphResult, TroupekitError> {
-        Ok(self.0.run_result(input).await?.into())
+    #[uniffi::method(default(cancel = None))]
+    pub async fn run_result(
+        &self,
+        input: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<GraphResult, TroupekitError> {
+        Ok(
+            neutral::until_cancelled(neutral_token(&cancel), self.0.run_result(input))
+                .await?
+                .into(),
+        )
     }
 
     /// Starts a graph run on `input` and returns its run id.
@@ -170,8 +261,13 @@ impl GraphHandle {
     ///
     /// The errors of the neutral `GraphHandle.resume`, as a
     /// `TroupekitError` failure with the code as a number.
-    pub async fn resume(&self, run_id: String) -> Result<String, TroupekitError> {
-        Ok(self.0.resume(run_id).await?)
+    #[uniffi::method(default(cancel = None))]
+    pub async fn resume(
+        &self,
+        run_id: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<String, TroupekitError> {
+        Ok(neutral::until_cancelled(neutral_token(&cancel), self.0.resume(run_id)).await?)
     }
 
     /// Continues graph run `run_id` for about `budget_ms` milliseconds.
@@ -180,12 +276,18 @@ impl GraphHandle {
     ///
     /// The errors of the neutral `GraphHandle.resume_for`, as a
     /// `TroupekitError` failure with the code as a number.
+    #[uniffi::method(default(cancel = None))]
     pub async fn resume_for(
         &self,
         run_id: String,
         budget_ms: u64,
+        cancel: Option<Arc<CancelToken>>,
     ) -> Result<Progress, TroupekitError> {
-        Ok(self.0.resume_for(run_id, budget_ms).await?.into())
+        Ok(
+            neutral::until_cancelled(neutral_token(&cancel), self.0.resume_for(run_id, budget_ms))
+                .await?
+                .into(),
+        )
     }
 
     /// Starts a graph run on `input` and returns its event stream.
@@ -196,5 +298,61 @@ impl GraphHandle {
     /// `TroupekitError` failure with the code as a number.
     pub async fn stream(&self, input: String) -> Result<Arc<RunStream>, TroupekitError> {
         Ok(Arc::new(RunStream(self.0.stream(input).await?)))
+    }
+
+    pub async fn history(&self, run_id: String) -> Result<Vec<Checkpoint>, TroupekitError> {
+        Ok(self
+            .0
+            .history(run_id)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn fork(&self, run_id: String, step: u64) -> Result<String, TroupekitError> {
+        Ok(self.0.fork(run_id, step).await?)
+    }
+
+    pub async fn forks(&self, run_id: String) -> Result<Vec<ForkLink>, TroupekitError> {
+        Ok(self
+            .0
+            .forks(run_id)
+            .await?
+            .into_iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    pub async fn replay_from(
+        &self,
+        run_id: String,
+        node: String,
+    ) -> Result<String, TroupekitError> {
+        Ok(self.0.replay_from(run_id, node).await?)
+    }
+
+    #[uniffi::method(default(cancel = None))]
+    pub async fn answer(
+        &self,
+        run_id: String,
+        node: String,
+        value_json: String,
+        cancel: Option<Arc<CancelToken>>,
+    ) -> Result<String, TroupekitError> {
+        Ok(neutral::until_cancelled(
+            neutral_token(&cancel),
+            self.0.answer(run_id, node, value_json),
+        )
+        .await?)
+    }
+
+    pub async fn update_state(
+        &self,
+        run_id: String,
+        node: String,
+        value_json: String,
+    ) -> Result<(), TroupekitError> {
+        Ok(self.0.update_state(run_id, node, value_json).await?)
     }
 }

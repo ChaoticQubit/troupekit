@@ -119,6 +119,7 @@ pub async fn ingest(
         Ok(chunks) => span.record("chunks", *chunks),
         Err(e) => {
             span.fail("knowledge ingest failed");
+            span.record("reason", e.code());
             span.record("error", content(e.to_string()));
         }
     }

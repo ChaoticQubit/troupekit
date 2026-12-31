@@ -5,14 +5,14 @@ description: The real end-to-end suite builds agents only through the public API
 
 # Tested end to end
 
-Unit tests with a scripted model are fast, and they can lie. Before the end-to-end suite, every online test used a scripted transport, so a tool-call failure with one real provider shipped without any test noticing. The suite is the answer: agents and workflows built only through the public API, the macros and the builders, run against real systems, with nothing mocked.
+The end-to-end suite exercises the public API with hosted and local models. For example, the tool test asks a model for a code that only a tool can supply.
 
 > [!NOTE]
-> The suite shipped in 0.4.0. The links below point at its source at v0.4.0. No page here claims a pass that a CI run has not shown.
+> The table links to the original 0.4.0 tests. For a particular release, use the results attached to its [workflow run](https://github.com/ChaoticQubit/troupekit/actions/workflows/e2e.yml).
 
 ## What it covers
 
-Each test is one row of a feature matrix, online or offline. The online rows run on a real Anthropic model; the OpenAI and Gemini rows are skipped until keys are added. The offline rows run on a real GGUF model through llama.cpp.
+Each row covers one behavior. The Linux job requires Anthropic, GGUF, Ollama and strace. OpenAI and Gemini rows run when their keys are available.
 
 | Feature | Tests |
 |---|---|
@@ -26,8 +26,8 @@ Each test is one row of a feature matrix, online or offline. The online rows run
 | Search, web tools, encryption | [`retrieval.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-e2e/tests/e2e/retrieval.rs), [`tools.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-e2e/tests/e2e/tools.rs), [`cipher.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-e2e/tests/e2e/cipher.rs) |
 | Errors and safety | [`features.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-e2e/tests/e2e/features.rs): turn limit on an endless tool loop, a wrong API key that never shows the key, a trace that never holds the key |
 
-The [workflow](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/.github/workflows/e2e.yml) runs on release pull requests and nightly, on GitHub-hosted runners, and also runs every example whose API key and model are set. The Rust suite has a hard cap of 5 US dollars per workflow run, and 0.20 US dollars per agent run, enforced by troupekit's own spend limits on one SQLite ledger. The `support_agent` example and the Python and Kotlin rows spend outside that ledger, under their own limits ([`harness.rs`](https://github.com/ChaoticQubit/troupekit/blob/1ba7709d0c48e78691dcc121e23acc8327c880e7/crates/troupekit-e2e/tests/e2e/harness.rs#L11-L12)). The suite tests the spend limits by living under them.
+The [workflow](https://github.com/ChaoticQubit/troupekit/blob/main/.github/workflows/e2e.yml) runs the paid suite on release pull requests from this repository into `main` or by manual dispatch. The job requires approval in the `e2e` environment.
 
-## What it does not cover yet
+## Reading the results
 
-The suite names its own gaps. One test is skipped with a reason in the code: the reported cost of an offline routed run (skipped for a billing bug that 0.4.0 fixes; the test is not turned back on yet). A generated "Tested end to end" page, built in CI from the suite's own results file so it cannot claim a pass that did not happen, is planned.
+Use the workflow summary and the `e2e-results` artifact to distinguish passes, failures and skips. A missing optional provider key can produce an `ok` line in the Rust test runner because the test returned normally. The corresponding result row says `skip`. Check the commit and provider row before relying on a result.

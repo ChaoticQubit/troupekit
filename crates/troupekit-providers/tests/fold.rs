@@ -1,4 +1,5 @@
 use serde_json::json;
+use std::time::{Duration, Instant};
 use troupekit_core::error::{ProviderError, ProviderErrorKind};
 use troupekit_core::event::Usage;
 use troupekit_core::message::{ContentPart, Role};
@@ -48,10 +49,16 @@ fn joins_text_and_keeps_part_order() {
         Delta::Usage {
             input_tokens: Some(5),
             output_tokens: Some(1),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
         },
         Delta::Usage {
             input_tokens: None,
             output_tokens: Some(9),
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            cache_write_1h_tokens: None,
         },
         stop(StopReason::EndTurn),
     ])
@@ -80,7 +87,8 @@ fn joins_text_and_keeps_part_order() {
         Usage {
             input_tokens: 5,
             output_tokens: 9,
-            cost_usd_micros: 0
+            cost_usd_micros: 0,
+            ..Default::default()
         }
     );
     assert_eq!(r.stop, StopReason::ToolUse);
@@ -138,5 +146,94 @@ fn rejects_broken_delta_sequences() {
     assert_eq!(
         kind(&[started(0, "", "n"), stop(StopReason::EndTurn)]),
         ProviderErrorKind::Decode
+    );
+}
+
+fn thinking(index: u32, block: serde_json::Value) -> Delta {
+    Delta::ReasoningStarted { index, block }
+}
+
+fn thought(index: u32, text: &str) -> Delta {
+    Delta::ReasoningDelta {
+        index,
+        text: text.into(),
+    }
+}
+
+fn signed(index: u32, signature: &str) -> Delta {
+    Delta::ReasoningSignature {
+        index,
+        signature: signature.into(),
+    }
+}
+
+#[test]
+fn reasoning_parts_of_a_finished_reply_are_unchanged() {
+    let r = fold(&[
+        thinking(0, json!({"type": "redacted_thinking", "data": "x"})),
+        thinking(1, json!({"type": "thinking"})),
+        thought(1, ""),
+        thinking(2, json!({"type": "thinking", "thinking": "Pre "})),
+        thinking(3, json!({"type": "thinking", "thinking": ""})),
+        signed(2, "early"),
+        thought(2, "a"),
+        thought(3, "c\u{e9}"),
+        text("mid"),
+        thought(2, "b"),
+        thought(3, "d"),
+        signed(3, "late"),
+        stop(StopReason::EndTurn),
+    ])
+    .unwrap();
+    assert_eq!(
+        serde_json::to_string(&r.message).unwrap(),
+        r#"{"role":"assistant","parts":[{"type":"reasoning","text":"","block":{"data":"x","type":"redacted_thinking"}},{"type":"reasoning","text":"","block":{"thinking":"","type":"thinking"}},{"type":"reasoning","text":"Pre ab","block":{"signature":"early","thinking":"Pre ab","type":"thinking"}},{"type":"reasoning","text":"céd","block":{"signature":"late","thinking":"céd","type":"thinking"}},{"type":"text","text":"mid"}]}"#
+    );
+}
+
+#[test]
+fn a_cut_off_reasoning_reply_fails_the_same_way() {
+    let mut f = Fold::new();
+    f.push(&thinking(0, json!({"type": "thinking"}))).unwrap();
+    f.push(&thought(0, "half")).unwrap();
+    let unknown = f.push(&thought(9, "x")).unwrap_err();
+    assert_eq!(unknown.to_string(), "Decode: reasoning for unknown block 9");
+    let unsigned = f.push(&signed(9, "x")).unwrap_err();
+    assert_eq!(unsigned.to_string(), unknown.to_string());
+    assert_eq!(f.usage(), Usage::default());
+    assert_eq!(
+        f.finish().unwrap_err().to_string(),
+        "Network: reply ended before a stop reason"
+    );
+}
+
+/// The fastest of five folds of 16,000 copies of `delta` after `first`.
+fn fold_time(first: Delta, delta: Delta) -> Duration {
+    let mut deltas = vec![delta; 16_002];
+    deltas[0] = first;
+    deltas[16_001] = stop(StopReason::EndTurn);
+    (0..5)
+        .map(|_| {
+            let start = Instant::now();
+            let reply = fold(&deltas);
+            let taken = start.elapsed();
+            reply.unwrap();
+            taken
+        })
+        .min()
+        .unwrap()
+}
+
+#[test]
+fn folding_thinking_takes_linear_time() {
+    let fragment = "x".repeat(110);
+    let plain = fold_time(text(&fragment), text(&fragment));
+    let thought = fold_time(
+        thinking(0, json!({"type": "thinking"})),
+        thought(0, &fragment),
+    );
+    assert!(
+        thought < plain * 20,
+        "thinking took {thought:?} against {plain:?} for plain text"
     );
 }

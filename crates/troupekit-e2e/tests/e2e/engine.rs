@@ -222,10 +222,15 @@ async fn triage(answer: &str) -> String {
     assert_eq!(done.status(), &GraphStatus::Done);
     assert_eq!(done.state()["answer"], json!(answer));
     let events = log.events(id);
+    let seqs: Vec<u64> = events.iter().map(|e| e.seq).collect();
+    assert!(
+        seqs.windows(2).all(|w| w[0] < w[1]),
+        "one event per seq, in order, across the pause: {seqs:?}"
+    );
     assert_eq!(
-        events.iter().map(|e| e.seq).collect::<Vec<_>>(),
-        (0..events.len() as u64).collect::<Vec<_>>(),
-        "one event per seq, in order, across the pause"
+        seqs.windows(2).filter(|w| w[1] - w[0] > 1).count(),
+        1,
+        "only the resume lifts the seq to a fresh range: {seqs:?}"
     );
     assert!(
         events

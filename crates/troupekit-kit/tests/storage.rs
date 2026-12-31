@@ -160,6 +160,7 @@ async fn resume_applies_the_stricter_current_limits() {
         input_tokens: 0,
         output_tokens: 0,
         cost_usd_micros: 1_000,
+        ..Default::default()
     };
     ledger.record("user-1", spent).await.unwrap();
     let capped = troupekit_agent::Limits {
@@ -269,7 +270,13 @@ async fn two_store_handles_cannot_both_spend_the_last_room() {
         .await
         .expect("the second run reached the model: the first run's hold was not seen");
     assert!(
-        matches!(refused, Err(troupekit::KitError::Paused { .. })),
+        matches!(
+            &refused,
+            Err(troupekit::KitError::Paused {
+                reason: troupekit_core::event::PauseReason::Budget { limit },
+                ..
+            }) if limit == "user_held"
+        ),
         "{refused:?}"
     );
     model.gate.add_permits(1);

@@ -83,6 +83,22 @@ pub struct Hit {
     pub recency: f32,
 }
 
+/// Refuses an empty or blank scope list, then a `base` that sets the scope
+/// key itself, which would widen or replace the caller's scope.
+pub(crate) fn check_scopes(scopes: &[&str], base: &Filter) -> Result<(), ContextError> {
+    if scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()) {
+        return Err(ContextError::Invalid(
+            "need at least one non-empty scope".into(),
+        ));
+    }
+    if base.0.contains_key(META_SCOPE) {
+        return Err(ContextError::Invalid(
+            "base filter must not set the scope key".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Searches each of `scopes` under `base` plus its scope key and ranks the merged
 /// candidates by vector, keyword and recency score, highest first, ties by id.
 /// Returns at most `cfg.top_k` hits.
@@ -107,16 +123,7 @@ pub async fn retrieve(
     if query.trim().is_empty() {
         return Err(ContextError::Invalid("query must not be empty".into()));
     }
-    if scopes.is_empty() || scopes.iter().any(|s| s.trim().is_empty()) {
-        return Err(ContextError::Invalid(
-            "need at least one non-empty scope".into(),
-        ));
-    }
-    if base.0.contains_key(META_SCOPE) {
-        return Err(ContextError::Invalid(
-            "base filter must not set the scope key".into(),
-        ));
-    }
+    check_scopes(scopes, base)?;
     let query_vec = embed_checked(embedder, &[query.to_string()])
         .await?
         .remove(0);
@@ -546,5 +553,42 @@ mod tests {
             env.run("q", &["goal:1"], &scoped, &d).await,
             Err(ContextError::Invalid(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn retrieve_reports_the_first_failing_check() {
+        let env = Env::new();
+        let good = RetrievalConfig::default();
+        let bad = RetrievalConfig {
+            top_k: 0,
+            ..good.clone()
+        };
+        let none = Filter::default();
+        let sets_scope = Filter(BTreeMap::from([(
+            META_SCOPE.to_string(),
+            "goal:9".to_string(),
+        )]));
+        let scope_message = "need at least one non-empty scope";
+        let cases: [(&str, &[&str], &Filter, &RetrievalConfig, &str); 6] = [
+            (" ", &[], &sets_scope, &bad, "need 0 < top_k <= candidates"),
+            (" ", &[], &sets_scope, &good, "query must not be empty"),
+            ("q", &[], &sets_scope, &good, scope_message),
+            ("q", &["goal:1", " "], &sets_scope, &good, scope_message),
+            ("q", &[""], &none, &good, scope_message),
+            (
+                "q",
+                &["goal:1"],
+                &sets_scope,
+                &good,
+                "base filter must not set the scope key",
+            ),
+        ];
+        for (query, scopes, base, cfg, expected) in cases {
+            let result = env.run(query, scopes, base, cfg).await;
+            assert!(
+                matches!(&result, Err(ContextError::Invalid(m)) if m == expected),
+                "{query:?} {scopes:?} {expected}"
+            );
+        }
     }
 }

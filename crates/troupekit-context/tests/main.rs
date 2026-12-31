@@ -1,3 +1,4 @@
+mod deps;
 mod hybrid;
 mod load;
 mod memory;

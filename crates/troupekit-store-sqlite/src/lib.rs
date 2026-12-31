@@ -44,6 +44,7 @@
 )]
 
 mod queue;
+mod record;
 mod schema;
 mod stores;
 mod vectors;
@@ -58,6 +59,7 @@ use troupekit_core::clock::{Clock, SystemClock};
 use troupekit_core::error::CoreError;
 #[cfg(any(feature = "sqlcipher", feature = "sqlcipher-system"))]
 use troupekit_core::secret::Secret;
+use troupekit_core::store::next_ledger_id;
 pub use troupekit_index::{HnswParams, IndexKind, Quantization};
 pub use vectors::{OpenReport, SqliteVectors, VectorSettings};
 
@@ -100,34 +102,23 @@ pub(crate) struct Limits {
     pub(crate) blob_bytes_max: u64,
     pub(crate) history_steps_max: u64,
     pub(crate) history_bytes_max: u64,
+    pub(crate) branch_write_bytes_max: Option<u64>,
 }
 
-/// Settings for a [`SqliteStore`], made by [`SqliteStore::builder`].
-///
-/// Each setting has a safe default: full durability, the system clock,
-/// 64 MiB caps on one state and one blob, 100 000 history steps and 1 GiB
-/// of history state, a 5 000 ms busy timeout, secure delete on and spend
-/// holds that last one hour. [`open`](SqliteStoreBuilder::open) validates
-/// them and opens the file.
-///
-/// # Examples
-///
-/// ```
-/// use troupekit_store_sqlite::{Durability, SqliteStore};
-///
-/// # #[tokio::main]
-/// # async fn main() -> Result<(), Box<dyn std::error::Error>> {
-/// # let dir = tempfile::tempdir()?;
-/// let store = SqliteStore::builder(dir.path().join("troupekit.db"))
-///     .durability(Durability::Normal)
-///     .max_blob_bytes(8 * 1024 * 1024)
-///     .busy_timeout_ms(1_000)
-///     .open()
-///     .await?;
-/// # drop(store);
-/// # Ok(())
-/// # }
-/// ```
+impl Limits {
+    /// Returns the largest branch write `save_branch` accepts, in bytes:
+    /// the explicit setting, else `state_bytes_max`, so a branch write is
+    /// never allowed to be larger than the checkpoint it becomes part of.
+    pub(crate) fn branch_write_bytes(&self) -> u64 {
+        self.branch_write_bytes_max.unwrap_or(self.state_bytes_max)
+    }
+}
+
+/// Settings for `SqliteStore`, each with a safe default: full durability,
+/// the system clock, 64 MiB caps on one state and one blob, a branch write
+/// cap equal to the state cap, 100 000 history steps and 1 GiB of history
+/// state, a 5 000 ms busy timeout, secure delete on and spend holds that
+/// last one hour. `open` validates them and opens the file.
 #[derive(Clone)]
 pub struct SqliteStoreBuilder {
     path: PathBuf,
@@ -162,6 +153,12 @@ impl SqliteStoreBuilder {
         self
     }
 
+    /// Returns the file this builder opens, as given to `builder`.
+    /// Input: none. Output: the path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Sets the time source of the job queue, [`SystemClock`] by default.
     ///
     /// Share it with the runner's io so leases and due times agree.
@@ -189,10 +186,9 @@ impl SqliteStoreBuilder {
         self
     }
 
-    /// Sets the most kept steps `history` returns before it errors,
-    /// 100 000 by default.
-    ///
-    /// [`open`](SqliteStoreBuilder::open) refuses 0.
+    /// Sets the most rows `history`, `branch_writes` and `forks` return
+    /// before they error. Input: at least 1. Output: the builder.
+    /// Default 100 000.
     pub fn max_history_steps(mut self, steps: u64) -> Self {
         self.limits.history_steps_max = steps;
         self
@@ -208,11 +204,17 @@ impl SqliteStoreBuilder {
         self
     }
 
-    /// Sets how long a writer waits for another handle's lock, in ms,
-    /// 5 000 by default.
-    ///
-    /// 0 fails at once. Valid up to `i32::MAX`;
-    /// [`open`](SqliteStoreBuilder::open) refuses a larger value.
+    /// Sets the largest serialized branch write `save_branch` accepts, in
+    /// bytes, counting its node id and its JSON. Input: 1 to 1 000 000 000.
+    /// Output: the builder. Default: the `max_state_bytes` value.
+    pub fn max_branch_write_bytes(mut self, bytes: u64) -> Self {
+        self.limits.branch_write_bytes_max = Some(bytes);
+        self
+    }
+
+    /// Sets how long a writer waits for another handle's lock, in ms.
+    /// Input: 0 to `i32::MAX`, 0 fails at once; `open` refuses a larger
+    /// value. Output: the builder. Default 5 000.
     pub fn busy_timeout_ms(mut self, ms: u32) -> Self {
         self.busy_timeout_ms = ms;
         self
@@ -282,6 +284,7 @@ impl SqliteStoreBuilder {
             .await
             .unwrap_or_else(join_failed)?;
         Ok(SqliteStore {
+            ledger_id: next_ledger_id(),
             inner: Arc::new(Inner {
                 conn: Mutex::new(conn),
                 clock: self.clock,
@@ -311,6 +314,7 @@ fn validate(limits: &Limits, busy_timeout_ms: u32, hold_ms: u64) -> Result<(), C
     for (name, value) in [
         ("max_state_bytes", limits.state_bytes_max),
         ("max_blob_bytes", limits.blob_bytes_max),
+        ("max_branch_write_bytes", limits.branch_write_bytes()),
     ] {
         if value == 0 || value > BYTES_LIMIT_SQLITE {
             return Err(CoreError::Store(format!(
@@ -423,7 +427,6 @@ fn open_connection(settings: &SqliteStoreBuilder) -> Result<Connection, CoreErro
     let version = schema::migrate(&mut conn, schema::STEPS)?;
     assert_eq!(version, SCHEMA_VERSION);
     assert_eq!(schema::read_header(&conn)?.user_version, SCHEMA_VERSION);
-    schema::make_usage_op(&mut conn, SCHEMA_VERSION)?;
     Ok(conn)
 }
 
@@ -461,9 +464,20 @@ struct Inner {
 /// one. A caller that stops waiting does not stop the call: it runs to its
 /// commit or rollback. Open one with [`SqliteStore::open`] or
 /// [`SqliteStore::builder`].
-#[derive(Clone)]
 pub struct SqliteStore {
     inner: Arc<Inner>,
+    ledger_id: u64,
+}
+
+impl Clone for SqliteStore {
+    /// Shares everything but the ledger id, so callers of two clones share
+    /// no admission turn and no route pool in this process.
+    fn clone(&self) -> SqliteStore {
+        SqliteStore {
+            inner: Arc::clone(&self.inner),
+            ledger_id: next_ledger_id(),
+        }
+    }
 }
 
 impl std::fmt::Debug for SqliteStore {
@@ -490,6 +504,7 @@ impl SqliteStore {
                 blob_bytes_max: BLOB_BYTES_MAX_DEFAULT,
                 history_steps_max: HISTORY_STEPS_MAX_DEFAULT,
                 history_bytes_max: HISTORY_BYTES_MAX_DEFAULT,
+                branch_write_bytes_max: None,
             },
             busy_timeout_ms: BUSY_TIMEOUT_MS_DEFAULT,
             secure_delete: true,
@@ -607,6 +622,16 @@ mod tests {
         assert_eq!(builder.limits.blob_bytes_max, 64 * 1024 * 1024);
         assert_eq!(builder.limits.history_steps_max, 100_000);
         assert_eq!(builder.limits.history_bytes_max, 1024 * 1024 * 1024);
+        assert_eq!(builder.limits.branch_write_bytes_max, None);
+        assert_eq!(builder.limits.branch_write_bytes(), 64 * 1024 * 1024);
+        assert_eq!(
+            builder
+                .clone()
+                .max_state_bytes(100)
+                .limits
+                .branch_write_bytes(),
+            100
+        );
         assert_eq!(builder.busy_timeout_ms, 5_000);
         assert!(builder.secure_delete);
         let before = SystemClock.now_ms();
